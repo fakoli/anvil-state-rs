@@ -1,9 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::thread;
+use support::{approved_prd, check_commands, claim_input, seconds_after, task_input, test_store};
 
 use anvil_store::{
     BUSY_TIMEOUT_MS, REQUIRED_TABLES, SCHEMA_VERSION, StoreError, inspect_pragmas, open_connection,
@@ -1035,98 +1038,63 @@ fn t111_release_log_fixtures_replay_with_exact_head_and_active_claim() {
 fn gap_state_10_older_schema_rebuilds_from_log_preserving_active_claims_and_newer_schema_fails_closed()
  {
     use anvil_core::{
-        ActorId, ApprovalAuthority, ClaimId, ClaimStatus, EvidenceGatePolicy, NoticeKind, PrdId,
-        PrdStatus, ProjectId, TaskId, TaskStatus, Timestamp, VerificationContract, sha256_hex,
+        ActorId, ClaimId, ClaimStatus, NoticeKind, PrdId, TaskId, TaskStatus, Timestamp, sha256_hex,
     };
-    use anvil_store::{ClaimIdentity, ClaimTaskInput, CreateTaskInput, Store};
+    use anvil_store::{CreateTaskInput, Store};
 
     let dir = tempfile::tempdir().unwrap();
     let t0 = Timestamp::parse_rfc3339_z("2026-12-08T17:00:00Z").unwrap();
+    let at = |offset| seconds_after(t0, offset);
     let lead = ActorId::new("human:lead").unwrap();
     let worker = ActorId::new("agent:worker").unwrap();
     let prd_id = PrdId::new("PRD-001").unwrap();
     let task_id = TaskId::new("T001").unwrap();
     let claim_id = ClaimId::new("CLM-T007-LIVE").unwrap();
 
-    let store = Store::init(
+    let store = test_store(
         dir.path(),
-        ProjectId::new("schema-rebuild-test").unwrap(),
+        "schema-rebuild-test",
         "Schema Rebuild Test",
         lead.clone(),
         t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
-    store
-        .create_prd(
-            prd_id.clone(),
-            "Schema PRD",
-            sha256_hex(b"schema-prd"),
-            lead.clone(),
-            t0.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    let authority = ApprovalAuthority::human_confirmed(lead.clone());
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&authority),
-            lead.clone(),
-            t0.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
+    );
+    approved_prd(
+        &store,
+        &prd_id,
+        "Schema PRD",
+        sha256_hex(b"schema-prd"),
+        lead.clone(),
+        [at(1), at(2), at(3)],
+    );
     store
         .create_task(
             CreateTaskInput {
-                task_id: task_id.clone(),
-                prd_id: prd_id.clone(),
-                title: "Preserve active claim across schema rebuild".to_owned(),
-                acceptance_criteria: vec!["Active claim survives".to_owned()],
                 conflict_files: vec!["src/lib.rs".to_owned()],
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract {
-                    required_commands: vec!["cargo test".to_owned()],
-                    ..VerificationContract::default()
-                },
+                verification_contract: check_commands(&["cargo test"]),
+                ..task_input(
+                    &task_id,
+                    &prd_id,
+                    "Preserve active claim across schema rebuild",
+                    "Active claim survives",
+                )
             },
             lead.clone(),
-            t0.checked_add_secs(4).unwrap(),
+            at(4),
         )
         .unwrap();
     for to in [TaskStatus::Reviewed, TaskStatus::Ready] {
         store
-            .transition_task(
-                &task_id,
-                to,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(5).unwrap(),
-            )
+            .transition_task(&task_id, to, None, lead.clone(), at(5))
             .unwrap();
     }
     store
-        .claim_task(ClaimTaskInput {
-            task_id: task_id.clone(),
-            claim_id: claim_id.clone(),
-            holder: worker.clone(),
-            identity: ClaimIdentity::default(),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 1800,
-            now: t0.checked_add_secs(6).unwrap(),
-        })
+        .claim_task(claim_input(
+            &task_id,
+            &claim_id,
+            &worker,
+            (600, 1800),
+            at(6),
+        ))
         .unwrap();
     let expected_snapshot = store.canonical_snapshot().unwrap().state_sha256;
     let db_path = store.db_path().to_path_buf();
@@ -1262,22 +1230,20 @@ fn gap_state_10_older_schema_rebuilds_from_log_preserving_active_claims_and_newe
     // Also verify an already-open Store handle calling `recover_if_needed` fails closed
     // on `user_version > SCHEMA_VERSION` BEFORE running tail quarantine.
     let dir2 = tempfile::tempdir().unwrap();
-    let live_store = Store::init(
+    let live_store = test_store(
         dir2.path(),
-        ProjectId::new("schema-recover-refusal").unwrap(),
+        "schema-recover-refusal",
         "Schema Recover Refusal",
         lead.clone(),
         t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
     live_store
         .create_prd(
             prd_id.clone(),
             "Schema PRD 2",
             sha256_hex(b"schema-prd-2"),
             lead.clone(),
-            t0.checked_add_secs(1).unwrap(),
+            at(1),
         )
         .unwrap();
     {
@@ -1295,9 +1261,7 @@ fn gap_state_10_older_schema_rebuilds_from_log_preserving_active_claims_and_newe
     }
     let db2_before = std::fs::read(live_store.db_path()).unwrap();
     let log2_before = std::fs::read(live_store.events_log_path()).unwrap();
-    let err_recover = live_store
-        .recover_if_needed(t0.checked_add_secs(30).unwrap())
-        .unwrap_err();
+    let err_recover = live_store.recover_if_needed(at(30)).unwrap_err();
     assert!(
         matches!(
             err_recover,

@@ -1,33 +1,35 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod support;
+
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::thread;
+use support::{
+    actor, claim_input, ready_task, review_and_approve, seconds_after, task_input, test_store, ts,
+};
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, ClaimId, ClaimStatus, CommandProof, DiffProof, EvidenceBundle,
+    ApprovalAuthority, ClaimId, ClaimStatus, CommandProof, DiffProof, EvidenceBundle,
     EvidenceGatePolicy, MAX_PRD_BYTES, PrdId, PrdRequirementRecord, PrdStatus, ProjectId, ProofId,
     StateLayout, TaskId, TaskStatus, Timestamp, TransitionError, VerificationContract, parse_prd,
     sha256_hex,
 };
 use anvil_store::{
-    ANVIL_STATE_DIRNAME, AuditKind, ClaimIdentity, ClaimTaskInput, CreateTaskInput,
-    DivergentLocalPolicy, ExpectedPrdRevision, LEGACY_ANVIL_STATE_DIRNAME, ParsedPrdSyncMetadata,
-    PrdConflictKind, PrdRequirementStatus, PrdSyncOutcome, PrdWriteBase, ReadOnlyStore,
-    RecordEvidenceAttemptInput, RecordProgressInput, SCHEMA_VERSION, SNAPSHOT_DB_FILENAME,
-    SNAPSHOT_EVENTS_FILENAME, SNAPSHOT_MANIFEST_FILENAME, SnapshotBackupManifest, Store,
-    StoreError, VerifiedPrdSourceOrigin, inspect_readonly_schema_version, resolve_rust_home_dir,
-    resolve_rust_home_dir_from_env, resolve_workspace_paths, resolve_workspace_paths_in_rust_home,
-    restore_from_snapshot_backup, validate_direct_rust_state_dir, verify_snapshot_backup,
+    ANVIL_STATE_DIRNAME, AuditKind, CreateTaskInput, DivergentLocalPolicy, ExpectedPrdRevision,
+    LEGACY_ANVIL_STATE_DIRNAME, ParsedPrdSyncMetadata, PrdConflictKind, PrdRequirementStatus,
+    PrdSyncOutcome, PrdWriteBase, ReadOnlyStore, RecordEvidenceAttemptInput, RecordProgressInput,
+    SCHEMA_VERSION, SNAPSHOT_DB_FILENAME, SNAPSHOT_EVENTS_FILENAME, SNAPSHOT_MANIFEST_FILENAME,
+    SnapshotBackupManifest, Store, StoreError, VerifiedPrdSourceOrigin,
+    inspect_readonly_schema_version, resolve_rust_home_dir, resolve_rust_home_dir_from_env,
+    resolve_workspace_paths, resolve_workspace_paths_in_rust_home, restore_from_snapshot_backup,
+    validate_direct_rust_state_dir, verify_snapshot_backup,
 };
 
-fn ts(s: &str) -> Timestamp {
-    Timestamp::parse_rfc3339_z(s).unwrap()
-}
-
-fn actor(s: &str) -> ActorId {
-    ActorId::new(s).unwrap()
+#[track_caller]
+fn metadata(markdown: &str) -> ParsedPrdSyncMetadata {
+    ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(markdown).unwrap())
 }
 
 fn sample_prd_markdown(title: &str, requirements: &[(&str, &str)]) -> String {
@@ -96,7 +98,7 @@ fn create_approved_prd_via_file(
             Some("reviewed".to_owned()),
             None,
             actor("human:lead"),
-            t0.checked_add_secs(1).unwrap(),
+            seconds_after(t0, 1),
         )
         .unwrap();
     let auth = ApprovalAuthority::human_confirmed(actor("human:lead"));
@@ -107,7 +109,7 @@ fn create_approved_prd_via_file(
             Some("approved".to_owned()),
             Some(&auth),
             actor("human:lead"),
-            t0.checked_add_secs(2).unwrap(),
+            seconds_after(t0, 2),
         )
         .unwrap();
     (pid, meta)
@@ -124,42 +126,26 @@ fn create_ready_task(
     store
         .create_task(
             CreateTaskInput {
-                task_id: tid.clone(),
-                prd_id: prd_id.clone(),
-                title: format!("Task {task_id}"),
-                acceptance_criteria: vec!["Criterion passes".to_owned()],
                 conflict_files: vec![file.to_owned()],
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
                 verification_contract: VerificationContract {
                     required_commands: vec!["printf 'ok'".to_owned()],
                     require_independent_verification: false,
                     require_diff_proof: false,
                     ..VerificationContract::default()
                 },
+                ..task_input(&tid, prd_id, format!("Task {task_id}"), "Criterion passes")
             },
             actor("human:lead"),
             t0,
         )
         .unwrap();
-    store
-        .transition_task(
-            &tid,
-            TaskStatus::Reviewed,
-            None,
-            actor("human:lead"),
-            t0.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_task(
-            &tid,
-            TaskStatus::Ready,
-            None,
-            actor("human:lead"),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
+    ready_task(
+        store,
+        &tid,
+        actor("human:lead"),
+        seconds_after(t0, 1),
+        seconds_after(t0, 2),
+    );
     tid
 }
 
@@ -174,15 +160,7 @@ mod rich_revisions {
     fn fixture() -> (tempfile::TempDir, Store, PrdId, Timestamp) {
         let dir = tempfile::tempdir().unwrap();
         let at = ts("2026-12-08T10:00:00Z");
-        let store = Store::init(
-            dir.path(),
-            ProjectId::new("rich-replay").unwrap(),
-            "Replay",
-            actor("operator"),
-            at,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        let store = test_store(dir.path(), "rich-replay", "Replay", actor("operator"), at);
         (dir, store, PrdId::new("PRD-RICH").unwrap(), at)
     }
 
@@ -584,24 +562,20 @@ mod prd_lineage {
 
         // Initializing and writing PRDs into both workspaces has zero state collision.
         let t0 = ts("2026-12-08T10:00:00Z");
-        let store_a = Store::init(
+        let store_a = test_store(
             &ws_a.state_dir,
-            ProjectId::new("proj-a").unwrap(),
+            "proj-a",
             "Clone A",
             actor("human:lead"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
-        let store_b = Store::init(
+        );
+        let store_b = test_store(
             &ws_b.state_dir,
-            ProjectId::new("proj-b").unwrap(),
+            "proj-b",
             "Clone B",
             actor("human:lead"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
 
         store_a
             .create_prd(
@@ -609,7 +583,7 @@ mod prd_lineage {
                 "PRD A",
                 sha256_hex(b"a"),
                 actor("human:lead"),
-                t0.checked_add_secs(1).unwrap(),
+                seconds_after(t0, 1),
             )
             .unwrap();
         store_b
@@ -618,7 +592,7 @@ mod prd_lineage {
                 "PRD B",
                 sha256_hex(b"b"),
                 actor("human:lead"),
-                t0.checked_add_secs(1).unwrap(),
+                seconds_after(t0, 1),
             )
             .unwrap();
 
@@ -671,16 +645,15 @@ mod prd_lineage {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join(anvil_store::ANVIL_STATE_DIRNAME);
         let t0 = ts("2026-12-08T10:00:00Z");
+        let at = |offset| seconds_after(t0, offset);
 
-        let store = Store::init(
+        let store = test_store(
             &state_dir,
-            ProjectId::new("multi-prd-proj").unwrap(),
+            "multi-prd-proj",
             "Multi-PRD Store",
             actor("human:lead"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
 
         let md_alpha = sample_prd_markdown("Alpha PRD", &[("R001", "Alpha req one")]);
         let md_beta = sample_prd_markdown("Beta PRD", &[("R001", "Beta req one")]);
@@ -690,30 +663,18 @@ mod prd_lineage {
             &dir.path().join("alpha.md"),
             "PRD-ALPHA",
             &md_alpha,
-            t0.checked_add_secs(10).unwrap(),
+            at(10),
         );
         let (prd_b, _meta_b) = create_approved_prd_via_file(
             &store,
             &dir.path().join("beta.md"),
             "PRD-BETA",
             &md_beta,
-            t0.checked_add_secs(20).unwrap(),
+            at(20),
         );
 
-        let ta = create_ready_task(
-            &store,
-            &prd_a,
-            "T001",
-            "src/alpha.rs",
-            t0.checked_add_secs(30).unwrap(),
-        );
-        let tb = create_ready_task(
-            &store,
-            &prd_b,
-            "T002",
-            "src/beta.rs",
-            t0.checked_add_secs(40).unwrap(),
-        );
+        let ta = create_ready_task(&store, &prd_a, "T001", "src/alpha.rs", at(30));
+        let tb = create_ready_task(&store, &prd_b, "T002", "src/beta.rs", at(40));
 
         // Tasks are partitioned cleanly by `prd_id` inside one `state.db` / `events.jsonl`.
         let tasks_a = store.list_tasks_for_prd(&prd_a).unwrap();
@@ -750,15 +711,13 @@ mod prd_lineage {
         }
         assert!(!store.get_prd_lineage(&prd_a).unwrap().is_approval_current());
         let claim_err = store
-            .claim_task(ClaimTaskInput {
-                task_id: ta,
-                claim_id: ClaimId::new("CLM-ALPHA-1").unwrap(),
-                holder: actor("agent:w1"),
-                identity: ClaimIdentity::default(),
-                lease_ttl_secs: 600,
-                max_claim_age_secs: 2400,
-                now: t0.checked_add_secs(50).unwrap(),
-            })
+            .claim_task(claim_input(
+                &ta,
+                &ClaimId::new("CLM-ALPHA-1").unwrap(),
+                &actor("agent:w1"),
+                (600, 2400),
+                at(50),
+            ))
             .unwrap_err();
         assert!(matches!(
             claim_err,
@@ -767,15 +726,13 @@ mod prd_lineage {
 
         // Meanwhile PRD-BETA's claimability is completely unaffected!
         store
-            .claim_task(ClaimTaskInput {
-                task_id: tb,
-                claim_id: ClaimId::new("CLM-BETA-1").unwrap(),
-                holder: actor("agent:w2"),
-                identity: ClaimIdentity::default(),
-                lease_ttl_secs: 600,
-                max_claim_age_secs: 2400,
-                now: t0.checked_add_secs(51).unwrap(),
-            })
+            .claim_task(claim_input(
+                &tb,
+                &ClaimId::new("CLM-BETA-1").unwrap(),
+                &actor("agent:w2"),
+                (600, 2400),
+                at(51),
+            ))
             .unwrap();
     }
 
@@ -786,16 +743,15 @@ mod prd_lineage {
         let state_dir = dir.path().join(anvil_store::ANVIL_STATE_DIRNAME);
         let prd_file = dir.path().join("external-prd.md");
         let t0 = ts("2026-12-08T10:00:00Z");
+        let at = |offset| seconds_after(t0, offset);
 
-        let store = Store::init(
+        let store = test_store(
             &state_dir,
-            ProjectId::new("prd-sync-proj").unwrap(),
+            "prd-sync-proj",
             "Atomic PRD Sync",
             actor("human:lead"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
 
         let md_v1 = sample_prd_markdown(
             "Storage Engine v1",
@@ -805,13 +761,8 @@ mod prd_lineage {
                 ("R003", "Stable requirement three"),
             ],
         );
-        let (prd_id, meta_v1) = create_approved_prd_via_file(
-            &store,
-            &prd_file,
-            "PRD-001",
-            &md_v1,
-            t0.checked_add_secs(10).unwrap(),
-        );
+        let (prd_id, meta_v1) =
+            create_approved_prd_via_file(&store, &prd_file, "PRD-001", &md_v1, at(10));
 
         let managed_path = store.managed_prd_path(&prd_id);
         assert_eq!(fs::read_to_string(&managed_path).unwrap(), md_v1);
@@ -820,31 +771,17 @@ mod prd_lineage {
         let v1_event_id = v1_lineage.current.content_event_id.clone().unwrap();
 
         // Create two ready tasks and claim T001 while leaving T002 unclaimed.
-        let t1 = create_ready_task(
-            &store,
-            &prd_id,
-            "T001",
-            "src/claimed.rs",
-            t0.checked_add_secs(20).unwrap(),
-        );
-        let t2 = create_ready_task(
-            &store,
-            &prd_id,
-            "T002",
-            "src/unclaimed.rs",
-            t0.checked_add_secs(30).unwrap(),
-        );
+        let t1 = create_ready_task(&store, &prd_id, "T001", "src/claimed.rs", at(20));
+        let t2 = create_ready_task(&store, &prd_id, "T002", "src/unclaimed.rs", at(30));
         let claim_id = ClaimId::new("CLM-ACTIVE-1").unwrap();
         store
-            .claim_task(ClaimTaskInput {
-                task_id: t1.clone(),
-                claim_id: claim_id.clone(),
-                holder: actor("agent:builder"),
-                identity: ClaimIdentity::default(),
-                lease_ttl_secs: 600,
-                max_claim_age_secs: 2400,
-                now: t0.checked_add_secs(40).unwrap(),
-            })
+            .claim_task(claim_input(
+                &t1,
+                &claim_id,
+                &actor("agent:builder"),
+                (600, 2400),
+                at(40),
+            ))
             .unwrap();
 
         // Re-parsing unchanged `--file` is an idempotent no-op: does NOT demote approval!
@@ -855,7 +792,7 @@ mod prd_lineage {
                 &prd_file,
                 meta_v1.clone(),
                 actor("human:lead"),
-                t0.checked_add_secs(50).unwrap(),
+                at(50),
             )
             .unwrap();
         assert!(matches!(noop_outcome, PrdSyncOutcome::Unchanged { .. }));
@@ -888,7 +825,7 @@ mod prd_lineage {
                 &prd_file,
                 meta_v2.clone(),
                 actor("human:lead"),
-                t0.checked_add_secs(60).unwrap(),
+                at(60),
             )
             .unwrap();
         let (rev_event, prev_status) = match rev_outcome {
@@ -968,21 +905,19 @@ mod prd_lineage {
                 phase: "green".to_owned(),
                 summary: "Still working under preserved claim".to_owned(),
                 files_touched: vec!["src/claimed.rs".to_owned()],
-                now: t0.checked_add_secs(70).unwrap(),
+                now: at(70),
             })
             .unwrap();
 
         // 4. Unclaimed T002 CANNOT be claimed while PRD is demoted to draft!
         let err = store
-            .claim_task(ClaimTaskInput {
-                task_id: t2,
-                claim_id: ClaimId::new("CLM-BLOCKED").unwrap(),
-                holder: actor("agent:other"),
-                identity: ClaimIdentity::default(),
-                lease_ttl_secs: 600,
-                max_claim_age_secs: 2400,
-                now: t0.checked_add_secs(75).unwrap(),
-            })
+            .claim_task(claim_input(
+                &t2,
+                &ClaimId::new("CLM-BLOCKED").unwrap(),
+                &actor("agent:other"),
+                (600, 2400),
+                at(75),
+            ))
             .unwrap_err();
         assert!(matches!(
             err,
@@ -1043,7 +978,7 @@ mod prd_lineage {
                 &prd_file,
                 meta_v3,
                 actor("human:lead"),
-                t0.checked_add_secs(80).unwrap(),
+                at(80),
             )
             .unwrap();
         let all_reqs_v3 = store.list_prd_requirements(&prd_id).unwrap();
@@ -1073,15 +1008,13 @@ mod prd_lineage {
         let state_dir = dir.path().join(anvil_store::ANVIL_STATE_DIRNAME);
         let t0 = ts("2026-12-08T10:00:00Z");
 
-        let store = Store::init(
+        let store = test_store(
             &state_dir,
-            ProjectId::new("prd-safety").unwrap(),
+            "prd-safety",
             "PRD Safety",
             actor("human:lead"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
 
         let md_v1 = sample_prd_markdown("Safe PRD", &[("R001", "Safe requirement")]);
         let prd_file = dir.path().join("safe.md");
@@ -1090,7 +1023,7 @@ mod prd_lineage {
             &prd_file,
             "PRD-SAFE",
             &md_v1,
-            t0.checked_add_secs(5).unwrap(),
+            seconds_after(t0, 5),
         );
 
         // 1. Self-syncing directly from the managed PRD file works cleanly without corrupting it!
@@ -1101,7 +1034,7 @@ mod prd_lineage {
                 &managed,
                 meta_v1.clone(),
                 actor("human:lead"),
-                t0.checked_add_secs(10).unwrap(),
+                seconds_after(t0, 10),
             )
             .unwrap();
         assert!(matches!(self_outcome, PrdSyncOutcome::Unchanged { .. }));
@@ -1214,7 +1147,7 @@ mod prd_lineage {
                 Some("retire".to_owned()),
                 None,
                 actor("human:lead"),
-                t0.checked_add_secs(20).unwrap(),
+                seconds_after(t0, 20),
             )
             .unwrap();
         let err = store
@@ -1223,7 +1156,7 @@ mod prd_lineage {
                 &prd_file,
                 meta_v1,
                 actor("human:lead"),
-                t0.checked_add_secs(21).unwrap(),
+                seconds_after(t0, 21),
             )
             .unwrap_err();
         assert!(matches!(
@@ -1237,44 +1170,30 @@ mod prd_lineage {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join(anvil_store::ANVIL_STATE_DIRNAME);
         let t0 = ts("2026-12-08T10:00:00Z");
+        let at = |offset| seconds_after(t0, offset);
 
-        let store = Store::init(
+        let store = test_store(
             &state_dir,
-            ProjectId::new("lossless-attempts").unwrap(),
+            "lossless-attempts",
             "Lossless Evidence Attempts",
             actor("human:lead"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
 
         let md = sample_prd_markdown("Lossless PRD", &[("R001", "Retain all attempts")]);
-        let (prd_id, _) = create_approved_prd_via_file(
-            &store,
-            &dir.path().join("prd.md"),
-            "PRD-001",
-            &md,
-            t0.checked_add_secs(5).unwrap(),
-        );
-        let task_id = create_ready_task(
-            &store,
-            &prd_id,
-            "T001",
-            "src/work.rs",
-            t0.checked_add_secs(10).unwrap(),
-        );
+        let (prd_id, _) =
+            create_approved_prd_via_file(&store, &dir.path().join("prd.md"), "PRD-001", &md, at(5));
+        let task_id = create_ready_task(&store, &prd_id, "T001", "src/work.rs", at(10));
         let claim_id = ClaimId::new("CLM-LOSS-1").unwrap();
         let worker = actor("agent:builder");
         store
-            .claim_task(ClaimTaskInput {
-                task_id: task_id.clone(),
-                claim_id: claim_id.clone(),
-                holder: worker.clone(),
-                identity: ClaimIdentity::default(),
-                lease_ttl_secs: 3600,
-                max_claim_age_secs: 7200,
-                now: t0.checked_add_secs(20).unwrap(),
-            })
+            .claim_task(claim_input(
+                &task_id,
+                &claim_id,
+                &worker,
+                (3600, 7200),
+                at(20),
+            ))
             .unwrap();
 
         // Record 75 mixed passing & failing evidence capture attempts (>50!) with exact durations.
@@ -1320,7 +1239,7 @@ mod prd_lineage {
                     } else {
                         None
                     },
-                    now: t0.checked_add_secs(30 + i64::try_from(i).unwrap()).unwrap(),
+                    now: at(30 + i64::try_from(i).unwrap()),
                 })
                 .unwrap();
         }
@@ -1421,7 +1340,7 @@ mod prd_lineage {
                 phase: "green".to_owned(),
                 summary: "Ready to submit".to_owned(),
                 files_touched: vec!["src/work.rs".to_owned()],
-                now: t0.checked_add_secs(210).unwrap(),
+                now: at(210),
             })
             .unwrap();
         let bundle = EvidenceBundle {
@@ -1446,13 +1365,7 @@ mod prd_lineage {
             assertion_proofs: Vec::new(),
         };
         store
-            .submit_evidence(
-                &task_id,
-                &claim_id,
-                bundle.clone(),
-                worker,
-                t0.checked_add_secs(220).unwrap(),
-            )
+            .submit_evidence(&task_id, &claim_id, bundle.clone(), worker, at(220))
             .unwrap();
         assert_eq!(
             store.get_evidence_bundle(&task_id, &claim_id).unwrap(),
@@ -1486,46 +1399,31 @@ mod backup {
         let backup_dir = dir.path().join("snapshot-backup");
         let restored_dir = dir.path().join("restored-state");
         let t0 = ts("2026-12-08T11:00:00Z");
+        let at = |offset| seconds_after(t0, offset);
 
-        let store = Store::init(
+        let store = test_store(
             &state_dir,
-            ProjectId::new("backup-proj").unwrap(),
+            "backup-proj",
             "Warm Online Backup Project",
             actor("human:lead"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
 
         let md_v1 =
             sample_prd_markdown("Backup PRD v1", &[("R001", "Req one"), ("R002", "Req two")]);
         let prd_file = dir.path().join("prd.md");
-        let (prd_id, _) = create_approved_prd_via_file(
-            &store,
-            &prd_file,
-            "PRD-001",
-            &md_v1,
-            t0.checked_add_secs(5).unwrap(),
-        );
-        let task_id = create_ready_task(
-            &store,
-            &prd_id,
-            "T001",
-            "src/backup.rs",
-            t0.checked_add_secs(10).unwrap(),
-        );
+        let (prd_id, _) = create_approved_prd_via_file(&store, &prd_file, "PRD-001", &md_v1, at(5));
+        let task_id = create_ready_task(&store, &prd_id, "T001", "src/backup.rs", at(10));
         let claim_id = ClaimId::new("CLM-BKP-1").unwrap();
         let worker = actor("agent:builder");
         store
-            .claim_task(ClaimTaskInput {
-                task_id: task_id.clone(),
-                claim_id: claim_id.clone(),
-                holder: worker.clone(),
-                identity: ClaimIdentity::default(),
-                lease_ttl_secs: 3600,
-                max_claim_age_secs: 7200,
-                now: t0.checked_add_secs(20).unwrap(),
-            })
+            .claim_task(claim_input(
+                &task_id,
+                &claim_id,
+                &worker,
+                (3600, 7200),
+                at(20),
+            ))
             .unwrap();
 
         // Populate 55 passing & failing attempts + PRD revision supersession so all new tables have rows.
@@ -1543,7 +1441,7 @@ mod backup {
                     stdout_sha256: sha256_hex(format!("o-{i}").as_bytes()),
                     stderr_sha256: sha256_hex(format!("e-{i}").as_bytes()),
                     working_dir_rel: None,
-                    now: t0.checked_add_secs(30 + i64::try_from(i).unwrap()).unwrap(),
+                    now: at(30 + i64::try_from(i).unwrap()),
                 })
                 .unwrap();
         }
@@ -1559,13 +1457,13 @@ mod backup {
                 &prd_file,
                 ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v2),
                 actor("human:lead"),
-                t0.checked_add_secs(120).unwrap(),
+                at(120),
             )
             .unwrap();
 
         let live_snapshot = store.canonical_snapshot().unwrap();
         let backup_report = store
-            .create_online_snapshot_backup(&backup_dir, t0.checked_add_secs(130).unwrap())
+            .create_online_snapshot_backup(&backup_dir, at(130))
             .unwrap();
 
         assert_eq!(
@@ -1631,7 +1529,7 @@ mod backup {
                 phase: "post-restore".to_owned(),
                 summary: "Continuing work cleanly after restore".to_owned(),
                 files_touched: vec!["src/backup.rs".to_owned()],
-                now: t0.checked_add_secs(140).unwrap(),
+                now: at(140),
             })
             .unwrap();
     }
@@ -1642,15 +1540,13 @@ mod backup {
         let state_dir = dir.path().join("wal-live");
         let t0 = ts("2026-12-08T12:00:00Z");
 
-        let store = Store::init(
+        let store = test_store(
             &state_dir,
-            ProjectId::new("wal-backup-proj").unwrap(),
+            "wal-backup-proj",
             "Active WAL Traffic Backup",
             actor("human:lead"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
 
         let md = sample_prd_markdown("WAL Traffic PRD", &[("R001", "Survive live WAL backups")]);
         let (prd_id, _) = create_approved_prd_via_file(
@@ -1658,27 +1554,20 @@ mod backup {
             &dir.path().join("wal-prd.md"),
             "PRD-WAL",
             &md,
-            t0.checked_add_secs(5).unwrap(),
+            seconds_after(t0, 5),
         );
-        let task_id = create_ready_task(
-            &store,
-            &prd_id,
-            "T001",
-            "src/wal.rs",
-            t0.checked_add_secs(10).unwrap(),
-        );
+        let task_id =
+            create_ready_task(&store, &prd_id, "T001", "src/wal.rs", seconds_after(t0, 10));
         let claim_id = ClaimId::new("CLM-WAL-1").unwrap();
         let worker = actor("agent:wal-worker");
         store
-            .claim_task(ClaimTaskInput {
-                task_id: task_id.clone(),
-                claim_id: claim_id.clone(),
-                holder: worker.clone(),
-                identity: ClaimIdentity::default(),
-                lease_ttl_secs: 3600,
-                max_claim_age_secs: 7200,
-                now: t0.checked_add_secs(20).unwrap(),
-            })
+            .claim_task(claim_input(
+                &task_id,
+                &claim_id,
+                &worker,
+                (3600, 7200),
+                seconds_after(t0, 20),
+            ))
             .unwrap();
 
         // Spawn 3 concurrent writer threads generating sustained WAL commits while taking
@@ -1711,7 +1600,7 @@ mod backup {
                         stdout_sha256: sha256_hex(format!("w{writer_idx}-s{step}").as_bytes()),
                         stderr_sha256: sha256_hex(b""),
                         working_dir_rel: None,
-                        now: t0.checked_add_secs(offset).unwrap(),
+                        now: seconds_after(t0, offset),
                     })
                     .unwrap();
                 }
@@ -1725,8 +1614,7 @@ mod backup {
             let report = store
                 .create_online_snapshot_backup(
                     &bdir,
-                    t0.checked_add_secs(500 + i64::try_from(snap_idx).unwrap())
-                        .unwrap(),
+                    seconds_after(t0, 500 + i64::try_from(snap_idx).unwrap()),
                 )
                 .unwrap();
             assert!(report.manifest.last_event_seq >= 8);
@@ -1770,27 +1658,25 @@ mod backup {
         let backup_dir = dir.path().join("backup");
         let t0 = ts("2026-12-08T13:00:00Z");
 
-        let store = Store::init(
+        let store = test_store(
             &state_dir,
-            ProjectId::new("tamper-proj").unwrap(),
+            "tamper-proj",
             "Tamper Guard",
             actor("human:lead"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
         store
             .create_prd(
                 PrdId::new("PRD-1").unwrap(),
                 "PRD 1",
                 sha256_hex(b"prd1"),
                 actor("human:lead"),
-                t0.checked_add_secs(1).unwrap(),
+                seconds_after(t0, 1),
             )
             .unwrap();
 
         let report = store
-            .create_online_snapshot_backup(&backup_dir, t0.checked_add_secs(2).unwrap())
+            .create_online_snapshot_backup(&backup_dir, seconds_after(t0, 2))
             .unwrap();
 
         // 1. Re-backing up into an already-occupied directory fails closed with AlreadyExists
@@ -1974,15 +1860,13 @@ mod backup {
         );
 
         let t0 = ts("2026-12-11T19:00:00Z");
-        let _store = Store::init(
+        let _store = test_store(
             &fresh_direct,
-            ProjectId::new("direct-ok").unwrap(),
+            "direct-ok",
             "Direct Rust",
             actor("rust-builder"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
         assert_eq!(
             validate_direct_rust_state_dir(&fresh_direct).unwrap(),
             fresh_direct
@@ -2031,15 +1915,13 @@ mod backup {
 
         // Reject corrupt `state.db` even when coexisting with valid Rust `events.jsonl`.
         let corrupt_db_dir = root.path().join("corrupt-db-with-events");
-        let _seed_corrupt = Store::init(
+        let _seed_corrupt = test_store(
             &corrupt_db_dir,
-            ProjectId::new("corrupt-db").unwrap(),
+            "corrupt-db",
             "Corrupt DB",
             actor("rust-builder"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
         fs::write(corrupt_db_dir.join("state.db"), b"not-a-sqlite-file").unwrap();
         assert!(validate_direct_rust_state_dir(&corrupt_db_dir).is_err());
 
@@ -2085,15 +1967,13 @@ mod backup {
 
         // Reject legacy `anvil.db` / `tasks.db` even when coexisting with a valid Rust `events.jsonl`.
         let coexisting_legacy_db = root.path().join("coexisting-anvil-db");
-        let _seed_store = Store::init(
+        let _seed_store = test_store(
             &coexisting_legacy_db,
-            ProjectId::new("coexist-check").unwrap(),
+            "coexist-check",
             "Coexist Check",
             actor("rust-builder"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
         fs::write(coexisting_legacy_db.join("anvil.db"), b"legacy-db").unwrap();
         assert!(validate_direct_rust_state_dir(&coexisting_legacy_db).is_err());
 
@@ -2177,15 +2057,13 @@ mod backup {
 
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join(".anvil-rs");
-        let store = Store::init(
+        let store = test_store(
             &state_dir,
-            ProjectId::new("proj-plan-tx").unwrap(),
+            "proj-plan-tx",
             "Plan Tx Project".to_owned(),
             actor("human:owner"),
             ts("2026-12-13T10:00:00Z"),
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
 
         let prd_id = PrdId::new("PRD-plan-tx").unwrap();
         let src_v1 = sample_prd_markdown("Plan Tx v1", &[("R001", "Check revision under lock.")]);
@@ -2204,27 +2082,13 @@ mod backup {
                 ts("2026-12-13T10:01:00Z"),
             )
             .unwrap();
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Reviewed,
-                None,
-                None,
-                actor("human:owner"),
-                ts("2026-12-13T10:01:30Z"),
-            )
-            .unwrap();
-        let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Approved,
-                None,
-                Some(&authority),
-                actor("human:owner"),
-                ts("2026-12-13T10:02:00Z"),
-            )
-            .unwrap();
+        review_and_approve(
+            &store,
+            &prd_id,
+            actor("human:owner"),
+            ts("2026-12-13T10:01:30Z"),
+            ts("2026-12-13T10:02:00Z"),
+        );
         let rev1 = store.get_prd(&prd_id).unwrap();
         assert_eq!(rev1.revision, 1);
         let expected_v1 = ExpectedPrdRevision::from_prd(&rev1);
@@ -2260,26 +2124,13 @@ mod backup {
                 ts("2026-12-13T10:03:00Z"),
             )
             .unwrap();
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Reviewed,
-                None,
-                None,
-                actor("human:owner"),
-                ts("2026-12-13T10:03:10Z"),
-            )
-            .unwrap();
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Approved,
-                None,
-                Some(&authority),
-                actor("human:owner"),
-                ts("2026-12-13T10:03:20Z"),
-            )
-            .unwrap();
+        review_and_approve(
+            &store,
+            &prd_id,
+            actor("human:owner"),
+            ts("2026-12-13T10:03:10Z"),
+            ts("2026-12-13T10:03:20Z"),
+        );
 
         let events_before_v2_conflict = fs::read(store.events_log_path()).unwrap();
         let err = store
@@ -2317,26 +2168,13 @@ mod backup {
                 ts("2026-12-13T10:04:00Z"),
             )
             .unwrap();
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Reviewed,
-                None,
-                None,
-                actor("human:owner"),
-                ts("2026-12-13T10:04:10Z"),
-            )
-            .unwrap();
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Approved,
-                None,
-                Some(&authority),
-                actor("human:owner"),
-                ts("2026-12-13T10:04:20Z"),
-            )
-            .unwrap();
+        review_and_approve(
+            &store,
+            &prd_id,
+            actor("human:owner"),
+            ts("2026-12-13T10:04:10Z"),
+            ts("2026-12-13T10:04:20Z"),
+        );
         let rev3 = store.get_prd(&prd_id).unwrap();
         assert_eq!(rev3.revision, 3);
         assert_eq!(
@@ -2438,21 +2276,67 @@ mod backup {
 mod prd_concurrency {
     use super::*;
 
+    #[track_caller]
+    fn sync_at_base(
+        store: &Store,
+        prd_id: &PrdId,
+        markdown: &str,
+        base: &PrdWriteBase,
+        by: &str,
+        now: Timestamp,
+    ) -> Result<PrdSyncOutcome, StoreError> {
+        store.sync_prd_bytes_if_base(
+            prd_id.clone(),
+            markdown.as_bytes(),
+            metadata(markdown),
+            base,
+            actor(by),
+            now,
+        )
+    }
+
+    #[track_caller]
+    fn sync_as_owner(
+        store: &Store,
+        prd_id: &PrdId,
+        markdown: &str,
+        now: Timestamp,
+    ) -> Result<PrdSyncOutcome, StoreError> {
+        store.sync_prd_bytes(
+            prd_id.clone(),
+            markdown.as_bytes(),
+            metadata(markdown),
+            actor("human:owner"),
+            now,
+        )
+    }
+
+    #[track_caller]
+    fn assert_conflict(
+        error: StoreError,
+        kind: PrdConflictKind,
+        expected_revision: Option<u64>,
+        actual_revision: Option<u64>,
+    ) {
+        let conflict = error.prd_conflict().expect("expected PrdConflict");
+        assert_eq!(conflict.kind, kind);
+        assert_eq!(conflict.expected_revision, expected_revision);
+        assert_eq!(conflict.actual_revision, actual_revision);
+    }
+
     #[test]
     fn t001_two_handle_create_race_rejects_second_without_touching_files_or_events() {
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join(".anvil-rs");
         let t0 = ts("2026-12-14T10:00:00Z");
 
-        let store_a = Store::init(
+        let store_a = test_store(
             &state_dir,
-            ProjectId::new("t001-create-race").unwrap(),
+            "t001-create-race",
             "T001 Create Race",
             actor("human:alice"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
         let store_b = Store::open(&state_dir).unwrap();
 
         let prd_id = PrdId::new("PRD-race").unwrap();
@@ -2466,56 +2350,35 @@ mod prd_concurrency {
         ));
 
         let md_a = sample_prd_markdown("Alpha Create", &[("R001", "First writer wins.")]);
-        let meta_a = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_a).unwrap());
         let md_b = sample_prd_markdown("Beta Create", &[("R001", "Second writer loses.")]);
-        let meta_b = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_b).unwrap());
 
-        let created = store_a
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_a.as_bytes(),
-                meta_a.clone(),
-                &PrdWriteBase::Absent,
-                actor("human:alice"),
-                t0.checked_add_secs(1).unwrap(),
-            )
-            .unwrap();
+        let created = sync_at_base(
+            &store_a,
+            &prd_id,
+            &md_a,
+            &PrdWriteBase::Absent,
+            "human:alice",
+            seconds_after(t0, 1),
+        )
+        .unwrap();
         assert!(matches!(created, PrdSyncOutcome::Created { ref prd, .. } if prd.revision == 1));
 
         let events_after_create = fs::read(store_a.events_log_path()).unwrap();
         let managed_after_create = fs::read(store_a.managed_prd_path(&prd_id)).unwrap();
 
-        // Second handle with different bytes expecting Absent -> AlreadyExists conflict.
-        let err_diff = store_b
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_b.as_bytes(),
-                meta_b,
+        // An Absent precondition fails for both different and identical bytes.
+        for (markdown, offset) in [(&md_b, 2), (&md_a, 3)] {
+            let error = sync_at_base(
+                &store_b,
+                &prd_id,
+                markdown,
                 &PrdWriteBase::Absent,
-                actor("human:bob"),
-                t0.checked_add_secs(2).unwrap(),
+                "human:bob",
+                seconds_after(t0, offset),
             )
             .unwrap_err();
-        let conflict_diff = err_diff.prd_conflict().expect("expected PrdConflict");
-        assert_eq!(conflict_diff.kind, PrdConflictKind::AlreadyExists);
-        assert_eq!(conflict_diff.expected_revision, None);
-        assert_eq!(conflict_diff.actual_revision, Some(1));
-
-        // Second handle with IDENTICAL bytes expecting Absent -> still AlreadyExists conflict.
-        let err_same = store_b
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_a.as_bytes(),
-                meta_a,
-                &PrdWriteBase::Absent,
-                actor("human:bob"),
-                t0.checked_add_secs(3).unwrap(),
-            )
-            .unwrap_err();
-        let conflict_same = err_same.prd_conflict().expect("expected PrdConflict");
-        assert_eq!(conflict_same.kind, PrdConflictKind::AlreadyExists);
-        assert_eq!(conflict_same.expected_revision, None);
-        assert_eq!(conflict_same.actual_revision, Some(1));
+            assert_conflict(error, PrdConflictKind::AlreadyExists, None, Some(1));
+        }
 
         assert_eq!(
             fs::read(store_a.events_log_path()).unwrap(),
@@ -2532,33 +2395,30 @@ mod prd_concurrency {
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join(".anvil-rs");
         let t0 = ts("2026-12-14T10:10:00Z");
+        let at = |offset| seconds_after(t0, offset);
 
-        let store_a = Store::init(
+        let store_a = test_store(
             &state_dir,
-            ProjectId::new("t001-edit-race").unwrap(),
+            "t001-edit-race",
             "T001 Edit Race",
             actor("human:alice"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
         let store_b = Store::open(&state_dir).unwrap();
 
         let prd_id = PrdId::new("PRD-edit").unwrap();
         let md_v1 = sample_prd_markdown("Edit Race v1", &[("R001", "Initial contract.")]);
-        let meta_v1 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v1).unwrap());
         let sha_v1 = sha256_hex(md_v1.as_bytes());
 
-        store_a
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_v1.as_bytes(),
-                meta_v1,
-                &PrdWriteBase::Absent,
-                actor("human:alice"),
-                t0.checked_add_secs(1).unwrap(),
-            )
-            .unwrap();
+        sync_at_base(
+            &store_a,
+            &prd_id,
+            &md_v1,
+            &PrdWriteBase::Absent,
+            "human:alice",
+            at(1),
+        )
+        .unwrap();
 
         // Both handles observe revision 1 before either writes.
         let inspected_a = store_a.get_prd(&prd_id).unwrap();
@@ -2567,98 +2427,51 @@ mod prd_concurrency {
         assert_eq!(inspected_b.revision, 1);
 
         let md_v2 = sample_prd_markdown("Edit Race v2", &[("R001", "Handle A updated contract.")]);
-        let meta_v2 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v2).unwrap());
         let sha_v2 = sha256_hex(md_v2.as_bytes());
         let md_v2_b =
             sample_prd_markdown("Edit Race v2b", &[("R001", "Handle B stale replacement.")]);
-        let meta_v2_b = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v2_b).unwrap());
+        let meta_v2_b = metadata(&md_v2_b);
 
-        let rev2 = store_a
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_v2.as_bytes(),
-                meta_v2.clone(),
-                &PrdWriteBase::from_prd(&inspected_a),
-                actor("human:alice"),
-                t0.checked_add_secs(2).unwrap(),
-            )
-            .unwrap();
+        let rev2 = sync_at_base(
+            &store_a,
+            &prd_id,
+            &md_v2,
+            &PrdWriteBase::from_prd(&inspected_a),
+            "human:alice",
+            at(2),
+        )
+        .unwrap();
         assert!(matches!(rev2, PrdSyncOutcome::Revised { ref prd, .. } if prd.revision == 2));
 
         let events_after_v2 = fs::read(store_a.events_log_path()).unwrap();
         let managed_after_v2 = fs::read(store_a.managed_prd_path(&prd_id)).unwrap();
 
-        // (a) Stale base with different bytes -> RevisionMismatch.
-        let err_stale = store_b
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_v2_b.as_bytes(),
-                meta_v2_b.clone(),
-                &PrdWriteBase::from_prd(&inspected_b),
-                actor("human:bob"),
-                t0.checked_add_secs(3).unwrap(),
-            )
-            .unwrap_err();
-        let c_stale = err_stale.prd_conflict().expect("expected PrdConflict");
-        assert_eq!(c_stale.kind, PrdConflictKind::RevisionMismatch);
-        assert_eq!(c_stale.expected_revision, Some(1));
-        assert_eq!(c_stale.actual_revision, Some(2));
+        // Reusing the winning bytes or digest cannot make revision 1 current.
+        let stale = PrdWriteBase::from_prd(&inspected_b);
+        let wrong_revision = PrdWriteBase::revision(1, sha_v2.clone());
+        for (source, base, offset) in [
+            (&md_v2_b, &stale, 3),
+            (&md_v2, &stale, 4),
+            (&md_v2_b, &wrong_revision, 5),
+        ] {
+            let error =
+                sync_at_base(&store_b, &prd_id, source, base, "human:bob", at(offset)).unwrap_err();
+            assert_conflict(error, PrdConflictKind::RevisionMismatch, Some(1), Some(2));
+        }
 
-        // (b) Stale base carrying IDENTICAL proposed bytes to rev 2 -> still RevisionMismatch!
-        let err_stale_same_bytes = store_b
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_v2.as_bytes(),
-                meta_v2.clone(),
-                &PrdWriteBase::from_prd(&inspected_b),
-                actor("human:bob"),
-                t0.checked_add_secs(4).unwrap(),
-            )
-            .unwrap_err();
-        let c_same = err_stale_same_bytes
-            .prd_conflict()
-            .expect("expected PrdConflict");
-        assert_eq!(c_same.kind, PrdConflictKind::RevisionMismatch);
-        assert_eq!(c_same.expected_revision, Some(1));
-        assert_eq!(c_same.actual_revision, Some(2));
+        let wrong_digest = PrdWriteBase::revision(2, sha_v1);
+        let error = sync_at_base(
+            &store_b,
+            &prd_id,
+            &md_v2_b,
+            &wrong_digest,
+            "human:bob",
+            at(6),
+        )
+        .unwrap_err();
+        assert_conflict(error, PrdConflictKind::DigestMismatch, Some(2), Some(2));
 
-        // (c) Old revision number paired with current digest -> RevisionMismatch.
-        let err_old_rev_new_sha = store_b
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_v2_b.as_bytes(),
-                meta_v2_b.clone(),
-                &PrdWriteBase::revision(1, sha_v2.clone()),
-                actor("human:bob"),
-                t0.checked_add_secs(5).unwrap(),
-            )
-            .unwrap_err();
-        let c_old_rev = err_old_rev_new_sha
-            .prd_conflict()
-            .expect("expected PrdConflict");
-        assert_eq!(c_old_rev.kind, PrdConflictKind::RevisionMismatch);
-        assert_eq!(c_old_rev.expected_revision, Some(1));
-        assert_eq!(c_old_rev.actual_revision, Some(2));
-
-        // (d) Current revision number paired with wrong digest -> DigestMismatch.
-        let err_cur_rev_old_sha = store_b
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_v2_b.as_bytes(),
-                meta_v2_b.clone(),
-                &PrdWriteBase::revision(2, sha_v1),
-                actor("human:bob"),
-                t0.checked_add_secs(6).unwrap(),
-            )
-            .unwrap_err();
-        let c_digest = err_cur_rev_old_sha
-            .prd_conflict()
-            .expect("expected PrdConflict");
-        assert_eq!(c_digest.kind, PrdConflictKind::DigestMismatch);
-        assert_eq!(c_digest.expected_revision, Some(2));
-        assert_eq!(c_digest.actual_revision, Some(2));
-
-        // (e) Explicit `--file` replacement with stale base -> RevisionMismatch.
+        // Explicit `--file` replacement with stale base -> RevisionMismatch.
         let ext_file = tmp.path().join("external.md");
         fs::write(&ext_file, &md_v2_b).unwrap();
         let err_file_stale = store_b
@@ -2669,30 +2482,28 @@ mod prd_concurrency {
                 &PrdWriteBase::from_prd(&inspected_b),
                 DivergentLocalPolicy::RejectIfDiverged,
                 actor("human:bob"),
-                t0.checked_add_secs(7).unwrap(),
+                at(7),
             )
             .unwrap_err();
-        let c_file = err_file_stale.prd_conflict().expect("expected PrdConflict");
-        assert_eq!(c_file.kind, PrdConflictKind::RevisionMismatch);
-        assert_eq!(c_file.expected_revision, Some(1));
-        assert_eq!(c_file.actual_revision, Some(2));
+        assert_conflict(
+            err_file_stale,
+            PrdConflictKind::RevisionMismatch,
+            Some(1),
+            Some(2),
+        );
 
-        // (f) Revision base targeting a missing PRD -> Missing conflict.
+        // Revision base targeting a missing PRD -> Missing conflict.
         let missing_id = PrdId::new("PRD-missing").unwrap();
-        let err_missing = store_b
-            .sync_prd_bytes_if_base(
-                missing_id,
-                md_v2_b.as_bytes(),
-                meta_v2_b,
-                &PrdWriteBase::revision(1, sha_v2),
-                actor("human:bob"),
-                t0.checked_add_secs(8).unwrap(),
-            )
-            .unwrap_err();
-        let c_missing = err_missing.prd_conflict().expect("expected PrdConflict");
-        assert_eq!(c_missing.kind, PrdConflictKind::Missing);
-        assert_eq!(c_missing.expected_revision, Some(1));
-        assert_eq!(c_missing.actual_revision, None);
+        let err_missing = sync_at_base(
+            &store_b,
+            &missing_id,
+            &md_v2_b,
+            &PrdWriteBase::revision(1, sha_v2),
+            "human:bob",
+            at(8),
+        )
+        .unwrap_err();
+        assert_conflict(err_missing, PrdConflictKind::Missing, Some(1), None);
 
         // Zero events appended and zero file changes across every rejected write.
         assert_eq!(
@@ -2710,33 +2521,30 @@ mod prd_concurrency {
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join(".anvil-rs");
         let t0 = ts("2026-12-14T10:20:00Z");
+        let at = |offset| seconds_after(t0, offset);
 
-        let store_a = Store::init(
+        let store_a = test_store(
             &state_dir,
-            ProjectId::new("t001-isolation").unwrap(),
+            "t001-isolation",
             "T001 Isolation",
             actor("human:alice"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
         let store_b = Store::open(&state_dir).unwrap();
 
         let prd_alpha = PrdId::new("PRD-alpha").unwrap();
         let prd_beta = PrdId::new("PRD-beta").unwrap();
 
         let md_a1 = sample_prd_markdown("Alpha", &[("R001", "Core behavior.")]);
-        let meta_a1 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_a1).unwrap());
-        store_a
-            .sync_prd_bytes_if_base(
-                prd_alpha.clone(),
-                md_a1.as_bytes(),
-                meta_a1.clone(),
-                &PrdWriteBase::Absent,
-                actor("human:alice"),
-                t0.checked_add_secs(1).unwrap(),
-            )
-            .unwrap();
+        sync_at_base(
+            &store_a,
+            &prd_alpha,
+            &md_a1,
+            &PrdWriteBase::Absent,
+            "human:alice",
+            at(1),
+        )
+        .unwrap();
         // Review and approve Alpha rev 1.
         let base_a1 = ExpectedPrdRevision::from_prd(&store_a.get_prd(&prd_alpha).unwrap());
         store_a
@@ -2747,7 +2555,7 @@ mod prd_concurrency {
                 None,
                 None,
                 actor("human:alice"),
-                t0.checked_add_secs(2).unwrap(),
+                at(2),
             )
             .unwrap();
         let auth = ApprovalAuthority::human_confirmed(actor("human:alice"));
@@ -2759,37 +2567,34 @@ mod prd_concurrency {
                 None,
                 Some(&auth),
                 actor("human:alice"),
-                t0.checked_add_secs(3).unwrap(),
+                at(3),
             )
             .unwrap();
 
         // Handle A inspects Alpha at rev 1; Handle B creates and revises Beta concurrently.
         let inspected_a1 = store_a.get_prd(&prd_alpha).unwrap();
         let md_b1 = sample_prd_markdown("Beta", &[("R001", "Unrelated PRD.")]);
-        let meta_b1 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_b1).unwrap());
-        store_b
-            .sync_prd_bytes_if_base(
-                prd_beta.clone(),
-                md_b1.as_bytes(),
-                meta_b1,
-                &PrdWriteBase::Absent,
-                actor("human:bob"),
-                t0.checked_add_secs(4).unwrap(),
-            )
-            .unwrap();
+        sync_at_base(
+            &store_b,
+            &prd_beta,
+            &md_b1,
+            &PrdWriteBase::Absent,
+            "human:bob",
+            at(4),
+        )
+        .unwrap();
 
         // Unchanged bytes + metadata on current base returns same revision with zero extra events.
         let events_before_noop = fs::read(store_a.events_log_path()).unwrap();
-        let noop = store_a
-            .sync_prd_bytes_if_base(
-                prd_alpha.clone(),
-                md_a1.as_bytes(),
-                meta_a1,
-                &PrdWriteBase::from_prd(&inspected_a1),
-                actor("human:alice"),
-                t0.checked_add_secs(5).unwrap(),
-            )
-            .unwrap();
+        let noop = sync_at_base(
+            &store_a,
+            &prd_alpha,
+            &md_a1,
+            &PrdWriteBase::from_prd(&inspected_a1),
+            "human:alice",
+            at(5),
+        )
+        .unwrap();
         assert!(matches!(
             noop,
             PrdSyncOutcome::Unchanged { ref prd, .. }
@@ -2823,7 +2628,7 @@ mod prd_concurrency {
                 meta_a2,
                 &PrdWriteBase::from_prd(&inspected_a1),
                 actor("human:alice"),
-                t0.checked_add_secs(6).unwrap(),
+                at(6),
             )
             .unwrap();
         match revised {
@@ -2856,47 +2661,42 @@ mod prd_concurrency {
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join(".anvil-rs");
         let t0 = ts("2026-12-14T10:30:00Z");
+        let at = |offset| seconds_after(t0, offset);
 
-        let store_a = Store::init(
+        let store_a = test_store(
             &state_dir,
-            ProjectId::new("t002-status-bind").unwrap(),
+            "t002-status-bind",
             "T002 Status Bind",
             actor("human:alice"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
         let store_b = Store::open(&state_dir).unwrap();
 
         let prd_id = PrdId::new("PRD-status").unwrap();
         let md_v1 = sample_prd_markdown("Status v1", &[("R001", "v1")]);
-        let meta_v1 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v1).unwrap());
-        store_a
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_v1.as_bytes(),
-                meta_v1,
-                &PrdWriteBase::Absent,
-                actor("human:alice"),
-                t0.checked_add_secs(1).unwrap(),
-            )
-            .unwrap();
+        sync_at_base(
+            &store_a,
+            &prd_id,
+            &md_v1,
+            &PrdWriteBase::Absent,
+            "human:alice",
+            at(1),
+        )
+        .unwrap();
 
         let base_v1 = ExpectedPrdRevision::from_prd(&store_b.get_prd(&prd_id).unwrap());
 
         // Handle A replaces draft v1 with draft v2.
         let md_v2 = sample_prd_markdown("Status v2", &[("R001", "v2")]);
-        let meta_v2 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v2).unwrap());
-        store_a
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_v2.as_bytes(),
-                meta_v2,
-                &PrdWriteBase::Revision(base_v1.clone()),
-                actor("human:alice"),
-                t0.checked_add_secs(2).unwrap(),
-            )
-            .unwrap();
+        sync_at_base(
+            &store_a,
+            &prd_id,
+            &md_v2,
+            &PrdWriteBase::Revision(base_v1.clone()),
+            "human:alice",
+            at(2),
+        )
+        .unwrap();
 
         // Handle B tries to mark stale v1 as Reviewed -> RevisionMismatch, zero events appended.
         let events_before_stale_review = fs::read(store_a.events_log_path()).unwrap();
@@ -2908,7 +2708,7 @@ mod prd_concurrency {
                 Some("stale review".to_owned()),
                 None,
                 actor("human:bob"),
-                t0.checked_add_secs(3).unwrap(),
+                at(3),
             )
             .unwrap_err();
         let c_stale_rev = err_stale_review
@@ -2932,22 +2732,20 @@ mod prd_concurrency {
                 None,
                 None,
                 actor("human:alice"),
-                t0.checked_add_secs(4).unwrap(),
+                at(4),
             )
             .unwrap();
 
         let md_v3 = sample_prd_markdown("Status v3", &[("R001", "v3")]);
-        let meta_v3 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v3).unwrap());
-        store_a
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_v3.as_bytes(),
-                meta_v3,
-                &PrdWriteBase::Revision(base_v2.clone()),
-                actor("human:alice"),
-                t0.checked_add_secs(5).unwrap(),
-            )
-            .unwrap();
+        sync_at_base(
+            &store_a,
+            &prd_id,
+            &md_v3,
+            &PrdWriteBase::Revision(base_v2.clone()),
+            "human:alice",
+            at(5),
+        )
+        .unwrap();
         let base_v3 = ExpectedPrdRevision::from_prd(&store_a.get_prd(&prd_id).unwrap());
         store_a
             .transition_prd_if_base(
@@ -2957,7 +2755,7 @@ mod prd_concurrency {
                 None,
                 None,
                 actor("human:alice"),
-                t0.checked_add_secs(6).unwrap(),
+                at(6),
             )
             .unwrap();
 
@@ -2973,7 +2771,7 @@ mod prd_concurrency {
                 None,
                 Some(&auth),
                 actor("human:bob"),
-                t0.checked_add_secs(7).unwrap(),
+                at(7),
             )
             .unwrap_err();
         let c_stale_app = err_stale_approve
@@ -2995,7 +2793,7 @@ mod prd_concurrency {
                 None,
                 Some(&auth),
                 actor("human:bob"),
-                t0.checked_add_secs(8).unwrap(),
+                at(8),
             )
             .unwrap_err();
         let c_wrong_dig = err_wrong_digest
@@ -3014,7 +2812,7 @@ mod prd_concurrency {
                 None,
                 None,
                 actor("human:bob"),
-                t0.checked_add_secs(9).unwrap(),
+                at(9),
             )
             .unwrap_err();
         assert!(matches!(
@@ -3039,7 +2837,7 @@ mod prd_concurrency {
                 Some("confirmed v3".to_owned()),
                 Some(&auth),
                 actor("human:bob"),
-                t0.checked_add_secs(10).unwrap(),
+                at(10),
             )
             .unwrap();
         assert_eq!(ev.payload.action_name(), "prd_status_changed");
@@ -3060,31 +2858,27 @@ mod prd_concurrency {
         let state_dir = tmp.path().join(".anvil-rs");
         let t0 = ts("2026-12-14T10:40:00Z");
 
-        let store = Store::init(
+        let store = test_store(
             &state_dir,
-            ProjectId::new("t007-verified").unwrap(),
+            "t007-verified",
             "T007 Verified Copy",
             actor("human:alice"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
 
         let prd_id = PrdId::new("PRD-ver").unwrap();
         let md_v1 = sample_prd_markdown("Verified v1", &[("R001", "Submitted contract bytes.")]);
-        let meta_v1 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v1).unwrap());
         let sha_v1 = sha256_hex(md_v1.as_bytes());
 
-        store
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_v1.as_bytes(),
-                meta_v1,
-                &PrdWriteBase::Absent,
-                actor("human:alice"),
-                t0.checked_add_secs(1).unwrap(),
-            )
-            .unwrap();
+        sync_at_base(
+            &store,
+            &prd_id,
+            &md_v1,
+            &PrdWriteBase::Absent,
+            "human:alice",
+            seconds_after(t0, 1),
+        )
+        .unwrap();
 
         let verified_clean = store.read_verified_prd_source(&prd_id).unwrap();
         assert_eq!(verified_clean.revision, 1);
@@ -3171,29 +2965,25 @@ mod prd_concurrency {
         let state_dir = tmp.path().join(".anvil-rs");
         let t0 = ts("2026-12-14T10:50:00Z");
 
-        let store = Store::init(
+        let store = test_store(
             &state_dir,
-            ProjectId::new("t007-div-submit").unwrap(),
+            "t007-div-submit",
             "T007 Divergent Submit",
             actor("human:alice"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
 
         let prd_id = PrdId::new("PRD-div").unwrap();
         let md_v1 = sample_prd_markdown("Div v1", &[("R001", "Base version.")]);
-        let meta_v1 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v1).unwrap());
-        store
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_v1.as_bytes(),
-                meta_v1,
-                &PrdWriteBase::Absent,
-                actor("human:alice"),
-                t0.checked_add_secs(1).unwrap(),
-            )
-            .unwrap();
+        sync_at_base(
+            &store,
+            &prd_id,
+            &md_v1,
+            &PrdWriteBase::Absent,
+            "human:alice",
+            seconds_after(t0, 1),
+        )
+        .unwrap();
         let base_v1 = PrdWriteBase::from_prd(&store.get_prd(&prd_id).unwrap());
 
         // Local user edits editable managed Markdown on disk.
@@ -3205,18 +2995,16 @@ mod prd_concurrency {
 
         // 1. Unrelated byte edit on valid base MUST conflict rather than clobber local Markdown.
         let md_unrelated = sample_prd_markdown("Unrelated API Edit", &[("R001", "API edit.")]);
-        let meta_unrelated =
-            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_unrelated).unwrap());
-        let err_div_bytes = store
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_unrelated.as_bytes(),
-                meta_unrelated.clone(),
-                &base_v1,
-                actor("human:bob"),
-                t0.checked_add_secs(2).unwrap(),
-            )
-            .unwrap_err();
+        let meta_unrelated = metadata(&md_unrelated);
+        let err_div_bytes = sync_at_base(
+            &store,
+            &prd_id,
+            &md_unrelated,
+            &base_v1,
+            "human:bob",
+            seconds_after(t0, 2),
+        )
+        .unwrap_err();
         let c_div_bytes = err_div_bytes.prd_conflict().expect("expected PrdConflict");
         assert_eq!(c_div_bytes.kind, PrdConflictKind::LocalSourceDiverged);
         assert_eq!(c_div_bytes.actual_revision, Some(1));
@@ -3232,7 +3020,7 @@ mod prd_concurrency {
                 &base_v1,
                 DivergentLocalPolicy::RejectIfDiverged,
                 actor("human:bob"),
-                t0.checked_add_secs(3).unwrap(),
+                seconds_after(t0, 3),
             )
             .unwrap_err();
         let c_div_file = err_div_file.prd_conflict().expect("expected PrdConflict");
@@ -3248,8 +3036,7 @@ mod prd_concurrency {
         assert_eq!(fs::read(store.events_log_path()).unwrap(), events_before);
 
         // 3. Explicit submission of divergent local file STILL requires a valid base.
-        let meta_local_v2 =
-            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_local_v2).unwrap());
+        let meta_local_v2 = metadata(&md_local_v2);
         let err_stale_explicit = store
             .sync_prd_from_file_if_base(
                 prd_id.clone(),
@@ -3258,7 +3045,7 @@ mod prd_concurrency {
                 &PrdWriteBase::revision(99, sha256_hex(md_v1.as_bytes())),
                 DivergentLocalPolicy::AllowExplicitLocalSubmit,
                 actor("human:alice"),
-                t0.checked_add_secs(4).unwrap(),
+                seconds_after(t0, 4),
             )
             .unwrap_err();
         let c_stale_exp = err_stale_explicit
@@ -3284,7 +3071,7 @@ mod prd_concurrency {
         let editable_worker = editable_path.clone();
         let meta_worker = meta_local_v2;
         let base_worker = base_v1.clone();
-        let t_worker = t0.checked_add_secs(5).unwrap();
+        let t_worker = seconds_after(t0, 5);
 
         let handle = thread::spawn(move || {
             let store_worker = Store::open(&state_dir_worker).unwrap();
@@ -3329,8 +3116,7 @@ mod prd_concurrency {
         assert_eq!(fs::read(store.events_log_path()).unwrap(), events_before);
 
         // 5. Re-parse current local file (`md_local_v3`) and explicitly submit with valid base -> succeeds!
-        let meta_local_v3 =
-            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_local_v3).unwrap());
+        let meta_local_v3 = metadata(&md_local_v3);
         let committed = store
             .sync_prd_from_file_if_base(
                 prd_id.clone(),
@@ -3339,7 +3125,7 @@ mod prd_concurrency {
                 &base_v1,
                 DivergentLocalPolicy::AllowExplicitLocalSubmit,
                 actor("human:alice"),
-                t0.checked_add_secs(6).unwrap(),
+                seconds_after(t0, 6),
             )
             .unwrap();
         assert!(matches!(committed, PrdSyncOutcome::Revised { ref prd, .. } if prd.revision == 2));
@@ -3356,15 +3142,13 @@ mod prd_concurrency {
         let state_dir = tmp.path().join(".anvil-rs");
         let t0 = ts("2026-12-14T11:00:00Z");
 
-        let store = Store::init(
+        let store = test_store(
             &state_dir,
-            ProjectId::new("t001-read-err").unwrap(),
+            "t001-read-err",
             "T001 Read Error",
             actor("human:alice"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
 
         // Corrupt the projection's `prds` table so reading the PRD row fails with a SQLite error
         // (not `NotFound`). Guarded create MUST propagate the read error and NEVER append events
@@ -3377,17 +3161,15 @@ mod prd_concurrency {
 
         let prd_id = PrdId::new("PRD-readerr").unwrap();
         let md = sample_prd_markdown("Read Error", &[("R001", "Should not be created.")]);
-        let meta = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md).unwrap());
-        let err = store
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md.as_bytes(),
-                meta,
-                &PrdWriteBase::Absent,
-                actor("human:alice"),
-                t0.checked_add_secs(1).unwrap(),
-            )
-            .unwrap_err();
+        let err = sync_at_base(
+            &store,
+            &prd_id,
+            &md,
+            &PrdWriteBase::Absent,
+            "human:alice",
+            seconds_after(t0, 1),
+        )
+        .unwrap_err();
         assert!(
             err.prd_conflict().is_none(),
             "a database read error must not masquerade as a conflict or succeed as create, got {err:?}"
@@ -3402,31 +3184,27 @@ mod prd_concurrency {
         let state_dir = tmp.path().join(".anvil-rs");
         let t0 = ts("2026-12-14T11:10:00Z");
 
-        let store = Store::init(
+        let store = test_store(
             &state_dir,
-            ProjectId::new("t007-resilience").unwrap(),
+            "t007-resilience",
             "T007 Resilience",
             actor("human:alice"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
 
         let prd_id = PrdId::new("PRD-res").unwrap();
         let md_v1 = sample_prd_markdown("Resilient v1", &[("R001", "Verified source bytes.")]);
-        let meta_v1 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v1).unwrap());
         let sha_v1 = sha256_hex(md_v1.as_bytes());
 
-        store
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_v1.as_bytes(),
-                meta_v1,
-                &PrdWriteBase::Absent,
-                actor("human:alice"),
-                t0.checked_add_secs(1).unwrap(),
-            )
-            .unwrap();
+        sync_at_base(
+            &store,
+            &prd_id,
+            &md_v1,
+            &PrdWriteBase::Absent,
+            "human:alice",
+            seconds_after(t0, 1),
+        )
+        .unwrap();
         let base_v1 = PrdWriteBase::from_prd(&store.get_prd(&prd_id).unwrap());
         let editable_path = store.managed_prd_path(&prd_id);
 
@@ -3445,17 +3223,16 @@ mod prd_concurrency {
 
         let host_prefix = tmp.path().display().to_string();
         let md_other = sample_prd_markdown("Other Edit", &[("R001", "Other.")]);
-        let meta_other = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_other).unwrap());
-        let err_oversized_reject = store
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_other.as_bytes(),
-                meta_other.clone(),
-                &base_v1,
-                actor("human:bob"),
-                t0.checked_add_secs(2).unwrap(),
-            )
-            .unwrap_err();
+        let meta_other = metadata(&md_other);
+        let err_oversized_reject = sync_at_base(
+            &store,
+            &prd_id,
+            &md_other,
+            &base_v1,
+            "human:bob",
+            seconds_after(t0, 2),
+        )
+        .unwrap_err();
         let oversized_conflict = err_oversized_reject
             .prd_conflict()
             .expect("oversized editable file under RejectIfDiverged must return PrdConflict");
@@ -3482,16 +3259,15 @@ mod prd_concurrency {
         // fallback, F6) reason strings omit raw absolute host paths (R005).
         let md_local = sample_prd_markdown("Local Diverged", &[("R001", "Diverged.")]);
         fs::write(&editable_path, &md_local).unwrap();
-        let err_div = store
-            .sync_prd_bytes_if_base(
-                prd_id.clone(),
-                md_other.as_bytes(),
-                meta_other.clone(),
-                &base_v1,
-                actor("human:bob"),
-                t0.checked_add_secs(3).unwrap(),
-            )
-            .unwrap_err();
+        let err_div = sync_at_base(
+            &store,
+            &prd_id,
+            &md_other,
+            &base_v1,
+            "human:bob",
+            seconds_after(t0, 3),
+        )
+        .unwrap_err();
         let div_reason = &err_div.prd_conflict().expect("PrdConflict").reason;
         assert!(
             !div_reason.contains(&host_prefix),
@@ -3508,7 +3284,7 @@ mod prd_concurrency {
                 &base_v1,
                 DivergentLocalPolicy::AllowExplicitLocalSubmit,
                 actor("human:alice"),
-                t0.checked_add_secs(4).unwrap(),
+                seconds_after(t0, 4),
             )
             .unwrap();
         assert!(matches!(recovered, PrdSyncOutcome::Revised { ref prd, .. } if prd.revision == 2));
@@ -3535,22 +3311,18 @@ mod prd_concurrency {
 
     #[test]
     fn t103_dotted_and_dashed_prds_coexist_with_distinct_managed_files_and_qualified_tasks() {
-        use anvil_core::VerificationContract;
-        use anvil_store::CreateTaskInput;
-
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join(".anvil-rs");
         let t0 = ts("2026-12-14T11:00:00Z");
+        let at = |offset| seconds_after(t0, offset);
 
-        let store = Store::init(
+        let store = test_store(
             &state_dir,
-            ProjectId::new("dotted-ids-store").unwrap(),
+            "dotted-ids-store",
             "Dotted IDs Store",
             actor("human:owner"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
 
         let dotted_id = PrdId::new("PRD-v0.5-cutover").unwrap();
         let dashed_id = PrdId::new("PRD-v0-5-cutover").unwrap();
@@ -3558,29 +3330,25 @@ mod prd_concurrency {
 
         let dotted_md = sample_prd_markdown("Dotted v0.5 Cutover", &[("R001", "Dotted slug.")]);
         let dashed_md = sample_prd_markdown("Dashed v0-5 Cutover", &[("R001", "Dashed slug.")]);
-        let dotted_meta = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&dotted_md).unwrap());
-        let dashed_meta = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&dashed_md).unwrap());
 
-        let out_dotted = store
-            .sync_prd_bytes_if_base(
-                dotted_id.clone(),
-                dotted_md.as_bytes(),
-                dotted_meta,
-                &PrdWriteBase::Absent,
-                actor("human:owner"),
-                t0.checked_add_secs(1).unwrap(),
-            )
-            .unwrap();
-        let out_dashed = store
-            .sync_prd_bytes_if_base(
-                dashed_id.clone(),
-                dashed_md.as_bytes(),
-                dashed_meta,
-                &PrdWriteBase::Absent,
-                actor("human:owner"),
-                t0.checked_add_secs(2).unwrap(),
-            )
-            .unwrap();
+        let out_dotted = sync_at_base(
+            &store,
+            &dotted_id,
+            &dotted_md,
+            &PrdWriteBase::Absent,
+            "human:owner",
+            at(1),
+        )
+        .unwrap();
+        let out_dashed = sync_at_base(
+            &store,
+            &dashed_id,
+            &dashed_md,
+            &PrdWriteBase::Absent,
+            "human:owner",
+            at(2),
+        )
+        .unwrap();
 
         let dotted_path = match out_dotted {
             PrdSyncOutcome::Created { managed_path, .. } => managed_path,
@@ -3601,63 +3369,41 @@ mod prd_concurrency {
             Some("PRD-v0-5-cutover.md")
         );
 
-        let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
         for (idx, pid) in [&dotted_id, &dashed_id].into_iter().enumerate() {
-            let base_ts = t0.checked_add_secs(10 + idx as i64 * 5).unwrap();
-            store
-                .transition_prd(
-                    pid,
-                    PrdStatus::Reviewed,
-                    None,
-                    None,
-                    actor("human:owner"),
-                    base_ts,
-                )
-                .unwrap();
-            store
-                .transition_prd(
-                    pid,
-                    PrdStatus::Approved,
-                    None,
-                    Some(&authority),
-                    actor("human:owner"),
-                    base_ts.checked_add_secs(1).unwrap(),
-                )
-                .unwrap();
+            let base_ts = at(10 + idx as i64 * 5);
+            review_and_approve(
+                &store,
+                pid,
+                actor("human:owner"),
+                base_ts,
+                seconds_after(base_ts, 1),
+            );
         }
 
         let dotted_task_id = TaskId::new("v0.5-cutover:T001").unwrap();
         let dashed_task_id = TaskId::new("v0-5-cutover:T001").unwrap();
         store
             .create_task(
-                CreateTaskInput {
-                    task_id: dotted_task_id.clone(),
-                    prd_id: dotted_id.clone(),
-                    title: "Dotted cutover task".to_owned(),
-                    acceptance_criteria: vec!["Accept v0.5-cutover:T001".to_owned()],
-                    conflict_files: Vec::new(),
-                    conflict_groups: Vec::new(),
-                    depends_on: Vec::new(),
-                    verification_contract: VerificationContract::default(),
-                },
+                task_input(
+                    &dotted_task_id,
+                    &dotted_id,
+                    "Dotted cutover task",
+                    "Accept v0.5-cutover:T001",
+                ),
                 actor("human:owner"),
-                t0.checked_add_secs(30).unwrap(),
+                at(30),
             )
             .unwrap();
         store
             .create_task(
-                CreateTaskInput {
-                    task_id: dashed_task_id.clone(),
-                    prd_id: dashed_id.clone(),
-                    title: "Dashed cutover task".to_owned(),
-                    acceptance_criteria: vec!["Accept v0-5-cutover:T001".to_owned()],
-                    conflict_files: Vec::new(),
-                    conflict_groups: Vec::new(),
-                    depends_on: Vec::new(),
-                    verification_contract: VerificationContract::default(),
-                },
+                task_input(
+                    &dashed_task_id,
+                    &dashed_id,
+                    "Dashed cutover task",
+                    "Accept v0-5-cutover:T001",
+                ),
                 actor("human:owner"),
-                t0.checked_add_secs(31).unwrap(),
+                at(31),
             )
             .unwrap();
 
@@ -3681,15 +3427,14 @@ mod prd_concurrency {
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join("state");
         let t0 = ts("2026-12-14T12:00:00Z");
-        let store = Store::init(
+        let at = |offset| seconds_after(t0, offset);
+        let store = test_store(
             &state_dir,
-            ProjectId::new("proj-t101").unwrap(),
+            "proj-t101",
             "T101 Replay Approved Markdown",
             actor("human:owner"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
         let prd_id = PrdId::new("PRD-t101").unwrap();
         let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
 
@@ -3702,17 +3447,8 @@ mod prd_concurrency {
             .into_iter()
             .enumerate()
         {
-            let base = t0.checked_add_secs(10 + idx as i64 * 10).unwrap();
-            let parsed = parse_prd(md).unwrap();
-            store
-                .sync_prd_bytes(
-                    prd_id.clone(),
-                    md.as_bytes(),
-                    ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-                    actor("human:owner"),
-                    base,
-                )
-                .unwrap();
+            let base = at(10 + idx as i64 * 10);
+            sync_as_owner(&store, &prd_id, md, base).unwrap();
             if approve {
                 store
                     .transition_prd(
@@ -3721,7 +3457,7 @@ mod prd_concurrency {
                         None,
                         None,
                         actor("human:owner"),
-                        base.checked_add_secs(1).unwrap(),
+                        seconds_after(base, 1),
                     )
                     .unwrap();
                 store
@@ -3731,7 +3467,7 @@ mod prd_concurrency {
                         Some(format!("Approve rev {}", idx + 1)),
                         Some(&authority),
                         actor("human:owner"),
-                        base.checked_add_secs(2).unwrap(),
+                        seconds_after(base, 2),
                     )
                     .unwrap();
             }
@@ -3788,7 +3524,7 @@ mod prd_concurrency {
         let ev_parse1 = anvil_core::Event::new(
             2,
             Some(init_ev.id.clone()),
-            t0.checked_add_secs(1).unwrap(),
+            at(1),
             actor("human:owner"),
             anvil_core::EventPayload::PrdParsed(anvil_core::PrdParsedData {
                 prd_id: prd_id.clone(),
@@ -3805,7 +3541,7 @@ mod prd_concurrency {
         let ev_rev = anvil_core::Event::new(
             3,
             Some(ev_parse1.id.clone()),
-            t0.checked_add_secs(2).unwrap(),
+            at(2),
             actor("human:owner"),
             anvil_core::EventPayload::PrdStatusChanged(anvil_core::PrdStatusChangedData {
                 prd_id: prd_id.clone(),
@@ -3821,7 +3557,7 @@ mod prd_concurrency {
         let ev_app = anvil_core::Event::new(
             4,
             Some(ev_rev.id.clone()),
-            t0.checked_add_secs(3).unwrap(),
+            at(3),
             actor("human:owner"),
             anvil_core::EventPayload::PrdStatusChanged(anvil_core::PrdStatusChangedData {
                 prd_id: prd_id.clone(),
@@ -3843,7 +3579,7 @@ mod prd_concurrency {
         let ev_draft2 = anvil_core::Event::new(
             5,
             Some(ev_app.id.clone()),
-            t0.checked_add_secs(4).unwrap(),
+            at(4),
             actor("human:owner"),
             anvil_core::EventPayload::PrdRevised(anvil_core::PrdRevisedData {
                 prd_id: prd_id.clone(),
@@ -3891,15 +3627,14 @@ mod prd_concurrency {
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join("state");
         let t0 = ts("2026-12-14T12:10:00Z");
-        let store = Store::init(
+        let at = |offset| seconds_after(t0, offset);
+        let store = test_store(
             &state_dir,
-            ProjectId::new("proj-t002").unwrap(),
+            "proj-t002",
             "T002 Stored Approved Plan",
             actor("human:owner"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
         let prd_id = PrdId::new("PRD-plan-fidelity").unwrap();
         let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
 
@@ -3955,7 +3690,7 @@ Persist full approved PRD text in the approval event so downstream reads never d
                 approved_md.as_bytes(),
                 ParsedPrdSyncMetadata::from_parsed_prd(&expected_parsed),
                 actor("human:owner"),
-                t0.checked_add_secs(1).unwrap(),
+                at(1),
             )
             .unwrap();
         store
@@ -3965,7 +3700,7 @@ Persist full approved PRD text in the approval event so downstream reads never d
                 None,
                 None,
                 actor("human:owner"),
-                t0.checked_add_secs(2).unwrap(),
+                at(2),
             )
             .unwrap();
 
@@ -3982,7 +3717,7 @@ Persist full approved PRD text in the approval event so downstream reads never d
                 Some("Owner approved rev 1".to_owned()),
                 Some(&authority),
                 actor("human:owner"),
-                t0.checked_add_secs(3).unwrap(),
+                at(3),
             )
             .unwrap();
         match &approve_ev.payload {
@@ -4040,16 +3775,7 @@ Persist full approved PRD text in the approval event so downstream reads never d
 
         // AC #2: Submit a newer draft (rev 2) -> store STILL returns rev 1 approved text & parsed plan.
         let draft_v2 = approved_md.replace("Plan Fidelity Storage", "Newer Unapproved Draft v2");
-        let parsed_v2 = parse_prd(&draft_v2).unwrap();
-        store
-            .sync_prd_bytes(
-                prd_id.clone(),
-                draft_v2.as_bytes(),
-                ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v2),
-                actor("human:owner"),
-                t0.checked_add_secs(4).unwrap(),
-            )
-            .unwrap();
+        sync_as_owner(&store, &prd_id, &draft_v2, at(4)).unwrap();
         assert_eq!(store.get_prd(&prd_id).unwrap().revision, 2);
         let after_draft = store.load_approved_prd(&prd_id).unwrap();
         assert_eq!(after_draft.revision, 1);
@@ -4064,7 +3790,7 @@ Persist full approved PRD text in the approval event so downstream reads never d
                 None,
                 None,
                 actor("human:owner"),
-                t0.checked_add_secs(5).unwrap(),
+                at(5),
             )
             .unwrap();
         fs::remove_dir_all(store.verified_prd_sources_dir()).unwrap();
@@ -4076,7 +3802,7 @@ Persist full approved PRD text in the approval event so downstream reads never d
                 None,
                 Some(&authority),
                 actor("human:owner"),
-                t0.checked_add_secs(6).unwrap(),
+                at(6),
             )
             .unwrap_err();
         assert!(
@@ -4136,15 +3862,14 @@ Persist full approved PRD text in the approval event so downstream reads never d
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join("state");
         let t0 = ts("2026-12-14T12:30:00Z");
-        let store = Store::init(
+        let at = |offset| seconds_after(t0, offset);
+        let store = test_store(
             &state_dir,
-            ProjectId::new("proj-f1-big").unwrap(),
+            "proj-f1-big",
             "Near-4MiB PRD Approval",
             actor("human:owner"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
         let prd_id = PrdId::new("PRD-large").unwrap();
         let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
 
@@ -4186,7 +3911,7 @@ Persist full approved PRD text in the approval event so downstream reads never d
                 large_md.as_bytes(),
                 ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
                 actor("human:owner"),
-                t0.checked_add_secs(1).unwrap(),
+                at(1),
             )
             .unwrap();
         store
@@ -4196,7 +3921,7 @@ Persist full approved PRD text in the approval event so downstream reads never d
                 None,
                 None,
                 actor("human:owner"),
-                t0.checked_add_secs(2).unwrap(),
+                at(2),
             )
             .unwrap();
         let ev = store
@@ -4206,7 +3931,7 @@ Persist full approved PRD text in the approval event so downstream reads never d
                 Some("Approve near-4MiB PRD".to_owned()),
                 Some(&authority),
                 actor("human:owner"),
-                t0.checked_add_secs(3).unwrap(),
+                at(3),
             )
             .unwrap();
         let encoded_len = serde_json::to_string(&ev).unwrap().len();
@@ -4255,7 +3980,7 @@ Persist full approved PRD text in the approval event so downstream reads never d
                 over_encoded.as_bytes(),
                 ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
                 actor("human:owner"),
-                t0.checked_add_secs(4).unwrap(),
+                at(4),
             )
             .unwrap_err();
         assert!(
@@ -4291,15 +4016,13 @@ Persist full approved PRD text in the approval event so downstream reads never d
         );
         let boundary_parsed = parse_prd(&exact_boundary).unwrap();
         let boundary_state_dir = tmp.path().join("boundary-state");
-        let boundary_store = Store::init(
+        let boundary_store = test_store(
             &boundary_state_dir,
-            ProjectId::new("proj-f1-boundary").unwrap(),
+            "proj-f1-boundary",
             "Exact Encoded Boundary",
             actor("human:owner"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
         let boundary_id = PrdId::new("PRD-exact-boundary").unwrap();
         boundary_store
             .sync_prd_bytes(
@@ -4307,7 +4030,7 @@ Persist full approved PRD text in the approval event so downstream reads never d
                 exact_boundary.as_bytes(),
                 ParsedPrdSyncMetadata::from_parsed_prd(&boundary_parsed),
                 actor("human:owner"),
-                t0.checked_add_secs(5).unwrap(),
+                at(5),
             )
             .unwrap();
         boundary_store
@@ -4317,7 +4040,7 @@ Persist full approved PRD text in the approval event so downstream reads never d
                 None,
                 None,
                 actor("human:owner"),
-                t0.checked_add_secs(6).unwrap(),
+                at(6),
             )
             .unwrap();
         boundary_store
@@ -4327,7 +4050,7 @@ Persist full approved PRD text in the approval event so downstream reads never d
                 Some("Approve exact encoded boundary".to_owned()),
                 Some(&authority),
                 actor("human:owner"),
-                t0.checked_add_secs(7).unwrap(),
+                at(7),
             )
             .unwrap();
         let boundary_replay_db = tmp.path().join("replay-exact-boundary.db");
@@ -4345,21 +4068,19 @@ Persist full approved PRD text in the approval event so downstream reads never d
 
     #[test]
     fn t108_prd_prerequisites_persist_replay_missing_warning_and_cycle_rejection() {
-        use anvil_core::{ApprovalAuthority, TaskStatus, VerificationContract};
-        use anvil_store::CreateTaskInput;
+        use anvil_core::TaskStatus;
 
         let tmp = tempfile::TempDir::new().unwrap();
         let state_dir = tmp.path().join(".anvil-rs");
         let t0 = ts("2026-06-01T12:00:00Z");
-        let store = Store::init(
+        let at = |offset| seconds_after(t0, offset);
+        let store = test_store(
             &state_dir,
-            ProjectId::new("prereqs-proj").unwrap(),
+            "prereqs-proj",
             "Prereqs Project".to_owned(),
             actor("human:owner"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
 
         let prd_a = PrdId::new("PRD-a").unwrap();
         let prd_b = PrdId::new("PRD-b").unwrap();
@@ -4383,16 +4104,7 @@ Depends on PRD-a before PRD-a is submitted.
 
 - R001: Block until PRD-a finishes.
 ";
-        let parsed_b = parse_prd(md_b).unwrap();
-        let outcome_b = store
-            .sync_prd_bytes(
-                prd_b.clone(),
-                md_b.as_bytes(),
-                ParsedPrdSyncMetadata::from_parsed_prd(&parsed_b),
-                actor("human:owner"),
-                t0.checked_add_secs(1).unwrap(),
-            )
-            .unwrap();
+        let outcome_b = sync_as_owner(&store, &prd_b, md_b, at(1)).unwrap();
         assert!(matches!(outcome_b, PrdSyncOutcome::Created { .. }));
         assert_eq!(
             outcome_b.warnings().len(),
@@ -4424,16 +4136,7 @@ Foundation PRD with no prerequisites.
 
 - R001: Provide foundation.
 ";
-        let parsed_a = parse_prd(md_a).unwrap();
-        let outcome_a = store
-            .sync_prd_bytes(
-                prd_a.clone(),
-                md_a.as_bytes(),
-                ParsedPrdSyncMetadata::from_parsed_prd(&parsed_a),
-                actor("human:owner"),
-                t0.checked_add_secs(2).unwrap(),
-            )
-            .unwrap();
+        let outcome_a = sync_as_owner(&store, &prd_a, md_a, at(2)).unwrap();
         assert!(outcome_a.warnings().is_empty());
         let a_event_json = serde_json::to_string(outcome_a.event().unwrap()).unwrap();
         assert!(
@@ -4466,16 +4169,7 @@ Depends on PRD-b.
 
 - R001: Chain after PRD-b.
 ";
-        let parsed_c = parse_prd(md_c).unwrap();
-        let outcome_c = store
-            .sync_prd_bytes(
-                prd_c.clone(),
-                md_c.as_bytes(),
-                ParsedPrdSyncMetadata::from_parsed_prd(&parsed_c),
-                actor("human:owner"),
-                t0.checked_add_secs(3).unwrap(),
-            )
-            .unwrap();
+        let outcome_c = sync_as_owner(&store, &prd_c, md_c, at(3)).unwrap();
         assert!(outcome_c.warnings().is_empty());
 
         // Topological order puts prerequisites strictly before dependents.
@@ -4507,15 +4201,7 @@ Invalid self-dependency.
 
 - R001: Reject self cycle.
 ";
-        let err_self = store
-            .sync_prd_bytes(
-                prd_self.clone(),
-                md_self.as_bytes(),
-                ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(md_self).unwrap()),
-                actor("human:owner"),
-                t0.checked_add_secs(4).unwrap(),
-            )
-            .unwrap_err();
+        let err_self = sync_as_owner(&store, &prd_self, md_self, at(4)).unwrap_err();
         match err_self {
             StoreError::PrdPrerequisiteCycle { ref cycle, .. } => {
                 assert!(cycle.contains("PRD-self -> PRD-self"), "got {cycle}");
@@ -4541,15 +4227,7 @@ Creates cycle PRD-a -> PRD-c -> PRD-b -> PRD-a.
 
 - R001: Reject transitive cycle.
 ";
-        let err_cycle = store
-            .sync_prd_bytes(
-                prd_a.clone(),
-                md_a_cycle.as_bytes(),
-                ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(md_a_cycle).unwrap()),
-                actor("human:owner"),
-                t0.checked_add_secs(5).unwrap(),
-            )
-            .unwrap_err();
+        let err_cycle = sync_as_owner(&store, &prd_a, md_a_cycle, at(5)).unwrap_err();
         match err_cycle {
             StoreError::PrdPrerequisiteCycle {
                 ref cycle,
@@ -4588,42 +4266,13 @@ Creates cycle PRD-a -> PRD-c -> PRD-b -> PRD-a.
         );
 
         // Completing PRD-a's tasks makes PRD-b eligible.
-        let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
-        store
-            .transition_prd(
-                &prd_a,
-                PrdStatus::Reviewed,
-                None,
-                None,
-                actor("human:owner"),
-                t0.checked_add_secs(6).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_prd(
-                &prd_a,
-                PrdStatus::Approved,
-                None,
-                Some(&authority),
-                actor("human:owner"),
-                t0.checked_add_secs(7).unwrap(),
-            )
-            .unwrap();
+        review_and_approve(&store, &prd_a, actor("human:owner"), at(6), at(7));
         let task_a = TaskId::new("a:T001").unwrap();
         store
             .create_task(
-                CreateTaskInput {
-                    task_id: task_a.clone(),
-                    prd_id: prd_a.clone(),
-                    title: "Foundation task".to_owned(),
-                    acceptance_criteria: vec!["Done".to_owned()],
-                    conflict_files: Vec::new(),
-                    conflict_groups: Vec::new(),
-                    depends_on: Vec::new(),
-                    verification_contract: VerificationContract::default(),
-                },
+                task_input(&task_a, &prd_a, "Foundation task", "Done"),
                 actor("human:owner"),
-                t0.checked_add_secs(8).unwrap(),
+                at(8),
             )
             .unwrap();
         let elig_b_open = store.prd_eligibility(&prd_b).unwrap();
@@ -4637,7 +4286,7 @@ Creates cycle PRD-a -> PRD-c -> PRD-b -> PRD-a.
                 TaskStatus::Closed,
                 Some("Completed foundation".to_owned()),
                 actor("human:owner"),
-                t0.checked_add_secs(9).unwrap(),
+                at(9),
             )
             .unwrap();
         let elig_b_done = store.prd_eligibility(&prd_b).unwrap();
@@ -4646,41 +4295,13 @@ Creates cycle PRD-a -> PRD-c -> PRD-b -> PRD-a.
 
         // F3a: Transitive ineligibility — if PRD-b is approved & its tasks closed while PRD-a
         // is revised back to Draft (so PRD-b becomes ineligible), PRD-c MUST ALSO be ineligible!
-        store
-            .transition_prd(
-                &prd_b,
-                PrdStatus::Reviewed,
-                None,
-                None,
-                actor("human:owner"),
-                t0.checked_add_secs(10).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_prd(
-                &prd_b,
-                PrdStatus::Approved,
-                None,
-                Some(&authority),
-                actor("human:owner"),
-                t0.checked_add_secs(11).unwrap(),
-            )
-            .unwrap();
+        review_and_approve(&store, &prd_b, actor("human:owner"), at(10), at(11));
         let task_b = TaskId::new("b:T001").unwrap();
         store
             .create_task(
-                CreateTaskInput {
-                    task_id: task_b.clone(),
-                    prd_id: prd_b.clone(),
-                    title: "PRD-b task".to_owned(),
-                    acceptance_criteria: vec!["Done".to_owned()],
-                    conflict_files: Vec::new(),
-                    conflict_groups: Vec::new(),
-                    depends_on: Vec::new(),
-                    verification_contract: VerificationContract::default(),
-                },
+                task_input(&task_b, &prd_b, "PRD-b task", "Done"),
                 actor("human:owner"),
-                t0.checked_add_secs(12).unwrap(),
+                at(12),
             )
             .unwrap();
         store
@@ -4689,7 +4310,7 @@ Creates cycle PRD-a -> PRD-c -> PRD-b -> PRD-a.
                 TaskStatus::Closed,
                 Some("Completed PRD-b".to_owned()),
                 actor("human:owner"),
-                t0.checked_add_secs(13).unwrap(),
+                at(13),
             )
             .unwrap();
         assert!(
@@ -4714,15 +4335,7 @@ Revised foundation PRD now back in draft.
 
 - R001: Provide revised foundation.
 ";
-        store
-            .sync_prd_bytes(
-                prd_a.clone(),
-                md_a_v2.as_bytes(),
-                ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(md_a_v2).unwrap()),
-                actor("human:owner"),
-                t0.checked_add_secs(14).unwrap(),
-            )
-            .unwrap();
+        sync_as_owner(&store, &prd_a, md_a_v2, at(14)).unwrap();
         assert_eq!(store.get_prd(&prd_a).unwrap().status, PrdStatus::Draft);
         assert!(
             !store.prd_eligibility(&prd_b).unwrap().eligible,
@@ -4741,15 +4354,14 @@ Revised foundation PRD now back in draft.
         let tmp = tempfile::TempDir::new().unwrap();
         let state_dir = tmp.path().join(".anvil-rs");
         let t0 = ts("2026-06-10T12:00:00Z");
-        let store = Store::init(
+        let at = |offset| seconds_after(t0, offset);
+        let store = test_store(
             &state_dir,
-            ProjectId::new("t005-store").unwrap(),
+            "t005-store",
             "T005 Store Gate".to_owned(),
             actor("human:owner"),
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
         let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
 
         let prd_doc = |checks: &str| {
@@ -4792,15 +4404,7 @@ Store-level approval gate for checks that cannot fail.
         for (slug, checks) in [("only-true", "- `true`"), ("only-echo", "- `echo ok`")] {
             let pid = PrdId::new(format!("PRD-{slug}")).unwrap();
             let md = prd_doc(checks);
-            store
-                .sync_prd_bytes(
-                    pid.clone(),
-                    md.as_bytes(),
-                    ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md).unwrap()),
-                    actor("human:owner"),
-                    t0.checked_add_secs(1).unwrap(),
-                )
-                .unwrap();
+            sync_as_owner(&store, &pid, &md, at(1)).unwrap();
             store
                 .transition_prd(
                     &pid,
@@ -4808,7 +4412,7 @@ Store-level approval gate for checks that cannot fail.
                     None,
                     None,
                     actor("human:owner"),
-                    t0.checked_add_secs(2).unwrap(),
+                    at(2),
                 )
                 .unwrap();
             let events_before = fs::read(store.events_log_path()).unwrap();
@@ -4819,7 +4423,7 @@ Store-level approval gate for checks that cannot fail.
                     None,
                     Some(&authority),
                     actor("human:owner"),
-                    t0.checked_add_secs(3).unwrap(),
+                    at(3),
                 )
                 .unwrap_err();
             match err {
@@ -4844,35 +4448,8 @@ Store-level approval gate for checks that cannot fail.
         // Mixed `true` + real test command passes.
         let mixed_id = PrdId::new("PRD-mixed").unwrap();
         let mixed_md = prd_doc("- `true`\n- `cargo test`");
-        store
-            .sync_prd_bytes(
-                mixed_id.clone(),
-                mixed_md.as_bytes(),
-                ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&mixed_md).unwrap()),
-                actor("human:owner"),
-                t0.checked_add_secs(4).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_prd(
-                &mixed_id,
-                PrdStatus::Reviewed,
-                None,
-                None,
-                actor("human:owner"),
-                t0.checked_add_secs(5).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_prd(
-                &mixed_id,
-                PrdStatus::Approved,
-                None,
-                Some(&authority),
-                actor("human:owner"),
-                t0.checked_add_secs(6).unwrap(),
-            )
-            .unwrap();
+        sync_as_owner(&store, &mixed_id, &mixed_md, at(4)).unwrap();
+        review_and_approve(&store, &mixed_id, actor("human:owner"), at(5), at(6));
         assert_eq!(
             store.get_prd(&mixed_id).unwrap().status,
             PrdStatus::Approved
@@ -4882,15 +4459,13 @@ Store-level approval gate for checks that cannot fail.
     #[test]
     fn t102_completed_task_preserves_original_proof_and_approved_revision_across_replay() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::init(
+        let store = test_store(
             dir.path(),
-            ProjectId::new("t102-replay").unwrap(),
+            "t102-replay",
             "T102 Replay",
             actor("human:owner"),
             ts("2026-12-14T10:00:00Z"),
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
         let prd_id = PrdId::new("PRD-t102").unwrap();
         let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
         let v1_md = "\
@@ -4932,35 +4507,9 @@ Preserve approved PRD revision and proof behind completed tasks.
 - `cargo test`
 ";
         let t0 = ts("2026-12-14T10:01:00Z");
-        store
-            .sync_prd_bytes(
-                prd_id.clone(),
-                v1_md.as_bytes(),
-                ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(v1_md).unwrap()),
-                actor("human:owner"),
-                t0,
-            )
-            .unwrap();
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Reviewed,
-                None,
-                None,
-                actor("human:owner"),
-                t0.checked_add_secs(1).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Approved,
-                None,
-                Some(&authority),
-                actor("human:owner"),
-                t0.checked_add_secs(2).unwrap(),
-            )
-            .unwrap();
+        let at = |offset| seconds_after(t0, offset);
+        sync_as_owner(&store, &prd_id, v1_md, t0).unwrap();
+        review_and_approve(&store, &prd_id, actor("human:owner"), at(1), at(2));
         let rev1 = store.get_prd(&prd_id).unwrap();
         let expected_v1 = ExpectedPrdRevision::from_prd(&rev1);
         let t1 = TaskId::new("t102:T001").unwrap();
@@ -5005,7 +4554,7 @@ Preserve approved PRD revision and proof behind completed tasks.
                 ],
                 Vec::new(),
                 actor("human:owner"),
-                t0.checked_add_secs(3).unwrap(),
+                at(3),
             )
             .unwrap();
 
@@ -5015,15 +4564,13 @@ Preserve approved PRD revision and proof behind completed tasks.
         // Claim and complete T001 with real passing check result, and withdraw T002 independently.
         let claim_id = ClaimId::new("CLM-t102-done").unwrap();
         store
-            .claim_task(ClaimTaskInput {
-                task_id: t1.clone(),
-                claim_id: claim_id.clone(),
-                holder: actor("worker"),
-                identity: ClaimIdentity::default(),
-                lease_ttl_secs: 600,
-                max_claim_age_secs: 2400,
-                now: t0.checked_add_secs(4).unwrap(),
-            })
+            .claim_task(claim_input(
+                &t1,
+                &claim_id,
+                &actor("worker"),
+                (600, 2400),
+                at(4),
+            ))
             .unwrap();
         let reuse_inputs = anvil_core::CheckReuseInputs {
             tree: "a".repeat(40),
@@ -5060,7 +4607,7 @@ Preserve approved PRD revision and proof behind completed tasks.
                     arch: None,
                 }],
                 actor("worker"),
-                t0.checked_add_secs(5).unwrap(),
+                at(5),
             )
             .unwrap();
         store
@@ -5069,22 +4616,14 @@ Preserve approved PRD revision and proof behind completed tasks.
                 TaskStatus::Withdrawn,
                 Some("Withdrawn directly".to_owned()),
                 actor("human:owner"),
-                t0.checked_add_secs(6).unwrap(),
+                at(6),
             )
             .unwrap();
 
         // Approve rev 2 of the PRD and replay from empty: T001 still reports Done + rev 1 + original proof,
         // and T002 replays as Withdrawn!
         let v2_md = v1_md.replace("Rev 1 task completes.", "Rev 2 updated criterion.");
-        store
-            .sync_prd_bytes(
-                prd_id.clone(),
-                v2_md.as_bytes(),
-                ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&v2_md).unwrap()),
-                actor("human:owner"),
-                t0.checked_add_secs(7).unwrap(),
-            )
-            .unwrap();
+        sync_as_owner(&store, &prd_id, &v2_md, at(7)).unwrap();
         store
             .transition_prd(
                 &prd_id,
@@ -5092,7 +4631,7 @@ Preserve approved PRD revision and proof behind completed tasks.
                 None,
                 Some(&authority),
                 actor("human:owner"),
-                t0.checked_add_secs(8).unwrap(),
+                at(8),
             )
             .unwrap();
 

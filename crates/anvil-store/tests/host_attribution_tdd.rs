@@ -4,24 +4,22 @@
 //! legacy event replay compatibility, and `user_version = 2` SQLite additive column upgrades
 //! (`v0.7-central-hub:T003`, `R002`, `R004`).
 
+mod support;
+
 use std::sync::Arc;
+use support::{actor, approved_prd, claim_input, test_store};
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, CheckCompletedData, CheckOutcomeKind, CheckQueuedData,
-    CheckReuseInputs, ClaimId, CommandProof, ConfigLayer, EvidenceBundle, EvidenceGatePolicy,
-    HostAttribution, HostId, PendingCheckStatus, PrdId, PrdStatus, ProjectId, ProofId, TaskId,
-    TaskStatus, Timestamp, VerificationContract, merge_config_layers, sha256_hex,
+    CheckCompletedData, CheckOutcomeKind, CheckQueuedData, CheckReuseInputs, ClaimId, CommandProof,
+    ConfigLayer, EvidenceBundle, HostAttribution, HostId, PendingCheckStatus, PrdId, ProjectId,
+    ProofId, TaskId, TaskStatus, Timestamp, VerificationContract, merge_config_layers, sha256_hex,
 };
 use anvil_store::{
-    BatchMutation, ClaimIdentity, ClaimTaskInput, ClaimTx, CreateTaskInput, ProjectionQuery,
-    ProjectionResult, RecordEvidenceAttemptInput, ReopenClaimInput, SqliteStoreBackend, Store,
-    StoreBackend, StoreError, TransitionTaskInput, open_connection,
+    BatchMutation, ClaimTx, CreateTaskInput, ProjectionQuery, ProjectionResult,
+    RecordEvidenceAttemptInput, ReopenClaimInput, SqliteStoreBackend, Store, StoreBackend,
+    StoreError, TransitionTaskInput, open_connection,
 };
 use tempfile::TempDir;
-
-fn actor(name: &str) -> ActorId {
-    ActorId::new(name).unwrap()
-}
 
 fn ts(offset_secs: i64) -> Timestamp {
     Timestamp::parse_rfc3339_z("2026-12-21T09:00:00Z")
@@ -97,50 +95,24 @@ fn host_id_validation_rejects_paths_localhost_uppercase_and_secrets() {
 #[test]
 fn host_attribution_persists_projects_enforces_custody_and_replays_identically() {
     let tmp = TempDir::new().unwrap();
-    let store = Store::init(
+    let store = test_store(
         tmp.path(),
-        ProjectId::new("hub-host-t003").unwrap(),
+        "hub-host-t003",
         "Host Attribution Test",
         actor("human:lead"),
         ts(0),
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
     let backend: Arc<dyn StoreBackend> = SqliteStoreBackend::new(store.clone()).into_arc();
 
     let prd_id = PrdId::new("PRD-host-t003").unwrap();
-    backend
-        .prd_store()
-        .create_prd(
-            prd_id.clone(),
-            "Host Attribution PRD".to_owned(),
-            sha256_hex(b"# Host PRD\n"),
-            actor("human:lead"),
-            ts(1),
-        )
-        .unwrap();
-    backend
-        .prd_store()
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            actor("human:lead"),
-            ts(2),
-        )
-        .unwrap();
-    backend
-        .prd_store()
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&ApprovalAuthority::human_confirmed(actor("human:lead"))),
-            actor("human:lead"),
-            ts(3),
-        )
-        .unwrap();
+    approved_prd(
+        backend.prd_store(),
+        &prd_id,
+        "Host Attribution PRD",
+        sha256_hex(b"# Host PRD\n"),
+        actor("human:lead"),
+        [ts(1), ts(2), ts(3)],
+    );
 
     let t1 = TaskId::new("T001").unwrap();
     let t2 = TaskId::new("T002").unwrap();
@@ -210,15 +182,13 @@ fn host_attribution_persists_projects_enforces_custody_and_replays_identically()
     // 1. Legacy hostless claim omits host_id/os/arch from canonical event JSON.
     let c_legacy = ClaimId::new("CLM-legacy").unwrap();
     let legacy_ev = store
-        .claim_task(ClaimTaskInput {
-            task_id: t2.clone(),
-            holder: actor("agent:local"),
-            claim_id: c_legacy.clone(),
-            now: ts(15),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 2400,
-            identity: ClaimIdentity::default(),
-        })
+        .claim_task(claim_input(
+            &t2,
+            &c_legacy,
+            &actor("agent:local"),
+            (600, 2400),
+            ts(15),
+        ))
         .unwrap();
     let legacy_json = serde_json::to_string(&legacy_ev).unwrap();
     assert!(!legacy_json.contains("host_id"));
@@ -246,15 +216,7 @@ fn host_attribution_persists_projects_enforces_custody_and_replays_identically()
     let c1 = ClaimId::new("CLM-host-1").unwrap();
     backend
         .apply_claim_tx(ClaimTx::ClaimWithHost {
-            input: ClaimTaskInput {
-                task_id: t1.clone(),
-                holder: actor("agent:sat"),
-                claim_id: c1.clone(),
-                now: ts(20),
-                lease_ttl_secs: 600,
-                max_claim_age_secs: 2400,
-                identity: ClaimIdentity::default(),
-            },
+            input: claim_input(&t1, &c1, &actor("agent:sat"), (600, 2400), ts(20)),
             branch: Some("feat/host-t003".to_owned()),
             host: host_a.clone(),
         })
@@ -405,49 +367,23 @@ impl CheckBatch {
     fn claimed() -> Self {
         let tmp = TempDir::new().unwrap();
         let state_dir = tmp.path().join(".anvil-rs");
-        let store = Store::init(
+        let store = test_store(
             &state_dir,
-            ProjectId::new("hub-batch-custody").unwrap(),
+            "hub-batch-custody",
             "Batch Custody",
             actor("human:owner"),
             ts(0),
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
         let backend = SqliteStoreBackend::new(Store::open(&state_dir).unwrap());
         let prd_id = PrdId::new("PRD-batch").unwrap();
-        backend
-            .prd_store()
-            .create_prd(
-                prd_id.clone(),
-                "Batch PRD".to_owned(),
-                sha256_hex(b"prd"),
-                actor("human:owner"),
-                ts(1),
-            )
-            .unwrap();
-        backend
-            .prd_store()
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Reviewed,
-                None,
-                None,
-                actor("human:owner"),
-                ts(2),
-            )
-            .unwrap();
-        backend
-            .prd_store()
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Approved,
-                None,
-                Some(&ApprovalAuthority::human_confirmed(actor("human:owner"))),
-                actor("human:owner"),
-                ts(3),
-            )
-            .unwrap();
+        approved_prd(
+            backend.prd_store(),
+            &prd_id,
+            "Batch PRD",
+            sha256_hex(b"prd"),
+            actor("human:owner"),
+            [ts(1), ts(2), ts(3)],
+        );
         let t1 = TaskId::new("batch:T001").unwrap();
         let head = match backend
             .query_projection(ProjectionQuery::HeadParity)
@@ -498,15 +434,7 @@ impl CheckBatch {
         let c1 = ClaimId::new("CLM-batch-host-a").unwrap();
         store
             .claim_task_with_host(
-                ClaimTaskInput {
-                    task_id: t1.clone(),
-                    claim_id: c1.clone(),
-                    holder: actor("agent:sat"),
-                    lease_ttl_secs: 600,
-                    max_claim_age_secs: 2400,
-                    identity: ClaimIdentity::default(),
-                    now: ts(10),
-                },
+                claim_input(&t1, &c1, &actor("agent:sat"), (600, 2400), ts(10)),
                 None,
                 host_a.clone(),
             )
@@ -527,11 +455,12 @@ impl CheckBatch {
         self.store
             .create_task(
                 CreateTaskInput {
+                    verification_contract: task.verification_contract,
                     task_id: other.clone(),
                     prd_id: task.prd_id,
                     title: "Other task".to_owned(),
                     acceptance_criteria: task.acceptance_criteria,
-                    verification_contract: task.verification_contract,
+
                     depends_on: Vec::new(),
                     conflict_files: Vec::new(),
                     conflict_groups: Vec::new(),

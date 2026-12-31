@@ -3,52 +3,47 @@
 //! TDD suite for `v0.6-delivery-timeline:T002` — cursor-paginated, envelope-budgeted,
 //! strictly read-only native timeline store reads (`R003`, `R010`).
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use support::{
+    actor, approved_prd, check_commands, claim_input, ready_task, seconds_after, task_input,
+    test_store, ts,
+};
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, ClaimId, DOMAIN_TIMELINE_CURSOR, Event, EventPayload,
-    EvidenceGatePolicy, NOTICES_FILENAME, PrdId, PrdStatus, ProjectId, TIMELINE_SCHEMA_ID,
-    TIMELINE_SCHEMA_VERSION, TaskId, TaskStatus, TaskStatusChangedData, TimelineItem, Timestamp,
-    VerificationContract, sha256_hex,
+    ClaimId, DOMAIN_TIMELINE_CURSOR, Event, EventPayload, NOTICES_FILENAME, PrdId,
+    TIMELINE_SCHEMA_ID, TIMELINE_SCHEMA_VERSION, TaskId, TaskStatus, TaskStatusChangedData,
+    TimelineItem, Timestamp, sha256_hex,
 };
 use anvil_store::{
-    AUDIT_LOG_FILENAME, BatchMutation, ClaimIdentity, ClaimTaskInput, CreateTaskInput,
-    EVENTS_LOG_FILENAME, ReadOnlyStore, RecordProgressInput, STATE_DB_FILENAME, Store,
-    TimelineCursorErrorKind, TimelinePageQuery, TimelineRangeStopReason, TimelineReadError,
-    TimelineUnavailableReason, read_timeline_page_readonly,
+    AUDIT_LOG_FILENAME, BatchMutation, CreateTaskInput, EVENTS_LOG_FILENAME, ReadOnlyStore,
+    RecordProgressInput, STATE_DB_FILENAME, Store, TimelineCursorErrorKind, TimelinePageQuery,
+    TimelineRangeStopReason, TimelineReadError, TimelineUnavailableReason,
+    read_timeline_page_readonly,
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-fn ts(iso: &str) -> Timestamp {
-    Timestamp::parse_rfc3339_z(iso).unwrap()
-}
-
-fn actor(s: &str) -> ActorId {
-    ActorId::new(s).unwrap()
-}
-
-/// Seed a valid >1,179,182-byte history with 550 unrelated tasks plus one small target task
+/// Seed a valid >1,179,182-byte history with 600 unrelated tasks plus one small target task
 /// that has 2 claim generations (generation 2 having 1 claim + 7 progress events = 8 items).
 fn seed_large_history_for_paging(
     dir: &std::path::Path,
     project_id: &str,
 ) -> (Store, PrdId, TaskId, ClaimId, ClaimId, Timestamp) {
     let t0 = ts("2026-12-20T02:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
     let lead = actor("human:lead");
     let worker = actor("agent:worker-page");
-    let auth = ApprovalAuthority::human_confirmed(lead.clone());
-    let store = Store::init(
+    let store = test_store(
         dir,
-        ProjectId::new(project_id).unwrap(),
+        project_id,
         "Timeline Paging Test Project",
         lead.clone(),
         t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
 
     let prd_bulk = PrdId::new("PRD-bulk-page").unwrap();
     let prd_target = PrdId::new("PRD-target-page").unwrap();
@@ -60,29 +55,15 @@ fn seed_large_history_for_paging(
     .into_iter()
     .enumerate()
     {
-        let t_prd = t0.checked_add_secs((idx as i64) * 5 + 1).unwrap();
-        store
-            .create_prd(
-                prd_id.clone(),
-                title.to_owned(),
-                sha256_hex(title.as_bytes()),
-                lead.clone(),
-                t_prd,
-            )
-            .unwrap();
-        store
-            .transition_prd(prd_id, PrdStatus::Reviewed, None, None, lead.clone(), t_prd)
-            .unwrap();
-        store
-            .transition_prd(
-                prd_id,
-                PrdStatus::Approved,
-                None,
-                Some(&auth),
-                lead.clone(),
-                t_prd,
-            )
-            .unwrap();
+        let t_prd = at((idx as i64) * 5 + 1);
+        approved_prd(
+            &store,
+            prd_id,
+            title,
+            sha256_hex(title.as_bytes()),
+            lead.clone(),
+            [t_prd; 3],
+        );
     }
 
     let criterion_pad =
@@ -101,13 +82,10 @@ fn seed_large_history_for_paging(
                 format!("[{idx}-c] {criterion_pad}"),
                 format!("[{idx}-d] {criterion_pad}"),
             ],
-            verification_contract: VerificationContract {
-                required_commands: vec![
-                    "cargo test --locked -p anvil-core".to_owned(),
-                    "cargo test --locked -p anvil-store --test schema_tdd".to_owned(),
-                ],
-                ..VerificationContract::default()
-            },
+            verification_contract: check_commands(&[
+                "cargo test --locked -p anvil-core",
+                "cargo test --locked -p anvil-store --test schema_tdd",
+            ]),
             depends_on: Vec::new(),
             conflict_files: vec![
                 format!("src/bulk/mod_{idx:04}/a.rs"),
@@ -118,90 +96,57 @@ fn seed_large_history_for_paging(
         }));
     }
     store
-        .append_events_batch(batch, lead.clone(), t0.checked_add_secs(15).unwrap())
+        .append_events_batch(batch, lead.clone(), at(15))
         .unwrap();
 
     let target_task = TaskId::new("target-page:T001").unwrap();
     store
         .create_task(
             CreateTaskInput {
-                task_id: target_task.clone(),
-                prd_id: prd_target.clone(),
-                title: "Target paged attempt".to_owned(),
-                acceptance_criteria: vec!["Cursor pagination obeys exact byte budget".to_owned()],
-                verification_contract: VerificationContract {
-                    required_commands: vec!["cargo test --locked -p anvil-store".to_owned()],
-                    ..VerificationContract::default()
-                },
-                depends_on: Vec::new(),
+                verification_contract: check_commands(&["cargo test --locked -p anvil-store"]),
                 conflict_files: vec!["crates/anvil-store/src/timeline.rs".to_owned()],
-                conflict_groups: Vec::new(),
+                ..task_input(
+                    &target_task,
+                    &prd_target,
+                    "Target paged attempt",
+                    "Cursor pagination obeys exact byte budget",
+                )
             },
             lead.clone(),
-            t0.checked_add_secs(20).unwrap(),
+            at(20),
         )
         .unwrap();
-    store
-        .transition_task(
-            &target_task,
-            TaskStatus::Reviewed,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(21).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_task(
-            &target_task,
-            TaskStatus::Ready,
-            None,
-            lead,
-            t0.checked_add_secs(22).unwrap(),
-        )
-        .unwrap();
+    ready_task(&store, &target_task, lead, at(21), at(22));
 
     // Generation 1 (claimed + released).
     let clm1 = ClaimId::new("CLM-page-g1").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            task_id: target_task.clone(),
-            claim_id: clm1.clone(),
-            holder: worker.clone(),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 1800,
-            identity: ClaimIdentity::default(),
-            now: t0.checked_add_secs(30).unwrap(),
-        })
+        .claim_task(claim_input(
+            &target_task,
+            &clm1,
+            &worker,
+            (600, 1800),
+            at(30),
+        ))
         .unwrap();
     store
-        .release_claim(
-            &clm1,
-            "handoff to gen 2",
-            worker.clone(),
-            t0.checked_add_secs(35).unwrap(),
-        )
+        .release_claim(&clm1, "handoff to gen 2", worker.clone(), at(35))
         .unwrap();
 
     // Generation 2 (1 claim + 7 progress events, including equal timestamps for ordering test).
     let clm2 = ClaimId::new("CLM-page-g2").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            task_id: target_task.clone(),
-            claim_id: clm2.clone(),
-            holder: worker.clone(),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 1800,
-            identity: ClaimIdentity::default(),
-            now: t0.checked_add_secs(40).unwrap(),
-        })
+        .claim_task(claim_input(
+            &target_task,
+            &clm2,
+            &worker,
+            (600, 1800),
+            at(40),
+        ))
         .unwrap();
-    let equal_ts = t0.checked_add_secs(45).unwrap();
+    let equal_ts = at(45);
     for step in 1..=7i64 {
-        let step_ts = if step <= 3 {
-            equal_ts
-        } else {
-            t0.checked_add_secs(45 + step).unwrap()
-        };
+        let step_ts = if step <= 3 { equal_ts } else { at(45 + step) };
         store
             .record_progress(RecordProgressInput {
                 task_id: target_task.clone(),
@@ -372,7 +317,7 @@ fn concurrent_appends_preserve_snapshot_and_invalid_mismatched_obsolete_and_over
                 phase: format!("post-snapshot-{extra}"),
                 summary: format!("appended after page 1 ({extra})"),
                 files_touched: vec!["crates/anvil-store/src/timeline.rs".to_owned()],
-                now: t0.checked_add_secs(200 + extra).unwrap(),
+                now: seconds_after(t0, 200 + extra),
             })
             .unwrap();
     }
@@ -546,63 +491,41 @@ fn concurrent_appends_preserve_snapshot_and_invalid_mismatched_obsolete_and_over
     // Obsolete cursor (same project_id, replaced/reinitialized history with new genesis event_id) -> ObsoleteHistory.
     let replaced_dir = TempDir::new().unwrap();
     let lead = actor("human:lead");
-    let auth = ApprovalAuthority::human_confirmed(lead.clone());
     let t_new = ts("2026-12-20T09:00:00Z");
-    let store2 = Store::init(
+    let store2 = test_store(
         replaced_dir.path(),
-        ProjectId::new("prj-paging-snapshot").unwrap(),
+        "prj-paging-snapshot",
         "Replaced History Same Project",
         lead.clone(),
         t_new,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
-    store2
-        .create_prd(
-            prd_target.clone(),
-            "Target Paging PRD".to_owned(),
-            sha256_hex(b"replaced"),
-            lead.clone(),
-            t_new.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    store2
-        .transition_prd(
-            &prd_target,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            lead.clone(),
-            t_new.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    store2
-        .transition_prd(
-            &prd_target,
-            PrdStatus::Approved,
-            None,
-            Some(&auth),
-            lead.clone(),
-            t_new.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
+    );
+    approved_prd(
+        &store2,
+        &prd_target,
+        "Target Paging PRD",
+        sha256_hex(b"replaced"),
+        lead.clone(),
+        [
+            seconds_after(t_new, 1),
+            seconds_after(t_new, 2),
+            seconds_after(t_new, 3),
+        ],
+    );
     store2
         .create_task(
             CreateTaskInput {
+                verification_contract: check_commands(&["cargo test"]),
                 task_id: target_task.clone(),
                 prd_id: prd_target.clone(),
                 title: "Replaced task".to_owned(),
                 acceptance_criteria: vec![],
-                verification_contract: VerificationContract {
-                    required_commands: vec!["cargo test".to_owned()],
-                    ..VerificationContract::default()
-                },
+
                 depends_on: Vec::new(),
                 conflict_files: Vec::new(),
                 conflict_groups: Vec::new(),
             },
             lead,
-            t_new.checked_add_secs(4).unwrap(),
+            seconds_after(t_new, 4),
         )
         .unwrap();
     let err = read_timeline_page_readonly(
@@ -626,98 +549,46 @@ fn concurrent_appends_preserve_snapshot_and_invalid_mismatched_obsolete_and_over
 fn stale_or_damaged_state_reports_unavailable_and_changes_zero_bytes_leases_notices_or_events() {
     let tmp = TempDir::new().unwrap();
     let t0 = ts("2026-12-20T05:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
     let lead = actor("human:lead");
     let worker = actor("agent:worker-lease");
-    let auth = ApprovalAuthority::human_confirmed(lead.clone());
     let prd_id = PrdId::new("PRD-side-effect-free").unwrap();
     let task_id = TaskId::new("side-effect-free:T001").unwrap();
     let clm_id = ClaimId::new("CLM-side-effect-free").unwrap();
 
-    let store = Store::init(
+    let store = test_store(
         tmp.path(),
-        ProjectId::new("prj-side-effect-free").unwrap(),
+        "prj-side-effect-free",
         "Side-Effect Free Test",
         lead.clone(),
         t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
-    store
-        .create_prd(
-            prd_id.clone(),
-            "Side-Effect Free PRD".to_owned(),
-            sha256_hex(b"side-effect-free"),
-            lead.clone(),
-            t0.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&auth),
-            lead.clone(),
-            t0.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
+    );
+    approved_prd(
+        &store,
+        &prd_id,
+        "Side-Effect Free PRD",
+        sha256_hex(b"side-effect-free"),
+        lead.clone(),
+        [at(1), at(2), at(3)],
+    );
     store
         .create_task(
             CreateTaskInput {
-                task_id: task_id.clone(),
-                prd_id: prd_id.clone(),
-                title: "Side-effect free read".to_owned(),
-                acceptance_criteria: vec!["Read changes zero bytes or leases".to_owned()],
-                verification_contract: VerificationContract {
-                    required_commands: vec!["cargo test".to_owned()],
-                    ..VerificationContract::default()
-                },
-                depends_on: Vec::new(),
-                conflict_files: Vec::new(),
-                conflict_groups: Vec::new(),
+                verification_contract: check_commands(&["cargo test"]),
+                ..task_input(
+                    &task_id,
+                    &prd_id,
+                    "Side-effect free read",
+                    "Read changes zero bytes or leases",
+                )
             },
             lead.clone(),
-            t0.checked_add_secs(4).unwrap(),
+            at(4),
         )
         .unwrap();
+    ready_task(&store, &task_id, lead.clone(), at(5), at(6));
     store
-        .transition_task(
-            &task_id,
-            TaskStatus::Reviewed,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(5).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_task(
-            &task_id,
-            TaskStatus::Ready,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(6).unwrap(),
-        )
-        .unwrap();
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: task_id.clone(),
-            claim_id: clm_id.clone(),
-            holder: worker,
-            lease_ttl_secs: 60,
-            max_claim_age_secs: 240,
-            identity: ClaimIdentity::default(),
-            now: t0.checked_add_secs(7).unwrap(),
-        })
+        .claim_task(claim_input(&task_id, &clm_id, &worker, (60, 240), at(7)))
         .unwrap();
 
     // Record a pending notice so we can assert timeline reads NEVER consume or mutate notices.
@@ -731,7 +602,7 @@ fn stale_or_damaged_state_reports_unavailable_and_changes_zero_bytes_leases_noti
             loss: "test notice must stay untouched".to_owned(),
             next_command: "anvil-rs status".to_owned(),
         },
-        t0.checked_add_secs(8).unwrap(),
+        at(8),
     )
     .unwrap();
 
@@ -757,7 +628,7 @@ fn stale_or_damaged_state_reports_unavailable_and_changes_zero_bytes_leases_noti
         let unprojected = Event::new(
             last_event.seq + 1,
             Some(last_event.id),
-            t0.checked_add_secs(999).unwrap(),
+            at(999),
             lead,
             EventPayload::TaskStatusChanged(TaskStatusChangedData {
                 task_id,
