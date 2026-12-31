@@ -162,9 +162,8 @@ impl HubClient {
         tls_config: Arc<ClientConfig>,
     ) -> Result<Self, RemoteError> {
         Ok(Self {
-            config: Arc::new(config),
-            tls_connector: Arc::new(OnceLock::new()),
             custom_tls_config: Some(tls_config),
+            ..Self::new(config)?
         })
     }
 
@@ -298,7 +297,7 @@ impl HubClient {
     }
 
     // -----------------------------------------------------------------------
-    // Write Endpoints (11 POST routes)
+    // Other writes have a resource ID and share the project_action! mapping below.
     // -----------------------------------------------------------------------
 
     /// `POST /api/v2/hub/projects/{project_key}/tasks/add`
@@ -309,136 +308,6 @@ impl HubClient {
     ) -> Result<HubAddTaskResponseV2, RemoteError> {
         let project = encode_path_segment("project_key", project_key)?;
         let path = format!("/api/v2/hub/projects/{project}/tasks/add");
-        self.post_json(&path, request).await
-    }
-
-    /// `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/claim`
-    pub async fn claim_task(
-        &self,
-        project_key: &str,
-        task_id: &str,
-        request: &HubClaimRequestV2,
-    ) -> Result<HubClaimResponseV2, RemoteError> {
-        let project = encode_path_segment("project_key", project_key)?;
-        let task = encode_path_segment("task_id", task_id)?;
-        let path = format!("/api/v2/hub/projects/{project}/tasks/{task}/claim");
-        self.post_json(&path, request).await
-    }
-
-    /// `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/submit`
-    pub async fn submit_task(
-        &self,
-        project_key: &str,
-        task_id: &str,
-        request: &HubSubmitRequestV2,
-    ) -> Result<HubSubmitResponseV2, RemoteError> {
-        let project = encode_path_segment("project_key", project_key)?;
-        let task = encode_path_segment("task_id", task_id)?;
-        let path = format!("/api/v2/hub/projects/{project}/tasks/{task}/submit");
-        self.post_json(&path, request).await
-    }
-
-    /// `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/apply`
-    pub async fn apply_task(
-        &self,
-        project_key: &str,
-        task_id: &str,
-        request: &HubApplyRequestV2,
-    ) -> Result<HubApplyResponseV2, RemoteError> {
-        let project = encode_path_segment("project_key", project_key)?;
-        let task = encode_path_segment("task_id", task_id)?;
-        let path = format!("/api/v2/hub/projects/{project}/tasks/{task}/apply");
-        self.post_json(&path, request).await
-    }
-
-    /// `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/release`
-    pub async fn release_task(
-        &self,
-        project_key: &str,
-        task_id: &str,
-        request: &HubReleaseRequestV2,
-    ) -> Result<HubReleaseResponseV2, RemoteError> {
-        let project = encode_path_segment("project_key", project_key)?;
-        let task = encode_path_segment("task_id", task_id)?;
-        let path = format!("/api/v2/hub/projects/{project}/tasks/{task}/release");
-        self.post_json(&path, request).await
-    }
-
-    /// `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/ask`
-    pub async fn ask_question(
-        &self,
-        project_key: &str,
-        task_id: &str,
-        request: &HubAskQuestionRequestV2,
-    ) -> Result<HubAskQuestionResponseV2, RemoteError> {
-        let project = encode_path_segment("project_key", project_key)?;
-        let task = encode_path_segment("task_id", task_id)?;
-        let path = format!("/api/v2/hub/projects/{project}/tasks/{task}/ask");
-        self.post_json(&path, request).await
-    }
-
-    /// `POST /api/v2/hub/projects/{project_key}/questions/{question_id}/answer`
-    pub async fn answer_question(
-        &self,
-        project_key: &str,
-        question_id: &str,
-        request: &HubAnswerQuestionRequestV2,
-    ) -> Result<HubAnswerQuestionResponseV2, RemoteError> {
-        let project = encode_path_segment("project_key", project_key)?;
-        let qid = encode_path_segment("question_id", question_id)?;
-        let path = format!("/api/v2/hub/projects/{project}/questions/{qid}/answer");
-        self.post_json(&path, request).await
-    }
-
-    /// `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/parse`
-    pub async fn parse_prd(
-        &self,
-        project_key: &str,
-        prd_id: &str,
-        request: &HubPrdParseRequestV2,
-    ) -> Result<HubPrdParseResponseV2, RemoteError> {
-        let project = encode_path_segment("project_key", project_key)?;
-        let prd = encode_path_segment("prd_id", prd_id)?;
-        let path = format!("/api/v2/hub/projects/{project}/prds/{prd}/parse");
-        self.post_json(&path, request).await
-    }
-
-    /// `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/approve`
-    pub async fn approve_prd(
-        &self,
-        project_key: &str,
-        prd_id: &str,
-        request: &HubPrdApproveRequestV2,
-    ) -> Result<HubPrdApproveResponseV2, RemoteError> {
-        let project = encode_path_segment("project_key", project_key)?;
-        let prd = encode_path_segment("prd_id", prd_id)?;
-        let path = format!("/api/v2/hub/projects/{project}/prds/{prd}/approve");
-        self.post_json(&path, request).await
-    }
-
-    /// `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/close`
-    pub async fn close_prd(
-        &self,
-        project_key: &str,
-        prd_id: &str,
-        request: &HubPrdCloseRequestV2,
-    ) -> Result<HubPrdCloseResponseV2, RemoteError> {
-        let project = encode_path_segment("project_key", project_key)?;
-        let prd = encode_path_segment("prd_id", prd_id)?;
-        let path = format!("/api/v2/hub/projects/{project}/prds/{prd}/close");
-        self.post_json(&path, request).await
-    }
-
-    /// `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/plan`
-    pub async fn plan_prd(
-        &self,
-        project_key: &str,
-        prd_id: &str,
-        request: &HubPlanRequestV2,
-    ) -> Result<HubPlanResponseV2, RemoteError> {
-        let project = encode_path_segment("project_key", project_key)?;
-        let prd = encode_path_segment("prd_id", prd_id)?;
-        let path = format!("/api/v2/hub/projects/{project}/prds/{prd}/plan");
         self.post_json(&path, request).await
     }
 
@@ -771,20 +640,17 @@ impl HubClient {
 
     fn sanitize_error_detail(&self, detail: &mut HubErrorDetailV2) {
         detail.message = self.sanitize(&detail.message);
-        if let Some(ref mut v) = detail.claim_id {
-            *v = self.sanitize(v);
-        }
-        if let Some(ref mut v) = detail.holder_actor {
-            *v = self.sanitize(v);
-        }
-        if let Some(ref mut v) = detail.holder_host_id {
-            *v = self.sanitize(v);
-        }
-        if let Some(ref mut v) = detail.lease_expires_at {
-            *v = self.sanitize(v);
-        }
-        if let Some(ref mut v) = detail.expected_commit_sha {
-            *v = self.sanitize(v);
+        for field in [
+            &mut detail.claim_id,
+            &mut detail.holder_actor,
+            &mut detail.holder_host_id,
+            &mut detail.lease_expires_at,
+            &mut detail.expected_commit_sha,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *field = self.sanitize(field);
         }
     }
 
@@ -886,6 +752,15 @@ impl Drop for BlockingHubClient {
     }
 }
 
+macro_rules! blocking_method {
+    ($method:ident($($arg:ident: $ty:ty),*) -> $response:ty) => {
+        #[doc = concat!("Synchronous wrapper for [`HubClient::", stringify!($method), "`].")]
+        pub fn $method(&self, project_key: &str, $($arg: $ty),*) -> Result<$response, RemoteError> {
+            self.block_on(self.inner.$method(project_key, $($arg),*))
+        }
+    };
+}
+
 impl BlockingHubClient {
     /// Construct a blocking Hub API v2 client with its own lightweight current-thread runtime.
     pub fn new(config: HubClientConfig) -> Result<Self, RemoteError> {
@@ -941,174 +816,52 @@ impl BlockingHubClient {
         runtime.block_on(fut)
     }
 
-    /// Synchronous wrapper for [`HubClient::status`].
-    pub fn status(&self, project_key: &str) -> Result<HubStatusResponseV2, RemoteError> {
-        self.block_on(self.inner.status(project_key))
-    }
-
-    /// Synchronous wrapper for [`HubClient::next`].
-    pub fn next(
-        &self,
-        project_key: &str,
-        prd_id: Option<&str>,
-    ) -> Result<HubNextResponseV2, RemoteError> {
-        self.block_on(self.inner.next(project_key, prd_id))
-    }
-
-    /// Synchronous wrapper for [`HubClient::list_tasks`].
-    pub fn list_tasks(
-        &self,
-        project_key: &str,
-        prd_id: Option<&str>,
-        status: Option<TaskStatus>,
-    ) -> Result<HubTaskListResponseV2, RemoteError> {
-        self.block_on(self.inner.list_tasks(project_key, prd_id, status))
-    }
-
-    /// Synchronous wrapper for [`HubClient::show_task`].
-    pub fn show_task(
-        &self,
-        project_key: &str,
-        task_id: &str,
-    ) -> Result<HubTaskShowResponseV2, RemoteError> {
-        self.block_on(self.inner.show_task(project_key, task_id))
-    }
-
-    /// Synchronous wrapper for [`HubClient::get_packet`].
-    pub fn get_packet(
-        &self,
-        project_key: &str,
-        task_id: &str,
-    ) -> Result<HubPacketResponseV2, RemoteError> {
-        self.block_on(self.inner.get_packet(project_key, task_id))
-    }
-
-    /// Synchronous wrapper for [`HubClient::list_prds`].
-    pub fn list_prds(&self, project_key: &str) -> Result<HubPrdListResponseV2, RemoteError> {
-        self.block_on(self.inner.list_prds(project_key))
-    }
-
-    /// Synchronous wrapper for [`HubClient::show_prd`].
-    pub fn show_prd(
-        &self,
-        project_key: &str,
-        prd_id: &str,
-    ) -> Result<HubPrdShowResponseV2, RemoteError> {
-        self.block_on(self.inner.show_prd(project_key, prd_id))
-    }
-
-    /// Synchronous wrapper for [`HubClient::add_task`].
-    pub fn add_task(
-        &self,
-        project_key: &str,
-        request: &HubAddTaskRequestV2,
-    ) -> Result<HubAddTaskResponseV2, RemoteError> {
-        self.block_on(self.inner.add_task(project_key, request))
-    }
-
-    /// Synchronous wrapper for [`HubClient::claim_task`].
-    pub fn claim_task(
-        &self,
-        project_key: &str,
-        task_id: &str,
-        request: &HubClaimRequestV2,
-    ) -> Result<HubClaimResponseV2, RemoteError> {
-        self.block_on(self.inner.claim_task(project_key, task_id, request))
-    }
-
-    /// Synchronous wrapper for [`HubClient::submit_task`].
-    pub fn submit_task(
-        &self,
-        project_key: &str,
-        task_id: &str,
-        request: &HubSubmitRequestV2,
-    ) -> Result<HubSubmitResponseV2, RemoteError> {
-        self.block_on(self.inner.submit_task(project_key, task_id, request))
-    }
-
-    /// Synchronous wrapper for [`HubClient::apply_task`].
-    pub fn apply_task(
-        &self,
-        project_key: &str,
-        task_id: &str,
-        request: &HubApplyRequestV2,
-    ) -> Result<HubApplyResponseV2, RemoteError> {
-        self.block_on(self.inner.apply_task(project_key, task_id, request))
-    }
-
-    /// Synchronous wrapper for [`HubClient::release_task`].
-    pub fn release_task(
-        &self,
-        project_key: &str,
-        task_id: &str,
-        request: &HubReleaseRequestV2,
-    ) -> Result<HubReleaseResponseV2, RemoteError> {
-        self.block_on(self.inner.release_task(project_key, task_id, request))
-    }
-
-    /// Synchronous wrapper for [`HubClient::ask_question`].
-    pub fn ask_question(
-        &self,
-        project_key: &str,
-        task_id: &str,
-        request: &HubAskQuestionRequestV2,
-    ) -> Result<HubAskQuestionResponseV2, RemoteError> {
-        self.block_on(self.inner.ask_question(project_key, task_id, request))
-    }
-
-    /// Synchronous wrapper for [`HubClient::answer_question`].
-    pub fn answer_question(
-        &self,
-        project_key: &str,
-        question_id: &str,
-        request: &HubAnswerQuestionRequestV2,
-    ) -> Result<HubAnswerQuestionResponseV2, RemoteError> {
-        self.block_on(
-            self.inner
-                .answer_question(project_key, question_id, request),
-        )
-    }
-
-    /// Synchronous wrapper for [`HubClient::parse_prd`].
-    pub fn parse_prd(
-        &self,
-        project_key: &str,
-        prd_id: &str,
-        request: &HubPrdParseRequestV2,
-    ) -> Result<HubPrdParseResponseV2, RemoteError> {
-        self.block_on(self.inner.parse_prd(project_key, prd_id, request))
-    }
-
-    /// Synchronous wrapper for [`HubClient::approve_prd`].
-    pub fn approve_prd(
-        &self,
-        project_key: &str,
-        prd_id: &str,
-        request: &HubPrdApproveRequestV2,
-    ) -> Result<HubPrdApproveResponseV2, RemoteError> {
-        self.block_on(self.inner.approve_prd(project_key, prd_id, request))
-    }
-
-    /// Synchronous wrapper for [`HubClient::close_prd`].
-    pub fn close_prd(
-        &self,
-        project_key: &str,
-        prd_id: &str,
-        request: &HubPrdCloseRequestV2,
-    ) -> Result<HubPrdCloseResponseV2, RemoteError> {
-        self.block_on(self.inner.close_prd(project_key, prd_id, request))
-    }
-
-    /// Synchronous wrapper for [`HubClient::plan_prd`].
-    pub fn plan_prd(
-        &self,
-        project_key: &str,
-        prd_id: &str,
-        request: &HubPlanRequestV2,
-    ) -> Result<HubPlanResponseV2, RemoteError> {
-        self.block_on(self.inner.plan_prd(project_key, prd_id, request))
-    }
+    blocking_method!(status() -> HubStatusResponseV2);
+    blocking_method!(next(prd_id: Option<&str>) -> HubNextResponseV2);
+    blocking_method!(list_tasks(prd_id: Option<&str>, status: Option<TaskStatus>) -> HubTaskListResponseV2);
+    blocking_method!(show_task(task_id: &str) -> HubTaskShowResponseV2);
+    blocking_method!(get_packet(task_id: &str) -> HubPacketResponseV2);
+    blocking_method!(list_prds() -> HubPrdListResponseV2);
+    blocking_method!(show_prd(prd_id: &str) -> HubPrdShowResponseV2);
+    blocking_method!(add_task(request: &HubAddTaskRequestV2) -> HubAddTaskResponseV2);
 }
+
+// Each action has the same project/resource/id/action path and a typed JSON
+// body. Keep the async and blocking signatures tied to one route declaration.
+macro_rules! project_action {
+    ($method:ident, $collection:literal, $id:ident, $action:literal, $request:ty => $response:ty) => {
+        impl HubClient {
+            #[doc = concat!("`POST /api/v2/hub/projects/{project_key}/", $collection,
+                            "/{", stringify!($id), "}/", $action, "`")]
+            pub async fn $method(
+                &self,
+                project_key: &str,
+                $id: &str,
+                request: &$request,
+            ) -> Result<$response, RemoteError> {
+                let project = encode_path_segment("project_key", project_key)?;
+                let resource = encode_path_segment(stringify!($id), $id)?;
+                let path = format!("/api/v2/hub/projects/{project}/{}/{resource}/{}", $collection, $action);
+                self.post_json(&path, request).await
+            }
+        }
+
+        impl BlockingHubClient {
+            blocking_method!($method($id: &str, request: &$request) -> $response);
+        }
+    };
+}
+
+project_action!(claim_task, "tasks", task_id, "claim", HubClaimRequestV2 => HubClaimResponseV2);
+project_action!(submit_task, "tasks", task_id, "submit", HubSubmitRequestV2 => HubSubmitResponseV2);
+project_action!(apply_task, "tasks", task_id, "apply", HubApplyRequestV2 => HubApplyResponseV2);
+project_action!(release_task, "tasks", task_id, "release", HubReleaseRequestV2 => HubReleaseResponseV2);
+project_action!(ask_question, "tasks", task_id, "ask", HubAskQuestionRequestV2 => HubAskQuestionResponseV2);
+project_action!(answer_question, "questions", question_id, "answer", HubAnswerQuestionRequestV2 => HubAnswerQuestionResponseV2);
+project_action!(parse_prd, "prds", prd_id, "parse", HubPrdParseRequestV2 => HubPrdParseResponseV2);
+project_action!(approve_prd, "prds", prd_id, "approve", HubPrdApproveRequestV2 => HubPrdApproveResponseV2);
+project_action!(close_prd, "prds", prd_id, "close", HubPrdCloseRequestV2 => HubPrdCloseResponseV2);
+project_action!(plan_prd, "prds", prd_id, "plan", HubPlanRequestV2 => HubPlanResponseV2);
 
 fn checked_deadline(now: Instant, timeout: Duration, field: &str) -> Result<Instant, RemoteError> {
     now.checked_add(timeout)
