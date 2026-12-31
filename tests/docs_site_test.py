@@ -229,7 +229,36 @@ def check_markdown_list_blank_lines(text: str) -> list[int]:
     return violations
 
 
+def _strict_build(root: Path, site: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [*_mkdocs_command(), "build", "--strict", "--site-dir", str(site)],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 class DocsSiteTests(unittest.TestCase):
+    _site_dir: Path | None = None
+
+    def _built_site(self) -> Path:
+        """Build once for HTML readers, keeping source-only tests independent of MkDocs."""
+        cls = type(self)
+        if cls._site_dir is None:
+            temp = tempfile.TemporaryDirectory()
+            cls.addClassCleanup(temp.cleanup)
+            cls.addClassCleanup(setattr, cls, "_site_dir", None)
+            site_dir = Path(temp.name) / "site"
+            result = _strict_build(REPO_ROOT, site_dir)
+            self.assertEqual(
+                result.returncode,
+                0,
+                f"mkdocs build --strict failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}",
+            )
+            cls._site_dir = site_dir
+        return cls._site_dir
+
     def test_mkdocs_config_and_requirements_contract(self) -> None:
         mkdocs_text = (REPO_ROOT / "mkdocs.yml").read_text(encoding="utf-8")
         self.assertIn("site_url: https://anvilstate.com/", mkdocs_text)
@@ -265,28 +294,14 @@ class DocsSiteTests(unittest.TestCase):
         self.assertIn("mkdocs build --strict", ci_yml, "ci.yml docs job must run mkdocs build --strict")
 
     def test_mkdocs_build_strict_succeeds(self) -> None:
-        cmd = _mkdocs_command()
-        with tempfile.TemporaryDirectory() as tmpdir:
-            site_dir = Path(tmpdir) / "site"
-            result = subprocess.run(
-                [*cmd, "build", "--strict", "--site-dir", str(site_dir)],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(
-                result.returncode,
-                0,
-                f"mkdocs build --strict failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}",
-            )
-            self.assertTrue((site_dir / "sitemap.xml").is_file())
-            robots = (site_dir / "robots.txt").read_text(encoding="utf-8")
-            self.assertIn("Sitemap: https://anvilstate.com/sitemap.xml", robots)
-            home = (site_dir / "index.html").read_text(encoding="utf-8")
-            self.assertIn('"@type": "WebSite"', home)
-            for name in ("google-site-verification", "msvalidate.01"):
-                self.assertIn(f'<meta name="{name}"', home)
+        site_dir = self._built_site()
+        self.assertTrue((site_dir / "sitemap.xml").is_file())
+        robots = (site_dir / "robots.txt").read_text(encoding="utf-8")
+        self.assertIn("Sitemap: https://anvilstate.com/sitemap.xml", robots)
+        home = (site_dir / "index.html").read_text(encoding="utf-8")
+        self.assertIn('"@type": "WebSite"', home)
+        for name in ("google-site-verification", "msvalidate.01"):
+            self.assertIn(f'<meta name="{name}"', home)
 
     def test_no_symlinks_and_fixture_rejects_symlink(self) -> None:
         watched = ("mkdocs.yml", "docs", "overrides", "scripts")
@@ -315,7 +330,6 @@ class DocsSiteTests(unittest.TestCase):
             )
 
     def test_broken_relative_link_fixture_fails_strict_build(self) -> None:
-        cmd = _mkdocs_command()
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             (tmp / "docs").mkdir()
@@ -340,18 +354,13 @@ class DocsSiteTests(unittest.TestCase):
                 "# Fixture\n\nSee [missing page](does-not-exist.md).\n",
                 encoding="utf-8",
             )
-            result = subprocess.run(
-                [*cmd, "build", "--strict", "--site-dir", str(tmp / "site")],
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            result = _strict_build(tmp, tmp / "site")
             self.assertNotEqual(
                 result.returncode,
                 0,
                 "mkdocs build --strict must fail non-zero on a broken relative link",
             )
+            self.assertIn("does-not-exist.md", result.stdout + result.stderr)
 
     def test_no_private_strings_in_site_sources(self) -> None:
         files_to_check: list[Path] = [
@@ -593,25 +602,14 @@ class DocsSiteTests(unittest.TestCase):
         ):
             self.assertIn(token, index_md, f"docs/index.md missing 3-OS installer token {token!r}")
 
-        cmd = _mkdocs_command()
-        with tempfile.TemporaryDirectory() as tmpdir:
-            site_dir = Path(tmpdir) / "site"
-            result = subprocess.run(
-                [*cmd, "build", "--strict", "--site-dir", str(site_dir)],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
+        site_dir = self._built_site()
+        home_html = (site_dir / "index.html").read_text(encoding="utf-8")
+        for token in ("macOS", "Linux", "Windows", "install.sh", "install.ps1"):
+            self.assertIn(token, home_html, f"built index.html missing {token!r}")
 
-            home_html = (site_dir / "index.html").read_text(encoding="utf-8")
-            for token in ("macOS", "Linux", "Windows", "install.sh", "install.ps1"):
-                self.assertIn(token, home_html, f"built index.html missing {token!r}")
-
-            install_html = (site_dir / "installation" / "index.html").read_text(encoding="utf-8")
-            for token in ("macOS", "Linux", "Windows (PowerShell)", "install.sh", "install.ps1", "install_smoke.py"):
-                self.assertIn(token, install_html, f"built installation/index.html missing {token!r}")
+        install_html = (site_dir / "installation" / "index.html").read_text(encoding="utf-8")
+        for token in ("macOS", "Linux", "Windows (PowerShell)", "install.sh", "install.ps1", "install_smoke.py"):
+            self.assertIn(token, install_html, f"built installation/index.html missing {token!r}")
 
     def test_no_legacy_python_migration_or_retired_features_in_published_docs_and_html(self) -> None:
         # Negative fixture: injected legacy install/migration phrase must be caught.
@@ -628,33 +626,23 @@ class DocsSiteTests(unittest.TestCase):
                 f"{page.relative_to(REPO_ROOT).as_posix()} contains forbidden legacy phrases: {hits}",
             )
 
-        cmd = _mkdocs_command()
-        with tempfile.TemporaryDirectory() as tmpdir:
-            site_dir = Path(tmpdir) / "site"
-            result = subprocess.run(
-                [*cmd, "build", "--strict", "--site-dir", str(site_dir)],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-                check=False,
+        site_dir = self._built_site()
+        patterns = _excluded_patterns((REPO_ROOT / "mkdocs.yml").read_text(encoding="utf-8"))
+        arch_excluded = _is_excluded("architecture.md", patterns)
+        for html_file in sorted(site_dir.rglob("*.html")):
+            html_text = html_file.read_text(encoding="utf-8")
+            hits = find_forbidden_legacy_phrases(html_text)
+            self.assertEqual(
+                hits,
+                [],
+                f"built HTML {html_file.relative_to(site_dir).as_posix()} contains forbidden legacy phrases: {hits}",
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            patterns = _excluded_patterns((REPO_ROOT / "mkdocs.yml").read_text(encoding="utf-8"))
-            arch_excluded = _is_excluded("architecture.md", patterns)
-            for html_file in sorted(site_dir.rglob("*.html")):
-                html_text = html_file.read_text(encoding="utf-8")
-                hits = find_forbidden_legacy_phrases(html_text)
-                self.assertEqual(
-                    hits,
-                    [],
-                    f"built HTML {html_file.relative_to(site_dir).as_posix()} contains forbidden legacy phrases: {hits}",
+            if arch_excluded:
+                self.assertNotRegex(
+                    html_text,
+                    r'href="(?:\.\./)*architecture(?:\.md|/)?(?:#[^"]*)?"',
+                    f"built HTML {html_file.relative_to(site_dir).as_posix()} links to excluded architecture page",
                 )
-                if arch_excluded:
-                    self.assertNotRegex(
-                        html_text,
-                        r'href="(?:\.\./)*architecture(?:\.md|/)?(?:#[^"]*)?"',
-                        f"built HTML {html_file.relative_to(site_dir).as_posix()} links to excluded architecture page",
-                    )
 
 
 if __name__ == "__main__":
