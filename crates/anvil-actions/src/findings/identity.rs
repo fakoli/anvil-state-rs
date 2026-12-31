@@ -143,14 +143,18 @@ fn nextest_label<'a>(line: &'a str, status: &str) -> Option<&'a str> {
 fn result_name(runner: TestRunnerKind, line: &str) -> Option<(&str, bool)> {
     let passed = match runner {
         NodeTest => {
+            if let Some(skip) = line
+                .strip_prefix("﹣ ")
+                .or_else(|| line.strip_prefix("✎ "))
+                .or_else(|| line.strip_prefix("⚠ "))
+            {
+                let label = skip.rsplit_once(" # ").map_or(skip, |(name, _)| name);
+                return Some((without_duration(label), false));
+            }
             if let Some((label, directive)) = line.split_once(" # ")
                 && (directive.starts_with("SKIP") || directive.starts_with("TODO"))
             {
-                let name = label
-                    .strip_prefix("﹣ ")
-                    .or_else(|| label.strip_prefix("✎ "))
-                    .map(without_duration)
-                    .or_else(|| node_label(label, false))?;
+                let name = node_label(label, false).or_else(|| node_label(label, true))?;
                 return Some((name, false));
             }
             node_label(line, false)?
@@ -177,6 +181,48 @@ fn result_name(runner: TestRunnerKind, line: &str) -> Option<(&str, bool)> {
     Some((passed, true))
 }
 
+// The Go package must follow its result lines. A second or incomplete package
+// cannot borrow the first one's summary, even if its tests have the same names.
+fn go_package(output: &str) -> Option<&str> {
+    let mut package = None;
+    for line in output.lines() {
+        if let Some((status, summary)) = line.split_once('\t')
+            && matches!(status.trim_end(), "ok" | "FAIL")
+        {
+            if package.is_some() {
+                return None;
+            }
+            package = Some(summary.split_whitespace().next()?);
+        } else if package.is_some() && line.trim_start().starts_with("--- ") {
+            return None;
+        }
+    }
+    package
+}
+
+fn test_hasher(runner: TestRunnerKind, output: &str) -> Option<impl Fn(&str) -> String + '_> {
+    let package = match runner {
+        GoTest => Some(go_package(output)?),
+        NodeTest
+            if output.lines().any(|line| {
+                line.trim_start().starts_with("▶ ")
+                    || line.starts_with("    # Subtest: ")
+                    || line
+                        .strip_prefix("ℹ suites ")
+                        .or_else(|| line.strip_prefix("# suites "))
+                        .is_some_and(|count| count != "0")
+            }) =>
+        {
+            return None;
+        }
+        _ => None,
+    };
+    Some(move |name: &str| match package {
+        Some(package) => sha256_hex(format!("{package}\0{name}").as_bytes()),
+        None => sha256_hex(name.as_bytes()),
+    })
+}
+
 pub(super) fn named_pass(parsed: &ParsedCountedTestCommand, output: &str, test: &str) -> bool {
     let runner = parsed.runner;
     // Node spec/TAP pass records lack a file. The same name can be reported by
@@ -184,9 +230,12 @@ pub(super) fn named_pass(parsed: &ParsedCountedTestCommand, output: &str, test: 
     if runner == NodeTest && parsed.args.len() != 2 {
         return false;
     }
+    let Some(digest) = test_hasher(runner, output) else {
+        return false;
+    };
     let mut results = output.lines().filter_map(|line| {
         let (name, passed) = result_name(runner, line.trim())?;
-        (sha256_hex(name.as_bytes()) == test).then_some(passed)
+        (digest(name) == test).then_some(passed)
     });
     // pytest -v may also print a summary entry for the same fully qualified id.
     results.next() == Some(true) && (runner == Pytest || results.next().is_none())
@@ -235,8 +284,13 @@ fn node_assertion(output: &str) -> Option<(&str, &str, usize, usize)> {
     }
     // Use the first user frame, even if a test calls a shared assertion helper.
     let (file, line, col) = details.lines().find_map(|frame| {
-        let (_, site) = frame.rsplit_once(" (")?;
-        location(site.strip_suffix(')')?)
+        let frame = frame.trim();
+        let site = match frame.rsplit_once(" (") {
+            Some((_, site)) => site.strip_suffix(')')?,
+            None if frame.starts_with("file://") || Path::new(frame).is_absolute() => frame,
+            None => frame.strip_prefix("at ")?,
+        };
+        location(site)
     })?;
     Some((
         name,
@@ -393,8 +447,9 @@ pub(super) fn assertion(
     if !identifiable {
         return None;
     }
+    let digest = test_hasher(runner, output)?;
     Some(CountedFailure {
-        test: sha256_hex(name.as_bytes()),
+        test: digest(name),
         path: path.to_owned(),
         line,
         column,
@@ -413,6 +468,13 @@ mod tests {
             node_assertion(report),
             Some(("original", "/tests/a.mjs", 4, 9))
         );
+        for bare in ["file:///tests/a.mjs:5:3", "at file:///tests/a.mjs:5:3"] {
+            let callback = report.replace("check (file:///tests/a.mjs:4:9)", bare);
+            assert_eq!(
+                node_assertion(&callback),
+                Some(("original", "/tests/a.mjs", 5, 3))
+            );
+        }
         assert!(node_assertion(&report.replace("ERR_ASSERTION", "ERR_SETUP")).is_none());
     }
 
@@ -441,6 +503,27 @@ mod tests {
     }
 
     #[test]
+    fn go_pass_must_come_from_the_original_package() -> Result<(), String> {
+        let command = super::super::parse_counted_test_command("go test ./...")?;
+        let failure = "--- FAIL: TestRows (0.00s)\nFAIL\nFAIL\texample.test/left\t0.001s\nFAIL";
+        let expected = test_hasher(GoTest, failure).ok_or("missing package")?("TestRows");
+        let pass = "--- PASS: TestRows (0.00s)";
+        let original = format!("{pass}\nPASS\nok  \texample.test/left\t0.002s");
+        assert!(named_pass(&command, &original, &expected));
+        for output in [
+            pass.to_owned(),
+            format!("ok  \texample.test/left\t0.001s\n{pass}\n=== RUN TestLogs"),
+            original.replace("/left", "/right"),
+            format!("ok  \texample.test/right\t0.001s\n{original}"),
+            format!("--- SKIP: TestRows (0.00s)\n{original}"),
+            format!("{pass}\n{original}"),
+        ] {
+            assert!(!named_pass(&command, &output, &expected), "{output}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn duplicate_or_skipped_names_cannot_establish_a_pass() -> Result<(), String> {
         use super::super::parse_counted_test_command;
         let expected = sha256_hex(b"original");
@@ -455,12 +538,22 @@ mod tests {
                 "ok 1 - original",
                 "ok 2 - original # SKIP",
             ),
-            ("vitest run", "✓ original 1ms", "↓ original"),
             (
-                "go test .",
-                "--- PASS: original (0.00s)",
-                "--- SKIP: original (0.00s)",
+                "node --test a.test.js",
+                "✔ original (0.2ms)",
+                "﹣ original (1ms) # unavailable",
             ),
+            (
+                "node --test a.test.js",
+                "✔ original (0.2ms)",
+                "⚠ original (1ms) # unavailable",
+            ),
+            (
+                "node --test a.test.js",
+                "ok 1 - original",
+                "not ok 2 - original # TODO unavailable",
+            ),
+            ("vitest run", "✓ original 1ms", "↓ original"),
         ] {
             let parsed = parse_counted_test_command(command)?;
             assert!(named_pass(&parsed, pass, &expected));
@@ -472,6 +565,12 @@ mod tests {
                 assert!(!named_pass(&parsed, &output, &expected), "{output}");
             }
         }
+        let nested = parse_counted_test_command("node --test a.test.js")?;
+        assert!(!named_pass(
+            &nested,
+            "▶ group B\n  ✔ original (1ms)\n✔ group B (1ms)",
+            &expected
+        ));
         let two_files = parse_counted_test_command("node --test a.test.js b.test.js")?;
         assert!(!named_pass(&two_files, "✔ original (1ms)", &expected));
         Ok(())
