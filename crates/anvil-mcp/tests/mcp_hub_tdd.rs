@@ -13,7 +13,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anvil_core::{ActorId, EvidenceGatePolicy, ProjectId, Timestamp};
+use anvil_core::{ActorId, EvidenceGatePolicy, ProjectId, TaskStatus, Timestamp};
 use anvil_mcp::{AnvilMcpServer, McpServerConfig, TOTAL_TOOL_COUNT};
 use anvil_server::{AnvilServer, ApiKeySecret, EnrolledRepository, ServerConfig, WebAuthMode};
 use anvil_store::Store;
@@ -388,6 +388,32 @@ async fn mcp_hub_mode_forwards_all_12_tools_cleanly_with_zero_local_state() {
     let (err, listed) = mcp.call_tool("list_tasks", json!({ "open": true })).await;
     assert!(!err, "list_tasks failed: {listed}");
     assert!(listed["data"]["total"].as_u64().unwrap() >= 2);
+
+    for status in TaskStatus::ALL {
+        let (err, filtered) = mcp
+            .call_tool("list_tasks", json!({ "status": status }))
+            .await;
+        assert!(!err, "Hub rejected valid status {status}: {filtered}");
+        let tasks = filtered["data"]["tasks"].as_array().unwrap();
+        assert!(
+            tasks
+                .iter()
+                .all(|task| task["status"] == status.to_string())
+        );
+        if status == TaskStatus::Ready {
+            assert!(tasks.len() >= 2);
+        }
+    }
+    for alias in [" IN-PROGRESS ", "needs-review"] {
+        let (err, response) = mcp
+            .call_tool("list_tasks", json!({ "status": alias }))
+            .await;
+        assert!(!err, "Hub rejected status alias {alias}: {response}");
+    }
+    let (err, invalid) = mcp
+        .call_tool("list_tasks", json!({ "status": "stale" }))
+        .await;
+    assert!(err, "retired status accepted: {invalid}");
 
     let (err, got) = mcp.call_tool("get_task", json!({ "task_id": t1 })).await;
     assert!(!err, "get_task failed: {got}");

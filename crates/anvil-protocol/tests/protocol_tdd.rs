@@ -1823,6 +1823,7 @@ fn all_24_api_v2_enums_and_core_domain_enums_roundtrip_and_reject_unknown() {
         (TaskStatus::Rejected, "rejected"),
         (TaskStatus::Blocked, "blocked"),
         (TaskStatus::Closed, "closed"),
+        (TaskStatus::Withdrawn, "withdrawn"),
     ]);
     assert_enum_wire(&[
         (ClaimStatus::Active, "active"),

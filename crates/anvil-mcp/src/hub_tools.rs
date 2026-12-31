@@ -24,7 +24,7 @@ use anvil_core::verify::{CommandRunner, CommandSpec, LocalCommandRunner};
 use anvil_core::{
     ActorId, ConfigError, ConfigLayer, DEFAULT_LEASE_SECS, DEFAULT_MAX_COMMAND_TIMEOUT_SECS,
     DEFAULT_MAX_OUTPUT_BYTES, GitProvenanceChecker, HostId, MAX_CONFIG_BYTES, MAX_PRD_BYTES,
-    ProjectId, RepoProvenanceChecker, TaskId, TaskPriority, TaskStatus, TaskType, YamlLimits,
+    ProjectId, RepoProvenanceChecker, TaskId, TaskPriority, TaskType, YamlLimits,
     load_config_layer_from_str, parse_prd, redact_text, sha256_hex,
 };
 use anvil_git::{
@@ -48,8 +48,6 @@ use crate::tools::{
     ProjectScopeParams, ReleaseTaskParams, SubmitCompletionEvidenceParams, ToolError,
 };
 use crate::{AnvilMcpServer, EnvLookup};
-
-const DEFAULT_COMPACT_TASK_LIMIT: usize = 50;
 
 /// Resolved Central Hub context for a single MCP tool invocation.
 #[derive(Debug, Clone)]
@@ -703,32 +701,13 @@ pub async fn hub_list_tasks(
     params: ListTasksParams,
 ) -> Result<Value, ToolError> {
     let prd_scope = resolve_mcp_prd_scope(server, params.prd.as_deref())?;
-    let status_filter = match params.status.as_deref() {
-        Some(raw) => Some(parse_task_status(raw)?),
-        None => None,
-    };
+    let status_filter = params.status_filter()?;
     let resp = hub
         .client
         .list_tasks(&hub.project_key, prd_scope.as_deref(), status_filter)
         .await?;
-    let mut tasks: Vec<HubTaskSummaryV2> = resp
-        .tasks
-        .into_iter()
-        .filter(|t| {
-            if params.open {
-                !matches!(t.status, TaskStatus::Done | TaskStatus::Closed)
-            } else {
-                true
-            }
-        })
-        .collect();
-    let total = tasks.len();
-    let limit = params
-        .limit
-        .or_else(|| (!params.full).then_some(DEFAULT_COMPACT_TASK_LIMIT));
-    if let Some(max) = limit {
-        tasks.truncate(max);
-    }
+    let mut tasks = resp.tasks;
+    let total = params.filter_open_and_limit(&mut tasks, |task| task.status);
     Ok(json!({
         "mode": "hub",
         "project_key": resp.project_key,
@@ -1495,25 +1474,6 @@ pub async fn hub_show_prd(
         "markdown": resp.markdown,
         "open_decisions": resp.open_decisions,
     }))
-}
-
-fn parse_task_status(raw: &str) -> Result<TaskStatus, ToolError> {
-    let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
-    match normalized.as_str() {
-        "drafted" => Ok(TaskStatus::Drafted),
-        "reviewed" => Ok(TaskStatus::Reviewed),
-        "ready" => Ok(TaskStatus::Ready),
-        "in_progress" => Ok(TaskStatus::InProgress),
-        "blocked" => Ok(TaskStatus::Blocked),
-        "needs_review" => Ok(TaskStatus::NeedsReview),
-        "accepted" => Ok(TaskStatus::Accepted),
-        "rejected" => Ok(TaskStatus::Rejected),
-        "done" => Ok(TaskStatus::Done),
-        "closed" => Ok(TaskStatus::Closed),
-        _ => Err(ToolError::InvalidInput(format!(
-            "unknown task status '{raw}'"
-        ))),
-    }
 }
 
 #[derive(Debug)]

@@ -556,7 +556,7 @@ pub struct ListTasksParams {
     /// Filter by task lifecycle status (CLI: `--status`).
     #[serde(default)]
     pub status: Option<String>,
-    /// Exclude terminal tasks `done` and `closed` (CLI: `--open`).
+    /// Exclude terminal tasks `done`, `closed`, and `withdrawn` (CLI: `--open`).
     #[serde(default)]
     pub open: bool,
     /// Maximum tasks returned in compact mode (CLI: `--limit`).
@@ -574,6 +574,59 @@ pub struct ListTasksParams {
     /// Opt into verbose/unbounded JSON output (CLI: `--full`).
     #[serde(default)]
     pub full: bool,
+}
+
+impl ListTasksParams {
+    pub(crate) fn status_filter(&self) -> Result<Option<TaskStatus>, ToolError> {
+        let Some(raw) = &self.status else {
+            return Ok(None);
+        };
+        let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
+        serde_json::from_value(Value::String(normalized))
+            .map(Some)
+            .map_err(|_| ToolError::InvalidInput(format!("unknown task status '{raw}'")))
+    }
+
+    // Apply the same terminal-state policy in local and Hub mode. Count
+    // matching tasks before truncation so callers can report the full total.
+    pub(crate) fn filter_open_and_limit<T>(
+        &self,
+        tasks: &mut Vec<T>,
+        status: impl Fn(&T) -> TaskStatus,
+    ) -> usize {
+        if self.open {
+            tasks.retain(|task| !status(task).is_terminal());
+        }
+        let total = tasks.len();
+        if let Some(limit) = self
+            .limit
+            .or((!self.full).then_some(DEFAULT_COMPACT_TASK_LIMIT))
+        {
+            tasks.truncate(limit);
+        }
+        total
+    }
+}
+
+#[test]
+fn task_list_filters_terminal_states_before_counting_and_limiting() {
+    let params = ListTasksParams {
+        open: true,
+        limit: Some(1),
+        ..Default::default()
+    };
+    let mut tasks = vec![
+        TaskStatus::Withdrawn,
+        TaskStatus::Ready,
+        TaskStatus::Closed,
+        TaskStatus::Claimed,
+        TaskStatus::Done,
+    ];
+    assert_eq!(
+        params.filter_open_and_limit(&mut tasks, |status| *status),
+        2
+    );
+    assert_eq!(tasks, [TaskStatus::Ready]);
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -1605,27 +1658,6 @@ fn count_tasks_by_status(tasks: &[TaskView]) -> BTreeMap<String, usize> {
     counts
 }
 
-fn parse_task_status_str(raw: &str) -> Result<TaskStatus, ToolError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "proposed" => Ok(TaskStatus::Proposed),
-        "drafted" => Ok(TaskStatus::Drafted),
-        "reviewed" => Ok(TaskStatus::Reviewed),
-        "ready" => Ok(TaskStatus::Ready),
-        "claimed" => Ok(TaskStatus::Claimed),
-        "in_progress" | "in-progress" => Ok(TaskStatus::InProgress),
-        "blocked" => Ok(TaskStatus::Blocked),
-        "needs_review" | "needs-review" => Ok(TaskStatus::NeedsReview),
-        "accepted" => Ok(TaskStatus::Accepted),
-        "done" => Ok(TaskStatus::Done),
-        "rejected" => Ok(TaskStatus::Rejected),
-        "closed" => Ok(TaskStatus::Closed),
-        "withdrawn" => Ok(TaskStatus::Withdrawn),
-        other => Err(ToolError::InvalidInput(format!(
-            "unknown task status '{other}'"
-        ))),
-    }
-}
-
 fn safe_task_filename(task_id: &TaskId) -> String {
     task_id
         .as_str()
@@ -2007,22 +2039,11 @@ pub(crate) fn handle_list_tasks(
         None => store.list_tasks()?,
     };
 
-    if let Some(ref raw_status) = params.status {
-        let filter = parse_task_status_str(raw_status)?;
-        tasks.retain(|t| t.status == filter);
+    if let Some(filter) = params.status_filter()? {
+        tasks.retain(|task| task.status == filter);
     }
-    if params.open {
-        tasks.retain(|t| !t.status.is_terminal());
-    }
-
-    let total_matching = tasks.len();
-    let effective_limit = params
-        .limit
-        .or_else(|| (!scope.full).then_some(DEFAULT_COMPACT_TASK_LIMIT));
-    let truncated = effective_limit.is_some_and(|lim| total_matching > lim);
-    if let Some(lim) = effective_limit {
-        tasks.truncate(lim);
-    }
+    let total_matching = params.filter_open_and_limit(&mut tasks, |task| task.status);
+    let truncated = tasks.len() < total_matching;
 
     let rendered: Vec<Value> = if scope.full {
         tasks
