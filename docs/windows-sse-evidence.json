@@ -32,7 +32,7 @@
     "cargo test --locked -p anvil-server --lib frontier_tests -- --nocapture --test-threads=1",
     "cargo test --locked -p anvil-server --test server_tdd server_tdd_sse_ -- --nocapture --test-threads=1"
   ],
-  "capture": "Use WINDOWS_SSE_QUALIFICATION_JSON from loopback for native_windows_execution. Add runner_os, tested_commit, run_id, job_id, first_attempt_failed, frontier_tests_passed and server_tdd_sse_passed from the same native CI job. Keep the three WINDOWS_SSE_SCANNER_JSON records with the run.",
+  "capture": "Use WINDOWS_SSE_QUALIFICATION_JSON from loopback for native_windows_execution. Add runner_os, tested_commit, run_id, job_id, first_attempt_failed, frontier_tests_passed (20) and server_tdd_sse_passed (7) from the same native CI job. Include its three WINDOWS_SSE_SCANNER_JSON objects in the native_windows_execution.scanner array.",
   "timings": "scan_ms measures a fresh public scan separately from loopback frame waits. close_scan_ms measures the scanner with its previous sample retained.",
   "qualification_check": "python3 tests/windows_sse_evidence_test.py --require-qualified",
   "portable_precheck": {

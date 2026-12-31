@@ -83,6 +83,25 @@ def validate_windows_sse_evidence(record: dict) -> tuple[bool, list[str]]:
                 errors.append(f"{path}.tested_commit must be a full lowercase SHA")
             positive(path, obj, "run_id", "job_id")
 
+    def timing(path, item, field):
+        duration = item.get(field)
+        if (type(duration) not in (int, float) or duration < 0
+                or (isinstance(duration, float) and not math.isfinite(duration))):
+            errors.append(f"{path}.{field} must be finite and non-negative")
+
+    def close_measurement(path, item, oversized):
+        # A file length alone cannot establish the committed WAL prefix.
+        # Only one limit may be exceeded in each over-limit fixture.
+        positive(path, item, DATABASE_BYTES, WAL_BYTES)
+        for key in (DATABASE_BYTES, WAL_BYTES):
+            size = item.get(key)
+            if type(size) is int and (size > SCAN_LIMIT_BYTES) != (key == oversized):
+                errors.append(f"{path}.{key} is on the wrong side of the scan limit")
+        extra = item.get("extra_refreshes")
+        maximum = 1 if oversized else 0
+        if type(extra) is not int or not 0 <= extra <= maximum:
+            errors.append(f"{path}.extra_refreshes must be an integer in [0, {maximum}]")
+
     for text in _iter_strings(record):
         for pattern in FORBIDDEN_PATTERNS:
             if pattern.search(text):
@@ -110,11 +129,30 @@ def validate_windows_sse_evidence(record: dict) -> tuple[bool, list[str]]:
     provenance("native_windows_execution", native)
     if not isinstance(native, dict):
         return False, errors
-    exact("native_windows_execution", native, portable_only=False, first_attempt_failed=False)
-    positive("native_windows_execution", native, "frontier_tests_passed", "server_tdd_sse_passed")
+    # Each filtered Rust suite has one additional Unix-only test.
+    exact("native_windows_execution", native, portable_only=False, first_attempt_failed=False,
+          frontier_tests_passed=20, server_tdd_sse_passed=7)
     runner = native.get("runner_os")
     if not isinstance(runner, str) or not runner.startswith("windows"):
         errors.append("native_windows_execution.runner_os must identify a Windows runner")
+
+    scanner = native.get("scanner")
+    missing = set(CLOSE_CASES)
+    if isinstance(scanner, list):
+        for index, sample in enumerate(scanner):
+            path = f"scanner[{index}]"
+            exact(path, sample, os="windows")
+            if not isinstance(sample, dict):
+                continue
+            name = sample.get("scenario")
+            if not isinstance(name, str) or name not in missing:
+                errors.append(f"{path}.scenario must be a unique close case")
+                continue
+            missing.remove(name)
+            timing(path, sample, "close_scan_ms")
+            close_measurement(path, sample, CLOSE_CASES[name])
+    if missing:
+        errors.append(f"missing native scanner samples: {sorted(missing)}")
 
     scenarios = native.get("scenarios")
     if not isinstance(scenarios, dict):
@@ -125,26 +163,11 @@ def validate_windows_sse_evidence(record: dict) -> tuple[bool, list[str]]:
             errors.append(f"missing required scenario: {name}")
             continue
         exact(name, item, passed=True, early_frames=0, blocking_handle_detected=False)
-        duration = item.get("scan_ms")
-        if (type(duration) not in (int, float) or duration < 0
-                or (isinstance(duration, float) and not math.isfinite(duration))):
-            errors.append(f"{name}.scan_ms must be finite and non-negative")
-
+        timing(name, item, "scan_ms")
         if name in CLOSE_CASES:
-            # A file length alone cannot establish the committed WAL prefix.
-            # Only one limit may be exceeded in each over-limit fixture.
-            oversized = CLOSE_CASES[name]
-            positive(name, item, DATABASE_BYTES, WAL_BYTES)
-            for key in (DATABASE_BYTES, WAL_BYTES):
-                size = item.get(key)
-                if type(size) is int and (size > SCAN_LIMIT_BYTES) != (key == oversized):
-                    errors.append(f"{name}.{key} is on the wrong side of the scan limit")
+            close_measurement(name, item, CLOSE_CASES[name])
             exact(name, item, index_lost=True, repeated_poll_extra_refreshes=0,
                   next_genuine_change_delivered=True)
-            extra = item.get("extra_refreshes")
-            maximum = 1 if oversized else 0
-            if type(extra) is not int or not 0 <= extra <= maximum:
-                errors.append(f"{name}.extra_refreshes must be an integer in [0, {maximum}]")
         elif name in ("ordinary_truncate", "immediate_readonly_reopen"):
             exact(name, item, extra_refreshes=0)
         else:
@@ -171,19 +194,22 @@ def _synthetic_qualified_record() -> dict:
         scenarios[name].update(genuine_change_delivered=True, duplicate_frames=0)
     scenarios["reused_creation_time"]["creation_time_reused"] = True
     scenarios["busy_repo_isolation"].update(other_repo_stream_opened=True, other_repo_change_delivered=True)
+    scanner = []
     for name, database, wal, extra in (
         ("last_writer_close_under_limits", 327680, 4152, 0),
         ("over_64mib_logical_db", SCAN_LIMIT_BYTES + 4096, 8272, 1),
         ("over_64mib_committed_wal", 1048576, 32 + 17000 * 4120, 1),
     ):
+        scanner.append(dict(os="windows", scenario=name, close_scan_ms=0.3, extra_refreshes=extra,
+                            logical_database_image_bytes=database, committed_wal_prefix_bytes=wal))
         scenarios[name].update(index_lost=True, extra_refreshes=extra, repeated_poll_extra_refreshes=0,
                                next_genuine_change_delivered=True, logical_database_image_bytes=database,
                                committed_wal_prefix_bytes=wal)
     record.update(qualification_status="qualified", qualifies_windows=True, native_windows_execution={
         "os": "windows", "runner_os": "windows-latest", "portable_only": False,
         "tested_commit": "a" * 40, "run_id": 1234567890, "job_id": 9876543210,
-        "first_attempt_failed": False, "frontier_tests_passed": 16, "server_tdd_sse_passed": 8,
-        "scenarios": scenarios,
+        "first_attempt_failed": False, "frontier_tests_passed": 20, "server_tdd_sse_passed": 7,
+        "scenarios": scenarios, "scanner": scanner,
     })
     return record
 
@@ -216,10 +242,31 @@ class WindowsSseEvidenceTest(unittest.TestCase):
             {"os": "macos", "runner_os": "macos-15"}, {"first_attempt_failed": True},
             {"tested_commit": "a" * 40 + "\n"}, {"run_id": True},
             {"frontier_tests_passed": 0}, {"server_tdd_sse_passed": 0},
+            {"frontier_tests_passed": 19}, {"server_tdd_sse_passed": 6},
+            {"frontier_tests_passed": 21}, {"server_tdd_sse_passed": 8},
         ):
             with self.subTest(changes=changes):
                 record = _synthetic_qualified_record()
                 record["native_windows_execution"].update(changes)
+                self.assert_rejected(record)
+
+    def test_only_complete_native_scanner_observations_can_qualify(self) -> None:
+        record = _synthetic_qualified_record()
+        native = record["native_windows_execution"]
+        scanner = native.pop("scanner")
+        self.assert_rejected(record)
+        for samples in (None, scanner[:2], [*scanner[:2], scanner[0]], [*scanner, scanner[0]], [None] * 3):
+            native["scanner"] = samples
+            self.assert_rejected(record)
+        for index, changes in (
+            (0, {"os": "linux"}), (0, {"scenario": []}),
+            (0, {"close_scan_ms": float("nan")}), (1, {"close_scan_ms": -1}),
+            (0, {"extra_refreshes": 1}), (1, {"extra_refreshes": 2}),
+            (1, {DATABASE_BYTES: SCAN_LIMIT_BYTES}), (2, {WAL_BYTES: SCAN_LIMIT_BYTES}),
+        ):
+            with self.subTest(index=index, changes=changes):
+                record = _synthetic_qualified_record()
+                record["native_windows_execution"]["scanner"][index].update(changes)
                 self.assert_rejected(record)
 
     def test_seeded_refresh_bound_and_handle_regressions_fail_closed(self) -> None:
