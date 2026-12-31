@@ -8417,27 +8417,54 @@ fn build_hub_server(h: &TestHarness, allow_writes: bool) -> AnvilServer {
 }
 
 fn hub_get_req(uri: &str, token: Option<&str>) -> Request<Body> {
-    let mut builder = Request::builder()
-        .method(Method::GET)
-        .uri(uri)
-        .header(header::HOST, "127.0.0.1:8780");
-    if let Some(t) = token {
-        builder = builder.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    let mut request = get_req(uri);
+    if let Some(token) = token {
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
     }
-    builder.body(Body::empty()).expect("build hub get")
+    request
 }
 
-fn hub_post_req(uri: &str, token: Option<&str>, body: &impl serde::Serialize) -> Request<Body> {
+fn hub_post_req(uri: &str, body: &impl serde::Serialize) -> Request<Body> {
     let bytes = serde_json::to_vec(body).expect("serialize hub body");
-    let mut builder = Request::builder()
+    Request::builder()
         .method(Method::POST)
         .uri(uri)
         .header(header::HOST, "127.0.0.1:8780")
-        .header(header::CONTENT_TYPE, "application/json");
-    if let Some(t) = token {
-        builder = builder.header(header::AUTHORIZATION, format!("Bearer {t}"));
-    }
-    builder.body(Body::from(bytes)).expect("build hub post")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {HUB_TEST_API_KEY}"))
+        .body(Body::from(bytes))
+        .expect("build hub post")
+}
+
+fn linux_host(id: &str) -> Value {
+    serde_json::json!({"host_id":id,"os":"linux","arch":"x86_64"})
+}
+
+fn passed_server_check(duration_ms: u64) -> Value {
+    serde_json::json!({
+        "command": SERVER_CHECK,
+        "exit_code": 0,
+        "stdout_digest": "a".repeat(64),
+        "stderr_digest": "b".repeat(64),
+        "duration_ms": duration_ms
+    })
+}
+
+async fn hub_refusal(
+    router: &axum::Router,
+    uri: &str,
+    body: &Value,
+    status: StatusCode,
+    code: anvil_protocol::v2::HubErrorCodeV2,
+) -> anvil_protocol::v2::HubErrorDetailV2 {
+    let response: anvil_protocol::v2::HubErrorEnvelopeV2 =
+        expect_json(router, hub_post_req(uri, body), status).await;
+    assert!(!response.ok, "{uri}");
+    assert_eq!(response.error.code, code, "{uri}");
+    response.error
 }
 
 async fn hub_get<T: DeserializeOwned>(router: &axum::Router, uri: &str) -> T {
@@ -8454,12 +8481,7 @@ async fn hub_post<T: DeserializeOwned>(
     uri: &str,
     body: &impl serde::Serialize,
 ) -> T {
-    expect_json(
-        router,
-        hub_post_req(uri, Some(HUB_TEST_API_KEY), body),
-        StatusCode::OK,
-    )
-    .await
+    expect_json(router, hub_post_req(uri, body), StatusCode::OK).await
 }
 
 #[tokio::test]
@@ -8517,22 +8539,19 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
     }
 
     // 2. Malformed/unknown JSON field fails closed with 400 invalid_request in HubErrorEnvelopeV2.
-    let err_bad: HubErrorEnvelopeV2 = expect_json(
+    hub_refusal(
         &router,
-        hub_post_req(
-            &format!("{base}/tasks/add"),
-            Some(HUB_TEST_API_KEY),
-            &json!({
-                "actor": "agent-alpha",
-                "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
-                "title": "Bad request",
-                "unexpected_extra_field": true
-            }),
-        ),
+        &format!("{base}/tasks/add"),
+        &json!({
+            "actor": "agent-alpha",
+            "host": linux_host("sat-alpha"),
+            "title": "Bad request",
+            "unexpected_extra_field": true
+        }),
         StatusCode::BAD_REQUEST,
+        HubErrorCodeV2::InvalidRequest,
     )
     .await;
-    assert_eq!(err_bad.error.code, HubErrorCodeV2::InvalidRequest);
 
     // 3. GET /status
     let status_resp: HubStatusResponseV2 = hub_get(&router, &format!("{base}/status")).await;
@@ -8545,7 +8564,7 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
         &format!("{base}/prds/hub-demo/parse"),
         &json!({
             "actor": "owner",
-            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
+            "host": linux_host("sat-alpha"),
             "markdown": SAMPLE_PRD_MD
         }),
     )
@@ -8564,7 +8583,7 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
         &format!("{base}/prds/hub-demo/approve"),
         &json!({
             "actor": "owner",
-            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
+            "host": linux_host("sat-alpha"),
             "action": "approve",
             "notes": "Approved over Hub"
         }),
@@ -8577,7 +8596,7 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
         &format!("{base}/prds/hub-demo/plan"),
         &json!({
             "actor": "owner",
-            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" }
+            "host": linux_host("sat-alpha")
         }),
     )
     .await;
@@ -8590,10 +8609,10 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
         &format!("{base}/tasks/add"),
         &json!({
             "actor": "agent-alpha",
-            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
+            "host": linux_host("sat-alpha"),
             "title": "Standalone hub task",
             "conflict_files": ["docs/hub-note.md"],
-            "verification_commands": ["cargo test -p anvil-server"]
+            "verification_commands": [SERVER_CHECK]
         }),
     )
     .await;
@@ -8613,7 +8632,7 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
         &format!("{base}/tasks/{target_tid}/claim"),
         &json!({
             "actor": "agent-alpha",
-            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
+            "host": linux_host("sat-alpha"),
             "session_id": "sess-alpha",
             "branch": "agent/hub-t001"
         }),
@@ -8644,7 +8663,7 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
         &format!("{base}/tasks/{target_tid}/ask"),
         &json!({
             "actor": "agent-alpha",
-            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
+            "host": linux_host("sat-alpha"),
             "claim_id": claim_id,
             "question": "Keep default timeout?",
             "assumption": "Yes, keep 60s.",
@@ -8659,7 +8678,7 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
         &format!("{base}/questions/{qid}/answer"),
         &json!({
             "actor": "owner",
-            "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
+            "host": linux_host("hub-node"),
             "decision": "agree",
             "answer": "Yes, keep 60s."
         }),
@@ -8673,18 +8692,12 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
         &format!("{base}/tasks/{target_tid}/submit"),
         &json!({
             "actor": "agent-alpha",
-            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
+            "host": linux_host("sat-alpha"),
             "claim_id": claim_id,
             "summary": "Implemented HTTP router on satellite host.",
             "files_changed": ["crates/anvil-server/src/lib.rs"],
             "commit_sha": commit_sha,
-            "commands_run": [{
-                "command": "cargo test -p anvil-server",
-                "exit_code": 0,
-                "stdout_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "stderr_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "duration_ms": 250
-            }],
+            "commands_run": [passed_server_check(250)],
             "pushed_commit_verified": false
         }),
     )
@@ -8697,7 +8710,7 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
         &format!("{base}/tasks/{target_tid}/apply"),
         &json!({
             "actor": "reviewer-beta",
-            "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
+            "host": linux_host("hub-node"),
             "decision": "approved",
             "notes": "Verified clean."
         }),
@@ -8712,7 +8725,7 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
         &format!("{base}/tasks/{added_tid}/claim"),
         &json!({
             "actor": "agent-alpha",
-            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" }
+            "host": linux_host("sat-alpha")
         }),
     )
     .await;
@@ -8722,7 +8735,7 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
         &format!("{base}/tasks/{added_tid}/release"),
         &json!({
             "actor": "agent-alpha",
-            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
+            "host": linux_host("sat-alpha"),
             "claim_id": c2.claim.claim_id,
             "reason": "Handing off"
         }),
@@ -8736,7 +8749,7 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
         &format!("{base}/prds/hub-demo/close"),
         &json!({
             "actor": "owner",
-            "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
+            "host": linux_host("hub-node"),
             "resolution": "archived",
             "reason": "Completed hub demo."
         }),
@@ -8747,9 +8760,7 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
 
 #[tokio::test]
 async fn hub_next_predicts_claims_for_expired_file_folder_and_group_reservations() {
-    use anvil_protocol::v2::{
-        HubClaimResponseV2, HubErrorCodeV2, HubErrorEnvelopeV2, HubNextResponseV2,
-    };
+    use anvil_protocol::v2::{HubClaimResponseV2, HubErrorCodeV2, HubNextResponseV2};
     use serde_json::json;
 
     let owned_file = "crates/anvil-server/src/lib.rs";
@@ -8813,16 +8824,17 @@ async fn hub_next_predicts_claims_for_expired_file_folder_and_group_reservations
         let path = "/api/v2/hub/projects/demo-proj/tasks/T003/claim";
         let body = json!({
             "actor": "agent-a",
-            "host": { "host_id": "host-alpha", "os": "linux", "arch": "x86_64" }
+            "host": linux_host("host-alpha")
         });
         if blocked {
-            let error: HubErrorEnvelopeV2 = expect_json(
+            hub_refusal(
                 &router,
-                hub_post_req(path, Some(HUB_TEST_API_KEY), &body),
+                path,
+                &body,
                 StatusCode::CONFLICT,
+                HubErrorCodeV2::ConflictLocked,
             )
             .await;
-            assert_eq!(error.error.code, HubErrorCodeV2::ConflictLocked, "{case}");
         } else {
             let outcome: HubClaimResponseV2 = hub_post(&router, path, &body).await;
             assert_eq!(outcome.claim.task_id, "T003", "{case}");
@@ -8840,7 +8852,7 @@ async fn hub_next_predicts_claims_for_expired_file_folder_and_group_reservations
 
 #[tokio::test]
 async fn hub_claim_reports_the_specific_blocking_holder_when_multiple_claims_are_active() {
-    use anvil_protocol::v2::{HubClaimResponseV2, HubErrorCodeV2, HubErrorEnvelopeV2};
+    use anvil_protocol::v2::{HubClaimResponseV2, HubErrorCodeV2};
     use serde_json::json;
 
     let h = TestHarness::new();
@@ -8852,7 +8864,7 @@ async fn hub_claim_reports_the_specific_blocking_holder_when_multiple_claims_are
     let request = |actor: &str, host: &str| {
         json!({
             "actor": actor,
-            "host": { "host_id": host, "os": "linux", "arch": "x86_64" }
+            "host": linux_host(host)
         })
     };
 
@@ -8877,29 +8889,23 @@ async fn hub_claim_reports_the_specific_blocking_holder_when_multiple_claims_are
             .push(format!("crates/anvil-server/src/{file}"));
         store.create_task(task, h.actor.clone(), now).unwrap();
         ready_drafted_task(&store, &TaskId::new(candidate).unwrap(), &h.actor, now);
-        let error: HubErrorEnvelopeV2 = expect_json(
+        let error = hub_refusal(
             &router,
-            hub_post_req(
-                &url(candidate),
-                Some(HUB_TEST_API_KEY),
-                &request("agent-c", "gamma"),
-            ),
+            &url(candidate),
+            &request("agent-c", "gamma"),
             StatusCode::CONFLICT,
+            HubErrorCodeV2::ConflictLocked,
         )
         .await;
-        assert_eq!(error.error.code, HubErrorCodeV2::ConflictLocked);
         assert_eq!(
-            error.error.claim_id.as_deref(),
+            error.claim_id.as_deref(),
             Some(holder.claim_id.as_str()),
             "{file}"
         );
+        assert_eq!(error.holder_actor.as_deref(), Some(holder.actor.as_str()));
+        assert_eq!(error.holder_host_id, holder.host_id);
         assert_eq!(
-            error.error.holder_actor.as_deref(),
-            Some(holder.actor.as_str())
-        );
-        assert_eq!(error.error.holder_host_id, holder.host_id);
-        assert_eq!(
-            error.error.lease_expires_at.as_deref(),
+            error.lease_expires_at.as_deref(),
             Some(holder.lease_expires_at.as_str())
         );
     }
@@ -8927,24 +8933,19 @@ async fn t005_hub_single_writer_arbitration_and_host_custody_and_lease_expiry() 
     //    exactly one claim and rejects the loser with 409 conflict_locked + holder host_id.
     let req_a = hub_post_req(
         &format!("{base}/tasks/T001/claim"),
-        Some(HUB_TEST_API_KEY),
         &json!({
             "actor": "agent-a",
-            "host": { "host_id": "host-alpha", "os": "linux", "arch": "x86_64" }
+            "host": linux_host("host-alpha")
         }),
     );
     let req_b = hub_post_req(
         &format!("{base}/tasks/T001/claim"),
-        Some(HUB_TEST_API_KEY),
         &json!({
             "actor": "agent-b",
             "host": { "host_id": "host-beta", "os": "macos", "arch": "aarch64" }
         }),
     );
-    let (resp_a, resp_b) =
-        tokio::join!(router.clone().oneshot(req_a), router.clone().oneshot(req_b));
-    let resp_a = resp_a.unwrap();
-    let resp_b = resp_b.unwrap();
+    let (resp_a, resp_b) = tokio::join!(send(&router, req_a), send(&router, req_b));
     let (winner_resp, loser_resp) = if resp_a.status() == StatusCode::OK {
         (resp_a, resp_b)
     } else {
@@ -8972,14 +8973,11 @@ async fn t005_hub_single_writer_arbitration_and_host_custody_and_lease_expiry() 
         Some(winning_host.as_str())
     );
 
-    // 2. Host custody mismatch: same actor on a DIFFERENT host is rejected on submit, ask, and release.
-    for (suffix, body) in [
+    // Keep the winning actor and claim fixed while changing only the host.
+    for (suffix, mut body) in [
         (
             "submit",
             json!({
-                "actor": winning_actor,
-                "host": { "host_id": "host-rogue", "os": "linux", "arch": "x86_64" },
-                "claim_id": winning_cid,
                 "summary": "Spoofed host submit",
                 "files_changed": ["crates/anvil-server/src/lib.rs"],
                 "commands_run": []
@@ -8987,74 +8985,49 @@ async fn t005_hub_single_writer_arbitration_and_host_custody_and_lease_expiry() 
         ),
         (
             "ask",
-            json!({
-                "actor": winning_actor,
-                "host": { "host_id": "host-rogue", "os": "linux", "arch": "x86_64" },
-                "claim_id": winning_cid,
-                "question": "Spoofed host question?",
-                "assumption": "No"
-            }),
+            json!({"question": "Spoofed host question?", "assumption":"No"}),
         ),
-        (
-            "release",
-            json!({
-                "actor": winning_actor,
-                "host": { "host_id": "host-rogue", "os": "linux", "arch": "x86_64" },
-                "claim_id": winning_cid,
-                "force": false
-            }),
-        ),
+        ("release", json!({"force": false})),
     ] {
-        let (st, err): (_, HubErrorEnvelopeV2) = read_json(
-            send(
-                &router,
-                hub_post_req(
-                    &format!("{base}/tasks/T001/{suffix}"),
-                    Some(HUB_TEST_API_KEY),
-                    &body,
-                ),
-            )
-            .await,
+        body["actor"] = json!(winning_actor);
+        body["host"] = linux_host("host-rogue");
+        body["claim_id"] = json!(winning_cid);
+        let err = hub_refusal(
+            &router,
+            &format!("{base}/tasks/T001/{suffix}"),
+            &body,
+            StatusCode::CONFLICT,
+            HubErrorCodeV2::HostCustodyMismatch,
         )
         .await;
         assert_eq!(
-            st,
-            StatusCode::CONFLICT,
-            "{suffix} with wrong host must 409"
+            err.holder_host_id.as_deref(),
+            Some(winning_host.as_str()),
+            "{suffix}"
         );
         assert_eq!(
-            err.error.code,
-            HubErrorCodeV2::HostCustodyMismatch,
-            "{suffix} must return host_custody_mismatch"
-        );
-        assert_eq!(
-            err.error.holder_host_id.as_deref(),
-            Some(winning_host.as_str())
+            err.claim_id.as_deref(),
+            Some(winning_cid.as_str()),
+            "{suffix}"
         );
     }
 
-    // Wrong actor on the winning host is also rejected with host_custody_mismatch.
-    let err_wrong_actor: HubErrorEnvelopeV2 = expect_json(
+    // Changing only the actor must fail the same custody check.
+    hub_refusal(
         &router,
-        hub_post_req(
-            &format!("{base}/tasks/T001/submit"),
-            Some(HUB_TEST_API_KEY),
-            &json!({
-                "actor": "impostor-actor",
-                "host": { "host_id": winning_host, "os": "linux", "arch": "x86_64" },
-                "claim_id": winning_cid,
-                "summary": "Impostor submit",
-                "files_changed": [],
-                "commands_run": []
-            }),
-        ),
+        &format!("{base}/tasks/T001/submit"),
+        &json!({
+            "actor": "impostor-actor",
+            "host": linux_host(&winning_host),
+            "claim_id": winning_cid,
+            "summary": "Impostor submit",
+            "files_changed": [],
+            "commands_run": []
+        }),
         StatusCode::CONFLICT,
+        HubErrorCodeV2::HostCustodyMismatch,
     )
     .await;
-    assert_eq!(
-        err_wrong_actor.error.code,
-        HubErrorCodeV2::HostCustodyMismatch
-    );
 
     // 3. Expired lease: create a claim on T002 whose lease expired in the past -> 409 lease_expired.
     let expired_at = Timestamp::parse_rfc3339_z("2020-01-01T00:00:00Z").unwrap();
@@ -9080,54 +9053,48 @@ async fn t005_hub_single_writer_arbitration_and_host_custody_and_lease_expiry() 
         )
         .unwrap();
 
-    let err_exp: HubErrorEnvelopeV2 = expect_json(
+    let expired = hub_refusal(
         &router,
-        hub_post_req(
-            &format!("{base}/tasks/T002/submit"),
-            Some(HUB_TEST_API_KEY),
-            &json!({
-                "actor": "agent-stale",
-                "host": { "host_id": "host-stale", "os": "linux", "arch": "x86_64" },
-                "claim_id": expired_cid.as_str(),
-                "summary": "Late submit",
-                "files_changed": [],
-                "commands_run": []
-            }),
-        ),
+        &format!("{base}/tasks/T002/submit"),
+        &json!({
+            "actor": "agent-stale",
+            "host": linux_host("host-stale"),
+            "claim_id": expired_cid.as_str(),
+            "summary": "Late submit",
+            "files_changed": [],
+            "commands_run": []
+        }),
         StatusCode::CONFLICT,
+        HubErrorCodeV2::LeaseExpired,
     )
     .await;
-    assert_eq!(err_exp.error.code, HubErrorCodeV2::LeaseExpired);
-    assert_eq!(err_exp.error.claim_id.as_deref(), Some("CLM-expired0001"));
-    assert!(err_exp.error.lease_expires_at.is_some());
+    assert_eq!(expired.claim_id.as_deref(), Some("CLM-expired0001"));
+    assert!(expired.lease_expires_at.is_some());
 
     // 4. Read-only Hub session rejects Hub writes with 403 read_only_session while allowing GET.
     let ro_server = build_hub_server(&h, false);
     let ro_router = ro_server.router();
     let _: anvil_protocol::v2::HubStatusResponseV2 =
         hub_get(&ro_router, &format!("{base}/status")).await;
-    let err_ro_post: HubErrorEnvelopeV2 = expect_json(
+    hub_refusal(
         &ro_router,
-        hub_post_req(
-            &format!("{base}/tasks/add"),
-            Some(HUB_TEST_API_KEY),
-            &json!({
-                "actor": "agent-a",
-                "host": { "host_id": "host-alpha" },
-                "title": "Should fail read-only"
-            }),
-        ),
+        &format!("{base}/tasks/add"),
+        &json!({
+            "actor": "agent-a",
+            "host": {"host_id":"host-alpha"},
+            "title": "Should fail read-only"
+        }),
         StatusCode::FORBIDDEN,
+        HubErrorCodeV2::ReadOnlySession,
     )
     .await;
-    assert_eq!(err_ro_post.error.code, HubErrorCodeV2::ReadOnlySession);
 }
 
 #[tokio::test]
 async fn t005_hub_require_pushed_commit_enforces_remote_push_before_approval() {
     use anvil_protocol::v2::{
-        HubApplyResponseV2, HubClaimResponseV2, HubErrorCodeV2, HubErrorEnvelopeV2,
-        HubStatusResponseV2, HubSubmitResponseV2,
+        HubApplyResponseV2, HubClaimResponseV2, HubErrorCodeV2, HubStatusResponseV2,
+        HubSubmitResponseV2,
     };
     use serde_json::json;
     use std::process::Command;
@@ -9198,7 +9165,7 @@ async fn t005_hub_require_pushed_commit_enforces_remote_push_before_approval() {
         &format!("{base}/tasks/T001/claim"),
         &json!({
             "actor": "agent-push",
-            "host": { "host_id": "sat-push", "os": "linux", "arch": "x86_64" }
+            "host": linux_host("sat-push")
         }),
     )
     .await;
@@ -9208,116 +9175,58 @@ async fn t005_hub_require_pushed_commit_enforces_remote_push_before_approval() {
         &format!("{base}/tasks/T001/submit"),
         &json!({
             "actor": "agent-push",
-            "host": { "host_id": "sat-push", "os": "linux", "arch": "x86_64" },
+            "host": linux_host("sat-push"),
             "claim_id": claim_resp.claim.claim_id,
             "summary": "Ready for review",
             "files_changed": ["crates/anvil-server/src/lib.rs"],
             "commit_sha": unpushed_sha,
-            "commands_run": [{
-                "command": "cargo test -p anvil-server",
-                "exit_code": 0,
-                "stdout_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "stderr_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "duration_ms": 180
-            }],
+            "commands_run": [passed_server_check(180)],
             "pushed_commit_verified": false
         }),
     )
     .await;
 
-    // F001 regression: passing a DIFFERENT, already-pushed commit_sha in the apply request
-    // must NEVER bypass verification of the reviewed evidence's unpushed commit!
-    let err_spoofed: HubErrorEnvelopeV2 = expect_json(
-        &router,
-        hub_post_req(
-            &format!("{base}/tasks/T001/apply"),
-            Some(HUB_TEST_API_KEY),
-            &json!({
-                "actor": "reviewer",
-                "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
-                "decision": "approved",
-                "commit_sha": initial_pushed_sha,
-                "pushed_commit_verified": true
-            }),
-        ),
-        StatusCode::CONFLICT,
-    )
-    .await;
-    assert_eq!(err_spoofed.error.code, HubErrorCodeV2::StateConflict);
-    assert_eq!(
-        err_spoofed.error.expected_commit_sha.as_deref(),
-        Some(unpushed_sha.as_str())
-    );
-    assert_eq!(
-        store.get_task(&t001).unwrap().status,
-        TaskStatus::NeedsReview
-    );
-
-    // Attempt approval BEFORE pushing (with commit_sha omitted, resolving from evidence): must fail closed!
-    let err_unpushed_omitted: HubErrorEnvelopeV2 = expect_json(
-        &router,
-        hub_post_req(
-            &format!("{base}/tasks/T001/apply"),
-            Some(HUB_TEST_API_KEY),
-            &json!({
-                "actor": "reviewer",
-                "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
-                "decision": "approved",
-                "pushed_commit_verified": true
-            }),
-        ),
-        StatusCode::CONFLICT,
-    )
-    .await;
-    assert_eq!(
-        err_unpushed_omitted.error.code,
-        HubErrorCodeV2::CommitNotPushed
-    );
-    assert_eq!(
-        err_unpushed_omitted.error.expected_commit_sha.as_deref(),
-        Some(unpushed_sha.as_str())
-    );
-
-    // Attempt approval BEFORE pushing (with matching unpushed commit_sha): must fail closed!
-    let err_unpushed: HubErrorEnvelopeV2 = expect_json(
-        &router,
-        hub_post_req(
-            &format!("{base}/tasks/T001/apply"),
-            Some(HUB_TEST_API_KEY),
-            &json!({
-                "actor": "reviewer",
-                "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
-                "decision": "approved",
-                "commit_sha": unpushed_sha,
-                "pushed_commit_verified": true
-            }),
-        ),
-        StatusCode::CONFLICT,
-    )
-    .await;
-    assert_eq!(err_unpushed.error.code, HubErrorCodeV2::CommitNotPushed);
-    assert_eq!(
-        err_unpushed.error.expected_commit_sha.as_deref(),
-        Some(unpushed_sha.as_str())
-    );
-    assert_eq!(
-        store.get_task(&t001).unwrap().status,
-        TaskStatus::NeedsReview
-    );
+    // The reviewed evidence pins an unpushed commit. Neither a different
+    // pushed SHA nor the caller's verification flag can substitute for it.
+    let apply_url = format!("{base}/tasks/T001/apply");
+    let approval = json!({
+        "actor":"reviewer", "host": linux_host("hub-node"),
+        "decision":"approved", "pushed_commit_verified":true
+    });
+    for (sha, expected) in [
+        (Some(&initial_pushed_sha), HubErrorCodeV2::StateConflict),
+        (None, HubErrorCodeV2::CommitNotPushed),
+        (Some(&unpushed_sha), HubErrorCodeV2::CommitNotPushed),
+    ] {
+        let mut request = approval.clone();
+        if let Some(sha) = sha {
+            request["commit_sha"] = json!(sha);
+        }
+        let err = hub_refusal(
+            &router,
+            &apply_url,
+            &request,
+            StatusCode::CONFLICT,
+            expected,
+        )
+        .await;
+        assert_eq!(
+            err.expected_commit_sha.as_deref(),
+            Some(unpushed_sha.as_str()),
+            "{sha:?}"
+        );
+        assert_eq!(
+            store.get_task(&t001).unwrap().status,
+            TaskStatus::NeedsReview,
+            "{sha:?}"
+        );
+    }
 
     // Push the commit to origin, then approve without repeating commit_sha -> resolves evidence commit and succeeds!
     run_git(&h.repo_root, &["push", "origin", "main"]);
-    let apply_resp: HubApplyResponseV2 = hub_post(
-        &router,
-        &format!("{base}/tasks/T001/apply"),
-        &json!({
-            "actor": "reviewer",
-            "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
-            "decision": "approved",
-            "pushed_commit_verified": false
-        }),
-    )
-    .await;
+    let mut request = approval;
+    request["pushed_commit_verified"] = json!(false);
+    let apply_resp: HubApplyResponseV2 = hub_post(&router, &apply_url, &request).await;
     assert!(apply_resp.pushed_commit_verified);
     assert_eq!(
         apply_resp.commit_sha.as_deref(),
@@ -9330,8 +9239,8 @@ async fn t005_hub_require_pushed_commit_enforces_remote_push_before_approval() {
 async fn t005_hub_review_findings_f002_f003_f004_f005_regressions() {
     use anvil_core::TaskType;
     use anvil_protocol::v2::{
-        HubAddTaskResponseV2, HubErrorCodeV2, HubErrorEnvelopeV2, HubPacketResponseV2,
-        HubPlanResponseV2, HubPrdApproveResponseV2, HubPrdParseResponseV2, HubTaskListResponseV2,
+        HubAddTaskResponseV2, HubErrorCodeV2, HubPacketResponseV2, HubPlanResponseV2,
+        HubPrdApproveResponseV2, HubPrdParseResponseV2, HubTaskListResponseV2,
         HubTaskShowResponseV2,
     };
     use serde_json::json;
@@ -9354,7 +9263,7 @@ async fn t005_hub_review_findings_f002_f003_f004_f005_regressions() {
             "priority": "high",
             "task_type": "bugfix",
             "conflict_files": ["crates/anvil-server/src/security.rs"],
-            "verification_commands": ["cargo test -p anvil-server"]
+            "verification_commands": [SERVER_CHECK]
         }),
     )
     .await;
@@ -9369,7 +9278,7 @@ async fn t005_hub_review_findings_f002_f003_f004_f005_regressions() {
             "title": "Refactor helper",
             "task_type": "refactor",
             "conflict_files": ["crates/anvil-server/src/hub.rs"],
-            "verification_commands": ["cargo test -p anvil-server"]
+            "verification_commands": [SERVER_CHECK]
         }),
     )
     .await;
@@ -9402,85 +9311,33 @@ async fn t005_hub_review_findings_f002_f003_f004_f005_regressions() {
     );
     let count_before_f003 = list_before.total;
 
-    // --- F003: Unplanned tasks reject unsupported fields fail-closed instead of dropping them ---
-    for (label, payload) in [
+    // Unsupported fields on unplanned tasks must be rejected before persistence.
+    for (field, value) in [
+        ("description", json!("Must not be silently dropped")),
+        ("priority", json!("high")),
+        ("dependencies", json!(["T001"])),
+        ("acceptance_criteria", json!(["Must persist"])),
+        ("verification_commands", json!([])),
         (
-            "description",
-            json!({
-                "actor": "agent-1",
-                "host": { "host_id": "sat-1" },
-                "title": "Unplanned with description",
-                "description": "Must not be silently dropped",
-                "verification_commands": ["cargo test -p anvil-server"]
-            }),
-        ),
-        (
-            "non-default priority",
-            json!({
-                "actor": "agent-1",
-                "host": { "host_id": "sat-1" },
-                "title": "Unplanned with high priority",
-                "priority": "high",
-                "verification_commands": ["cargo test -p anvil-server"]
-            }),
-        ),
-        (
-            "dependencies",
-            json!({
-                "actor": "agent-1",
-                "host": { "host_id": "sat-1" },
-                "title": "Unplanned with deps",
-                "dependencies": ["T001"],
-                "verification_commands": ["cargo test -p anvil-server"]
-            }),
-        ),
-        (
-            "acceptance_criteria",
-            json!({
-                "actor": "agent-1",
-                "host": { "host_id": "sat-1" },
-                "title": "Unplanned with criteria",
-                "acceptance_criteria": ["Must persist"],
-                "verification_commands": ["cargo test -p anvil-server"]
-            }),
-        ),
-        (
-            "empty verification_commands",
-            json!({
-                "actor": "agent-1",
-                "host": { "host_id": "sat-1" },
-                "title": "Unplanned without check",
-                "verification_commands": []
-            }),
-        ),
-        (
-            "multiple verification_commands",
-            json!({
-                "actor": "agent-1",
-                "host": { "host_id": "sat-1" },
-                "title": "Unplanned with two checks",
-                "verification_commands": ["cargo test -p anvil-server", "cargo clippy"]
-            }),
+            "verification_commands",
+            json!([SERVER_CHECK, "cargo clippy"]),
         ),
     ] {
-        let (st, err): (_, HubErrorEnvelopeV2) = read_json(
-            send(
-                &router,
-                hub_post_req(
-                    &format!("{base}/tasks/add"),
-                    Some(HUB_TEST_API_KEY),
-                    &payload,
-                ),
-            )
-            .await,
+        let mut payload = json!({
+            "actor":"agent-1", "host":{"host_id":"sat-1"},
+            "title": format!("Unplanned with {field}"),
+            "verification_commands": [SERVER_CHECK]
+        });
+        payload[field] = value;
+        let err = hub_refusal(
+            &router,
+            &format!("{base}/tasks/add"),
+            &payload,
+            StatusCode::BAD_REQUEST,
+            HubErrorCodeV2::InvalidRequest,
         )
         .await;
-        assert_eq!(
-            st,
-            StatusCode::BAD_REQUEST,
-            "unplanned task with {label} must fail closed with 400"
-        );
-        assert_eq!(err.error.code, HubErrorCodeV2::InvalidRequest);
+        assert!(err.message.contains(field), "{field}: {}", err.message);
     }
 
     let list_after_f003: HubTaskListResponseV2 = hub_get(&router, &format!("{base}/tasks")).await;
@@ -9491,7 +9348,7 @@ async fn t005_hub_review_findings_f002_f003_f004_f005_regressions() {
 
     // --- F004 + F005: prune_force=true fails closed without altering qualification,
     //     and withdrawn pre-claim tasks populate pruned_task_ids ---
-    let prd_v1 = r#"# Project: Plan Regression PRD
+    let kept_task = r#"# Project: Plan Regression PRD
 
 ## Summary
 
@@ -9531,7 +9388,8 @@ Keep this task.
 **Verification:**
 
 - `cargo test -p anvil-server`
-
+"#;
+    let removed_task = r#"
 ### T002: Remove later
 
 **Feature:** F001
@@ -9550,172 +9408,64 @@ Remove this task in revision 2.
 - `cargo test -p anvil-server`
 "#;
 
-    let prd_v2 = r#"# Project: Plan Regression PRD
+    let prd = format!("{base}/prds/plan-reg");
+    let approve = async |markdown: &str| {
+        let parsed: HubPrdParseResponseV2 = hub_post(
+            &router,
+            &format!("{prd}/parse"),
+            &json!({"actor":"owner", "host":{"host_id":"hub-node"}, "markdown": markdown}),
+        )
+        .await;
+        let approved: HubPrdApproveResponseV2 = hub_post(
+            &router,
+            &format!("{prd}/approve"),
+            &json!({"actor":"owner", "host":{"host_id":"hub-node"}, "action":"approve"}),
+        )
+        .await;
+        assert_eq!(approved.prd.status, PrdStatus::Approved);
+        assert_eq!(approved.prd.revision, parsed.prd.revision);
+    };
+    let plan_url = format!("{prd}/plan");
+    let plan_payload = |force: bool| {
+        json!({
+            "actor":"owner", "host":{"host_id":"hub-node"}, "prune_force":force
+        })
+    };
+    let plan =
+        async || -> HubPlanResponseV2 { hub_post(&router, &plan_url, &plan_payload(false)).await };
 
-## Summary
-
-Exercise Hub planner qualification and task withdrawal.
-
-## Goals
-
-- Verify withdrawn tasks are reported in pruned_task_ids.
-
-## Requirements
-
-- R001: Keep planning deterministic.
-
-## Features
-
-### F001: Core
-
-Core feature.
-
-**Requirements:** R001
-
-## Tasks
-
-### T001: Keep task
-
-**Feature:** F001
-**Priority:** high
-**Type:** feature
-**Likely files:** crates/anvil-server/src/hub.rs
-
-Keep this task.
-
-**Acceptance criteria:**
-
-- Task stays planned.
-
-**Verification:**
-
-- `cargo test -p anvil-server`
-"#;
-
-    let _: HubPrdParseResponseV2 = hub_post(
+    approve(&format!("{kept_task}{removed_task}")).await;
+    hub_refusal(
         &router,
-        &format!("{base}/prds/plan-reg/parse"),
-        &json!({
-            "actor": "owner",
-            "host": { "host_id": "hub-node" },
-            "markdown": prd_v1
-        }),
-    )
-    .await;
-
-    let _: HubPrdApproveResponseV2 = hub_post(
-        &router,
-        &format!("{base}/prds/plan-reg/approve"),
-        &json!({
-            "actor": "owner",
-            "host": { "host_id": "hub-node" },
-            "action": "approve"
-        }),
-    )
-    .await;
-
-    // F005: prune_force=true must fail closed with 400 and never alter ID qualification.
-    let err_pf: HubErrorEnvelopeV2 = expect_json(
-        &router,
-        hub_post_req(
-            &format!("{base}/prds/plan-reg/plan"),
-            Some(HUB_TEST_API_KEY),
-            &json!({
-                "actor": "owner",
-                "host": { "host_id": "hub-node" },
-                "prune_force": true
-            }),
-        ),
+        &plan_url,
+        &plan_payload(true),
         StatusCode::BAD_REQUEST,
+        HubErrorCodeV2::InvalidRequest,
     )
     .await;
-    assert_eq!(err_pf.error.code, HubErrorCodeV2::InvalidRequest);
-
-    // Plan v1 normally (prune_force: false) -> creates 2 tasks.
-    let plan1: HubPlanResponseV2 = hub_post(
-        &router,
-        &format!("{base}/prds/plan-reg/plan"),
-        &json!({
-            "actor": "owner",
-            "host": { "host_id": "hub-node" },
-            "prune_force": false
-        }),
-    )
-    .await;
+    let plan1 = plan().await;
     assert_eq!(plan1.created_tasks.len(), 2);
-    let kept_tid = plan1
-        .created_tasks
-        .iter()
-        .find(|id| id.ends_with("T001"))
-        .cloned()
-        .expect("T001 created");
-    let removed_tid = plan1
-        .created_tasks
-        .iter()
-        .find(|id| id.ends_with("T002"))
-        .cloned()
-        .expect("T002 created");
+    let created_id = |suffix: &str| {
+        plan1
+            .created_tasks
+            .iter()
+            .find(|id| id.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing created task {suffix}"))
+    };
+    let kept_tid = created_id("T001");
+    let removed_tid = created_id("T002");
+    for (id, kind) in [
+        (kept_tid, TaskType::Bugfix),
+        (removed_tid, TaskType::Modify),
+    ] {
+        let response: HubTaskShowResponseV2 = hub_get(&router, &format!("{base}/tasks/{id}")).await;
+        assert_eq!(response.task.task_type, kind, "{id}");
+    }
 
-    // F006 regression: PRD parse -> approve -> plan -> show preserves non-feature task_type!
-    let show_t1: HubTaskShowResponseV2 =
-        hub_get(&router, &format!("{base}/tasks/{kept_tid}")).await;
-    assert_eq!(
-        show_t1.task.task_type,
-        TaskType::Bugfix,
-        "planned task T001 must preserve parsed Type: bugfix"
-    );
-    let show_t2: HubTaskShowResponseV2 =
-        hub_get(&router, &format!("{base}/tasks/{removed_tid}")).await;
-    assert_eq!(
-        show_t2.task.task_type,
-        TaskType::Modify,
-        "planned task T002 must preserve parsed Type: modify"
-    );
-
-    // Revise PRD to remove T002, approve revision 2, and re-plan -> pruned_task_ids reports T002!
-    let _: HubPrdParseResponseV2 = hub_post(
-        &router,
-        &format!("{base}/prds/plan-reg/parse"),
-        &json!({
-            "actor": "owner",
-            "host": { "host_id": "hub-node" },
-            "markdown": prd_v2
-        }),
-    )
-    .await;
-
-    let _: HubPrdApproveResponseV2 = hub_post(
-        &router,
-        &format!("{base}/prds/plan-reg/approve"),
-        &json!({
-            "actor": "owner",
-            "host": { "host_id": "hub-node" },
-            "action": "approve"
-        }),
-    )
-    .await;
-
-    let plan2: HubPlanResponseV2 = hub_post(
-        &router,
-        &format!("{base}/prds/plan-reg/plan"),
-        &json!({
-            "actor": "owner",
-            "host": { "host_id": "hub-node" },
-            "prune_force": false
-        }),
-    )
-    .await;
-    assert_eq!(
-        plan2.pruned_task_ids,
-        vec![removed_tid],
-        "withdrawn tasks must be returned in pruned_task_ids"
-    );
-
-    // F007 regression: type-only PRD revision (`feature` -> `bugfix` on T001) persists through
-    // TaskRevisedData and reflects in Hub show, list, and packet.
-    let prd_v3_type_only = prd_v2.replace("**Type:** feature", "**Type:** bugfix");
-    // In prd_v2 T001 was already `feature` (was `bugfix` in prd_v1, revised to `feature` in prd_v2).
-    // Assert prd_v2 revised T001 back to `feature`, then prd_v3 type-only revises it to `bugfix`!
+    // Revision 2 withdraws T002 and changes T001's type.
+    approve(&kept_task.replace("**Type:** bugfix", "**Type:** feature")).await;
+    let plan2 = plan().await;
+    assert_eq!(plan2.pruned_task_ids, vec![removed_tid.clone()]);
     let show_v2: HubTaskShowResponseV2 =
         hub_get(&router, &format!("{base}/tasks/{kept_tid}")).await;
     assert_eq!(
@@ -9724,38 +9474,9 @@ Keep this task.
         "rev 2 changed T001 from bugfix to feature"
     );
 
-    let _: HubPrdParseResponseV2 = hub_post(
-        &router,
-        &format!("{base}/prds/plan-reg/parse"),
-        &json!({
-            "actor": "owner",
-            "host": { "host_id": "hub-node" },
-            "markdown": prd_v3_type_only
-        }),
-    )
-    .await;
-
-    let _: HubPrdApproveResponseV2 = hub_post(
-        &router,
-        &format!("{base}/prds/plan-reg/approve"),
-        &json!({
-            "actor": "owner",
-            "host": { "host_id": "hub-node" },
-            "action": "approve"
-        }),
-    )
-    .await;
-
-    let _: HubPlanResponseV2 = hub_post(
-        &router,
-        &format!("{base}/prds/plan-reg/plan"),
-        &json!({
-            "actor": "owner",
-            "host": { "host_id": "hub-node" },
-            "prune_force": false
-        }),
-    )
-    .await;
+    // Revision 3 changes only T001's type. Check show, list and packet.
+    approve(kept_task).await;
+    plan().await;
 
     let show_v3: HubTaskShowResponseV2 =
         hub_get(&router, &format!("{base}/tasks/{kept_tid}")).await;
@@ -9766,7 +9487,7 @@ Keep this task.
         list_v3
             .tasks
             .iter()
-            .any(|t| t.id == kept_tid && t.task_type == TaskType::Bugfix)
+            .any(|t| &t.id == kept_tid && t.task_type == TaskType::Bugfix)
     );
 
     let pkt_v3: HubPacketResponseV2 =
