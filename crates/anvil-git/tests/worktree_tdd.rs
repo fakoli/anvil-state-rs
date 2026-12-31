@@ -9,13 +9,12 @@ use std::time::{Duration, Instant};
 use anvil_core::{ActorId, TaskId, WorktreeKind};
 use anvil_git::{
     ANVIL_MANAGED_WORKTREE_MARKER, ClaimBaseFallback, ClaimIsolationInput, ClaimIsolationMode,
-    ClaimIsolationPlan, ClaimWorktreeRequest, GitCommandConfig, GitError, GitMountDiagnosticKind,
-    GitRepo, IsolationAction, MergeCheckReport, MergeCheckStatus, OperatorForceConfirmation,
-    OrphanWorktreeStatus, PreparedClaimWorktree, PriorClaimWorktree, RemovalBlockReason,
-    check_shared_tree_clean, format_agent_branch_name, format_worktree_dir_name,
-    inspect_git_mount_health, inspect_orphan_worktrees, merge_check, plan_claim_isolation,
-    prepare_claim_worktree, reconcile_orphan_worktrees, remove_orphan_worktree, resolve_claim_base,
-    rollback_created_claim_worktree, slugify_title,
+    ClaimWorktreeRequest, GitCommandConfig, GitError, GitMountDiagnosticKind, GitRepo,
+    IsolationAction, MergeCheckStatus, OperatorForceConfirmation, PreparedClaimWorktree,
+    PriorClaimWorktree, RemovalBlockReason, check_shared_tree_clean, format_agent_branch_name,
+    format_worktree_dir_name, inspect_git_mount_health, inspect_orphan_worktrees, merge_check,
+    plan_claim_isolation, prepare_claim_worktree, reconcile_orphan_worktrees,
+    remove_orphan_worktree, resolve_claim_base, rollback_created_claim_worktree, slugify_title,
 };
 #[cfg(unix)]
 use anvil_git::{
@@ -23,78 +22,69 @@ use anvil_git::{
     try_diagnose_git_mount,
 };
 
-fn git_fixture(dir: &Path, args: &[&str]) -> String {
-    let mut command = Command::new("git");
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("GIT_") {
-            command.env_remove(key);
-        }
-    }
-    let out = command
-        .current_dir(dir)
-        .env("GIT_AUTHOR_NAME", "Anvil Test")
-        .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
-        .env("GIT_COMMITTER_NAME", "Anvil Test")
-        .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(args)
-        .output()
-        .expect("git binary must be available for test fixture setup");
-    assert!(
-        out.status.success(),
-        "git {:?} failed in {}: stdout={}, stderr={}",
-        args,
-        dir.display(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
+mod support;
+use support::{
+    add_worktree, assert_strict_json, commit_file, git_fixture, git_head, initialize_repo,
+};
+
+fn init_repo(dir: &Path) {
+    initialize_repo(
+        dir,
+        &[
+            ("README.md", "# Anvil Worktree Fixture\n"),
+            ("src/lib.rs", "pub fn version() -> u32 { 1 }\n"),
+        ],
     );
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn init_repo(dir: &Path) -> String {
-    fs::create_dir_all(dir).unwrap();
-    git_fixture(dir, &["init", "-b", "main"]);
-    fs::write(dir.join("README.md"), "# Anvil Worktree Fixture\n").unwrap();
-    fs::create_dir_all(dir.join("src")).unwrap();
-    fs::write(dir.join("src/lib.rs"), "pub fn version() -> u32 { 1 }\n").unwrap();
-    git_fixture(dir, &["add", "."]);
-    git_fixture(dir, &["commit", "-m", "initial commit"]);
-    git_fixture(dir, &["rev-parse", "HEAD"])
+fn checkout_in(root: &tempfile::TempDir, name: &str) -> PathBuf {
+    let checkout = root.path().join(name);
+    init_repo(&checkout);
+    checkout
 }
 
 fn tid(raw: &str) -> TaskId {
     TaskId::new(raw).unwrap()
 }
 
-fn ordinary_claim(task: &str) -> ClaimWorktreeRequest {
+fn claim(
+    task: &str,
+    title: &str,
+    mode: ClaimIsolationMode,
+    custom_worktree_path: Option<PathBuf>,
+) -> ClaimWorktreeRequest {
     ClaimWorktreeRequest::new(ClaimIsolationInput {
         task_id: tid(task),
-        task_title: "Isolated claim".to_owned(),
-        mode: ClaimIsolationMode::Auto,
-        custom_worktree_path: None,
+        task_title: title.to_owned(),
+        mode,
+        custom_worktree_path,
     })
+}
+
+fn worktree_claim(task: &str, title: &str) -> ClaimWorktreeRequest {
+    claim(task, title, ClaimIsolationMode::Worktree, None)
+}
+
+fn ordinary_claim(task: &str) -> ClaimWorktreeRequest {
+    claim(task, "Isolated claim", ClaimIsolationMode::Auto, None)
 }
 
 #[test]
 fn gap_new_7_first_claim_ignores_primary_changes_and_starts_from_default() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = &root.path().join("repo");
-    let default = init_repo(checkout);
+    let checkout = &checkout_in(&root, "repo");
+    let default = git_head(checkout);
     git_fixture(checkout, &["checkout", "-b", "feature"]);
     git_fixture(checkout, &["commit", "--allow-empty", "-m", "private"]);
-    let feature = git_fixture(checkout, &["rev-parse", "HEAD"]);
+    let feature = git_head(checkout);
     fs::write(checkout.join("README.md"), "unfinished").unwrap();
 
     let repo = GitRepo::discover(checkout).unwrap();
     let worktree = prepare_claim_worktree(&repo, &ordinary_claim("T001")).unwrap();
     assert!(worktree.created);
     assert_eq!(worktree.base_sha, default);
-    assert_eq!(
-        git_fixture(&worktree.worktree_root, &["rev-parse", "HEAD"]),
-        default
-    );
-    assert_eq!(git_fixture(checkout, &["rev-parse", "HEAD"]), feature);
+    assert_eq!(git_head(&worktree.worktree_root), default);
+    assert_eq!(git_head(checkout), feature);
     assert_eq!(
         fs::read_to_string(checkout.join("README.md")).unwrap(),
         "unfinished"
@@ -111,22 +101,18 @@ fn gap_new_11_isolated_claim_uses_new_remote_tip_without_override() {
     git_fixture(&checkout, &["checkout", "-b", "feature"]);
     git_fixture(&checkout, &["commit", "--allow-empty", "-m", "private"]);
     git_fixture(&server, &["commit", "--allow-empty", "-m", "published"]);
-    let published = git_fixture(&server, &["rev-parse", "HEAD"]);
+    let published = git_head(&server);
     let repo = GitRepo::discover(&checkout).unwrap();
     let request = ordinary_claim("T002");
     let worktree = prepare_claim_worktree(&repo, &request).unwrap();
-    assert_eq!(
-        git_fixture(&worktree.worktree_root, &["rev-parse", "HEAD"]),
-        published
-    );
+    assert_eq!(git_head(&worktree.worktree_root), published);
     assert_eq!(worktree.base_sha, published);
 }
 
 #[test]
 fn gap_new_7_tool_claim_refuses_dirty_linked_checkout_with_paths() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("checkout");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "checkout");
     git_fixture(&checkout, &["worktree", "add", "-b", "harness", "../tool"]);
     let linked = root.path().join("tool");
     fs::write(linked.join("draft.txt"), "keep me").unwrap();
@@ -155,13 +141,12 @@ fn prior_claim(created: &PreparedClaimWorktree) -> ClaimWorktreeRequest {
 #[test]
 fn gap_new_1_resume_preserves_diverged_branch_and_local_changes() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("repo");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "repo");
     let repo = GitRepo::discover(&checkout).unwrap();
     let created = prepare_claim_worktree(&repo, &ordinary_claim("T001")).unwrap();
     let worktree = &created.worktree_root;
     git_fixture(worktree, &["commit", "--allow-empty", "-m", "private"]);
-    let draft = git_fixture(worktree, &["rev-parse", "HEAD"]);
+    let draft = git_head(worktree);
     fs::write(worktree.join("README.md"), "staged").unwrap();
     git_fixture(worktree, &["add", "README.md"]);
     fs::write(worktree.join("README.md"), "new draft").unwrap();
@@ -170,7 +155,7 @@ fn gap_new_1_resume_preserves_diverged_branch_and_local_changes() {
         &checkout,
         &["commit", "--allow-empty", "-m", "default moved"],
     );
-    let default = git_fixture(&checkout, &["rev-parse", "HEAD"]);
+    let default = git_head(&checkout);
     let sibling = prepare_claim_worktree(&repo, &ordinary_claim("T002")).unwrap();
     let other = GitRepo::discover(&sibling.worktree_root).unwrap();
 
@@ -200,11 +185,13 @@ fn gap_new_1_resume_preserves_diverged_branch_and_local_changes() {
 #[test]
 fn resume_fast_forwards_only_clean_checkouts_and_preserves_ignored_files() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("repo");
-    init_repo(&checkout);
-    fs::write(checkout.join(".gitignore"), "ignored.txt\n").unwrap();
-    git_fixture(&checkout, &["add", ".gitignore"]);
-    git_fixture(&checkout, &["commit", "-m", "ignore scratch files"]);
+    let checkout = checkout_in(&root, "repo");
+    commit_file(
+        &checkout,
+        ".gitignore",
+        "ignored.txt\n",
+        "ignore scratch files",
+    );
     let repo = GitRepo::discover(&checkout).unwrap();
     let created = prepare_claim_worktree(&repo, &ordinary_claim("T001")).unwrap();
     let request = prior_claim(&created);
@@ -216,12 +203,9 @@ fn resume_fast_forwards_only_clean_checkouts_and_preserves_ignored_files() {
     fs::write(checkout.join("ignored.txt"), "upstream").unwrap();
     git_fixture(&checkout, &["add", "-f", "ignored.txt"]);
     git_fixture(&checkout, &["commit", "-m", "publish file"]);
-    let tip = git_fixture(&checkout, &["rev-parse", "HEAD"]);
+    let tip = git_head(&checkout);
     assert!(prepare_claim_worktree(&repo, &request).is_err());
-    assert_eq!(
-        git_fixture(worktree, &["rev-parse", "HEAD"]),
-        created.start_sha
-    );
+    assert_eq!(git_head(worktree), created.start_sha);
     assert_eq!(
         fs::read_to_string(worktree.join("ignored.txt")).unwrap(),
         "private"
@@ -237,7 +221,7 @@ fn resume_fast_forwards_only_clean_checkouts_and_preserves_ignored_files() {
     assert_eq!(clean.commits_ahead, 0);
     assert!(clean.dirty_paths.is_empty());
     assert_eq!(clean.start_sha, tip);
-    assert_eq!(git_fixture(worktree, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(git_head(worktree), tip);
     assert_eq!(
         fs::read_to_string(worktree.join("ignored.txt")).unwrap(),
         "upstream"
@@ -247,8 +231,7 @@ fn resume_fast_forwards_only_clean_checkouts_and_preserves_ignored_files() {
 #[test]
 fn resume_and_rollback_require_original_task_repository_registration_marker_and_branch() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("repo");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "repo");
     let repo = GitRepo::discover(&checkout).unwrap();
     let created = prepare_claim_worktree(&repo, &ordinary_claim("T001")).unwrap();
     let request = prior_claim(&created);
@@ -299,29 +282,26 @@ fn resume_and_rollback_require_original_task_repository_registration_marker_and_
 #[cfg(unix)]
 #[test]
 fn resume_rechecks_branch_after_fetch_before_advancing_any_checkout() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let server = root.path().join("server");
     let checkout = root.path().join("checkout");
-    let initial = init_repo(&server);
+    init_repo(&server);
+    let initial = git_head(&server);
     git_fixture(root.path(), &["clone", "server", "checkout"]);
     let repo = GitRepo::discover(&checkout).unwrap();
     let created = prepare_claim_worktree(&repo, &ordinary_claim("T001")).unwrap();
     let mut request = prior_claim(&created);
     git_fixture(&server, &["commit", "--allow-empty", "-m", "published"]);
     let wrapper = root.path().join("switch-during-fetch.sh");
-    fs::write(
+    write_ready_unix_stub(
         &wrapper,
-        r#"#!/bin/sh
-set -eu
+        r#"set -eu
 if test "$3" = fetch; then
     git -C "$2.anvil-rs-worktrees/wt-t001" checkout -q -b other
 fi
 exec git "$@"
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     request.git_config.git_bin = wrapper;
     let err = prepare_claim_worktree(&repo, &request).unwrap_err();
     assert!(err.to_string().contains("unsafe"));
@@ -329,10 +309,7 @@ exec git "$@"
         git_fixture(&created.worktree_root, &["branch", "--show-current"]),
         "other"
     );
-    assert_eq!(
-        git_fixture(&created.worktree_root, &["rev-parse", "HEAD"]),
-        initial
-    );
+    assert_eq!(git_head(&created.worktree_root), initial);
     assert_eq!(
         git_fixture(
             &checkout,
@@ -345,10 +322,8 @@ exec git "$@"
 #[cfg(unix)]
 #[test]
 fn new_worktree_with_post_checkout_changes_is_refused_and_preserved() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("repo");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "repo");
     let hooks = checkout.join(".git/hooks");
     fs::create_dir_all(&hooks).unwrap();
     git_fixture(
@@ -356,8 +331,7 @@ fn new_worktree_with_post_checkout_changes_is_refused_and_preserved() {
         &["config", "core.hooksPath", hooks.to_str().unwrap()],
     );
     let hook = hooks.join("post-checkout");
-    fs::write(&hook, "#!/bin/sh\nprintf private > draft.txt\n").unwrap();
-    fs::set_permissions(hook, fs::Permissions::from_mode(0o700)).unwrap();
+    write_ready_unix_stub(&hook, "printf private > draft.txt\n");
     let repo = GitRepo::discover(&checkout).unwrap();
     assert!(prepare_claim_worktree(&repo, &ordinary_claim("T001")).is_err());
     let linked = repo.list_linked_worktrees().unwrap().pop().unwrap();
@@ -371,8 +345,7 @@ fn new_worktree_with_post_checkout_changes_is_refused_and_preserved() {
 #[test]
 fn malformed_git_metadata_is_not_a_state_only_claim() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("repo");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "repo");
     for invalid in [root.path().join("invalid"), checkout.join("nested")] {
         fs::create_dir_all(invalid.join("src")).unwrap();
         fs::write(invalid.join(".git"), "invalid git metadata").unwrap();
@@ -387,8 +360,7 @@ fn malformed_git_metadata_is_not_a_state_only_claim() {
 #[test]
 fn sibling_claim_rejects_redirected_parent() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("repo");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "repo");
     std::os::unix::fs::symlink(&checkout, root.path().join("repo.anvil-rs-worktrees")).unwrap();
     let repo = GitRepo::discover(&checkout).unwrap();
     assert!(prepare_claim_worktree(&repo, &ordinary_claim("T001")).is_err());
@@ -401,17 +373,18 @@ fn claim_base_fetches_the_current_remote_default_without_touching_local_work() {
     let root = tempfile::tempdir().unwrap();
     let server = root.path().join("server");
     let checkout = root.path().join("checkout");
-    let initial = init_repo(&server);
+    init_repo(&server);
+    let initial = git_head(&server);
     git_fixture(root.path(), &["clone", "server", "checkout"]);
     git_fixture(&checkout, &["checkout", "-b", "feature"]);
     git_fixture(&checkout, &["commit", "--allow-empty", "-m", "private"]);
-    let feature = git_fixture(&checkout, &["rev-parse", "HEAD"]);
+    let feature = git_head(&checkout);
     fs::write(checkout.join("README.md"), "private edits\n").unwrap();
 
     // The checkout still thinks the remote default is main.
     git_fixture(&server, &["checkout", "-b", "release/stable"]);
     git_fixture(&server, &["commit", "--allow-empty", "-m", "published"]);
-    let published = git_fixture(&server, &["rev-parse", "HEAD"]);
+    let published = git_head(&server);
     let repo = GitRepo::discover(&checkout).unwrap();
     let original_refs = git_fixture(&checkout, &["show-ref"]);
     let fetch_head = repo.git_dir().join("FETCH_HEAD");
@@ -423,19 +396,11 @@ fn claim_base_fetches_the_current_remote_default_without_touching_local_work() {
     assert_eq!(git_fixture(&checkout, &["show-ref"]), original_refs);
     assert_eq!(fs::read_to_string(fetch_head).unwrap(), "prior fetch\n");
 
-    let mut request = ClaimWorktreeRequest::new(ClaimIsolationInput {
-        task_id: tid("T124"),
-        task_title: "Default branch".to_owned(),
-        mode: ClaimIsolationMode::Worktree,
-        custom_worktree_path: None,
-    });
+    let mut request = worktree_claim("T124", "Default branch");
     request.base_ref = Some(base.base_sha);
     let worktree = prepare_claim_worktree(&repo, &request).unwrap();
     assert_eq!(worktree.base_sha, published);
-    assert_eq!(
-        git_fixture(&worktree.worktree_root, &["rev-parse", "HEAD"]),
-        published
-    );
+    assert_eq!(git_head(&worktree.worktree_root), published);
     assert_eq!(repo.rev_parse_commit("HEAD").unwrap(), feature);
     assert_eq!(repo.rev_parse_commit("refs/heads/main").unwrap(), initial);
     assert_eq!(
@@ -448,7 +413,8 @@ fn claim_base_fetches_the_current_remote_default_without_touching_local_work() {
 fn claim_base_without_a_remote_uses_the_local_default_instead_of_head() {
     let root = tempfile::tempdir().unwrap();
     let checkout = root.path();
-    let initial = init_repo(checkout);
+    init_repo(checkout);
+    let initial = git_head(checkout);
     git_fixture(checkout, &["checkout", "-b", "feature"]);
     git_fixture(checkout, &["commit", "--allow-empty", "-m", "private"]);
     let repo = GitRepo::discover(checkout).unwrap();
@@ -471,7 +437,8 @@ fn claim_base_skips_invalid_initial_branch_hints_for_local_defaults() {
     for default in ["main", "master"] {
         let root = tempfile::tempdir().unwrap();
         let checkout = root.path();
-        let initial = init_repo(checkout);
+        init_repo(checkout);
+        let initial = git_head(checkout);
         if default != "main" {
             git_fixture(checkout, &["branch", "-m", default]);
         }
@@ -500,7 +467,7 @@ fn claim_base_skips_invalid_initial_branch_hints_before_remote_discovery() {
     for hint in ["bad..branch", "", "bad.lock", "bad//branch", "bad:branch"] {
         git_fixture(&checkout, &["config", "init.defaultBranch", hint]);
         git_fixture(&server, &["commit", "--allow-empty", "-m", "published"]);
-        let published = git_fixture(&server, &["rev-parse", "HEAD"]);
+        let published = git_head(&server);
         let repo = GitRepo::discover(&checkout).unwrap();
         let base = resolve_claim_base(&repo, &GitCommandConfig::default()).unwrap();
         assert_eq!(base.branch, "release/stable");
@@ -541,7 +508,8 @@ fn check_project_upstream(default: &str, alternative: &str) {
     let server = root.path().join("server");
     let checkout = root.path().join("checkout");
     let fork = root.path().join("fork");
-    let initial = init_repo(&server);
+    init_repo(&server);
+    let initial = git_head(&server);
     if default != "main" {
         git_fixture(&server, &["branch", "-m", default]);
     }
@@ -570,7 +538,7 @@ fn check_project_upstream(default: &str, alternative: &str) {
     for branch in [default, "feature"] {
         git_fixture(&checkout, &["checkout", branch]);
         git_fixture(&server, &["commit", "--allow-empty", "-m", "published"]);
-        let published = git_fixture(&server, &["rev-parse", "HEAD"]);
+        let published = git_head(&server);
         let repo = GitRepo::discover(&checkout).unwrap();
         let base = resolve_claim_base(&repo, &GitCommandConfig::default()).unwrap();
         assert_eq!(base.fallback_reason, None);
@@ -592,7 +560,8 @@ fn claim_base_avoids_unconfigured_or_ambiguous_fetch_sources() {
     let checkout = root.path().join("checkout");
     init_repo(&server);
     git_fixture(&server, &["commit", "--allow-empty", "-m", "fork only"]);
-    let initial = init_repo(&checkout);
+    init_repo(&checkout);
+    let initial = git_head(&checkout);
     git_fixture(&checkout, &["remote", "add", "origin", "../server"]);
     let assert_local = || {
         let repo = GitRepo::discover(&checkout).unwrap();
@@ -636,7 +605,7 @@ fn claim_base_recognizes_a_sole_local_trunk_and_rejects_ambiguous_local_branches
     let checkout = root.path();
     git_fixture(checkout, &["init", "-b", "trunk"]);
     git_fixture(checkout, &["commit", "--allow-empty", "-m", "initial"]);
-    let initial = git_fixture(checkout, &["rev-parse", "HEAD"]);
+    let initial = git_head(checkout);
     let repo = GitRepo::discover(checkout).unwrap();
     let base = resolve_claim_base(&repo, &GitCommandConfig::default()).unwrap();
     assert_eq!(base.branch, "trunk");
@@ -655,8 +624,8 @@ fn claim_base_recognizes_a_sole_local_trunk_and_rejects_ambiguous_local_branches
 #[test]
 fn claim_fix_repeated_trunk_claims_skip_only_verified_managed_branches() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("repo");
-    let initial = init_repo(&checkout);
+    let checkout = checkout_in(&root, "repo");
+    let initial = git_head(&checkout);
     git_fixture(&checkout, &["branch", "-m", "trunk"]);
     let repo = GitRepo::discover(&checkout).unwrap();
     let first = prepare_claim_worktree(&repo, &ordinary_claim("T001")).unwrap();
@@ -701,8 +670,7 @@ fn claim_fix_case_distinct_ids_and_long_branches_remain_unique() {
         format_worktree_dir_name(&upper).to_ascii_lowercase()
     );
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("repo");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "repo");
     let repo = GitRepo::discover(&checkout).unwrap();
     for id in [lowercase, upper] {
         let claim = prepare_claim_worktree(&repo, &ordinary_claim(id.as_str())).unwrap();
@@ -778,8 +746,7 @@ fn r2_f01_dotted_prd_prefixes_remain_strictly_injective_in_worktree_and_branch_n
 #[test]
 fn resume_recognizes_earlier_lowercase_names_for_mixed_case_tasks() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("repo");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "repo");
     git_fixture(&checkout, &["branch", "-m", "trunk"]);
     let repo = GitRepo::discover(&checkout).unwrap();
     // An older release stored the original task ID but folded the path
@@ -818,8 +785,7 @@ fn claim_fix_long_branch_trims_title_only() {
 #[test]
 fn claim_fix_absolute_target_refuses_primary_and_accepts_external_path() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("repo");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "repo");
     let repo = GitRepo::discover(&checkout).unwrap();
     let mut request = ordinary_claim("T001");
     request.isolation.custom_worktree_path = Some(repo.canonical_repo_root().join("src/inner"));
@@ -855,8 +821,7 @@ fn claim_fix_absolute_target_refuses_primary_and_accepts_external_path() {
 #[test]
 fn claim_fix_external_alias_to_existing_nested_parent_refused() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("repo");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "repo");
     let repo = GitRepo::discover(&checkout).unwrap();
     let alias = anvil_core::canonicalize_local_path(root.path())
         .unwrap()
@@ -883,7 +848,7 @@ fn claim_base_with_an_unreachable_remote_uses_the_local_branch_not_the_tracking_
         &["clone", "--origin", "upstream", "server", "checkout"],
     );
     git_fixture(&checkout, &["commit", "--allow-empty", "-m", "local trunk"]);
-    let local = git_fixture(&checkout, &["rev-parse", "HEAD"]);
+    let local = git_head(&checkout);
     git_fixture(&checkout, &["checkout", "-b", "main"]);
     git_fixture(&checkout, &["config", "init.defaultBranch", "main"]);
     git_fixture(&checkout, &["commit", "--allow-empty", "-m", "private"]);
@@ -898,12 +863,11 @@ fn claim_base_with_an_unreachable_remote_uses_the_local_branch_not_the_tracking_
 #[cfg(unix)]
 #[test]
 fn claim_base_reports_a_failed_or_timed_out_fetch_after_the_default_is_renamed() {
-    use std::os::unix::fs::PermissionsExt;
-
     let root = tempfile::tempdir().unwrap();
     let server = root.path().join("server");
     let checkout = root.path().join("checkout");
-    let initial = init_repo(&server);
+    init_repo(&server);
+    let initial = git_head(&server);
     git_fixture(root.path(), &["clone", "server", "checkout"]);
     git_fixture(&server, &["branch", "-m", "trunk"]);
     git_fixture(&server, &["commit", "--allow-empty", "-m", "published"]);
@@ -913,12 +877,10 @@ fn claim_base_reports_a_failed_or_timed_out_fetch_after_the_default_is_renamed()
         ("exit 42", ClaimBaseFallback::FetchFailed),
         ("exec sleep 30", ClaimBaseFallback::FetchTimedOut),
     ] {
-        fs::write(
+        write_ready_unix_stub(
             &git_bin,
-            format!("#!/bin/sh\nif [ \"$3\" = fetch ]; then {action}; fi\nexec git \"$@\"\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&git_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("if [ \"$3\" = fetch ]; then {action}; fi\nexec git \"$@\"\n"),
+        );
         let config = GitCommandConfig {
             git_bin: git_bin.clone(),
             timeout_secs: 1,
@@ -935,8 +897,8 @@ fn claim_base_reports_a_failed_or_timed_out_fetch_after_the_default_is_renamed()
 #[test]
 fn worktree_isolates_every_claim_and_reuses_linked_harness_without_nesting() {
     let root = tempfile::tempdir().unwrap();
-    let repo_dir = root.path().join("repo");
-    let c1 = init_repo(&repo_dir);
+    let repo_dir = checkout_in(&root, "repo");
+    let c1 = git_head(&repo_dir);
     let primary = GitRepo::discover(&repo_dir).unwrap();
 
     // Branch/dir formatting checks (including PRD-qualified TaskId and long/punctuation titles)
@@ -958,12 +920,7 @@ fn worktree_isolates_every_claim_and_reuses_linked_harness_without_nesting() {
     // 1. The first claim also gets a sibling worktree, keeping the checkout clean.
     let first = prepare_claim_worktree(
         &primary,
-        &ClaimWorktreeRequest::new(ClaimIsolationInput {
-            task_id: tid("T001"),
-            task_title: "First task".to_owned(),
-            mode: ClaimIsolationMode::Auto,
-            custom_worktree_path: None,
-        }),
+        &claim("T001", "First task", ClaimIsolationMode::Auto, None),
     )
     .unwrap();
     assert_eq!(first.action, IsolationAction::CreateAnvilWorktree);
@@ -979,12 +936,12 @@ fn worktree_isolates_every_claim_and_reuses_linked_harness_without_nesting() {
     // 2. A second task gets a different branch and worktree.
     let second = prepare_claim_worktree(
         &primary,
-        &ClaimWorktreeRequest::new(ClaimIsolationInput {
-            task_id: tid("T002"),
-            task_title: "Second concurrent task".to_owned(),
-            mode: ClaimIsolationMode::Auto,
-            custom_worktree_path: None,
-        }),
+        &claim(
+            "T002",
+            "Second concurrent task",
+            ClaimIsolationMode::Auto,
+            None,
+        ),
     )
     .unwrap();
     assert_eq!(second.action, IsolationAction::CreateAnvilWorktree);
@@ -1023,32 +980,15 @@ fn worktree_isolates_every_claim_and_reuses_linked_harness_without_nesting() {
     // 3. Running inside a harness-created linked worktree (`linked_harness`) reuses it cleanly
     //    WITHOUT creating a redundant nested worktree (for BOTH `Auto` and explicit `Worktree`!)
     let harness_dir = root.path().join("claude-session-wt");
-    git_fixture(
-        &repo_dir,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "harness/session-a",
-            harness_dir.to_str().unwrap(),
-        ],
-    );
+    add_worktree(&repo_dir, "harness/session-a", &harness_dir);
     let harness_repo = GitRepo::discover(&harness_dir).unwrap();
     assert_eq!(harness_repo.worktree_kind(), WorktreeKind::LinkedHarness);
     let linked_count_before = primary.list_linked_worktrees().unwrap().len();
 
     for mode in [ClaimIsolationMode::Auto, ClaimIsolationMode::Worktree] {
-        let reused = prepare_claim_worktree(
-            &harness_repo,
-            &ClaimWorktreeRequest::new(ClaimIsolationInput {
-                task_id: tid("T003"),
-                task_title: "Harness task".to_owned(),
-                mode,
-
-                custom_worktree_path: None,
-            }),
-        )
-        .unwrap();
+        let reused =
+            prepare_claim_worktree(&harness_repo, &claim("T003", "Harness task", mode, None))
+                .unwrap();
         assert_eq!(reused.action, IsolationAction::ReuseLinkedHarness);
         assert!(!reused.created);
         assert!(!reused.auto_enabled_worktree);
@@ -1066,12 +1006,7 @@ fn worktree_isolates_every_claim_and_reuses_linked_harness_without_nesting() {
     //    sibling beside the first two tasks, never nested inside `wt-t002`.
     let sibling = prepare_claim_worktree(
         &second_repo,
-        &ClaimWorktreeRequest::new(ClaimIsolationInput {
-            task_id: tid("T004"),
-            task_title: "Sibling task".to_owned(),
-            mode: ClaimIsolationMode::Auto,
-            custom_worktree_path: None,
-        }),
+        &claim("T004", "Sibling task", ClaimIsolationMode::Auto, None),
     )
     .unwrap();
     assert_eq!(sibling.action, IsolationAction::CreateAnvilWorktree);
@@ -1091,27 +1026,11 @@ fn worktree_isolates_every_claim_and_reuses_linked_harness_without_nesting() {
 
     // 5. Duplicate branch / existing target path fail closed
     assert!(matches!(
-        prepare_claim_worktree(
-            &primary,
-            &ClaimWorktreeRequest::new(ClaimIsolationInput {
-                task_id: tid("T002"),
-                task_title: "Second concurrent task".to_owned(),
-                mode: ClaimIsolationMode::Worktree,
-                custom_worktree_path: None,
-            }),
-        ),
+        prepare_claim_worktree(&primary, &worktree_claim("T002", "Second concurrent task"),),
         Err(GitError::BranchAlreadyExists { .. })
     ));
     assert!(matches!(
-        prepare_claim_worktree(
-            &primary,
-            &ClaimWorktreeRequest::new(ClaimIsolationInput {
-                task_id: tid("T002"),
-                task_title: "Different branch name".to_owned(),
-                mode: ClaimIsolationMode::Worktree,
-                custom_worktree_path: None,
-            }),
-        ),
+        prepare_claim_worktree(&primary, &worktree_claim("T002", "Different branch name"),),
         Err(GitError::WorktreeAlreadyExists { .. })
     ));
 }
@@ -1119,8 +1038,7 @@ fn worktree_isolates_every_claim_and_reuses_linked_harness_without_nesting() {
 #[test]
 fn worktree_shared_tree_dirty_check_ignores_dot_worktrees_and_catches_real_dirty_files() {
     let root = tempfile::tempdir().unwrap();
-    let repo_dir = root.path().join("shared-tree-repo");
-    let _c1 = init_repo(&repo_dir);
+    let repo_dir = checkout_in(&root, "shared-tree-repo");
     let primary = GitRepo::discover(&repo_dir).unwrap();
 
     // Populate `.worktrees/` with BOTH loose untracked files AND a real dirty Anvil worktree
@@ -1130,16 +1048,8 @@ fn worktree_shared_tree_dirty_check_ignores_dot_worktrees_and_catches_real_dirty
         "scratch\n",
     )
     .unwrap();
-    let created = prepare_claim_worktree(
-        &primary,
-        &ClaimWorktreeRequest::new(ClaimIsolationInput {
-            task_id: tid("T010"),
-            task_title: "Isolated lane".to_owned(),
-            mode: ClaimIsolationMode::Worktree,
-            custom_worktree_path: None,
-        }),
-    )
-    .unwrap();
+    let created =
+        prepare_claim_worktree(&primary, &worktree_claim("T010", "Isolated lane")).unwrap();
     // Dirty the isolated worktree too!
     fs::write(created.worktree_root.join("untracked_in_wt.txt"), "dirty\n").unwrap();
 
@@ -1149,12 +1059,12 @@ fn worktree_shared_tree_dirty_check_ignores_dot_worktrees_and_catches_real_dirty
 
     let shared_error = prepare_claim_worktree(
         &primary,
-        &ClaimWorktreeRequest::new(ClaimIsolationInput {
-            task_id: tid("T011"),
-            task_title: "Shared checkout lane".to_owned(),
-            mode: ClaimIsolationMode::SharedTree,
-            custom_worktree_path: None,
-        }),
+        &claim(
+            "T011",
+            "Shared checkout lane",
+            ClaimIsolationMode::SharedTree,
+            None,
+        ),
     )
     .unwrap_err();
     assert!(matches!(shared_error, GitError::InvalidInput(_)));
@@ -1174,12 +1084,12 @@ fn worktree_shared_tree_dirty_check_ignores_dot_worktrees_and_catches_real_dirty
 
     let claim_dirty_err = prepare_claim_worktree(
         &primary,
-        &ClaimWorktreeRequest::new(ClaimIsolationInput {
-            task_id: tid("T012"),
-            task_title: "Blocked shared lane".to_owned(),
-            mode: ClaimIsolationMode::SharedTree,
-            custom_worktree_path: None,
-        }),
+        &claim(
+            "T012",
+            "Blocked shared lane",
+            ClaimIsolationMode::SharedTree,
+            None,
+        ),
     )
     .unwrap_err();
     assert!(matches!(claim_dirty_err, GitError::InvalidInput(_)));
@@ -1189,22 +1099,12 @@ fn worktree_shared_tree_dirty_check_ignores_dot_worktrees_and_catches_real_dirty
 fn worktree_orphan_reconciliation_refuses_unattended_force_and_honors_explicit_operator_confirmation()
  {
     let root = tempfile::tempdir().unwrap();
-    let repo_dir = root.path().join("orphan-repo");
-    let _c1 = init_repo(&repo_dir);
+    let repo_dir = checkout_in(&root, "orphan-repo");
     let primary = GitRepo::discover(&repo_dir).unwrap();
     let cfg = GitCommandConfig::default();
 
     let make_anvil_wt = |task_id: &str, title: &str| {
-        prepare_claim_worktree(
-            &primary,
-            &ClaimWorktreeRequest::new(ClaimIsolationInput {
-                task_id: tid(task_id),
-                task_title: title.to_owned(),
-                mode: ClaimIsolationMode::Worktree,
-                custom_worktree_path: None,
-            }),
-        )
-        .unwrap()
+        prepare_claim_worktree(&primary, &worktree_claim(task_id, title)).unwrap()
     };
 
     // 1. Clean + merged Anvil orphan (safe_to_remove = true)
@@ -1216,15 +1116,11 @@ fn worktree_orphan_reconciliation_refuses_unattended_force_and_honors_explicit_o
 
     // 3. Unmerged Anvil orphan (committed work ahead of `main`)
     let wt_unmerged = make_anvil_wt("T103", "Unmerged orphan");
-    fs::write(
-        wt_unmerged.worktree_root.join("feature.rs"),
-        "pub fn feat() {}\n",
-    )
-    .unwrap();
-    git_fixture(&wt_unmerged.worktree_root, &["add", "feature.rs"]);
-    git_fixture(
+    commit_file(
         &wt_unmerged.worktree_root,
-        &["commit", "-m", "unmerged feature work"],
+        "feature.rs",
+        "pub fn feat() {}\n",
+        "unmerged feature work",
     );
 
     // 4. Clean + merged Anvil worktree that still has an ACTIVE claim
@@ -1245,16 +1141,7 @@ fn worktree_orphan_reconciliation_refuses_unattended_force_and_honors_explicit_o
 
     // 6. Clean + merged HARNESS-OWNED (`linked_harness`) worktree
     let wt_harness_path = root.path().join("harness-owned-wt");
-    git_fixture(
-        &repo_dir,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "harness/keep-me",
-            wt_harness_path.to_str().unwrap(),
-        ],
-    );
+    add_worktree(&repo_dir, "harness/keep-me", &wt_harness_path);
 
     let active_paths = vec![wt_active.worktree_root.clone()];
 
@@ -1268,28 +1155,18 @@ fn worktree_orphan_reconciliation_refuses_unattended_force_and_honors_explicit_o
             .unwrap_or_else(|| panic!("missing worktree {name:?} in {inspected:?}"))
     };
     assert!(by_name("wt-t101").safe_to_remove);
-    assert_eq!(
-        by_name("wt-t102").block_reasons,
-        vec![RemovalBlockReason::DirtyWorkingTree]
-    );
-    assert_eq!(by_name("wt-t102").dirty_paths, vec!["wip.txt"]);
-    assert_eq!(
-        by_name("wt-t103").block_reasons,
-        vec![RemovalBlockReason::UnmergedCommits]
-    );
+    for (name, reason) in [
+        ("wt-t102", RemovalBlockReason::DirtyWorkingTree),
+        ("wt-t103", RemovalBlockReason::UnmergedCommits),
+        ("wt-t104", RemovalBlockReason::ActiveClaimPresent),
+        ("wt-t105", RemovalBlockReason::WorktreeLocked),
+        ("harness-owned-wt", RemovalBlockReason::NotAnvilManaged),
+    ] {
+        assert_eq!(by_name(name).block_reasons, [reason], "{name}");
+        assert!(!by_name(name).safe_to_remove, "{name}");
+    }
+    assert_eq!(by_name("wt-t102").dirty_paths, ["wip.txt"]);
     assert_eq!(by_name("wt-t103").is_merged_into_base, Some(false));
-    assert_eq!(
-        by_name("wt-t104").block_reasons,
-        vec![RemovalBlockReason::ActiveClaimPresent]
-    );
-    assert_eq!(
-        by_name("wt-t105").block_reasons,
-        vec![RemovalBlockReason::WorktreeLocked]
-    );
-    assert_eq!(
-        by_name("harness-owned-wt").block_reasons,
-        vec![RemovalBlockReason::NotAnvilManaged]
-    );
 
     // Unattended reconciliation removes ONLY `wt-t101` (non-force!) and protects all 5 others
     let report = reconcile_orphan_worktrees(&primary, &active_paths, "main", &cfg).unwrap();
@@ -1304,148 +1181,91 @@ fn worktree_orphan_reconciliation_refuses_unattended_force_and_honors_explicit_o
     assert!(wt_locked.worktree_root.is_dir());
     assert!(wt_harness_path.is_dir());
 
-    // Direct removal WITHOUT operator confirmation MUST refuse dirty & unmerged worktrees!
-    assert!(matches!(
-        remove_orphan_worktree(&primary, "wt-t102", &active_paths, "main", None, &cfg),
-        Err(GitError::DestructiveRemovalRefused { ref reasons, .. })
-            if reasons == &[RemovalBlockReason::DirtyWorkingTree]
-    ));
-    assert!(matches!(
-        remove_orphan_worktree(&primary, "wt-t103", &active_paths, "main", None, &cfg),
-        Err(GitError::DestructiveRemovalRefused { ref reasons, .. })
-            if reasons == &[RemovalBlockReason::UnmergedCommits]
-    ));
-
-    // Wrong-target / empty / secret-bearing confirmations MUST fail closed!
-    let operator = ActorId::new("human:lead").unwrap();
-    for bad_conf in [
-        OperatorForceConfirmation {
-            operator: operator.clone(),
-            confirmed_worktree_name: "wt-t999".to_owned(),
-            reason: "wrong target".to_owned(),
-        },
-        OperatorForceConfirmation {
-            operator: operator.clone(),
-            confirmed_worktree_name: "wt-t102".to_owned(),
-            reason: "   ".to_owned(),
-        },
-        OperatorForceConfirmation {
-            operator: operator.clone(),
-            confirmed_worktree_name: "wt-t102".to_owned(),
-            reason: "line1\nline2".to_owned(),
-        },
-        OperatorForceConfirmation {
-            operator: operator.clone(),
-            confirmed_worktree_name: "wt-t102".to_owned(),
-            reason: "leaked ghp_123456789012345678901234567890123456".to_owned(),
-        },
+    let remove = |repo: &GitRepo, name: &str, confirmation: Option<&OperatorForceConfirmation>| {
+        remove_orphan_worktree(repo, name, &active_paths, "main", confirmation, &cfg)
+    };
+    let confirmation = |name: &str, reason: &str| OperatorForceConfirmation {
+        operator: ActorId::new("human:lead").unwrap(),
+        confirmed_worktree_name: name.to_owned(),
+        reason: reason.to_owned(),
+    };
+    for (name, reason) in [
+        ("wt-t102", RemovalBlockReason::DirtyWorkingTree),
+        ("wt-t103", RemovalBlockReason::UnmergedCommits),
     ] {
-        assert!(matches!(
-            remove_orphan_worktree(
-                &primary,
-                "wt-t102",
-                &active_paths,
-                "main",
-                Some(&bad_conf),
-                &cfg,
+        assert!(
+            matches!(
+                remove(&primary, name, None),
+                Err(GitError::DestructiveRemovalRefused { reasons, .. }) if reasons == [reason]
             ),
+            "{name}"
+        );
+    }
+
+    for (target, reason) in [
+        ("wt-t999", "wrong target"),
+        ("wt-t102", "   "),
+        ("wt-t102", "line1\nline2"),
+        ("wt-t102", "leaked ghp_123456789012345678901234567890123456"),
+    ] {
+        let bad_confirmation = confirmation(target, reason);
+        assert!(matches!(
+            remove(&primary, "wt-t102", Some(&bad_confirmation)),
             Err(GitError::InvalidInput(_))
         ));
     }
 
-    // Hard protections (active claim, locked, linked_harness, current checkout) MUST refuse even WITH confirmation!
-    for protected_name in ["wt-t104", "wt-t105", "harness-owned-wt"] {
-        let conf = OperatorForceConfirmation {
-            operator: operator.clone(),
-            confirmed_worktree_name: protected_name.to_owned(),
-            reason: "attempting override of hard protection".to_owned(),
-        };
-        assert!(matches!(
-            remove_orphan_worktree(
-                &primary,
-                protected_name,
-                &active_paths,
-                "main",
-                Some(&conf),
-                &cfg,
-            ),
-            Err(GitError::DestructiveRemovalRefused { .. })
-        ));
-    }
-    // Self-checkout protection: opening from inside `wt-t102` refuses deleting `wt-t102` even with confirmation!
+    // A valid operator confirmation cannot override a hard protection.
     let self_repo = GitRepo::discover(&wt_dirty.worktree_root).unwrap();
-    let self_conf = OperatorForceConfirmation {
-        operator: operator.clone(),
-        confirmed_worktree_name: "wt-t102".to_owned(),
-        reason: "self deletion must be refused".to_owned(),
-    };
-    assert!(matches!(
-        remove_orphan_worktree(
-            &self_repo,
-            "wt-t102",
-            &active_paths,
-            "main",
-            Some(&self_conf),
-            &cfg,
+    for (repo, name, reason) in [
+        (&primary, "wt-t104", RemovalBlockReason::ActiveClaimPresent),
+        (&primary, "wt-t105", RemovalBlockReason::WorktreeLocked),
+        (
+            &primary,
+            "harness-owned-wt",
+            RemovalBlockReason::NotAnvilManaged,
         ),
-        Err(GitError::DestructiveRemovalRefused { ref reasons, .. })
-            if reasons.contains(&RemovalBlockReason::CurrentCheckout)
-    ));
+        (&self_repo, "wt-t102", RemovalBlockReason::CurrentCheckout),
+    ] {
+        let confirmed = confirmation(name, "attempting override of hard protection");
+        assert!(
+            matches!(
+                remove(repo, name, Some(&confirmed)),
+                Err(GitError::DestructiveRemovalRefused { reasons, .. }) if reasons.contains(&reason)
+            ),
+            "{name}"
+        );
+    }
 
-    // Valid target-bound operator confirmation succeeds on dirty `wt-t102` and unmerged `wt-t103`!
-    let dirty_conf = OperatorForceConfirmation {
-        operator: operator.clone(),
-        confirmed_worktree_name: "wt-t102".to_owned(),
-        reason: "Discarded stale scratch worktree after reviewing wip.txt".to_owned(),
-    };
-    let removed_dirty = remove_orphan_worktree(
-        &primary,
-        "wt-t102",
-        &active_paths,
-        "main",
-        Some(&dirty_conf),
-        &cfg,
-    )
-    .unwrap();
-    assert!(removed_dirty.used_force);
-    assert!(!wt_dirty.worktree_root.exists());
-
-    let unmerged_conf = OperatorForceConfirmation {
-        operator,
-        confirmed_worktree_name: "wt-t103".to_owned(),
-        reason: "Abandoned superseded prototype branch after operator review".to_owned(),
-    };
-    let removed_unmerged = remove_orphan_worktree(
-        &primary,
-        "wt-t103",
-        &active_paths,
-        "main",
-        Some(&unmerged_conf),
-        &cfg,
-    )
-    .unwrap();
-    assert!(removed_unmerged.used_force);
-    assert!(!wt_unmerged.worktree_root.exists());
+    for (name, worktree, reason) in [
+        (
+            "wt-t102",
+            wt_dirty,
+            "Discarded stale scratch worktree after reviewing wip.txt",
+        ),
+        (
+            "wt-t103",
+            wt_unmerged,
+            "Abandoned superseded prototype branch after operator review",
+        ),
+    ] {
+        let confirmed = confirmation(name, reason);
+        let removed = remove(&primary, name, Some(&confirmed)).unwrap();
+        assert!(removed.used_force, "{name}");
+        assert!(!worktree.worktree_root.exists(), "{name}");
+    }
 }
 
 #[test]
 fn worktree_merge_check_base_freshness_probe_is_accurate_and_strictly_non_mutating() {
     let root = tempfile::tempdir().unwrap();
-    let repo_dir = root.path().join("merge-check-repo");
-    let c1 = init_repo(&repo_dir);
+    let repo_dir = checkout_in(&root, "merge-check-repo");
+    let c1 = git_head(&repo_dir);
     let primary = GitRepo::discover(&repo_dir).unwrap();
 
     // Create an Anvil worktree branched from `main` (`c1`)
-    let wt = prepare_claim_worktree(
-        &primary,
-        &ClaimWorktreeRequest::new(ClaimIsolationInput {
-            task_id: tid("T201"),
-            task_title: "Merge check branch".to_owned(),
-            mode: ClaimIsolationMode::Worktree,
-            custom_worktree_path: None,
-        }),
-    )
-    .unwrap();
+    let wt =
+        prepare_claim_worktree(&primary, &worktree_claim("T201", "Merge check branch")).unwrap();
     let wt_repo = GitRepo::discover(&wt.worktree_root).unwrap();
 
     // 1. Equal to base (`ahead=0, behind=0, UpToDate, fresh=true`)
@@ -1460,12 +1280,18 @@ fn worktree_merge_check_base_freshness_probe_is_accurate_and_strictly_non_mutati
     assert!(r_eq.fresh);
 
     // 2. Add 2 commits on the worktree branch -> `ahead=2, behind=0, UpToDate, fresh=true`
-    fs::write(wt.worktree_root.join("a.rs"), "pub const A: u32 = 1;\n").unwrap();
-    git_fixture(&wt.worktree_root, &["add", "a.rs"]);
-    git_fixture(&wt.worktree_root, &["commit", "-m", "wt commit 1"]);
-    fs::write(wt.worktree_root.join("b.rs"), "pub const B: u32 = 2;\n").unwrap();
-    git_fixture(&wt.worktree_root, &["add", "b.rs"]);
-    git_fixture(&wt.worktree_root, &["commit", "-m", "wt commit 2"]);
+    commit_file(
+        &wt.worktree_root,
+        "a.rs",
+        "pub const A: u32 = 1;\n",
+        "wt commit 1",
+    );
+    commit_file(
+        &wt.worktree_root,
+        "b.rs",
+        "pub const B: u32 = 2;\n",
+        "wt commit 2",
+    );
 
     // Verify `.git/index` & `HEAD` immutability across `merge_check`!
     let idx_path = wt_repo.git_dir().join("index");
@@ -1493,12 +1319,8 @@ fn worktree_merge_check_base_freshness_probe_is_accurate_and_strictly_non_mutati
     fs::remove_file(wt.worktree_root.join("uncommitted.txt")).unwrap();
 
     // 4. Advance `main` by 2 commits -> worktree branch is now `BehindBase` (`ahead=2, behind=2`)!
-    fs::write(repo_dir.join("main1.txt"), "m1\n").unwrap();
-    git_fixture(&repo_dir, &["add", "main1.txt"]);
-    git_fixture(&repo_dir, &["commit", "-m", "main commit 2"]);
-    fs::write(repo_dir.join("main2.txt"), "m2\n").unwrap();
-    git_fixture(&repo_dir, &["add", "main2.txt"]);
-    git_fixture(&repo_dir, &["commit", "-m", "main commit 3"]);
+    commit_file(&repo_dir, "main1.txt", "m1\n", "main commit 2");
+    commit_file(&repo_dir, "main2.txt", "m2\n", "main commit 3");
 
     let r_behind = merge_check(&wt_repo, "main", None).unwrap();
     assert_eq!(r_behind.status, MergeCheckStatus::BehindBase);
@@ -1522,9 +1344,7 @@ fn worktree_merge_check_base_freshness_probe_is_accurate_and_strictly_non_mutati
     // 6. Orphan branch -> `NoCommonHistory`
     git_fixture(&repo_dir, &["checkout", "--orphan", "orphan-probe"]);
     git_fixture(&repo_dir, &["rm", "-rf", "."]);
-    fs::write(repo_dir.join("orphan.txt"), "disjoint\n").unwrap();
-    git_fixture(&repo_dir, &["add", "orphan.txt"]);
-    git_fixture(&repo_dir, &["commit", "-m", "orphan"]);
+    commit_file(&repo_dir, "orphan.txt", "disjoint\n", "orphan");
     git_fixture(&repo_dir, &["checkout", "main"]);
 
     let r_orphan = merge_check(&primary, "main", Some("orphan-probe")).unwrap();
@@ -1536,18 +1356,12 @@ fn worktree_merge_check_base_freshness_probe_is_accurate_and_strictly_non_mutati
 #[test]
 fn worktree_timeout_wrapper_symlink_guards_and_serde_contracts_fail_closed() {
     let root = tempfile::tempdir().unwrap();
-    let repo_dir = root.path().join("guard-repo");
-    let _c1 = init_repo(&repo_dir);
+    let repo_dir = checkout_in(&root, "guard-repo");
     let primary = GitRepo::discover(&repo_dir).unwrap();
 
     // 1. Invalid timeout bounds (0 and >300) fail closed
     for bad_timeout in [0u64, 301] {
-        let mut req = ClaimWorktreeRequest::new(ClaimIsolationInput {
-            task_id: tid("T301"),
-            task_title: "Bad timeout".to_owned(),
-            mode: ClaimIsolationMode::Worktree,
-            custom_worktree_path: None,
-        });
+        let mut req = worktree_claim("T301", "Bad timeout");
         req.git_config.timeout_secs = bad_timeout;
         assert!(matches!(
             prepare_claim_worktree(&primary, &req),
@@ -1560,12 +1374,12 @@ fn worktree_timeout_wrapper_symlink_guards_and_serde_contracts_fail_closed() {
         repo_dir.join(".worktrees/../escape"),
         primary.git_dir().join("evil-wt"),
     ] {
-        let req = ClaimWorktreeRequest::new(ClaimIsolationInput {
-            task_id: tid("T302"),
-            task_title: "Bad path".to_owned(),
-            mode: ClaimIsolationMode::Worktree,
-            custom_worktree_path: Some(bad_path),
-        });
+        let req = claim(
+            "T302",
+            "Bad path",
+            ClaimIsolationMode::Worktree,
+            Some(bad_path),
+        );
         assert!(matches!(
             prepare_claim_worktree(&primary, &req),
             Err(GitError::InvalidInput(_))
@@ -1579,12 +1393,12 @@ fn worktree_timeout_wrapper_symlink_guards_and_serde_contracts_fail_closed() {
         fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, repo_dir.join(".worktrees")).unwrap();
 
-        let req = ClaimWorktreeRequest::new(ClaimIsolationInput {
-            task_id: tid("T303"),
-            task_title: "Symlink ancestor test".to_owned(),
-            mode: ClaimIsolationMode::Worktree,
-            custom_worktree_path: Some(repo_dir.join(".worktrees/sub/wt-t303")),
-        });
+        let req = claim(
+            "T303",
+            "Symlink ancestor test",
+            ClaimIsolationMode::Worktree,
+            Some(repo_dir.join(".worktrees/sub/wt-t303")),
+        );
         assert!(matches!(
             prepare_claim_worktree(&primary, &req),
             Err(GitError::InvalidInput(_))
@@ -1596,95 +1410,27 @@ fn worktree_timeout_wrapper_symlink_guards_and_serde_contracts_fail_closed() {
         fs::remove_file(repo_dir.join(".worktrees")).unwrap();
     }
 
-    // 4. Hard wall-clock timeout kills hanging `git` subprocess cleanly!
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let fake_git = root.path().join("slow-git.sh");
-        fs::write(&fake_git, "#!/bin/sh\nexec sleep 10\n").unwrap();
-        let mut perms = fs::metadata(&fake_git).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_git, perms).unwrap();
-
-        let mut req = ClaimWorktreeRequest::new(ClaimIsolationInput {
-            task_id: tid("T304"),
-            task_title: "Timeout test".to_owned(),
-            mode: ClaimIsolationMode::Worktree,
-            custom_worktree_path: None,
-        });
-        req.git_config = GitCommandConfig {
-            git_bin: fake_git,
-            timeout_secs: 1,
-        };
-        let started = Instant::now();
-        let err = prepare_claim_worktree(&primary, &req).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                GitError::GitCommandTimedOut {
-                    timeout_secs: 1,
-                    ..
-                }
-            ),
-            "expected GitCommandTimedOut, got {err:?}"
-        );
-        assert!(
-            started.elapsed().as_secs() < 5,
-            "timeout wrapper must kill slow git promptly"
-        );
-    }
-
-    // 5. JSON round-trip & `#[serde(deny_unknown_fields)]` across all worktree DTOs
-    let plan = plan_claim_isolation(
+    assert_git_timeout(
         &primary,
-        &ClaimIsolationInput {
-            task_id: tid("T305"),
-            task_title: "Roundtrip plan".to_owned(),
-            mode: ClaimIsolationMode::Auto,
-            custom_worktree_path: None,
-        },
-    )
-    .unwrap();
-    let plan_val = serde_json::to_value(&plan).unwrap();
-    let plan_rt: ClaimIsolationPlan = serde_json::from_value(plan_val.clone()).unwrap();
-    assert_eq!(plan_rt, plan);
-    let mut bad_plan = plan_val;
-    bad_plan
-        .as_object_mut()
-        .unwrap()
-        .insert("extra".to_owned(), serde_json::json!(true));
-    assert!(serde_json::from_value::<ClaimIsolationPlan>(bad_plan).is_err());
+        worktree_claim("T304", "Timeout test"),
+        "exec sleep 10",
+    );
 
-    let prepared = prepare_claim_worktree(
-        &primary,
-        &ClaimWorktreeRequest::new(ClaimIsolationInput {
-            task_id: tid("T305"),
-            task_title: "Roundtrip plan".to_owned(),
-            mode: ClaimIsolationMode::Worktree,
-            custom_worktree_path: None,
-        }),
-    )
-    .unwrap();
-    let prep_val = serde_json::to_value(&prepared).unwrap();
-    let prep_rt: PreparedClaimWorktree = serde_json::from_value(prep_val.clone()).unwrap();
-    assert_eq!(prep_rt, prepared);
-
+    // Every worktree DTO round-trips and rejects unknown fields.
+    let mut request = claim("T305", "Roundtrip plan", ClaimIsolationMode::Auto, None);
+    assert_strict_json(&plan_claim_isolation(&primary, &request.isolation).unwrap());
+    request.isolation.mode = ClaimIsolationMode::Worktree;
+    assert_strict_json(&prepare_claim_worktree(&primary, &request).unwrap());
     let orphans = inspect_orphan_worktrees(&primary, &[], "main").unwrap();
-    let orphan_val = serde_json::to_value(&orphans[0]).unwrap();
-    let orphan_rt: OrphanWorktreeStatus = serde_json::from_value(orphan_val).unwrap();
-    assert_eq!(orphan_rt, orphans[0]);
-
-    let mc = merge_check(&primary, "main", None).unwrap();
-    let mc_val = serde_json::to_value(&mc).unwrap();
-    let mc_rt: MergeCheckReport = serde_json::from_value(mc_val).unwrap();
-    assert_eq!(mc_rt, mc);
+    assert_strict_json(&orphans[0]);
+    assert_strict_json(&merge_check(&primary, "main", None).unwrap());
 }
 
 #[test]
 fn claim_fix_relative_custom_path_anchors_beside_project_and_rejects_metadata_bypasses() {
     let root = tempfile::tempdir().unwrap();
-    let repo_dir = root.path().join("rel-repo");
-    let _c1 = init_repo(&repo_dir);
+    let repo_dir = checkout_in(&root, "rel-repo");
     let nested_dir = repo_dir.join("src/nested");
     fs::create_dir_all(&nested_dir).unwrap();
 
@@ -1735,12 +1481,12 @@ fn claim_fix_relative_custom_path_anchors_beside_project_and_rejects_metadata_by
     //    the sibling worktree directory, never inside the linked worktree.
     let sibling = prepare_claim_worktree(
         &created_wt_repo,
-        &ClaimWorktreeRequest::new(ClaimIsolationInput {
-            task_id: tid("T402"),
-            task_title: "Relative path from linked wt".to_owned(),
-            mode: ClaimIsolationMode::Auto,
-            custom_worktree_path: Some(PathBuf::from("./.worktrees/rel-from-linked")),
-        }),
+        &claim(
+            "T402",
+            "Relative path from linked wt",
+            ClaimIsolationMode::Auto,
+            Some(PathBuf::from("./.worktrees/rel-from-linked")),
+        ),
     )
     .unwrap();
     assert_eq!(
@@ -1758,12 +1504,12 @@ fn claim_fix_relative_custom_path_anchors_beside_project_and_rejects_metadata_by
         let task_id = format!("T41{idx}");
         let err = prepare_claim_worktree(
             &nested_repo,
-            &ClaimWorktreeRequest::new(ClaimIsolationInput {
-                task_id: tid(&task_id),
-                task_title: "Relative git bypass".to_owned(),
-                mode: ClaimIsolationMode::Worktree,
-                custom_worktree_path: Some(PathBuf::from(bad_rel)),
-            }),
+            &claim(
+                &task_id,
+                "Relative git bypass",
+                ClaimIsolationMode::Worktree,
+                Some(PathBuf::from(bad_rel)),
+            ),
         )
         .unwrap_err();
         assert!(
@@ -1782,12 +1528,12 @@ fn claim_fix_relative_custom_path_anchors_beside_project_and_rejects_metadata_by
     // Relative `.git/...` from a linked worktree is caught via `git_common_dir` too.
     let err_from_linked = prepare_claim_worktree(
         &created_wt_repo,
-        &ClaimWorktreeRequest::new(ClaimIsolationInput {
-            task_id: tid("T418"),
-            task_title: "Linked relative git bypass".to_owned(),
-            mode: ClaimIsolationMode::Worktree,
-            custom_worktree_path: Some(PathBuf::from(".git/from-linked")),
-        }),
+        &claim(
+            "T418",
+            "Linked relative git bypass",
+            ClaimIsolationMode::Worktree,
+            Some(PathBuf::from(".git/from-linked")),
+        ),
     )
     .unwrap_err();
     assert!(matches!(err_from_linked, GitError::InvalidInput(_)));
@@ -1796,12 +1542,12 @@ fn claim_fix_relative_custom_path_anchors_beside_project_and_rejects_metadata_by
     // A bare dot cannot identify an individual worktree.
     let err_dot = prepare_claim_worktree(
         &primary,
-        &ClaimWorktreeRequest::new(ClaimIsolationInput {
-            task_id: tid("T419"),
-            task_title: "Dot path".to_owned(),
-            mode: ClaimIsolationMode::Worktree,
-            custom_worktree_path: Some(PathBuf::from(".")),
-        }),
+        &claim(
+            "T419",
+            "Dot path",
+            ClaimIsolationMode::Worktree,
+            Some(PathBuf::from(".")),
+        ),
     )
     .unwrap_err();
     assert!(matches!(err_dot, GitError::InvalidInput(_)));
@@ -1812,8 +1558,7 @@ fn claim_fix_relative_custom_path_anchors_beside_project_and_rejects_metadata_by
 #[test]
 fn worktree_external_symlink_ancestors_cannot_bypass_git_metadata_or_repo_guards() {
     let root = tempfile::tempdir().unwrap();
-    let repo_dir = root.path().join("sym-guard-repo");
-    let _c1 = init_repo(&repo_dir);
+    let repo_dir = checkout_in(&root, "sym-guard-repo");
     let primary = GitRepo::discover(&repo_dir).unwrap();
 
     // Ensure `.git/hooks` exists as an existing directory inside `.git`
@@ -1845,12 +1590,12 @@ fn worktree_external_symlink_ancestors_cannot_bypass_git_metadata_or_repo_guards
     for (task_id, bad_target) in cases {
         let err = prepare_claim_worktree(
             &primary,
-            &ClaimWorktreeRequest::new(ClaimIsolationInput {
-                task_id: tid(task_id),
-                task_title: "External symlink bypass".to_owned(),
-                mode: ClaimIsolationMode::Worktree,
-                custom_worktree_path: Some(bad_target.clone()),
-            }),
+            &claim(
+                task_id,
+                "External symlink bypass",
+                ClaimIsolationMode::Worktree,
+                Some(bad_target.clone()),
+            ),
         )
         .unwrap_err();
         assert!(
@@ -1888,12 +1633,12 @@ fn worktree_external_symlink_ancestors_cannot_bypass_git_metadata_or_repo_guards
     ] {
         let err = prepare_claim_worktree(
             &primary,
-            &ClaimWorktreeRequest::new(ClaimIsolationInput {
-                task_id: tid(task_id),
-                task_title: "Repo symlink existing child".to_owned(),
-                mode: ClaimIsolationMode::Worktree,
-                custom_worktree_path: Some(bad_target.clone()),
-            }),
+            &claim(
+                task_id,
+                "Repo symlink existing child",
+                ClaimIsolationMode::Worktree,
+                Some(bad_target.clone()),
+            ),
         )
         .unwrap_err();
         assert!(
@@ -1906,56 +1651,49 @@ fn worktree_external_symlink_ancestors_cannot_bypass_git_metadata_or_repo_guards
 }
 
 #[cfg(unix)]
-#[test]
-fn worktree_timeout_kills_process_group_including_grandchild_holding_pipes() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let root = tempfile::tempdir().unwrap();
-    let repo_dir = root.path().join("pgid-repo");
-    let _c1 = init_repo(&repo_dir);
-    let primary = GitRepo::discover(&repo_dir).unwrap();
-
-    let pid_file = root.path().join("grandchild.pid");
-    let fake_git = root.path().join("spawning-slow-git.sh");
-    // Spawn a background grandchild (`sleep 30`) that inherits stdout/stderr pipes,
-    // record its PID to `pid_file`, and wait so both leader and grandchild stay alive
-    // until process-group SIGKILL tears down the entire tree.
-    let script = format!(
-        "#!/bin/sh\nsleep 30 &\nGRANDCHILD=$!\nprintf '%s\\n' \"$GRANDCHILD\" > '{}'\nwait\n",
-        pid_file.display()
-    );
-    fs::write(&fake_git, script).unwrap();
-    let mut perms = fs::metadata(&fake_git).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_git, perms).unwrap();
-
-    let mut req = ClaimWorktreeRequest::new(ClaimIsolationInput {
-        task_id: tid("T510"),
-        task_title: "Grandchild timeout test".to_owned(),
-        mode: ClaimIsolationMode::Worktree,
-        custom_worktree_path: None,
-    });
-    req.git_config = GitCommandConfig {
-        git_bin: fake_git,
+#[track_caller]
+fn assert_git_timeout(repo: &GitRepo, mut request: ClaimWorktreeRequest, script: &str) {
+    let git_bin = repo.worktree_root().parent().unwrap().join("slow-git.sh");
+    write_ready_unix_stub(&git_bin, script);
+    request.git_config = GitCommandConfig {
+        git_bin,
         timeout_secs: 1,
     };
-
     let started = Instant::now();
-    let err = prepare_claim_worktree(&primary, &req).unwrap_err();
+    let error = prepare_claim_worktree(repo, &request).unwrap_err();
     assert!(
         matches!(
-            err,
+            error,
             GitError::GitCommandTimedOut {
                 timeout_secs: 1,
                 ..
             }
         ),
-        "expected GitCommandTimedOut, got {err:?}"
+        "{error:?}"
     );
     assert!(
         started.elapsed() < Duration::from_secs(5),
-        "timeout wrapper must kill process group promptly without hanging on inherited pipes (elapsed={:?})",
+        "Git timeout hung on inherited pipes ({:?})",
         started.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_timeout_kills_process_group_including_grandchild_holding_pipes() {
+    let root = tempfile::tempdir().unwrap();
+    let repo_dir = checkout_in(&root, "pgid-repo");
+    let primary = GitRepo::discover(&repo_dir).unwrap();
+    let pid_file = root.path().join("grandchild.pid");
+    // Keep the leader alive while its child holds the output pipes.
+    let script = format!(
+        "sleep 30 &\nprintf '%s\\n' \"$!\" > '{}'\nwait\n",
+        pid_file.display()
+    );
+    assert_git_timeout(
+        &primary,
+        worktree_claim("T510", "Grandchild timeout test"),
+        &script,
     );
 
     let pid_str = fs::read_to_string(&pid_file)
@@ -1980,8 +1718,8 @@ fn worktree_timeout_kills_process_group_including_grandchild_holding_pipes() {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+            .expect("kill -0 must be available to check process cleanup")
+            .success();
         if !alive {
             break;
         }
@@ -1997,27 +1735,9 @@ fn worktree_timeout_kills_process_group_including_grandchild_holding_pipes() {
 #[test]
 fn git_mutation_deadline_also_bounds_pipes_after_the_leader_exits() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("repo");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "repo");
     let repo = GitRepo::discover(&checkout).unwrap();
-    let mut request = ordinary_claim("T001");
-    request.git_config.git_bin = root.path().join("git");
-    request.git_config.timeout_secs = 1;
-    write_ready_unix_stub(
-        &request.git_config.git_bin,
-        "#!/bin/sh\n[ \"$1\" = --anvil-stub-readiness-probe ] && exit 0\nsleep 3 & exit 0\n",
-    );
-    let error = prepare_claim_worktree(&repo, &request).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            GitError::GitCommandTimedOut {
-                timeout_secs: 1,
-                ..
-            }
-        ),
-        "{error:?}"
-    );
+    assert_git_timeout(&repo, ordinary_claim("T001"), "sleep 3 & exit 0");
 }
 
 #[test]
@@ -2073,27 +1793,17 @@ fn worktree_scrubs_hostile_git_env_end_to_end() {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-
             // 1. Fake `git` asserts zero hostile `GIT_*` env vars leaked and
             //    `GIT_TERMINAL_PROMPT=0` is forced.
             let dump_file = repo_dir.parent().unwrap().join("env-dump.txt");
             let fake_git = repo_dir.parent().unwrap().join("check-env-git.sh");
             let script = format!(
-                "#!/bin/sh\nenv | grep '^GIT_' | sort > '{}'\nexit 42\n",
+                "env | grep '^GIT_' | sort > '{}'\nexit 42\n",
                 dump_file.display()
             );
-            fs::write(&fake_git, script).unwrap();
-            let mut perms = fs::metadata(&fake_git).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&fake_git, perms).unwrap();
+            write_ready_unix_stub(&fake_git, &script);
 
-            let mut req = ClaimWorktreeRequest::new(ClaimIsolationInput {
-                task_id: tid("T520"),
-                task_title: "Env check probe".to_owned(),
-                mode: ClaimIsolationMode::Worktree,
-                custom_worktree_path: None,
-            });
+            let mut req = worktree_claim("T520", "Env check probe");
             req.git_config = GitCommandConfig {
                 git_bin: fake_git,
                 timeout_secs: 5,
@@ -2121,12 +1831,7 @@ fn worktree_scrubs_hostile_git_env_end_to_end() {
         // 2. Real `git worktree add` succeeds cleanly despite all 28 poisoned `GIT_*` vars!
         let created = prepare_claim_worktree(
             &primary,
-            &ClaimWorktreeRequest::new(ClaimIsolationInput {
-                task_id: tid("T521"),
-                task_title: "Real git under poisoned env".to_owned(),
-                mode: ClaimIsolationMode::Worktree,
-                custom_worktree_path: None,
-            }),
+            &worktree_claim("T521", "Real git under poisoned env"),
         )
         .unwrap();
         assert!(created.created);
@@ -2136,8 +1841,7 @@ fn worktree_scrubs_hostile_git_env_end_to_end() {
     }
 
     let root = tempfile::tempdir().unwrap();
-    let repo_dir = root.path().join("env-scrub-repo");
-    let _c1 = init_repo(&repo_dir);
+    let repo_dir = checkout_in(&root, "env-scrub-repo");
 
     let exe = std::env::current_exe().unwrap();
     let mut cmd = Command::new(exe);
@@ -2161,8 +1865,8 @@ fn worktree_scrubs_hostile_git_env_end_to_end() {
 #[test]
 fn worktree_rollback_removes_newly_created_worktree_and_branch_even_from_non_head_base_ref() {
     let root = tempfile::tempdir().unwrap();
-    let repo_dir = root.path().join("rollback-git-repo");
-    let default = init_repo(&repo_dir);
+    let repo_dir = checkout_in(&root, "rollback-git-repo");
+    let default = git_head(&repo_dir);
     git_fixture(&repo_dir, &["checkout", "-b", "feature/divergent"]);
     git_fixture(
         &repo_dir,
@@ -2199,9 +1903,12 @@ fn worktree_rollback_removes_newly_created_worktree_and_branch_even_from_non_hea
     // 3. Safety guard: if commits were added on the worktree branch, rollback refuses
     //    destructive removal (non-force) so unmerged work is never lost!
     let created2 = prepare_claim_worktree(&primary, &req).unwrap();
-    fs::write(created2.worktree_root.join("extra.txt"), "work\n").unwrap();
-    git_fixture(&created2.worktree_root, &["add", "extra.txt"]);
-    git_fixture(&created2.worktree_root, &["commit", "-m", "agent commit"]);
+    commit_file(
+        &created2.worktree_root,
+        "extra.txt",
+        "work\n",
+        "agent commit",
+    );
     let err = rollback_created_claim_worktree(&primary, &created2, &GitCommandConfig::default())
         .expect_err("rollback must refuse to delete worktree with unmerged commits");
     assert!(matches!(err, GitError::DestructiveRemovalRefused { .. }));
@@ -2302,8 +2009,7 @@ fn worktree_t013_diagnoses_unreachable_host_absolute_git_pointers_without_leakin
 
     // 4. Orphan inspection surfaces `mount_diagnostic` when a registered worktree checkout
     //    points to an unreachable host-absolute path, without panicking.
-    let repo_dir = root.path().join("primary-with-host-wt");
-    let _c1 = init_repo(&repo_dir);
+    let repo_dir = checkout_in(&root, "primary-with-host-wt");
     let primary = GitRepo::discover(&repo_dir).unwrap();
     let fake_admin = primary
         .git_common_dir()
@@ -2347,6 +2053,8 @@ fn write_ready_unix_stub(path: &Path, script: &str) {
 
     {
         let mut file = fs::File::create(path).expect("create executable test stub");
+        file.write_all(b"#!/bin/sh\n[ \"$1\" = --anvil-stub-readiness-probe ] && exit 0\n")
+            .expect("write readiness probe");
         file.write_all(script.as_bytes())
             .expect("write executable test stub");
         file.sync_all().expect("sync executable test stub");
@@ -2363,7 +2071,14 @@ fn write_ready_unix_stub(path: &Path, script: &str) {
             .arg("--anvil-stub-readiness-probe")
             .output()
         {
-            Ok(_) => return,
+            Ok(output) => {
+                assert!(
+                    output.status.success(),
+                    "stub {} failed readiness",
+                    path.display()
+                );
+                return;
+            }
             Err(err)
                 if err.kind() == ErrorKind::ExecutableFileBusy && Instant::now() < deadline =>
             {
@@ -2378,8 +2093,7 @@ fn write_ready_unix_stub(path: &Path, script: &str) {
 #[test]
 fn worktree_t013_diagnoses_simulated_git_ownership_errors_and_redacts_paths_and_secrets() {
     let root = tempfile::tempdir().unwrap();
-    let repo_dir = root.path().join("ownership-repo");
-    let _c1 = init_repo(&repo_dir);
+    let repo_dir = checkout_in(&root, "ownership-repo");
     let primary = GitRepo::discover(&repo_dir).unwrap();
 
     let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
@@ -2387,9 +2101,7 @@ fn worktree_t013_diagnoses_simulated_git_ownership_errors_and_redacts_paths_and_
     write_ready_unix_stub(
         &fake_git,
         &format!(
-            "#!/bin/sh\n\
-             if [ \"${{1:-}}\" = \"--anvil-stub-readiness-probe\" ]; then exit 0; fi\n\
-             echo \"fatal: detected dubious ownership in repository at '/home/secret-owner/private-repo'\" >&2\n\
+            "echo \"fatal: detected dubious ownership in repository at '/home/secret-owner/private-repo'\" >&2\n\
              echo \"To add an exception for this directory, call:\" >&2\n\
              echo \"\\tgit config --global --add safe.directory /home/secret-owner/private-repo\" >&2\n\
              echo \"token={secret}\" >&2\n\
@@ -2424,12 +2136,7 @@ fn worktree_t013_diagnoses_simulated_git_ownership_errors_and_redacts_paths_and_
     );
 
     // 2. Mutating worktree operation hitting simulated dubious ownership returns `GitError::MountDiagnostic`.
-    let mut req = ClaimWorktreeRequest::new(ClaimIsolationInput {
-        task_id: tid("T701"),
-        task_title: "Ownership Error".to_owned(),
-        mode: ClaimIsolationMode::Worktree,
-        custom_worktree_path: None,
-    });
+    let mut req = worktree_claim("T701", "Ownership Error");
     req.git_config = git_cfg;
     let err = prepare_claim_worktree(&primary, &req).expect_err(
         "worktree creation must surface structured mount diagnostic on dubious ownership",
@@ -2475,12 +2182,11 @@ fn worktree_t007_ownership_diagnostic_handles_concurrency_and_explicit_fixture_f
     use std::os::unix::fs::PermissionsExt;
 
     let root = tempfile::tempdir().unwrap();
-    let repo_dir = root.path().join("ownership-repo");
-    let _c1 = init_repo(&repo_dir);
+    let repo_dir = checkout_in(&root, "ownership-repo");
     let primary = GitRepo::discover(&repo_dir).unwrap();
 
-    let other_repo_dir = root.path().join("unrelated-repo");
-    let other_head = init_repo(&other_repo_dir);
+    let other_repo_dir = checkout_in(&root, "unrelated-repo");
+    let other_head = git_head(&other_repo_dir);
 
     let secret = "ghp_9876543210zyxwvutsrqponmlkjihgfedcba";
 
@@ -2526,9 +2232,7 @@ fn worktree_t007_ownership_diagnostic_handles_concurrency_and_explicit_fixture_f
     write_ready_unix_stub(
         &fake_git,
         &format!(
-            "#!/bin/sh\n\
-             if [ \"${{1:-}}\" = \"--anvil-stub-readiness-probe\" ]; then exit 0; fi\n\
-             echo \"fatal: detected dubious ownership in repository at '/home/private-user/client-repo'\" >&2\n\
+            "echo \"fatal: detected dubious ownership in repository at '/home/private-user/client-repo'\" >&2\n\
              echo \"token={secret}\" >&2\n\
              exit 128\n"
         ),
@@ -2542,7 +2246,7 @@ fn worktree_t007_ownership_diagnostic_handles_concurrency_and_explicit_fixture_f
     let expected_head = other_head.clone();
     let worker = std::thread::spawn(move || {
         for _ in 0..8 {
-            let head = git_fixture(&concurrent_repo, &["rev-parse", "HEAD"]);
+            let head = git_head(&concurrent_repo);
             assert_eq!(head, expected_head);
         }
     });
@@ -2553,12 +2257,7 @@ fn worktree_t007_ownership_diagnostic_handles_concurrency_and_explicit_fixture_f
             .expect("ownership mismatch must be reported");
         assert_eq!(diag.kind, GitMountDiagnosticKind::OwnershipMismatch);
 
-        let mut req = ClaimWorktreeRequest::new(ClaimIsolationInput {
-            task_id: tid(&format!("T71{idx}")),
-            task_title: "Concurrent Ownership".to_owned(),
-            mode: ClaimIsolationMode::Worktree,
-            custom_worktree_path: None,
-        });
+        let mut req = worktree_claim(&format!("T71{idx}"), "Concurrent Ownership");
         req.git_config = git_cfg.clone();
         let err = prepare_claim_worktree(&primary, &req).expect_err("must surface ownership error");
         assert!(
@@ -2582,8 +2281,7 @@ fn worktree_t007_ownership_diagnostic_handles_concurrency_and_explicit_fixture_f
 #[test]
 fn disjoint_claims_do_not_confuse_a_task_like_title_with_a_prd_prefix() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("project");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "project");
     let repo = GitRepo::discover(&checkout).unwrap();
     for (id, title) in [
         ("billing:T001", "T002 fix"),
@@ -2609,10 +2307,7 @@ fn claim_target_excludes_reserved_state_and_unrelated_checkouts_before_creation(
     let other = base.join("other");
     init_repo(&other);
     let linked = base.join("linked");
-    git_fixture(
-        &other,
-        &["worktree", "add", "-b", "other", linked.to_str().unwrap()],
-    );
+    add_worktree(&other, "other", &linked);
     for target in [
         PathBuf::from(".anvil/copy"),
         base.join("nested/.ANVIL/copy"),
@@ -2641,8 +2336,7 @@ fn claim_target_excludes_reserved_state_and_unrelated_checkouts_before_creation(
 #[test]
 fn claim_target_refuses_reserved_resume_coordinates_before_discovery() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("project");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "project");
     let repo = GitRepo::discover(&checkout).unwrap();
     let claim = prepare_claim_worktree(&repo, &ordinary_claim("T001")).unwrap();
     let mut request = prior_claim(&claim);
@@ -2662,8 +2356,8 @@ fn claim_target_refuses_reserved_resume_coordinates_before_discovery() {
 #[test]
 fn local_default_survives_a_stale_registration_without_a_branch() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("project");
-    let trunk = init_repo(&checkout);
+    let checkout = checkout_in(&root, "project");
+    let trunk = git_head(&checkout);
     git_fixture(&checkout, &["branch", "-m", "trunk"]);
     let repo = GitRepo::discover(&checkout).unwrap();
     let first = prepare_claim_worktree(&repo, &ordinary_claim("T001")).unwrap();
@@ -2682,8 +2376,7 @@ fn local_default_survives_a_stale_registration_without_a_branch() {
 #[test]
 fn absolute_macos_system_alias_resolves_to_its_physical_checkout() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
-    let checkout = root.path().join("project");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "project");
     let repo = GitRepo::discover(&checkout).unwrap();
     let mut request = ordinary_claim("T001");
     request.isolation.custom_worktree_path = Some(root.path().join("alias"));
@@ -2698,8 +2391,7 @@ fn absolute_macos_system_alias_resolves_to_its_physical_checkout() {
 #[test]
 fn claim_accepts_normal_windows_paths_but_never_creates_a_parent_in_the_repository() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("project");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "project");
     let repo = GitRepo::discover(&checkout).unwrap();
     let mut request = ordinary_claim("T001");
     request.isolation.custom_worktree_path = Some(checkout.join("new/inner"));
@@ -2717,8 +2409,7 @@ fn claim_accepts_normal_windows_paths_but_never_creates_a_parent_in_the_reposito
 #[test]
 fn claim_refuses_windows_unc_network_paths_without_mutating_targets() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("project");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "project");
     let repo = GitRepo::discover(&checkout).unwrap();
 
     for unc in [
@@ -2768,8 +2459,7 @@ fn claim_refuses_windows_unc_network_paths_without_mutating_targets() {
 #[test]
 fn mixed_case_legacy_branch_detection_excludes_the_new_qualified_format() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("project");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "project");
     let id = tid("Billing:T123");
     let branch = format_agent_branch_name(&id, "Fix payment");
     git_fixture(&checkout, &["branch", &branch]);
@@ -2782,8 +2472,7 @@ fn mixed_case_legacy_branch_detection_excludes_the_new_qualified_format() {
 #[test]
 fn reserved_registration_cannot_block_or_join_an_unrelated_claim() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("project");
-    init_repo(&checkout);
+    let checkout = checkout_in(&root, "project");
     let repo = GitRepo::discover(&checkout).unwrap();
     let registration = repo.git_common_dir().join("worktrees/stale");
     fs::create_dir_all(&registration).unwrap();
@@ -2815,8 +2504,8 @@ fn reserved_registration_cannot_block_or_join_an_unrelated_claim() {
 #[test]
 fn linked_claim_checks_its_own_registration_without_opening_unrelated_checkouts() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("checkout");
-    let head = init_repo(&checkout);
+    let checkout = checkout_in(&root, "checkout");
+    let head = git_head(&checkout);
     git_fixture(&checkout, &["worktree", "add", "-b", "harness", "../tool"]);
     let linked = root.path().join("tool");
     let repo = GitRepo::discover(&linked).unwrap();

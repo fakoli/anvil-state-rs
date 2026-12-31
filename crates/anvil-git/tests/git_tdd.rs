@@ -2,61 +2,35 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anvil_core::WorktreeKind;
 use anvil_git::{
-    ANVIL_MANAGED_WORKTREE_MARKER, FileStatusKind, GitError, GitRepo, RepositoryIdentity,
-    StatusOptions, detect_worktree_kind, inspect_repository,
+    ANVIL_MANAGED_WORKTREE_MARKER, FileStatusKind, GitError, GitRepo, StatusOptions,
+    detect_worktree_kind, inspect_repository,
 };
 
-/// Test fixture helper: invokes `git` ONLY to construct ground-truth temporary test repositories
-/// (never called by `anvil-git` library code).
-fn git_fixture(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_AUTHOR_NAME", "Anvil Test")
-        .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
-        .env("GIT_COMMITTER_NAME", "Anvil Test")
-        .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(args)
-        .output()
-        .expect("git binary must be available for test fixture setup");
-    assert!(
-        out.status.success(),
-        "git {:?} failed in {}: stdout={}, stderr={}",
-        args,
-        dir.display(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
-}
+mod support;
+use support::{
+    add_worktree, assert_strict_json, commit_file, git_fixture, git_head, initialize_repo,
+};
 
-fn init_repo_with_commit(dir: &Path) -> String {
-    fs::create_dir_all(dir).unwrap();
-    git_fixture(dir, &["init", "-b", "main"]);
-    fs::create_dir_all(dir.join("crates/mod/sub")).unwrap();
-    fs::write(dir.join("README.md"), "# Anvil Git Fixture\n").unwrap();
-    fs::write(
-        dir.join("crates/mod/sub/lib.rs"),
-        "pub fn ok() -> bool { true }\n",
-    )
-    .unwrap();
-    git_fixture(dir, &["add", "."]);
-    git_fixture(dir, &["commit", "-m", "initial commit"]);
-    git_fixture(dir, &["rev-parse", "HEAD"])
+fn init_repo(dir: &Path) {
+    initialize_repo(
+        dir,
+        &[
+            ("README.md", "# Anvil Git Fixture\n"),
+            ("crates/mod/sub/lib.rs", "pub fn ok() -> bool { true }\n"),
+        ],
+    );
 }
 
 #[test]
 fn git_worktree_kind_and_shared_canonical_identity_across_primary_harness_and_anvil_managed() {
     let root = tempfile::tempdir().unwrap();
     let primary_dir = root.path().join("repo-main");
-    let _c1 = init_repo_with_commit(&primary_dir);
+    init_repo(&primary_dir);
 
-    // 1. Primary checkout (root, nested subdirectory, and file path inside repo)
+    // Primary checkout (root, nested subdirectory, and file path inside repo)
     let primary = GitRepo::discover(&primary_dir).unwrap();
     assert_eq!(primary.worktree_kind(), WorktreeKind::Primary);
     assert!(!primary.identity().is_linked_worktree);
@@ -80,115 +54,58 @@ fn git_worktree_kind_and_shared_canonical_identity_across_primary_harness_and_an
         WorktreeKind::Primary
     );
 
-    // 2. Harness-created linked worktree (sibling dir named `wt-harness` must NOT be misclassified)
+    // Classify paths independently from their branch, then check the same
+    // identity invariants for every linked checkout.
+    let add_linked = |path: &Path, branch: &str, kind| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        add_worktree(&primary_dir, branch, path);
+        let linked = GitRepo::discover(path).unwrap();
+        assert_eq!(linked.worktree_kind(), kind, "{}", path.display());
+        assert!(linked.identity().is_linked_worktree);
+        assert_eq!(linked.canonical_repo_root(), primary.canonical_repo_root());
+        assert_eq!(linked.git_common_dir(), primary.git_common_dir());
+        assert_eq!(linked.repository_id(), primary.repository_id());
+        assert_ne!(linked.git_dir(), primary.git_dir());
+        linked
+    };
     let harness_sibling = root.path().join("wt-harness");
-    git_fixture(
-        &primary_dir,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "harness/session-1",
-            harness_sibling.to_str().unwrap(),
-        ],
+    let harness_repo = add_linked(
+        &harness_sibling,
+        "harness/session-1",
+        WorktreeKind::LinkedHarness,
     );
-    let harness_repo = GitRepo::discover(&harness_sibling).unwrap();
-    assert_eq!(harness_repo.worktree_kind(), WorktreeKind::LinkedHarness);
-    assert!(harness_repo.identity().is_linked_worktree);
     assert_eq!(
         harness_repo.identity().worktree_name.as_deref(),
         Some("wt-harness")
     );
     assert_eq!(
-        harness_repo.canonical_repo_root(),
-        primary.canonical_repo_root()
-    );
-    assert_eq!(harness_repo.git_common_dir(), primary.git_common_dir());
-    assert_eq!(harness_repo.repository_id(), primary.repository_id());
-    assert_ne!(harness_repo.git_dir(), primary.git_dir());
-    assert_eq!(
         detect_worktree_kind(harness_sibling.join("crates/mod/sub")).unwrap(),
         WorktreeKind::LinkedHarness
     );
-
-    // 3. Harness-created linked worktree under `.claude/worktrees/wt-t001` stays `linked_harness`
-    let claude_wt = primary_dir.join(".claude/worktrees/wt-t001");
-    fs::create_dir_all(claude_wt.parent().unwrap()).unwrap();
-    git_fixture(
-        &primary_dir,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "harness/claude-1",
-            claude_wt.to_str().unwrap(),
-        ],
+    add_linked(
+        &primary_dir.join(".claude/worktrees/wt-t001"),
+        "harness/claude-1",
+        WorktreeKind::LinkedHarness,
     );
-    let claude_repo = GitRepo::discover(&claude_wt).unwrap();
-    assert_eq!(claude_repo.worktree_kind(), WorktreeKind::LinkedHarness);
-    assert_eq!(claude_repo.repository_id(), primary.repository_id());
-    assert_eq!(
-        claude_repo.canonical_repo_root(),
-        primary.canonical_repo_root()
+    add_linked(
+        &primary_dir.join(".worktrees/t001-impl"),
+        "agent/t001-impl",
+        WorktreeKind::AnvilManaged,
     );
-
-    // 4. Anvil-managed worktree inside `<repo>/.worktrees/t001-impl`
-    let anvil_inrepo_wt = primary_dir.join(".worktrees/t001-impl");
-    fs::create_dir_all(anvil_inrepo_wt.parent().unwrap()).unwrap();
-    git_fixture(
-        &primary_dir,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "agent/t001-impl",
-            anvil_inrepo_wt.to_str().unwrap(),
-        ],
-    );
-    let anvil_inrepo = GitRepo::discover(&anvil_inrepo_wt).unwrap();
-    assert_eq!(anvil_inrepo.worktree_kind(), WorktreeKind::AnvilManaged);
-    assert!(anvil_inrepo.identity().is_linked_worktree);
-    assert_eq!(
-        anvil_inrepo.canonical_repo_root(),
-        primary.canonical_repo_root()
-    );
-    assert_eq!(anvil_inrepo.git_common_dir(), primary.git_common_dir());
-    assert_eq!(anvil_inrepo.repository_id(), primary.repository_id());
-
-    // 5. Anvil-managed sibling worktree (`wt-t015.1`)
     let anvil_sibling_wt = root.path().join("wt-t015.1");
-    git_fixture(
-        &primary_dir,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "agent/t015.1-git",
-            anvil_sibling_wt.to_str().unwrap(),
-        ],
+    let anvil_sibling = add_linked(
+        &anvil_sibling_wt,
+        "agent/t015.1-git",
+        WorktreeKind::AnvilManaged,
     );
-    let anvil_sibling = GitRepo::discover(&anvil_sibling_wt).unwrap();
-    assert_eq!(anvil_sibling.worktree_kind(), WorktreeKind::AnvilManaged);
-    assert_eq!(
-        anvil_sibling.canonical_repo_root(),
-        primary.canonical_repo_root()
-    );
-    assert_eq!(anvil_sibling.repository_id(), primary.repository_id());
 
-    // 6. Custom-named linked worktree marked with `<git_dir>/anvil-managed` regular file
+    // A custom name requires a regular marker in the linked git directory.
     let marked_wt = root.path().join("custom-isolated-dir");
-    git_fixture(
-        &primary_dir,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "agent/custom-marked",
-            marked_wt.to_str().unwrap(),
-        ],
+    let before_marker = add_linked(
+        &marked_wt,
+        "agent/custom-marked",
+        WorktreeKind::LinkedHarness,
     );
-    let before_marker = GitRepo::discover(&marked_wt).unwrap();
-    assert_eq!(before_marker.worktree_kind(), WorktreeKind::LinkedHarness);
     fs::write(
         before_marker.git_dir().join(ANVIL_MANAGED_WORKTREE_MARKER),
         "v1\n",
@@ -198,21 +115,15 @@ fn git_worktree_kind_and_shared_canonical_identity_across_primary_harness_and_an
     assert_eq!(after_marker.worktree_kind(), WorktreeKind::AnvilManaged);
     assert_eq!(after_marker.repository_id(), primary.repository_id());
 
-    // 7. Symlinked marker inside `<git_dir>/anvil-managed` MUST NOT spoof `AnvilManaged`
+    // Symlinked marker inside `<git_dir>/anvil-managed` MUST NOT spoof `AnvilManaged`
     #[cfg(unix)]
     {
         let spoof_wt = root.path().join("symlink-marker-wt");
-        git_fixture(
-            &primary_dir,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                "harness/spoof-marker",
-                spoof_wt.to_str().unwrap(),
-            ],
+        let spoof_repo = add_linked(
+            &spoof_wt,
+            "harness/spoof-marker",
+            WorktreeKind::LinkedHarness,
         );
-        let spoof_repo = GitRepo::discover(&spoof_wt).unwrap();
         let target_file = root.path().join("outside-marker.txt");
         fs::write(&target_file, "spoof\n").unwrap();
         std::os::unix::fs::symlink(
@@ -226,7 +137,7 @@ fn git_worktree_kind_and_shared_canonical_identity_across_primary_harness_and_an
         );
     }
 
-    // 8. Symlink pointing to an Anvil-managed worktree resolves identically
+    // Symlink pointing to an Anvil-managed worktree resolves identically
     #[cfg(unix)]
     {
         let link_path = root.path().join("link-to-anvil-wt");
@@ -235,9 +146,9 @@ fn git_worktree_kind_and_shared_canonical_identity_across_primary_harness_and_an
         assert_eq!(&via_link, anvil_sibling.identity());
     }
 
-    // 9. Independent clone with identical directory basename (`clone-b/repo-main`) MUST have distinct identity!
+    // Independent clone with identical directory basename (`clone-b/repo-main`) MUST have distinct identity!
     let clone_b = root.path().join("clone-b/repo-main");
-    let _c_other = init_repo_with_commit(&clone_b);
+    init_repo(&clone_b);
     let other_repo = GitRepo::discover(&clone_b).unwrap();
     assert_eq!(other_repo.worktree_kind(), WorktreeKind::Primary);
     assert_ne!(
@@ -247,7 +158,7 @@ fn git_worktree_kind_and_shared_canonical_identity_across_primary_harness_and_an
     assert_ne!(other_repo.git_common_dir(), primary.git_common_dir());
     assert_ne!(other_repo.repository_id(), primary.repository_id());
 
-    // 10. `list_linked_worktrees()` enumerates all linked worktrees cleanly from both primary & linked
+    // `list_linked_worktrees()` enumerates all linked worktrees cleanly from both primary & linked
     let listed_from_primary = primary.list_linked_worktrees().unwrap();
     let listed_from_linked = anvil_sibling.list_linked_worktrees().unwrap();
     assert_eq!(listed_from_primary, listed_from_linked);
@@ -263,28 +174,19 @@ fn git_worktree_kind_and_shared_canonical_identity_across_primary_harness_and_an
             .any(|w| w.name == "wt-harness" && w.worktree_kind == WorktreeKind::LinkedHarness)
     );
 
-    // 11. RepositoryIdentity JSON round-trip + deny_unknown_fields check
-    let val = serde_json::to_value(anvil_sibling.identity()).unwrap();
-    let rt: RepositoryIdentity = serde_json::from_value(val.clone()).unwrap();
-    assert_eq!(&rt, anvil_sibling.identity());
-    let mut bad = val;
-    bad.as_object_mut()
-        .unwrap()
-        .insert("unexpected".to_owned(), serde_json::json!(1));
-    assert!(serde_json::from_value::<RepositoryIdentity>(bad).is_err());
+    assert_strict_json(anvil_sibling.identity());
 }
 
 #[test]
 fn git_plumbing_rev_parse_merge_base_is_ancestor_and_head_info_match_git_cli() {
     let dir = tempfile::tempdir().unwrap();
     let repo_dir = dir.path().join("plumbing-repo");
-    let c1 = init_repo_with_commit(&repo_dir);
+    init_repo(&repo_dir);
+    let c1 = git_head(&repo_dir);
 
     // Commit C2 on main + annotated tag `v1.0`
-    fs::write(repo_dir.join("main.txt"), "c2\n").unwrap();
-    git_fixture(&repo_dir, &["add", "main.txt"]);
-    git_fixture(&repo_dir, &["commit", "-m", "commit c2"]);
-    let c2 = git_fixture(&repo_dir, &["rev-parse", "HEAD"]);
+    commit_file(&repo_dir, "main.txt", "c2\n", "commit c2");
+    let c2 = git_head(&repo_dir);
     git_fixture(
         &repo_dir,
         &["tag", "-a", "v1.0", "-m", "annotated tag v1.0"],
@@ -293,29 +195,21 @@ fn git_plumbing_rev_parse_merge_base_is_ancestor_and_head_info_match_git_cli() {
 
     // Feature branch diverging from C2: F1 -> F2
     git_fixture(&repo_dir, &["checkout", "-b", "feature/plumbing"]);
-    fs::write(repo_dir.join("feat.txt"), "f1\n").unwrap();
-    git_fixture(&repo_dir, &["add", "feat.txt"]);
-    git_fixture(&repo_dir, &["commit", "-m", "feat f1"]);
-    let f1 = git_fixture(&repo_dir, &["rev-parse", "HEAD"]);
-    fs::write(repo_dir.join("feat.txt"), "f2\n").unwrap();
-    git_fixture(&repo_dir, &["add", "feat.txt"]);
-    git_fixture(&repo_dir, &["commit", "-m", "feat f2"]);
-    let f2 = git_fixture(&repo_dir, &["rev-parse", "HEAD"]);
+    commit_file(&repo_dir, "feat.txt", "f1\n", "feat f1");
+    let f1 = git_head(&repo_dir);
+    commit_file(&repo_dir, "feat.txt", "f2\n", "feat f2");
+    let f2 = git_head(&repo_dir);
 
     // Advance main to C3
     git_fixture(&repo_dir, &["checkout", "main"]);
-    fs::write(repo_dir.join("main.txt"), "c3\n").unwrap();
-    git_fixture(&repo_dir, &["add", "main.txt"]);
-    git_fixture(&repo_dir, &["commit", "-m", "commit c3"]);
-    let c3 = git_fixture(&repo_dir, &["rev-parse", "HEAD"]);
+    commit_file(&repo_dir, "main.txt", "c3\n", "commit c3");
+    let c3 = git_head(&repo_dir);
 
     // Create an orphan branch with disjoint history
     git_fixture(&repo_dir, &["checkout", "--orphan", "orphan-root"]);
     git_fixture(&repo_dir, &["rm", "-rf", "."]);
-    fs::write(repo_dir.join("orphan.txt"), "disjoint\n").unwrap();
-    git_fixture(&repo_dir, &["add", "orphan.txt"]);
-    git_fixture(&repo_dir, &["commit", "-m", "orphan commit"]);
-    let orphan_sha = git_fixture(&repo_dir, &["rev-parse", "HEAD"]);
+    commit_file(&repo_dir, "orphan.txt", "disjoint\n", "orphan commit");
+    let orphan_sha = git_head(&repo_dir);
 
     // Return to main
     git_fixture(&repo_dir, &["checkout", "main"]);
@@ -392,7 +286,7 @@ fn git_plumbing_rev_parse_merge_base_is_ancestor_and_head_info_match_git_cli() {
 fn git_status_read_only_staged_unstaged_untracked_gitignore_worktrees_ignore_and_immutability() {
     let dir = tempfile::tempdir().unwrap();
     let repo_dir = dir.path().join("status-repo");
-    let _c1 = init_repo_with_commit(&repo_dir);
+    init_repo(&repo_dir);
 
     // Add `.gitignore` and commit so ignored files are never reported dirty
     fs::write(repo_dir.join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
@@ -448,16 +342,7 @@ fn git_status_read_only_staged_unstaged_untracked_gitignore_worktrees_ignore_and
     )
     .unwrap();
     let nested_wt = repo_dir.join(".worktrees/t001-worker");
-    git_fixture(
-        &repo_dir,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "agent/t001-worker",
-            nested_wt.to_str().unwrap(),
-        ],
-    );
+    add_worktree(&repo_dir, "agent/t001-worker", &nested_wt);
     assert_eq!(
         detect_worktree_kind(&nested_wt).unwrap(),
         WorktreeKind::AnvilManaged
@@ -597,7 +482,7 @@ fn git_status_read_only_staged_unstaged_untracked_gitignore_worktrees_ignore_and
     #[cfg(unix)]
     {
         let tc_dir = dir.path().join("typechange-repo");
-        let _ = init_repo_with_commit(&tc_dir);
+        init_repo(&tc_dir);
         fs::write(tc_dir.join("target.txt"), "target\n").unwrap();
         fs::write(tc_dir.join("switch_me"), "regular file\n").unwrap();
         git_fixture(&tc_dir, &["add", "."]);
@@ -681,7 +566,7 @@ fn git_fail_closed_non_repo_bare_repo_linked_bare_worktree_and_zero_subprocess_g
 
     // 2. Bare repository fails closed with BareRepositoryUnsupported
     let src_repo = dir.path().join("seed-repo");
-    let _c1 = init_repo_with_commit(&src_repo);
+    init_repo(&src_repo);
     let bare_dir = dir.path().join("bare-origin.git");
     git_fixture(
         dir.path(),
@@ -700,26 +585,8 @@ fn git_fail_closed_non_repo_bare_repo_linked_bare_worktree_and_zero_subprocess_g
     // 3. Linked worktrees attached to a bare repository succeed and share canonical identity!
     let bare_wt_harness = dir.path().join("bare-harness-wt");
     let bare_wt_anvil = dir.path().join("wt-t099");
-    git_fixture(
-        &bare_dir,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "harness/from-bare",
-            bare_wt_harness.to_str().unwrap(),
-        ],
-    );
-    git_fixture(
-        &bare_dir,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "agent/t099-from-bare",
-            bare_wt_anvil.to_str().unwrap(),
-        ],
-    );
+    add_worktree(&bare_dir, "harness/from-bare", &bare_wt_harness);
+    add_worktree(&bare_dir, "agent/t099-from-bare", &bare_wt_anvil);
     let r_harness = GitRepo::discover(&bare_wt_harness).unwrap();
     let r_anvil = GitRepo::discover(&bare_wt_anvil).unwrap();
     assert_eq!(r_harness.worktree_kind(), WorktreeKind::LinkedHarness);
