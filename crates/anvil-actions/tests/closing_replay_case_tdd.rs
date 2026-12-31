@@ -1,4 +1,4 @@
-//! A retained reviewer commit can be written in uppercase even though Git prints lowercase.
+//! Closing confirmation, replay and repair on real Git histories.
 #![allow(clippy::unwrap_used)]
 #[path = "support/closing.rs"]
 mod closing;
@@ -7,15 +7,34 @@ mod project;
 
 use anvil_actions::{
     apply::apply_landed,
-    closing::{prepare_closing_review_folder, record_due_reviews_if_landed},
+    closing::{
+        ClosingReviewWorkspace, prepare_closing_review_folder, record_due_reviews_if_landed,
+    },
     findings::{
         poll_closing_findings_once_with_config, route_confirmed_findings, verify_closing_report,
     },
 };
-use anvil_core::Timestamp;
+use anvil_core::{TaskId, Timestamp};
+use anvil_store::{ClosingReviewView, Store};
 use closing::{complete_task, git, prepare};
 use project::{actor, fixture};
-use std::fs;
+use std::{fs, path::Path};
+
+fn prepare_review(
+    store: &Store,
+    repo: &Path,
+    task: &TaskId,
+) -> (ClosingReviewView, ClosingReviewWorkspace) {
+    let now = Timestamp::now();
+    let (head, _) = complete_task(store, repo, task, &actor(), now, true);
+    apply_landed(store, task, Some(&head), None, &actor(), now).unwrap();
+    let review = record_due_reviews_if_landed(store, repo, "main", &actor(), now)
+        .unwrap()
+        .remove(0);
+    let workspace =
+        prepare_closing_review_folder(store, repo, &review, &Default::default()).unwrap();
+    (review, workspace)
+}
 
 #[test]
 fn uppercase_reviewer_test_commit_replays_and_resolves_on_repair() {
@@ -33,16 +52,13 @@ fn uppercase_reviewer_test_commit_replays_and_resolves_on_repair() {
     )
     .unwrap();
     fs::create_dir(repo.join("src")).unwrap();
-    fs::write(repo.join("src/lib.rs"), "pub const READY: bool = false;\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub const READY: bool = true;\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "initial implementation"]);
-    let (head, _) = complete_task(&store, &repo, &task, &actor(), Timestamp::now(), true);
-    apply_landed(&store, &task, Some(&head), None, &actor(), Timestamp::now()).unwrap();
-    let review = record_due_reviews_if_landed(&store, &repo, "main", &actor(), Timestamp::now())
-        .unwrap()
-        .remove(0);
-    let workspace =
-        prepare_closing_review_folder(&store, &repo, &review, &Default::default()).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub const READY: bool = false;\n").unwrap();
+    git(&repo, &["commit", "-qam", "break readiness"]);
+    let (review, workspace) = prepare_review(&store, &repo, &task);
+    let head = &review.integrated_commit;
     let copy = &workspace.copy_dir;
     fs::create_dir(copy.join("tests")).unwrap();
     fs::write(
@@ -53,7 +69,7 @@ fn uppercase_reviewer_test_commit_replays_and_resolves_on_repair() {
     git(copy, &["add", "tests/replay.rs"]);
     git(copy, &["commit", "-qm", "test readiness"]);
     let test_commit = git(copy, &["rev-parse", "HEAD"]).to_ascii_uppercase();
-    git(copy, &["checkout", "--detach", &head]);
+    git(copy, &["checkout", "--detach", head]);
     let report = serde_json::json!({
         "prd_id": review.prd_id, "review_id": review.review_id, "integrated_commit": head,
         "requirements": [{"req_id": "R001", "status": "not_met"}],
@@ -96,4 +112,171 @@ fn uppercase_reviewer_test_commit_replays_and_resolves_on_repair() {
     )
     .unwrap();
     assert_eq!(result.resolved_count, 1, "{result:?}");
+}
+
+// The stubs emit runner diagnostics only. The checkout, task, evidence, routing and replay are real.
+#[cfg(unix)]
+#[test]
+fn assertion_identity_survives_confirmation_routing_and_repair() {
+    use anvil_actions::findings::ClosingVerificationConfig;
+    use std::os::unix::fs::PermissionsExt;
+
+    for (command, path, source, failed, passed) in [
+        (
+            "pytest tests/test_history.py",
+            "tests/test_history.py",
+            "def test_rows():\n    assert ready()\n    assert complete()\n",
+            "tests/test_history.py:2: AssertionError\nFAILED tests/test_history.py::test_rows - assert False\n1 failed in 0.01s",
+            "PASSED tests/test_history.py::test_rows\n1 passed in 0.01s",
+        ),
+        (
+            "vitest run tests/rows.test.mjs",
+            "tests/rows.test.mjs",
+            "test('test_rows', () => {\n  expect(ready()).toBe(true)\n  expect(complete()).toBe(true)\n})\n",
+            "FAIL  tests/rows.test.mjs > test_rows\nAssertionError: expected true\n ❯ tests/rows.test.mjs:2:3\n Tests 1 failed (1)",
+            "✓ tests/rows.test.mjs > test_rows 1ms\n Tests 1 passed (1)",
+        ),
+        (
+            "node --test tests/rows.test.mjs",
+            "tests/rows.test.mjs",
+            "test('test_rows', () => {\n  assert.ok(ready())\n  assert.ok(complete())\n})\n",
+            "✖ test_rows (1ms)\nℹ tests 1\nℹ suites 0\nℹ pass 0\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1\n✖ failing tests:\n✖ test_rows (1ms)\n  AssertionError [ERR_ASSERTION]: expected\n    at TestContext.<anonymous> (tests/rows.test.mjs:2:3)",
+            "✔ test_rows (1ms)\nℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1",
+        ),
+        (
+            "go test .",
+            "runner_test.go",
+            "func Test_test_rows(t *testing.T) {\n  t.Error(first)\n  t.Fatal(second)\n}\n",
+            "=== RUN   Test_test_rows\n    runner_test.go:2: first\n--- FAIL: Test_test_rows (0.00s)\nFAIL\nFAIL\texample.test/demo\t0.003s\nFAIL",
+            "=== RUN   Test_test_rows\n--- PASS: Test_test_rows (0.00s)\nPASS\nok\texample.test/demo\t0.003s",
+        ),
+        (
+            "cargo nextest run",
+            "tests/rows.rs",
+            "#[test] fn test_rows() {\n  assert!(ready());\n  assert!(complete());\n}\n",
+            "FAIL [ 0.01s] demo::rows test_rows\nthread 'test_rows' panicked at tests/rows.rs:2:3:\nSummary [ 0.01s] 1 test run: 0 passed, 1 failed, 0 skipped",
+            "PASS [ 0.01s] demo::rows test_rows\nSummary [ 0.01s] 1 test run: 1 passed, 0 skipped",
+        ),
+    ] {
+        for (mode, confirmed, resolved) in [
+            ("different assertion", 0, 0),
+            ("different test", 0, 0),
+            ("missing identity", 0, 0),
+            ("sibling passed", 1, 0),
+            ("test changed", 1, 0),
+            ("real fix", 1, 1),
+        ] {
+            let (dir, store) = fixture();
+            let repo = dir.path().join("repo");
+            let task = prepare(&store, &repo, false).remove(0);
+            fs::create_dir(repo.join("tests")).unwrap();
+            fs::write(repo.join(path), source).unwrap();
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-qm", "test inputs"]);
+            fs::write(repo.join("broken"), "").unwrap();
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-qm", "break readiness"]);
+            let (review, workspace) = prepare_review(&store, &repo, &task);
+            let second = match mode {
+                "different assertion" => failed.replace(":2:", ":3:"),
+                "different test" => failed.replace("test_rows", "test_other"),
+                "missing identity" => failed.lines().last().unwrap().to_owned(),
+                _ => failed.to_owned(),
+            };
+            let stub = dir.path().join(command.split_whitespace().next().unwrap());
+            fs::write(
+                &stub,
+                format!(
+                    r#"#!/bin/sh
+if [ ! -f broken ]; then echo "{passed}"; exit 0; fi
+if [ -f skip ]; then echo "{other}"; exit 0; fi
+if [ -f "$0.ran" ]; then echo "{second}"; else echo "{failed}"; fi
+: > "$0.ran"
+exit {status}
+"#,
+                    other = passed.replace("test_rows", "test_other"),
+                    status = if command == "cargo nextest run" {
+                        100
+                    } else {
+                        1
+                    },
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+            let config = ClosingVerificationConfig {
+                path_override: Some(dir.path().into()),
+                low_priority: false,
+                timeout_secs: 10,
+            };
+            let report = serde_json::json!({
+                "requirements":[{"req_id":"R001","status":"could_not_tell"}],
+                "findings":[{"title":"Rows missing","user_impact":"Data missing","test_command":command}]
+            });
+            let result = verify_closing_report(
+                &store,
+                &repo,
+                &workspace,
+                &review,
+                &report.to_string(),
+                &config,
+                &actor(),
+                Timestamp::now(),
+            )
+            .unwrap();
+            let repairs =
+                route_confirmed_findings(&store, &review.review_id, &actor(), Timestamp::now())
+                    .unwrap()
+                    .created_tasks;
+            assert_eq!(
+                result.findings[0].runs.len(),
+                2,
+                "{command} {mode}: {result:?}"
+            );
+            assert_eq!(
+                (result.confirmed_count, repairs.len()),
+                (confirmed, confirmed),
+                "{command} {mode}: {result:?}"
+            );
+            if confirmed == 0 {
+                continue;
+            }
+            if mode == "sibling passed" {
+                fs::write(repo.join("skip"), "").unwrap();
+            } else {
+                fs::remove_file(repo.join("broken")).unwrap();
+                if mode == "test changed" {
+                    fs::write(repo.join(path), "pass\n").unwrap();
+                }
+            }
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-qm", mode]);
+            complete_task(&store, &repo, &repairs[0], &actor(), Timestamp::now(), true);
+            let replay = poll_closing_findings_once_with_config(
+                &store,
+                &repo,
+                "main",
+                &config,
+                &actor(),
+                Timestamp::now(),
+            )
+            .unwrap();
+            if resolved == 0 {
+                assert!(
+                    matches!(
+                        replay.actions.as_slice(),
+                        [
+                            anvil_actions::findings::ClosingFindingWatchAction::VerificationError { .. }
+                        ]
+                    ),
+                    "{command} {mode}: {replay:?}"
+                );
+                assert!(replay.reopened_tasks.is_empty());
+            }
+            assert_eq!(
+                replay.resolved_count, resolved,
+                "{command} {mode}: {replay:?}"
+            );
+        }
+    }
 }
