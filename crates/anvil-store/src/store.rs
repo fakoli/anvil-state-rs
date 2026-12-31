@@ -1396,43 +1396,32 @@ impl Store {
                 });
             }
 
+            let revision_conflict = |reason| StoreError::TaskRevisionConflict {
+                task_id: task.task_id.to_string(),
+                expected_revision: input.expected_revision,
+                actual_revision: task.revision,
+                reason,
+            };
             if task.revision != input.expected_revision {
-                return Err(StoreError::TaskRevisionConflict {
-                    task_id: task.task_id.to_string(),
-                    expected_revision: input.expected_revision,
-                    actual_revision: task.revision,
-                    reason: format!(
-                        "expected revision {}, found {}",
-                        input.expected_revision, task.revision
-                    ),
-                });
+                return Err(revision_conflict(format!(
+                    "expected revision {}, found {}",
+                    input.expected_revision, task.revision
+                )));
             }
             if let Some(expected_status) = input.expected_status
                 && expected_status != task.status
             {
-                return Err(StoreError::TaskRevisionConflict {
-                    task_id: task.task_id.to_string(),
-                    expected_revision: input.expected_revision,
-                    actual_revision: task.revision,
-                    reason: format!(
-                        "expected status {expected_status}, found {}",
-                        task.status
-                    ),
-                });
+                return Err(revision_conflict(format!(
+                    "expected status {expected_status}, found {}", task.status
+                )));
             }
             if let Some(expected_updated_at) = input.expected_updated_at
                 && expected_updated_at != task.updated_at
             {
-                return Err(StoreError::TaskRevisionConflict {
-                    task_id: task.task_id.to_string(),
-                    expected_revision: input.expected_revision,
-                    actual_revision: task.revision,
-                    reason: format!(
-                        "expected updated_at {}, found {}",
-                        expected_updated_at.to_rfc3339_z(),
-                        task.updated_at.to_rfc3339_z()
-                    ),
-                });
+                return Err(revision_conflict(format!(
+                    "expected updated_at {}, found {}",
+                    expected_updated_at.to_rfc3339_z(), task.updated_at.to_rfc3339_z()
+                )));
             }
 
             if input.title.is_none()
@@ -1448,190 +1437,54 @@ impl Store {
                 });
             }
 
-            let title = match input.title {
-                Some(raw) => Some(validate_single_line_task_text(
-                    &task.task_id,
-                    "title",
-                    &raw,
-                    MAX_TITLE_BYTES,
-                )?),
-                None => None,
-            };
-
-            let description = match input.description {
-                Some(raw) => {
-                    validate_multiline_task_text(
-                        &task.task_id,
-                        "description",
-                        &raw,
-                        MAX_TASK_DESCRIPTION_BYTES,
-                    )?;
-                    Some(raw)
-                }
-                None => None,
-            };
-
-            let acceptance_criteria = match input.acceptance_criteria {
-                Some(items) => {
-                    if items.len() > MAX_TASK_ACCEPTANCE_CRITERIA {
-                        return Err(StoreError::InvalidTaskRevision {
-                            task_id: task.task_id.to_string(),
-                            reason: format!(
-                                "acceptance_criteria count {} exceeds maximum {}",
-                                items.len(),
-                                MAX_TASK_ACCEPTANCE_CRITERIA
-                            ),
-                        });
-                    }
-                    let mut clean = Vec::with_capacity(items.len());
-                    for item in items {
-                        clean.push(validate_single_line_task_text(
-                            &task.task_id,
-                            "acceptance_criteria item",
-                            &item,
-                            MAX_TASK_CRITERION_BYTES,
-                        )?);
-                    }
-                    Some(clean)
-                }
-                None => None,
-            };
-
-            let verification_commands = match input.verification_commands {
-                Some(cmds) => {
-                    if cmds.len() > MAX_VERIFICATION_COMMANDS {
-                        return Err(StoreError::InvalidTaskRevision {
-                            task_id: task.task_id.to_string(),
-                            reason: format!(
-                                "verification_commands count {} exceeds maximum {}",
-                                cmds.len(),
-                                MAX_VERIFICATION_COMMANDS
-                            ),
-                        });
-                    }
-                    let mut clean = Vec::with_capacity(cmds.len());
-                    for cmd in cmds {
-                        clean.push(validate_single_line_task_text(
-                            &task.task_id,
-                            "verification_commands item",
-                            &cmd,
-                            MAX_COMMAND_BYTES,
-                        )?);
-                    }
-                    if task.unplanned
-                        && (clean.is_empty()
-                            || clean.iter().any(|cmd| !anvil_core::gates::is_effective_small_check(cmd)))
-                    {
-                        return Err(StoreError::InvalidTaskRevision {
-                            task_id: task.task_id.to_string(),
-                            reason: SMALL_CHECK_HINT.into(),
-                        });
-                    }
-                    Some(clean)
-                }
-                None => None,
-            };
-
-            let conflict_files = match input.likely_files {
-                Some(files) => {
-                    if files.len() > MAX_TASK_CONFLICT_FILES {
-                        return Err(StoreError::InvalidTaskRevision {
-                            task_id: task.task_id.to_string(),
-                            reason: format!(
-                                "likely_files count {} exceeds maximum {}",
-                                files.len(),
-                                MAX_TASK_CONFLICT_FILES
-                            ),
-                        });
-                    }
-                    let normalized = projection::normalize_unique_paths(&files)?;
-                    for path in &normalized {
-                        if contains_disallowed_secret_input(path) {
-                            return Err(StoreError::InvalidTaskRevision {
-                                task_id: task.task_id.to_string(),
-                                reason: "likely_files cannot contain secret literals".to_owned(),
-                            });
-                        }
-                    }
-                    Some(normalized)
-                }
-                None => None,
-            };
-
-            let note = match input.note {
-                Some(raw) => {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        validate_multiline_task_text(
-                            &task.task_id,
-                            "note",
-                            trimmed,
-                            MAX_TASK_REVISION_NOTE_BYTES,
-                        )?;
-                        Some(trimmed.to_owned())
-                    }
-                }
-                None => None,
-            };
-
-            if matches!(task.status, TaskStatus::Reviewed | TaskStatus::Ready) {
-                let effective_criteria = acceptance_criteria
-                    .as_deref()
-                    .unwrap_or(&task.acceptance_criteria);
-                let effective_commands = verification_commands
-                    .as_deref()
-                    .unwrap_or(&task.verification_contract.required_commands);
-                if effective_criteria.is_empty()
-                    || effective_criteria.iter().any(|c| c.trim().is_empty())
-                {
-                    return Err(StoreError::InvalidTaskRevision {
-                        task_id: task.task_id.to_string(),
-                        reason: format!(
-                            "cannot clear acceptance_criteria while task is in {} status",
-                            task.status
-                        ),
-                    });
-                }
-                if effective_commands.is_empty()
-                    || effective_commands.iter().any(|c| c.trim().is_empty())
-                {
-                    return Err(StoreError::InvalidTaskRevision {
-                        task_id: task.task_id.to_string(),
-                        reason: format!(
-                            "cannot clear verification_commands while task is in {} status",
-                            task.status
-                        ),
-                    });
-                }
-            }
-
-            let next_revision = task
-                .revision
-                .checked_add(1)
-                .filter(|&rev| i64::try_from(rev).is_ok())
-                .ok_or_else(|| StoreError::InvalidTaskRevision {
-                    task_id: task.task_id.to_string(),
-                    reason: "task revision counter overflow".to_owned(),
-                })?;
-
-            let payload = EventPayload::TaskRevised(TaskRevisedData {
+            let mut data = TaskRevisedData {
                 task_id: task.task_id,
-                revision: next_revision,
-                title,
-                description,
+                revision: task.revision,
+                title: input.title,
+                description: input.description,
                 priority: input.priority,
                 task_type: None,
-                acceptance_criteria,
-                verification_commands,
-                conflict_files,
+                acceptance_criteria: input.acceptance_criteria,
+                verification_commands: input.verification_commands,
+                conflict_files: input.likely_files,
                 depends_on: None,
                 approved_prd_revision: None,
                 resubmission_required_revision: None,
-                note,
-            });
-            self.append_and_project_locked(lock, conn, actor, now, payload)
+                note: input.note,
+            };
+            normalize_revision_text(&mut data, task.unplanned)?;
+            normalize_revision_files(&mut data)?;
+            normalize_revision_note(&mut data)?;
+
+            if matches!(task.status, TaskStatus::Reviewed | TaskStatus::Ready) {
+                for (field, items) in [
+                    (
+                        "acceptance_criteria",
+                        data.acceptance_criteria.as_ref().unwrap_or(&task.acceptance_criteria),
+                    ),
+                    (
+                        "verification_commands",
+                        data.verification_commands.as_ref()
+                            .unwrap_or(&task.verification_contract.required_commands),
+                    ),
+                ] {
+                    if items.is_empty() || items.iter().any(|value| value.trim().is_empty()) {
+                        return Err(StoreError::InvalidTaskRevision {
+                            task_id: data.task_id.to_string(),
+                            reason: format!("cannot clear {field} while task is in {} status", task.status),
+                        });
+                    }
+                }
+            }
+
+            data.revision = task.revision
+                .checked_add(1)
+                .filter(|&rev| i64::try_from(rev).is_ok())
+                .ok_or_else(|| StoreError::InvalidTaskRevision {
+                    task_id: data.task_id.to_string(),
+                    reason: "task revision counter overflow".to_owned(),
+                })?;
+            self.append_and_project_locked(lock, conn, actor, now, EventPayload::TaskRevised(data))
         })
     }
 
@@ -2186,114 +2039,10 @@ impl Store {
                             }
                             .into());
                         }
-                        if let Some(ref raw) = data.title {
-                            data.title = Some(validate_single_line_task_text(
-                                &task.task_id,
-                                "title",
-                                raw,
-                                MAX_TITLE_BYTES,
-                            )?);
-                        }
-                        if let Some(ref raw) = data.description {
-                            validate_multiline_task_text(
-                                &task.task_id,
-                                "description",
-                                raw,
-                                MAX_TASK_DESCRIPTION_BYTES,
-                            )?;
-                        }
-                        if let Some(ref items) = data.acceptance_criteria {
-                            if items.len() > MAX_TASK_ACCEPTANCE_CRITERIA {
-                                return Err(StoreError::InvalidTaskRevision {
-                                    task_id: task.task_id.to_string(),
-                                    reason: format!(
-                                        "acceptance_criteria count {} exceeds maximum {}",
-                                        items.len(),
-                                        MAX_TASK_ACCEPTANCE_CRITERIA
-                                    ),
-                                });
-                            }
-                            let mut clean = Vec::with_capacity(items.len());
-                            for item in items {
-                                clean.push(validate_single_line_task_text(
-                                    &task.task_id,
-                                    "acceptance_criteria item",
-                                    item,
-                                    MAX_TASK_CRITERION_BYTES,
-                                )?);
-                            }
-                            data.acceptance_criteria = Some(clean);
-                        }
-                        if let Some(ref cmds) = data.verification_commands {
-                            if cmds.len() > MAX_VERIFICATION_COMMANDS {
-                                return Err(StoreError::InvalidTaskRevision {
-                                    task_id: task.task_id.to_string(),
-                                    reason: format!(
-                                        "verification_commands count {} exceeds maximum {}",
-                                        cmds.len(),
-                                        MAX_VERIFICATION_COMMANDS
-                                    ),
-                                });
-                            }
-                            let mut clean = Vec::with_capacity(cmds.len());
-                            for cmd in cmds {
-                                clean.push(validate_single_line_task_text(
-                                    &task.task_id,
-                                    "verification_commands item",
-                                    cmd,
-                                    MAX_COMMAND_BYTES,
-                                )?);
-                            }
-                            if task.unplanned
-                                && (clean.is_empty()
-                                    || clean
-                                        .iter()
-                                        .any(|cmd| !anvil_core::gates::is_effective_small_check(cmd)))
-                            {
-                                return Err(StoreError::InvalidTaskRevision {
-                                    task_id: task.task_id.to_string(),
-                                    reason: SMALL_CHECK_HINT.into(),
-                                });
-                            }
-                            data.verification_commands = Some(clean);
-                        }
-                        if let Some(ref raw_note) = data.note {
-                            let trimmed = raw_note.trim();
-                            if trimmed.is_empty() {
-                                data.note = None;
-                            } else {
-                                validate_multiline_task_text(
-                                    &task.task_id,
-                                    "note",
-                                    trimmed,
-                                    MAX_TASK_REVISION_NOTE_BYTES,
-                                )?;
-                                data.note = Some(trimmed.to_owned());
-                            }
-                        }
-                        if let Some(ref files) = data.conflict_files {
-                            if files.len() > MAX_TASK_CONFLICT_FILES {
-                                return Err(StoreError::InvalidTaskRevision {
-                                    task_id: task.task_id.to_string(),
-                                    reason: format!(
-                                        "likely_files count {} exceeds maximum {}",
-                                        files.len(),
-                                        MAX_TASK_CONFLICT_FILES
-                                    ),
-                                });
-                            }
-                            let normalized = projection::normalize_unique_paths(files)?;
-                            for path in &normalized {
-                                if contains_disallowed_secret_input(path) {
-                                    return Err(StoreError::InvalidTaskRevision {
-                                        task_id: task.task_id.to_string(),
-                                        reason: "likely_files cannot contain secret literals"
-                                            .to_owned(),
-                                    });
-                                }
-                            }
-                            data.conflict_files = Some(normalized);
-                        }
+                        normalize_revision_text(&mut data, task.unplanned)?;
+                        // Batch edits report invalid notes before invalid paths.
+                        normalize_revision_note(&mut data)?;
+                        normalize_revision_files(&mut data)?;
                         let effective_criteria = data
                             .acceptance_criteria
                             .as_ref()
@@ -7525,9 +7274,104 @@ fn sanitize_audit_text(raw: &str, max_bytes: usize) -> String {
 
 use anvil_core::is_bidi_control;
 
+// Direct edits and batch planning use different concurrency and status rules,
+// but they must store the same normalized text and paths in TaskRevised.
+fn normalize_revision_text(data: &mut TaskRevisedData, unplanned: bool) -> Result<(), StoreError> {
+    let task_id = &data.task_id;
+    if let Some(title) = &mut data.title {
+        *title = validate_single_line_task_text(task_id, "title", title, MAX_TITLE_BYTES)?;
+    }
+    if let Some(description) = &data.description {
+        validate_multiline_task_text(
+            task_id,
+            "description",
+            description,
+            MAX_TASK_DESCRIPTION_BYTES,
+        )?;
+    }
+    for (field, patch, max_items, max_bytes) in [
+        (
+            "acceptance_criteria",
+            &mut data.acceptance_criteria,
+            MAX_TASK_ACCEPTANCE_CRITERIA,
+            MAX_TASK_CRITERION_BYTES,
+        ),
+        (
+            "verification_commands",
+            &mut data.verification_commands,
+            MAX_VERIFICATION_COMMANDS,
+            MAX_COMMAND_BYTES,
+        ),
+    ] {
+        let Some(items) = patch else { continue };
+        if items.len() > max_items {
+            return Err(StoreError::InvalidTaskRevision {
+                task_id: task_id.to_string(),
+                reason: format!("{field} count {} exceeds maximum {max_items}", items.len()),
+            });
+        }
+        let item_field = format!("{field} item");
+        for item in items {
+            *item = validate_single_line_task_text(task_id, &item_field, item, max_bytes)?;
+        }
+    }
+    if unplanned
+        && let Some(commands) = &data.verification_commands
+        && (commands.is_empty()
+            || commands
+                .iter()
+                .any(|cmd| !anvil_core::gates::is_effective_small_check(cmd)))
+    {
+        return Err(StoreError::InvalidTaskRevision {
+            task_id: task_id.to_string(),
+            reason: SMALL_CHECK_HINT.into(),
+        });
+    }
+    Ok(())
+}
+
+fn normalize_revision_files(data: &mut TaskRevisedData) -> Result<(), StoreError> {
+    let Some(files) = &mut data.conflict_files else {
+        return Ok(());
+    };
+    if files.len() > MAX_TASK_CONFLICT_FILES {
+        return Err(StoreError::InvalidTaskRevision {
+            task_id: data.task_id.to_string(),
+            reason: format!(
+                "likely_files count {} exceeds maximum {MAX_TASK_CONFLICT_FILES}",
+                files.len()
+            ),
+        });
+    }
+    *files = projection::normalize_unique_paths(files)?;
+    if files
+        .iter()
+        .any(|path| contains_disallowed_secret_input(path))
+    {
+        return Err(StoreError::InvalidTaskRevision {
+            task_id: data.task_id.to_string(),
+            reason: "likely_files cannot contain secret literals".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn normalize_revision_note(data: &mut TaskRevisedData) -> Result<(), StoreError> {
+    let note = data
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(value) = note {
+        validate_multiline_task_text(&data.task_id, "note", value, MAX_TASK_REVISION_NOTE_BYTES)?;
+    }
+    data.note = note.map(str::to_owned);
+    Ok(())
+}
+
 fn validate_single_line_task_text(
     task_id: &TaskId,
-    field: &'static str,
+    field: &str,
     raw: &str,
     max_bytes: usize,
 ) -> Result<String, StoreError> {

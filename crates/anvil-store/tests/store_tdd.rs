@@ -2827,6 +2827,24 @@ fn store_tdd_batched_submit_with_attempts_preserves_replay_parity_lossless_gate_
     );
 }
 
+fn batch_revision(input: ReviseTaskInput) -> BatchMutation {
+    BatchMutation::ReviseTask(TaskRevisedData {
+        task_id: input.task_id,
+        revision: input.expected_revision + 1,
+        title: input.title,
+        description: input.description,
+        priority: input.priority,
+        task_type: None,
+        acceptance_criteria: input.acceptance_criteria,
+        verification_commands: input.verification_commands,
+        conflict_files: input.likely_files,
+        depends_on: None,
+        approved_prd_revision: None,
+        resubmission_required_revision: None,
+        note: input.note,
+    })
+}
+
 #[test]
 fn task_revised_optimistic_cas_persists_metadata_and_replays_identically() {
     let dir = tempfile::tempdir().unwrap();
@@ -2882,31 +2900,44 @@ fn task_revised_optimistic_cas_persists_metadata_and_replays_identically() {
     assert_eq!(t1_initial.closure_resolution, None);
 
     // 2. Revise drafted task with matching expected_revision / expected_status / expected_updated_at
+    let patch = ReviseTaskInput {
+        task_id: t1_id.clone(),
+        expected_revision: 1,
+        expected_status: Some(TaskStatus::Drafted),
+        expected_updated_at: Some(t1_initial.updated_at),
+        title: Some("  Revised Draft Title  ".to_owned()),
+        description: Some("Detailed multi-line\ndescription for v0.3".to_owned()),
+        priority: Some(TaskPriority::High),
+        acceptance_criteria: Some(vec!["  AC1 updated ".to_owned(), "AC2 added".to_owned()]),
+        verification_commands: Some(vec![
+            "  cargo test --locked -p anvil-core -p anvil-store  ".to_owned(),
+        ]),
+        likely_files: Some(vec![
+            "./crates/anvil-store//src/store.rs".to_owned(),
+            "crates/anvil-core/src/models.rs".to_owned(),
+            "crates/anvil-core/src/models.rs".to_owned(),
+        ]),
+        note: Some("  Tightened acceptance contract ".to_owned()),
+    };
+    let batch_dir = tempfile::tempdir().unwrap();
+    let batch_log = batch_dir.path().join(EVENTS_LOG_FILENAME);
+    fs::copy(store.events_log_path(), &batch_log).unwrap();
+    let (batch_store, _) = Store::replay_from_empty(batch_dir.path()).unwrap();
     let rev2_event = store
-        .revise_task(
-            ReviseTaskInput {
-                task_id: t1_id.clone(),
-                expected_revision: 1,
-                expected_status: Some(TaskStatus::Drafted),
-                expected_updated_at: Some(t1_initial.updated_at),
-                title: Some("  Revised Draft Title  ".to_owned()),
-                description: Some("Detailed multi-line\ndescription for v0.3".to_owned()),
-                priority: Some(TaskPriority::High),
-                acceptance_criteria: Some(vec!["AC1 updated".to_owned(), "AC2 added".to_owned()]),
-                verification_commands: Some(vec![
-                    "cargo test --locked -p anvil-core -p anvil-store".to_owned(),
-                ]),
-                likely_files: Some(vec![
-                    "./crates/anvil-store//src/store.rs".to_owned(),
-                    "crates/anvil-core/src/models.rs".to_owned(),
-                    "crates/anvil-core/src/models.rs".to_owned(),
-                ]),
-                note: Some("Tightened acceptance contract".to_owned()),
-            },
-            lead.clone(),
-            at(5),
-        )
+        .revise_task(patch.clone(), lead.clone(), at(5))
         .unwrap();
+    batch_store
+        .append_events_batch(vec![batch_revision(patch)], lead.clone(), at(5))
+        .unwrap();
+    assert_eq!(
+        fs::read(batch_log).unwrap(),
+        fs::read(store.events_log_path()).unwrap()
+    );
+    assert!(matches!(
+        &rev2_event.payload,
+        anvil_core::EventPayload::TaskRevised(data)
+            if data.note.as_deref() == Some("Tightened acceptance contract")
+    ));
     assert_eq!(rev2_event.payload.action_name(), "task_revised");
 
     let t1_rev2 = store.get_task(&t1_id).unwrap();
@@ -3148,11 +3179,20 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
 
     // 2. Validation failures: empty patch, note-only patch, blank title, secret literal, bidi char,
     //    clearing readiness contract on Ready task
-    let invalid_inputs = [
+    let empty = revision_input(t_cas.clone(), 1);
+    for patch in [
+        empty.clone(),
         ReviseTaskInput {
             note: Some("note without editable fields".to_owned()),
-            ..revision_input(t_cas.clone(), 1)
+            ..empty
         },
+    ] {
+        assert!(matches!(
+            store.revise_task(patch, lead.clone(), at(11)),
+            Err(StoreError::InvalidTaskRevision { .. })
+        ));
+    }
+    let invalid_inputs = [
         ReviseTaskInput {
             title: Some("   ".to_owned()),
             ..revision_input(t_cas.clone(), 1)
@@ -3173,35 +3213,47 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
             verification_commands: Some(Vec::new()),
             ..revision_input(t_cas.clone(), 1)
         },
+        ReviseTaskInput {
+            acceptance_criteria: Some(vec!["  ".to_owned()]),
+            ..revision_input(t_cas.clone(), 1)
+        },
+        ReviseTaskInput {
+            verification_commands: Some(vec!["cargo test\n".to_owned()]),
+            ..revision_input(t_cas.clone(), 1)
+        },
+        ReviseTaskInput {
+            title: Some("Edited".to_owned()),
+            note: Some("invalid\u{202E}note".to_owned()),
+            ..revision_input(t_cas.clone(), 1)
+        },
     ];
     for bad in invalid_inputs {
-        let err = store.revise_task(bad, lead.clone(), at(11)).unwrap_err();
-        assert!(
-            matches!(err, StoreError::InvalidTaskRevision { .. }),
-            "expected InvalidTaskRevision, got {err:?}"
-        );
+        let direct = store
+            .revise_task(bad.clone(), lead.clone(), at(11))
+            .unwrap_err();
+        let batch = store
+            .append_events_batch(vec![batch_revision(bad)], lead.clone(), at(11))
+            .unwrap_err();
+        for err in [direct, batch] {
+            assert!(
+                matches!(err, StoreError::InvalidTaskRevision { .. }),
+                "expected InvalidTaskRevision, got {err:?}"
+            );
+        }
     }
 
-    // Path traversal in likely_files fails closed
+    let invalid_path = ReviseTaskInput {
+        likely_files: Some(vec!["../escape.rs".to_owned()]),
+        ..revision_input(t_cas.clone(), 1)
+    };
     assert!(
         store
-            .revise_task(
-                ReviseTaskInput {
-                    task_id: t_cas.clone(),
-                    expected_revision: 1,
-                    expected_status: None,
-                    expected_updated_at: None,
-                    title: None,
-                    description: None,
-                    priority: None,
-                    acceptance_criteria: None,
-                    verification_commands: None,
-                    likely_files: Some(vec!["../escape.rs".to_owned()]),
-                    note: None,
-                },
-                lead.clone(),
-                t0.checked_add_secs(12).unwrap(),
-            )
+            .revise_task(invalid_path.clone(), lead.clone(), at(12))
+            .is_err()
+    );
+    assert!(
+        store
+            .append_events_batch(vec![batch_revision(invalid_path)], lead.clone(), at(12))
             .is_err()
     );
 
