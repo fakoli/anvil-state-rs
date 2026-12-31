@@ -24,7 +24,7 @@ use anvil_protocol::v2::{
 };
 use anvil_store::{
     ClaimIdentity, ParsedPrdSyncMetadata, PrdView, RecordProgressInput, RenewClaimInput,
-    ReviseTaskInput, Store, StoreError, TaskView, open_readonly_connection,
+    ReviseTaskInput, Store, StoreBackend, StoreError, TaskView, open_readonly_connection,
 };
 use axum::http::StatusCode;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -177,6 +177,29 @@ impl WriteActorHandle {
         &self,
         make_cmd: impl FnOnce(oneshot::Sender<Result<T, ApiError>>) -> WriteCommand,
     ) -> Result<T, ApiError> {
+        self.dispatch(make_cmd).await?
+    }
+
+    /// Enqueue a Central Hub API v2 mutation onto the single-writer actor and await its result.
+    pub async fn execute_hub(
+        &self,
+        resolved: ResolvedHubProject,
+        op: HubWriteOp,
+    ) -> Result<HubWriteOutcome, HubApiError> {
+        self.dispatch(|reply| WriteCommand::HubMutation {
+            resolved: Box::new(resolved),
+            op: Box::new(op),
+            reply,
+        })
+        .await
+        .map_err(HubApiError::from_api_error)?
+    }
+
+    // Keep queue failures separate from the operation's typed reply.
+    async fn dispatch<T>(
+        &self,
+        make_cmd: impl FnOnce(oneshot::Sender<T>) -> WriteCommand,
+    ) -> Result<T, ApiError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let cmd = make_cmd(reply_tx);
         self.tx.try_send(cmd).map_err(|err| match err {
@@ -193,40 +216,7 @@ impl WriteActorHandle {
                 format!("Write actor dropped reply: {err}."),
                 &[],
             )
-        })?
-    }
-
-    /// Enqueue a Central Hub API v2 mutation onto the single-writer actor and await its result.
-    pub async fn execute_hub(
-        &self,
-        resolved: ResolvedHubProject,
-        op: HubWriteOp,
-    ) -> Result<HubWriteOutcome, HubApiError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let cmd = WriteCommand::HubMutation {
-            resolved: Box::new(resolved),
-            op: Box::new(op),
-            reply: reply_tx,
-        };
-        self.tx.try_send(cmd).map_err(|err| match err {
-            mpsc::error::TrySendError::Full(_) => HubApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                anvil_protocol::v2::HubErrorCodeV2::Busy,
-                "Write queue is saturated. Retry shortly.",
-            ),
-            mpsc::error::TrySendError::Closed(_) => HubApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                anvil_protocol::v2::HubErrorCodeV2::StoreError,
-                "Single-writer actor is stopped.",
-            ),
-        })?;
-        reply_rx.await.map_err(|err| {
-            HubApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                anvil_protocol::v2::HubErrorCodeV2::StoreError,
-                format!("Write actor dropped reply: {err}."),
-            )
-        })?
+        })
     }
 }
 
@@ -284,6 +274,25 @@ fn handle_command(
     host_logs: &HostLogRing,
     backends: &BackendRegistry,
 ) {
+    let record_success = |repo: &EnrolledRepository,
+                          actor: &ActorId,
+                          target: String,
+                          action: &str,
+                          reason: &str,
+                          message: &str| {
+        host_logs.record(
+            HostLogSourceV2::Controller,
+            HostLogLevelV2::Info,
+            action,
+            Some(repo.id.clone()),
+            Some(repo.label.clone()),
+            Some(actor.to_string()),
+            Some(target),
+            message,
+        );
+        emit_frontier(frontier_tx, Some(&repo.id), reason);
+    };
+
     match cmd {
         WriteCommand::ConfirmTaskAction {
             repo,
@@ -312,17 +321,14 @@ fn handle_command(
                 duplicate_of,
             );
             if res.is_ok() {
-                host_logs.record(
-                    HostLogSourceV2::Controller,
-                    HostLogLevelV2::Info,
-                    format!("task.{action:?}").to_ascii_lowercase(),
-                    Some(repo.id.clone()),
-                    Some(repo.label.clone()),
-                    Some(actor.to_string()),
-                    Some(stored_task_id),
+                record_success(
+                    &repo,
+                    &actor,
+                    stored_task_id,
+                    &format!("task.{action:?}").to_ascii_lowercase(),
+                    "task_action",
                     "Task action confirmed and committed.",
                 );
-                emit_frontier(frontier_tx, Some(&repo.id), "task_action");
             }
             send_reply(reply, res);
         }
@@ -345,17 +351,14 @@ fn handle_command(
                 lease_ttl_secs,
             );
             if res.is_ok() {
-                host_logs.record(
-                    HostLogSourceV2::Controller,
-                    HostLogLevelV2::Info,
+                record_success(
+                    &repo,
+                    &actor,
+                    claim_id,
                     "claim.renew",
-                    Some(repo.id.clone()),
-                    Some(repo.label.clone()),
-                    Some(actor.to_string()),
-                    Some(claim_id),
+                    "claim_renew",
                     "Active claim lease renewed.",
                 );
-                emit_frontier(frontier_tx, Some(&repo.id), "claim_renew");
             }
             send_reply(reply, res);
         }
@@ -380,17 +383,14 @@ fn handle_command(
                 &request,
             );
             if let Ok(new_revision) = res {
-                host_logs.record(
-                    HostLogSourceV2::Controller,
-                    HostLogLevelV2::Info,
+                record_success(
+                    &repo,
+                    &actor,
+                    stored_task_id,
                     "task.revise",
-                    Some(repo.id.clone()),
-                    Some(repo.label.clone()),
-                    Some(actor.to_string()),
-                    Some(stored_task_id),
+                    "task_revise",
                     &format!("Task revised to revision {new_revision}."),
                 );
-                emit_frontier(frontier_tx, Some(&repo.id), "task_revise");
             }
             send_reply(reply, res);
         }
@@ -403,17 +403,14 @@ fn handle_command(
         } => {
             let res = exec_confirm_prd_create(backends, &repo, actor.clone(), &prd_id, &markdown);
             if res.is_ok() {
-                host_logs.record(
-                    HostLogSourceV2::Controller,
-                    HostLogLevelV2::Info,
+                record_success(
+                    &repo,
+                    &actor,
+                    prd_id,
                     "prd.create",
-                    Some(repo.id.clone()),
-                    Some(repo.label.clone()),
-                    Some(actor.to_string()),
-                    Some(prd_id),
+                    "prd_create",
                     "PRD created and synced.",
                 );
-                emit_frontier(frontier_tx, Some(&repo.id), "prd_create");
             }
             send_reply(reply, res);
         }
@@ -436,17 +433,14 @@ fn handle_command(
                 &markdown,
             );
             if res.is_ok() {
-                host_logs.record(
-                    HostLogSourceV2::Controller,
-                    HostLogLevelV2::Info,
+                record_success(
+                    &repo,
+                    &actor,
+                    prd_id,
                     "prd.revise",
-                    Some(repo.id.clone()),
-                    Some(repo.label.clone()),
-                    Some(actor.to_string()),
-                    Some(prd_id),
+                    "prd_revise",
                     "PRD revised non-destructively.",
                 );
-                emit_frontier(frontier_tx, Some(&repo.id), "prd_revise");
             }
             send_reply(reply, res);
         }
@@ -475,17 +469,14 @@ fn handle_command(
                 notes,
             );
             if res.is_ok() {
-                host_logs.record(
-                    HostLogSourceV2::Controller,
-                    HostLogLevelV2::Info,
-                    format!("prd.{action:?}").to_ascii_lowercase(),
-                    Some(repo.id.clone()),
-                    Some(repo.label.clone()),
-                    Some(actor.to_string()),
-                    Some(prd_id),
+                record_success(
+                    &repo,
+                    &actor,
+                    prd_id,
+                    &format!("prd.{action:?}").to_ascii_lowercase(),
+                    "prd_action",
                     "PRD action confirmed.",
                 );
-                emit_frontier(frontier_tx, Some(&repo.id), "prd_action");
             }
             send_reply(reply, res);
         }
@@ -543,17 +534,14 @@ fn handle_command(
                 &reason,
             );
             if let Ok(ref outcome) = res {
-                host_logs.record(
-                    HostLogSourceV2::Controller,
-                    HostLogLevelV2::Info,
-                    format!("closing.decision.{}", outcome.decision.as_str()),
-                    Some(repo.id.clone()),
-                    Some(repo.label.clone()),
-                    Some(actor.to_string()),
-                    Some(format!("{}/{}", outcome.review_id, outcome.finding_id)),
+                record_success(
+                    &repo,
+                    &actor,
+                    format!("{}/{}", outcome.review_id, outcome.finding_id),
+                    &format!("closing.decision.{}", outcome.decision.as_str()),
+                    "closing_finding_decision",
                     "Closing finding owner decision recorded.",
                 );
-                emit_frontier(frontier_tx, Some(&repo.id), "closing_finding_decision");
             }
             send_reply(reply, res);
         }
@@ -578,17 +566,14 @@ fn handle_command(
                     QuestionAnswerDecisionV2::Agree => "agree",
                     QuestionAnswerDecisionV2::Disagree => "disagree",
                 };
-                host_logs.record(
-                    HostLogSourceV2::Controller,
-                    HostLogLevelV2::Info,
-                    format!("question.answer.{decision_label}"),
-                    Some(repo.id.clone()),
-                    Some(repo.label.clone()),
-                    Some(actor.to_string()),
-                    Some(outcome.question_id.clone()),
+                record_success(
+                    &repo,
+                    &actor,
+                    outcome.question_id.clone(),
+                    &format!("question.answer.{decision_label}"),
+                    "question_answered",
                     "Task question owner reply recorded.",
                 );
-                emit_frontier(frontier_tx, Some(&repo.id), "question_answered");
             }
             send_reply(reply, res);
         }
@@ -621,6 +606,24 @@ fn handle_command(
     }
 }
 
+fn backend_for_write(
+    backends: &BackendRegistry,
+    repo: &EnrolledRepository,
+) -> Result<Arc<dyn StoreBackend>, ApiError> {
+    backends
+        .get_or_open(&repo.id, &repo.state_dir)
+        .map_err(|error| map_store_error(&error, &repo.forbidden_paths()))
+}
+
+fn local_store_for_write(
+    backends: &BackendRegistry,
+    repo: &EnrolledRepository,
+) -> Result<Store, ApiError> {
+    backends
+        .open_local_store(&repo.id, &repo.state_dir)
+        .map_err(|error| map_store_error(&error, &repo.forbidden_paths()))
+}
+
 fn exec_answer_question(
     backends: &BackendRegistry,
     repo: &EnrolledRepository,
@@ -630,9 +633,8 @@ fn exec_answer_question(
     answer: &str,
 ) -> Result<QuestionAnswerOutcomeV2, ApiError> {
     let forbidden = repo.forbidden_paths();
-    let store = backends
-        .open_local_store(&repo.id, &repo.state_dir)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let store_error = |error| map_store_error(&error, &forbidden);
+    let store = local_store_for_write(backends, repo)?;
     let now = Timestamp::now();
     let disagrees = matches!(decision, QuestionAnswerDecisionV2::Disagree);
     // Resolve `agree` replies against the unredacted stored assumption so display
@@ -640,7 +642,7 @@ fn exec_answer_question(
     let effective_answer = if !disagrees {
         store
             .list_unanswered_questions()
-            .map_err(|e| map_store_error(&e, &forbidden))?
+            .map_err(store_error)?
             .into_iter()
             .find(|q| q.question_id == question_id)
             .and_then(|q| q.assumption)
@@ -700,6 +702,7 @@ fn exec_decide_closing_finding(
     reason: &str,
 ) -> Result<ClosingFindingDecisionOutcomeV2, ApiError> {
     let forbidden = repo.forbidden_paths();
+    let store_error = |error| map_store_error(&error, &forbidden);
     anvil_actions::require_not_closing_process("closing:owner_decision").map_err(action_error)?;
 
     let trimmed_reason = reason.trim();
@@ -710,16 +713,12 @@ fn exec_decide_closing_finding(
         ));
     }
 
-    let store = backends
-        .open_local_store(&repo.id, &repo.state_dir)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
-    let _prd = store
-        .get_prd(prd_id)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let store = local_store_for_write(backends, repo)?;
+    let _prd = store.get_prd(prd_id).map_err(store_error)?;
 
     let reviews = store
         .list_closing_reviews(Some(prd_id))
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+        .map_err(store_error)?;
     if !reviews.iter().any(|r| r.review_id == review_id) {
         return Err(ApiError::not_found(
             "closing_review_not_found",
@@ -729,7 +728,7 @@ fn exec_decide_closing_finding(
 
     let review_findings = store
         .list_closing_findings(Some(review_id))
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+        .map_err(store_error)?;
     if !review_findings
         .iter()
         .any(|f| f.finding_id == finding_id && f.prd_id == *prd_id)
@@ -767,7 +766,7 @@ fn exec_decide_closing_finding(
 
     let persisted_reason = store
         .list_closing_owner_decisions(Some(&outcome.review_id))
-        .map_err(|e| map_store_error(&e, &forbidden))?
+        .map_err(store_error)?
         .into_iter()
         .rev()
         .find(|d| d.finding_id == outcome.finding_id)
@@ -870,6 +869,7 @@ fn exec_confirm_task_action(
     duplicate_of: Option<String>,
 ) -> Result<ConfirmTaskActionOutcomeV2, ApiError> {
     let forbidden = repo.forbidden_paths();
+    let store_error = |error| map_store_error(&error, &forbidden);
     if let Some(ref r) = reason {
         reject_secret_or_control(r, "reason")?;
     }
@@ -877,9 +877,7 @@ fn exec_confirm_task_action(
         reject_secret_or_control(dup, "duplicate_of")?;
         validate_task_id_param(dup, "duplicate_of")?;
     }
-    let store = backends
-        .open_local_store(&repo.id, &repo.state_dir)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let store = local_store_for_write(backends, repo)?;
     let tid = TaskId::new(stored_task_id.to_owned())
         .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
 
@@ -904,9 +902,7 @@ fn exec_confirm_task_action(
         None
     };
 
-    let task = store
-        .get_task(&tid)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let task = store.get_task(&tid).map_err(store_error)?;
     let stale_preview = || {
         ApiError::conflict(
             "stale_state",
@@ -951,11 +947,7 @@ fn exec_confirm_task_action(
             // Pre-validate owning PRD approval BEFORE committing Drafted -> Reviewed so a
             // rejected Ready transition never leaves a partial state mutation behind.
             if !task.unplanned
-                && store
-                    .get_prd(&task.prd_id)
-                    .map_err(|e| map_store_error(&e, &forbidden))?
-                    .status
-                    != PrdStatus::Approved
+                && store.get_prd(&task.prd_id).map_err(store_error)?.status != PrdStatus::Approved
             {
                 return Err(ApiError::conflict(
                     "state_conflict",
@@ -965,11 +957,11 @@ fn exec_confirm_task_action(
             if task.status == TaskStatus::Drafted {
                 store
                     .transition_task(&tid, TaskStatus::Reviewed, None, actor.clone(), now)
-                    .map_err(|e| map_store_error(&e, &forbidden))?;
+                    .map_err(store_error)?;
             }
             store
                 .transition_task(&tid, TaskStatus::Ready, None, actor, now)
-                .map_err(|e| map_store_error(&e, &forbidden))?;
+                .map_err(store_error)?;
             Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
                 ok: true,
             }))
@@ -977,7 +969,7 @@ fn exec_confirm_task_action(
         TaskActionKind::Backlog => {
             store
                 .transition_task(&tid, TaskStatus::Drafted, None, actor, now)
-                .map_err(|e| map_store_error(&e, &forbidden))?;
+                .map_err(store_error)?;
             Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
                 ok: true,
             }))
@@ -1072,7 +1064,7 @@ fn exec_confirm_task_action(
             };
             store
                 .transition_task(&tid, TaskStatus::Blocked, Some(block_reason), actor, now)
-                .map_err(|e| map_store_error(&e, &forbidden))?;
+                .map_err(store_error)?;
             Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
                 ok: true,
             }))
@@ -1086,29 +1078,25 @@ fn exec_confirm_task_action(
                 let resume_reason = trimmed_reason.as_deref().unwrap_or("Resumed via web inbox");
                 store
                     .reopen_blocked_task(&tid, resume_reason, actor, now)
-                    .map_err(|e| map_store_error(&e, &forbidden))?;
+                    .map_err(store_error)?;
             } else {
                 store
                     .transition_task(&tid, TaskStatus::Ready, None, actor, now)
-                    .map_err(|e| map_store_error(&e, &forbidden))?;
+                    .map_err(store_error)?;
             }
             Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
                 ok: true,
             }))
         }
         TaskActionKind::DismissLabel => {
-            let landings = store
-                .list_task_landings(Some(&tid))
-                .map_err(|e| map_store_error(&e, &forbidden))?;
+            let landings = store.list_task_landings(Some(&tid)).map_err(store_error)?;
             if !landings.is_empty() {
                 return Err(ApiError::conflict(
                     "state_conflict",
                     "Task is already landed; its labels are already inactive.",
                 ));
             }
-            let labels = store
-                .list_task_labels(Some(&tid))
-                .map_err(|e| map_store_error(&e, &forbidden))?;
+            let labels = store.list_task_labels(Some(&tid)).map_err(store_error)?;
             let last_dismiss_seq = labels
                 .iter()
                 .filter(|l| l.label == "owner:dismiss_label")
@@ -1160,7 +1148,7 @@ fn exec_confirm_task_action(
                     actor,
                     now,
                 )
-                .map_err(|e| map_store_error(&e, &forbidden))?;
+                .map_err(store_error)?;
             Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
                 ok: true,
             }))
@@ -1174,7 +1162,7 @@ fn exec_confirm_task_action(
             };
             store
                 .accept_failed_task(&tid, &accept_reason, actor, now)
-                .map_err(|e| map_store_error(&e, &forbidden))?;
+                .map_err(store_error)?;
             Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
                 ok: true,
             }))
@@ -1209,7 +1197,7 @@ fn exec_confirm_task_action(
                             actor,
                             now,
                         )
-                        .map_err(|e| map_store_error(&e, &forbidden))?;
+                        .map_err(store_error)?;
                 }
                 Some(
                     other_res @ (CloseResolution::Cancelled
@@ -1233,7 +1221,7 @@ fn exec_confirm_task_action(
                     };
                     store
                         .close_task_with_resolution(&tid, core_res, close_reason, actor, now)
-                        .map_err(|e| map_store_error(&e, &forbidden))?;
+                        .map_err(store_error)?;
                 }
                 None => {
                     if trimmed_dup.is_some() {
@@ -1244,7 +1232,7 @@ fn exec_confirm_task_action(
                     }
                     store
                         .transition_task(&tid, TaskStatus::Closed, Some(close_reason), actor, now)
-                        .map_err(|e| map_store_error(&e, &forbidden))?;
+                        .map_err(store_error)?;
                 }
             }
             Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
@@ -1306,13 +1294,12 @@ fn exec_confirm_claim_renew(
     lease_ttl_secs: i64,
 ) -> Result<ClaimRenewOutcomeV2, ApiError> {
     let forbidden = repo.forbidden_paths();
-    let backend = backends
-        .get_or_open(&repo.id, &repo.state_dir)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let store_error = |error| map_store_error(&error, &forbidden);
+    let backend = backend_for_write(backends, repo)?;
     let cid = ClaimId::new(claim_id.to_owned())
         .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
-    let live_claim = anvil_actions::backend::query_claim(backend.as_ref(), &cid)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let live_claim =
+        anvil_actions::backend::query_claim(backend.as_ref(), &cid).map_err(store_error)?;
     if live_claim.task_id.as_str() != stored_task_id {
         return Err(ApiError::conflict(
             "claim_mismatch",
@@ -1339,8 +1326,8 @@ fn exec_confirm_claim_renew(
     )
     .map_err(|error| claim_error(error, &forbidden))?;
 
-    let updated = anvil_actions::backend::query_claim(backend.as_ref(), &cid)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let updated =
+        anvil_actions::backend::query_claim(backend.as_ref(), &cid).map_err(store_error)?;
     let (renewed, progress_source, lease_expires_at, renewal_count, last_renewed_at) = match outcome
     {
         anvil_store::RenewalOutcome::Renewed {
@@ -1424,14 +1411,11 @@ fn exec_revise_task(
     req: &TaskReviseRequestV2,
 ) -> Result<u64, ApiError> {
     let forbidden = repo.forbidden_paths();
-    let store = backends
-        .open_local_store(&repo.id, &repo.state_dir)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let store_error = |error| map_store_error(&error, &forbidden);
+    let store = local_store_for_write(backends, repo)?;
     let tid = TaskId::new(stored_task_id.to_owned())
         .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
-    let task = store
-        .get_task(&tid)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let task = store.get_task(&tid).map_err(store_error)?;
     let canon_prd = normalize_prd_id(prd_id)?;
     if task.prd_id != canon_prd && task.prd_id.as_str() != prd_id {
         return Err(ApiError::not_found(
@@ -1459,7 +1443,7 @@ fn exec_revise_task(
             actor,
             now,
         )
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+        .map_err(store_error)?;
 
     match event.payload {
         EventPayload::TaskRevised(data) => Ok(data.revision),
@@ -1486,6 +1470,31 @@ fn project_stored_prd(
     )
 }
 
+fn sync_prd_source(
+    backend: &dyn StoreBackend,
+    repo: &EnrolledRepository,
+    actor: ActorId,
+    prd_id: PrdId,
+    markdown: &str,
+    base: anvil_store::PrdWriteBase,
+    now: Timestamp,
+) -> Result<PrdDocumentResponseV2, ApiError> {
+    let parsed =
+        parse_prd(markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
+    let synced = backend
+        .prd_store()
+        .sync_prd_bytes_if_base(
+            prd_id,
+            markdown.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            &base,
+            actor,
+            now,
+        )
+        .map_err(|error| map_store_error(&error, &repo.forbidden_paths()))?;
+    project_stored_prd(repo, synced.prd())
+}
+
 fn exec_confirm_prd_create(
     backends: &BackendRegistry,
     repo: &EnrolledRepository,
@@ -1493,25 +1502,17 @@ fn exec_confirm_prd_create(
     prd_id: &str,
     markdown: &str,
 ) -> Result<PrdDocumentResponseV2, ApiError> {
-    let forbidden = repo.forbidden_paths();
-    let backend = backends
-        .get_or_open(&repo.id, &repo.state_dir)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let backend = backend_for_write(backends, repo)?;
     let pid = normalize_prd_id(prd_id)?;
-    let parsed =
-        parse_prd(markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
-    let synced = backend
-        .prd_store()
-        .sync_prd_bytes_if_base(
-            pid,
-            markdown.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-            &anvil_store::PrdWriteBase::Absent,
-            actor,
-            Timestamp::now(),
-        )
-        .map_err(|e| map_store_error(&e, &forbidden))?;
-    project_stored_prd(repo, synced.prd())
+    sync_prd_source(
+        backend.as_ref(),
+        repo,
+        actor,
+        pid,
+        markdown,
+        anvil_store::PrdWriteBase::Absent,
+        Timestamp::now(),
+    )
 }
 
 fn exec_revise_prd(
@@ -1523,10 +1524,7 @@ fn exec_revise_prd(
     expected_source_digest: Option<&str>,
     markdown: &str,
 ) -> Result<PrdDocumentResponseV2, ApiError> {
-    let forbidden = repo.forbidden_paths();
-    let backend = backends
-        .get_or_open(&repo.id, &repo.state_dir)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let backend = backend_for_write(backends, repo)?;
     let pid = normalize_prd_id(prd_id)?;
     let Some(expected_sha) = expected_source_digest
         .map(str::trim)
@@ -1552,21 +1550,15 @@ fn exec_revise_prd(
             "Replacing unavailable PRD content requires its digest and unredacted source.",
         ));
     }
-    let parsed =
-        parse_prd(markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
-    let expected_base = anvil_store::PrdWriteBase::revision(expected_revision, expected_sha);
-    let synced = backend
-        .prd_store()
-        .sync_prd_bytes_if_base(
-            pid,
-            markdown.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-            &expected_base,
-            actor,
-            Timestamp::now(),
-        )
-        .map_err(|e| map_store_error(&e, &forbidden))?;
-    project_stored_prd(repo, synced.prd())
+    sync_prd_source(
+        backend.as_ref(),
+        repo,
+        actor,
+        pid,
+        markdown,
+        anvil_store::PrdWriteBase::revision(expected_revision, expected_sha),
+        Timestamp::now(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1583,12 +1575,11 @@ fn exec_confirm_prd_action(
     notes: Option<String>,
 ) -> Result<PrdDocumentResponseV2, ApiError> {
     let forbidden = repo.forbidden_paths();
+    let store_error = |error| map_store_error(&error, &forbidden);
     if let Some(ref n) = notes {
         reject_secret_or_control(n, "notes")?;
     }
-    let backend = backends
-        .get_or_open(&repo.id, &repo.state_dir)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let backend = backend_for_write(backends, repo)?;
     let pid = normalize_prd_id(prd_id)?;
     let expected_rev = anvil_store::ExpectedPrdRevision {
         expected_revision,
@@ -1617,13 +1608,10 @@ fn exec_confirm_prd_action(
                     actor,
                     now,
                 )
-                .map_err(|e| map_store_error(&e, &forbidden))?;
+                .map_err(store_error)?;
             // Other writers can change the revision or managed file while the
             // transition waits for state.lock. Never relabel the previous read.
-            let committed = backend
-                .prd_store()
-                .get_prd(&pid)
-                .map_err(|e| map_store_error(&e, &forbidden))?;
+            let committed = backend.prd_store().get_prd(&pid).map_err(store_error)?;
             project_stored_prd(repo, &committed)
         }
         PrdActionKind::ResolveDecision => {
@@ -1642,7 +1630,7 @@ fn exec_confirm_prd_action(
             let verified = backend
                 .prd_store()
                 .read_verified_prd_source(&pid)
-                .map_err(|e| map_store_error(&e, &forbidden))?;
+                .map_err(store_error)?;
             if verified.revision != expected_revision
                 || verified.source_sha256 != expected_source_sha256
             {
@@ -1656,21 +1644,15 @@ fn exec_confirm_prd_action(
             }
             let updated_md =
                 apply_prd_decision_resolution(pid.as_str(), &verified.markdown, dec_id, res_text)?;
-            let parsed = parse_prd(&updated_md)
-                .map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
-            let expected_base = anvil_store::PrdWriteBase::Revision(expected_rev);
-            let synced = backend
-                .prd_store()
-                .sync_prd_bytes_if_base(
-                    pid,
-                    updated_md.as_bytes(),
-                    ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-                    &expected_base,
-                    actor,
-                    now,
-                )
-                .map_err(|e| map_store_error(&e, &forbidden))?;
-            project_stored_prd(repo, synced.prd())
+            sync_prd_source(
+                backend.as_ref(),
+                repo,
+                actor,
+                pid,
+                &updated_md,
+                anvil_store::PrdWriteBase::Revision(expected_rev),
+                now,
+            )
         }
     }
 }
@@ -1684,13 +1666,10 @@ fn exec_confirm_plan_prd(
     expected_source_sha256: &str,
 ) -> Result<PlanOutcomeV2, ApiError> {
     let forbidden = repo.forbidden_paths();
-    let store = backends
-        .open_local_store(&repo.id, &repo.state_dir)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let store_error = |error| map_store_error(&error, &forbidden);
+    let store = local_store_for_write(backends, repo)?;
     let pid = normalize_prd_id(prd_id)?;
-    let prd = store
-        .get_prd(&pid)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let prd = store.get_prd(&pid).map_err(store_error)?;
     let Some(markdown) = read_managed_prd_markdown(&repo.state_dir, pid.as_str())? else {
         return Err(ApiError::conflict(
             "content_unavailable",
@@ -1735,4 +1714,55 @@ fn exec_confirm_plan_prd(
         warnings: Vec::new(),
         warning_count: 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anvil_protocol::v2::{HubClaimRequestV2, HubErrorCodeV2};
+
+    #[tokio::test]
+    async fn hub_writer_distinguishes_backpressure_from_a_stopped_actor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (tx, mut receiver) = mpsc::channel(1);
+        let writer = WriteActorHandle { tx };
+        let project = ResolvedHubProject {
+            repo: EnrolledRepository::new("test", ".".into(), "state".into(), "demo"),
+            project_key: "demo".into(),
+            config: Default::default(),
+        };
+        let request: HubClaimRequestV2 = serde_json::from_value(serde_json::json!({
+            "actor": "alice", "host": { "host_id": "host-a" }
+        }))?;
+        let claim = || {
+            writer.execute_hub(
+                project.clone(),
+                HubWriteOp::Claim {
+                    task_id: "T001".into(),
+                    request: request.clone(),
+                },
+            )
+        };
+
+        // Hold the only slot without relying on the timing of any OS thread.
+        let held = writer.tx.try_reserve()?;
+        let busy = tokio::time::timeout(std::time::Duration::from_secs(1), claim())
+            .await?
+            .err()
+            .ok_or("saturated writer accepted a claim")?;
+        assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.detail.code, HubErrorCodeV2::Busy);
+        assert!(busy.detail.retryable);
+        drop(held);
+
+        let (dropped, ()) = tokio::join!(claim(), async { drop(receiver.recv().await) });
+        drop(receiver);
+        for failure in [dropped, claim().await] {
+            let err = failure.err().ok_or("stopped writer accepted a claim")?;
+            assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(err.detail.code, HubErrorCodeV2::StoreError);
+            assert!(!err.detail.retryable);
+        }
+        Ok(())
+    }
 }
