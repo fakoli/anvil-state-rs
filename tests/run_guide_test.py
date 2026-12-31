@@ -18,9 +18,65 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 import run_guide  # noqa: E402
 
 GUIDE_PATH = REPO_ROOT / "docs" / "getting-started.md"
+UNITTEST = f'"{sys.executable}" -m unittest'
+
+
+def _commit_fixture(root: Path, *, empty: bool = False) -> tuple[Path, dict[str, str], str]:
+    repo = root / "repo"
+    repo.mkdir()
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(root),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "Guide User",
+        "GIT_AUTHOR_EMAIL": "guide@example.test",
+        "GIT_COMMITTER_NAME": "Guide User",
+        "GIT_COMMITTER_EMAIL": "guide@example.test",
+    }
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=repo, env=env, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    git("init", "-b", "main")
+    if empty:
+        git("commit", "--allow-empty", "-m", "Empty")
+    else:
+        (repo / "hello.txt").write_text("hello\n", encoding="utf-8")
+        (repo / "test_hello.py").write_text(
+            'import unittest\nfrom pathlib import Path\n'
+            'class Hello(unittest.TestCase):\n'
+            '    def test_greeting(self):\n'
+            '        self.assertEqual(Path("hello.txt").read_text().strip(), "hello")\n',
+            encoding="utf-8",
+        )
+        (repo / "test_empty.py").touch()
+        git("add", "hello.txt", "test_hello.py", "test_empty.py")
+        git("commit", "-m", "Add hello")
+    return repo, env, git("rev-parse", "HEAD")
 
 
 class RunGuideTest(unittest.TestCase):
+    def _failed_guide(self, markdown: str, *args: str, line: int | None = None) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            guide = Path(tmp) / "fixture.md"
+            guide.write_text(markdown, encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "run_guide.py"), str(guide), *args],
+                text=True,
+                capture_output=True,
+            )
+        self.assertNotEqual(proc.returncode, 0)
+        if line is not None:
+            self.assertIn(f"{guide}:{line}:", proc.stderr)
+        return proc
+
+    def _replace_command(self, target: str, replacement: str) -> str:
+        markdown = GUIDE_PATH.read_text(encoding="utf-8")
+        line = markdown.splitlines().index(target) + 1
+        return self._failed_guide(markdown.replace(target, replacement), line=line).stderr
+
     def test_repo_guide_passes_verbatim(self) -> None:
         report = run_guide.run_guide(GUIDE_PATH)
         self.assertTrue(report["ok"])
@@ -38,19 +94,8 @@ class RunGuideTest(unittest.TestCase):
             self.assertTrue(task["checks"])
 
     def test_missing_command_block_reports_line_and_fails(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            guide = Path(tmp) / "empty.md"
-            guide.write_text("# Empty Guide\n\nNo commands here.\n", encoding="utf-8")
-
-            proc = subprocess.run(
-                [sys.executable, str(SCRIPTS_DIR / "run_guide.py"), str(guide)],
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn(f"{guide}:1:", proc.stderr)
-            self.assertIn("no fenced shell command blocks", proc.stderr)
+        proc = self._failed_guide("# Empty Guide\n\nNo commands here.\n", line=1)
+        self.assertIn("no fenced shell command blocks", proc.stderr)
 
     def test_missing_required_anvil_command_reports_line_and_fails(self) -> None:
         markdown = GUIDE_PATH.read_text(encoding="utf-8")
@@ -60,42 +105,17 @@ class RunGuideTest(unittest.TestCase):
             "anvil-rs plan --prd greeting",
         )
         self.assertNotEqual(broken, markdown)
-        with tempfile.TemporaryDirectory() as tmp:
-            guide = Path(tmp) / "missing-approve.md"
-            guide.write_text(broken, encoding="utf-8")
-
-            proc = subprocess.run(
-                [sys.executable, str(SCRIPTS_DIR / "run_guide.py"), str(guide), "--json"],
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            payload = json.loads(proc.stdout)
-            self.assertFalse(payload["ok"])
-            self.assertIsInstance(payload["line"], int)
-            self.assertIn("anvil-rs prd approve", payload["error"])
+        payload = json.loads(self._failed_guide(broken, "--json").stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIsInstance(payload["line"], int)
+        self.assertIn("anvil-rs prd approve", payload["error"])
 
     def test_failing_command_reports_exact_source_line(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            guide = Path(tmp) / "failing.md"
-            # Put a bogus command on the exact line inside the failing block.
-            text = GUIDE_PATH.read_text(encoding="utf-8")
-            target = 'anvil-rs submit small:T001 --cwd "../$(basename "$PWD").anvil-rs-worktrees/wt-small-t001" --wait'
-            lines = text.splitlines()
-            target_line_no = next(i + 1 for i, ln in enumerate(lines) if ln.strip() == target)
-            broken = text.replace(target, "anvil-rs does-not-exist")
-            guide.write_text(broken, encoding="utf-8")
-
-            proc = subprocess.run(
-                [sys.executable, str(SCRIPTS_DIR / "run_guide.py"), str(guide)],
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn(f"{guide}:{target_line_no}:", proc.stderr)
-            self.assertIn("failed with exit", proc.stderr)
+        error = self._replace_command(
+            'anvil-rs submit small:T001 --cwd "../$(basename "$PWD").anvil-rs-worktrees/wt-small-t001" --wait',
+            "anvil-rs does-not-exist",
+        )
+        self.assertIn("failed with exit", error)
 
     def test_exceeding_max_commands_reports_extra_block_line(self) -> None:
         lines = [
@@ -104,27 +124,12 @@ class RunGuideTest(unittest.TestCase):
             *[f"```sh\necho step {i}\n```\n" for i in range(1, 10)],
         ]
         markdown = "\n".join(lines)
-        expected_line = next(
-            idx + 1
-            for idx, ln in enumerate(markdown.splitlines())
-            if ln == "```sh" and idx + 1 < len(markdown.splitlines()) and markdown.splitlines()[idx + 1] == "echo step 9"
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            guide = Path(tmp) / "too-many.md"
-            guide.write_text(markdown, encoding="utf-8")
-
-            with self.assertRaises(run_guide.GuideError) as ctx:
-                run_guide.extract_command_blocks(markdown, max_commands=8)
-            self.assertEqual(ctx.exception.line, expected_line)
-
-            proc = subprocess.run(
-                [sys.executable, str(SCRIPTS_DIR / "run_guide.py"), str(guide)],
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn(f"{guide}:{expected_line}:", proc.stderr)
+        # The opening fence is one line above the ninth command.
+        expected_line = markdown.splitlines().index("echo step 9")
+        with self.assertRaises(run_guide.GuideError) as ctx:
+            run_guide.extract_command_blocks(markdown, max_commands=8)
+        self.assertEqual(ctx.exception.line, expected_line)
+        self._failed_guide(markdown, line=expected_line)
 
     def test_empty_shell_block_reports_fence_line(self) -> None:
         markdown = "# Empty block\n\n```sh\n# just a comment\n```\n"
@@ -140,32 +145,7 @@ class RunGuideTest(unittest.TestCase):
 
     def test_non_empty_file_change_and_test_required(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp) / "repo"
-            repo.mkdir()
-            env = {
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_AUTHOR_NAME": "Guide User",
-                "GIT_AUTHOR_EMAIL": "guide@example.test",
-                "GIT_COMMITTER_NAME": "Guide User",
-                "GIT_COMMITTER_EMAIL": "guide@example.test",
-            }
-            subprocess.run(["git", "init", "-b", "main"], cwd=repo, env=env, check=True, capture_output=True)
-            subprocess.run(
-                ["git", "commit", "--allow-empty", "-m", "Empty"],
-                cwd=repo,
-                env=env,
-                check=True,
-                capture_output=True,
-            )
-            head = subprocess.run(
-                ["git", "rev-parse", "HEAD"],
-                cwd=repo,
-                env=env,
-                check=True,
-                text=True,
-                capture_output=True,
-            ).stdout.strip()
-
+            repo, env, head = _commit_fixture(Path(tmp), empty=True)
             with self.assertRaises(run_guide.GuideError) as ctx:
                 run_guide._verify_task_file_and_test(
                     task_id="small:T001",
@@ -180,24 +160,10 @@ class RunGuideTest(unittest.TestCase):
             self.assertIn("changed no files", ctx.exception.message)
 
     def test_failing_command_inside_multiline_block_reports_exact_line(self) -> None:
-        markdown = GUIDE_PATH.read_text(encoding="utf-8")
-        lines = markdown.splitlines()
-        target = 'git -C "$wt" add greet.py test_greet.py && git -C "$wt" commit -m "Add greet helper and test"'
-        target_line_no = next(i + 1 for i, ln in enumerate(lines) if ln.strip() == target)
-        broken = markdown.replace(target, "nonexistent_guide_cmd_xyz")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            guide = Path(tmp) / "multiline-fail.md"
-            guide.write_text(broken, encoding="utf-8")
-
-            proc = subprocess.run(
-                [sys.executable, str(SCRIPTS_DIR / "run_guide.py"), str(guide)],
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn(f"{guide}:{target_line_no}:", proc.stderr)
+        self._replace_command(
+            'git -C "$wt" add greet.py test_greet.py && git -C "$wt" commit -m "Add greet helper and test"',
+            "nonexistent_guide_cmd_xyz",
+        )
 
     def test_explicit_anvil_bin_fails_closed_when_missing_or_not_executable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -217,60 +183,34 @@ class RunGuideTest(unittest.TestCase):
                 run_guide.resolve_anvil_binary("")
             self.assertIn("must not be empty", ctx.exception.message)
 
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPTS_DIR / "run_guide.py"),
-                    str(GUIDE_PATH),
-                    "--anvil-bin",
-                    str(missing),
-                ],
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertNotEqual(proc.returncode, 0)
+            proc = self._failed_guide(GUIDE_PATH.read_text(encoding="utf-8"), "--anvil-bin", str(missing))
             self.assertIn("missing or not executable", proc.stderr)
 
     def test_verify_tests_rejects_check_without_test_execution_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp) / "repo"
-            repo.mkdir()
-            env = {
-                "PATH": os.environ.get("PATH", ""),
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_AUTHOR_NAME": "Guide User",
-                "GIT_AUTHOR_EMAIL": "guide@example.test",
-                "GIT_COMMITTER_NAME": "Guide User",
-                "GIT_COMMITTER_EMAIL": "guide@example.test",
-            }
-            subprocess.run(["git", "init", "-b", "main"], cwd=repo, env=env, check=True, capture_output=True)
-            (repo / "hello.txt").write_text("hello\n", encoding="utf-8")
-            subprocess.run(["git", "add", "hello.txt"], cwd=repo, env=env, check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-m", "Add hello"], cwd=repo, env=env, check=True, capture_output=True)
-            head = subprocess.run(
-                ["git", "rev-parse", "HEAD"],
-                cwd=repo,
-                env=env,
-                check=True,
-                text=True,
-                capture_output=True,
-            ).stdout.strip()
+            repo, env, head = _commit_fixture(Path(tmp))
+            for command, reason in [
+                ("echo ok", "no recognized positive test-execution evidence"),
+                (f"{UNITTEST} test_hello; {UNITTEST} test_empty; {UNITTEST} test_hello", "executed 0 tests"),
+            ]:
+                task = {"task_id": "small:T001", "checked_commit": head, "checks": [{"command": command}]}
+                with self.subTest(command=command), self.assertRaisesRegex(run_guide.GuideError, reason):
+                    run_guide._verify_tests_in_committed_trees(verified_tasks=[task], proj_dir=repo, env=env)
 
-            verified = [
-                {
-                    "task_id": "small:T001",
-                    "checked_commit": head,
-                    "checks": [{"command": "echo ok"}],
-                }
-            ]
-            with self.assertRaises(run_guide.GuideError) as ctx:
-                run_guide._verify_tests_in_committed_trees(
-                    verified_tasks=verified,
-                    proj_dir=repo,
-                    env=env,
-                )
-            self.assertIn("no recognized positive test-execution evidence", ctx.exception.message)
+    def test_first_commit_files_and_all_test_runs_are_counted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, env, head = _commit_fixture(Path(tmp))
+            self.assertEqual(
+                run_guide._changed_files_for_commit(repo, head, env),
+                ["hello.txt", "test_empty.py", "test_hello.py"],
+            )
+            task = {
+                "task_id": "small:T001",
+                "checked_commit": head,
+                "checks": [{"command": f"{UNITTEST} test_hello && {UNITTEST} test_hello"}],
+            }
+            run_guide._verify_tests_in_committed_trees(verified_tasks=[task], proj_dir=repo, env=env)
+            self.assertEqual(task["executed_tests"], 2)
 
     def test_custom_named_anvil_bin_is_shimmed_as_anvil_rs(self) -> None:
         real_bin = run_guide.resolve_anvil_binary()
