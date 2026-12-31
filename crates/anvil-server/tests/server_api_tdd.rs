@@ -8998,6 +8998,166 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
 }
 
 #[tokio::test]
+async fn hub_next_predicts_claims_for_expired_file_folder_and_group_reservations() {
+    use anvil_protocol::v2::{
+        HubClaimResponseV2, HubErrorCodeV2, HubErrorEnvelopeV2, HubNextResponseV2,
+    };
+    use serde_json::json;
+
+    let owned_file = "crates/anvil-server/src/lib.rs";
+    let sibling = "crates/anvil-server/src/other.rs";
+    let group = Some("server-core");
+    for (case, file, group, expired, blocked) in [
+        ("expired file", owned_file, None, true, false),
+        ("live file", owned_file, None, false, true),
+        (
+            "parent folder",
+            "crates/anvil-server/src",
+            None,
+            false,
+            true,
+        ),
+        ("sibling file", sibling, None, false, false),
+        ("shared group", "docs/other.md", group, false, true),
+    ] {
+        let h = TestHarness::new();
+        let store = Store::open(&h.state_dir).unwrap();
+        let now = Timestamp::now();
+        let mut candidate = server_task(
+            &PrdId::new("PRD-default").unwrap(),
+            "T003",
+            case,
+            "Check availability",
+        );
+        candidate.conflict_files.push(file.to_owned());
+        candidate.conflict_groups.extend(group.map(str::to_owned));
+        let candidate_id = candidate.task_id.clone();
+        store.create_task(candidate, h.actor.clone(), now).unwrap();
+        ready_drafted_task(&store, &candidate_id, &h.actor, now);
+
+        let owner = TaskId::new("T001").unwrap();
+        ready_drafted_task(&store, &owner, &h.actor, now);
+        let claimed_at = if expired {
+            now.checked_add_secs(-7200).unwrap()
+        } else {
+            now
+        };
+        store
+            .claim_task(local_claim(
+                owner,
+                anvil_core::ClaimId::new("CLM-owner").unwrap(),
+                h.actor.clone(),
+                claimed_at,
+            ))
+            .unwrap();
+
+        let server = build_hub_server(&h, true);
+        let router = server.router();
+        let before = store.read_events(0, None).unwrap();
+        let next: HubNextResponseV2 = hub_get(&router, "/api/v2/hub/projects/demo-proj/next").await;
+        assert_eq!(
+            store.read_events(0, None).unwrap(),
+            before,
+            "{case} lookup must not mutate claims"
+        );
+
+        // Confirm the writer's actual decision before checking the recommendation.
+        let path = "/api/v2/hub/projects/demo-proj/tasks/T003/claim";
+        let body = json!({
+            "actor": "agent-a",
+            "host": { "host_id": "host-alpha", "os": "linux", "arch": "x86_64" }
+        });
+        if blocked {
+            let error: HubErrorEnvelopeV2 = expect_json(
+                &router,
+                hub_post_req(path, Some(HUB_TEST_API_KEY), &body),
+                StatusCode::CONFLICT,
+            )
+            .await;
+            assert_eq!(error.error.code, HubErrorCodeV2::ConflictLocked, "{case}");
+        } else {
+            let outcome: HubClaimResponseV2 = hub_post(&router, path, &body).await;
+            assert_eq!(outcome.claim.task_id, "T003", "{case}");
+        }
+        assert_eq!(next.ready_count, 1, "{case}");
+        assert_eq!(next.state_version, before.last().unwrap().seq, "{case}");
+        assert_eq!(next.blocked_by_conflicts, u64::from(blocked), "{case}");
+        assert_eq!(
+            next.task.as_ref().map(|task| task.id.as_str()),
+            (!blocked).then_some("T003"),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hub_claim_reports_the_specific_blocking_holder_when_multiple_claims_are_active() {
+    use anvil_protocol::v2::{HubClaimResponseV2, HubErrorCodeV2, HubErrorEnvelopeV2};
+    use serde_json::json;
+
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let now = Timestamp::now();
+    let server = build_hub_server(&h, true);
+    let router = server.router();
+    let url = |id: &str| format!("/api/v2/hub/projects/demo-proj/tasks/{id}/claim");
+    let request = |actor: &str, host: &str| {
+        json!({
+            "actor": actor,
+            "host": { "host_id": host, "os": "linux", "arch": "x86_64" }
+        })
+    };
+
+    let mut holders = Vec::new();
+    for (id, actor, host) in [("T001", "agent-a", "alpha"), ("T002", "agent-b", "beta")] {
+        ready_drafted_task(&store, &TaskId::new(id).unwrap(), &h.actor, now);
+        let outcome: HubClaimResponseV2 = hub_post(&router, &url(id), &request(actor, host)).await;
+        holders.push(outcome.claim);
+    }
+
+    for (candidate, file, holder) in [
+        ("T003", "lib.rs", &holders[0]),
+        ("T004", "security.rs", &holders[1]),
+    ] {
+        let mut task = server_task(
+            &PrdId::new("PRD-default").unwrap(),
+            candidate,
+            "Contender",
+            "Respect reservations",
+        );
+        task.conflict_files
+            .push(format!("crates/anvil-server/src/{file}"));
+        store.create_task(task, h.actor.clone(), now).unwrap();
+        ready_drafted_task(&store, &TaskId::new(candidate).unwrap(), &h.actor, now);
+        let error: HubErrorEnvelopeV2 = expect_json(
+            &router,
+            hub_post_req(
+                &url(candidate),
+                Some(HUB_TEST_API_KEY),
+                &request("agent-c", "gamma"),
+            ),
+            StatusCode::CONFLICT,
+        )
+        .await;
+        assert_eq!(error.error.code, HubErrorCodeV2::ConflictLocked);
+        assert_eq!(
+            error.error.claim_id.as_deref(),
+            Some(holder.claim_id.as_str()),
+            "{file}"
+        );
+        assert_eq!(
+            error.error.holder_actor.as_deref(),
+            Some(holder.actor.as_str())
+        );
+        assert_eq!(error.error.holder_host_id, holder.host_id);
+        assert_eq!(
+            error.error.lease_expires_at.as_deref(),
+            Some(holder.lease_expires_at.as_str())
+        );
+    }
+}
+
+#[tokio::test]
 async fn t005_hub_single_writer_arbitration_and_host_custody_and_lease_expiry() {
     use anvil_protocol::v2::{HubClaimResponseV2, HubErrorCodeV2, HubErrorEnvelopeV2};
     use serde_json::json;

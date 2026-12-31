@@ -627,6 +627,19 @@ fn prd_to_summary(prd: &PrdView, task_count: u64) -> HubPrdSummaryV2 {
     }
 }
 
+fn holds_reservation(claim: &ClaimView, task: &TaskView) -> bool {
+    claim.task_id == task.task_id
+        || claim
+            .conflict_groups
+            .iter()
+            .any(|group| task.conflict_groups.contains(group))
+        || claim.conflict_files.iter().any(|file| {
+            task.conflict_files
+                .iter()
+                .any(|path| anvil_core::claim_paths_overlap(file, path))
+        })
+}
+
 fn active_claims_map(store: &Store) -> HashMap<String, ClaimView> {
     anvil_store::ReadOnlyStore::open(store.state_dir())
         .and_then(|ro| ro.list_active_claims())
@@ -798,6 +811,17 @@ fn map_refusal_to_hub_error(refusal: Refusal, forbidden: &[&Path]) -> HubApiErro
     HubApiError::with_forbidden_paths(status, code, msg, forbidden)
 }
 
+impl HubApiError {
+    fn with_holder(self, claim: &ClaimView) -> Self {
+        self.with_claim_context(
+            Some(claim.claim_id.to_string()),
+            Some(claim.holder.to_string()),
+            claim.host_id.as_ref().map(ToString::to_string),
+            Some(claim.lease_expires_at.to_rfc3339_z()),
+        )
+    }
+}
+
 fn verify_active_claim_custody(
     claim: &ClaimView,
     actor: &ActorId,
@@ -806,11 +830,6 @@ fn verify_active_claim_custody(
     now: Timestamp,
     forbidden: &[&Path],
 ) -> Result<(), HubApiError> {
-    let claim_id_str = Some(claim.claim_id.as_str().to_owned());
-    let holder_actor = Some(claim.holder.as_str().to_owned());
-    let holder_host_id = claim.host_id.as_ref().map(|h| h.as_str().to_owned());
-    let lease_expires_at = Some(claim.lease_expires_at.to_rfc3339_z());
-
     if let Some(exp_cid) = expected_claim_id
         && claim.claim_id.as_str() != exp_cid
     {
@@ -823,7 +842,7 @@ fn verify_active_claim_custody(
             ),
             forbidden,
         )
-        .with_claim_context(claim_id_str, holder_actor, holder_host_id, lease_expires_at));
+        .with_holder(claim));
     }
 
     if now >= claim.lease_expires_at || now >= claim.max_expires_at {
@@ -837,7 +856,7 @@ fn verify_active_claim_custody(
             ),
             forbidden,
         )
-        .with_claim_context(claim_id_str, holder_actor, holder_host_id, lease_expires_at));
+        .with_holder(claim));
     }
 
     if claim.holder != *actor {
@@ -850,7 +869,7 @@ fn verify_active_claim_custody(
             ),
             forbidden,
         )
-        .with_claim_context(claim_id_str, holder_actor, holder_host_id, lease_expires_at));
+        .with_holder(claim));
     }
 
     if let Some(bound_host) = claim.host_id.as_ref()
@@ -865,7 +884,7 @@ fn verify_active_claim_custody(
             ),
             forbidden,
         )
-        .with_claim_context(claim_id_str, holder_actor, holder_host_id, lease_expires_at));
+        .with_holder(claim));
     }
 
     Ok(())
@@ -970,16 +989,18 @@ pub async fn hub_get_next(
         let store = backends
             .open_local_store(&resolved.repo.id, &resolved.repo.state_dir)
             .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-        let now = Timestamp::now();
-        let all_tasks = store
-            .list_tasks()
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-        let active_claims = active_claims_map(&store);
-        let locks = store
-            .list_conflict_locks()
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-        let locked_files: std::collections::HashSet<&str> =
-            locks.iter().map(|l| l.file_path.as_str()).collect();
+        // Keep the recommendation and version on one snapshot. The writer
+        // reaps stale leases, but an accepted task retains its reservations.
+        let store_error = |err| map_hub_store_error(&err, &forbidden);
+        let reader = anvil_store::ReadOnlyStore::open_consistent_read(store.state_dir())
+            .map_err(store_error)?;
+        let all_tasks = reader.list_tasks().map_err(store_error)?;
+        let reservations: HashMap<_, _> = reader
+            .list_blocking_claims(Timestamp::now())
+            .map_err(store_error)?
+            .into_iter()
+            .map(|claim| (claim.claim_id.to_string(), claim))
+            .collect();
         let done_ids: std::collections::HashSet<&str> = all_tasks
             .iter()
             .filter(|t| t.status == TaskStatus::Done)
@@ -1012,25 +1033,20 @@ pub async fn hub_get_next(
                 continue;
             }
             ready_count += 1;
-            let has_conflict = task
-                .conflict_files
-                .iter()
-                .any(|f| locked_files.contains(f.as_str()));
-            if has_conflict {
+            if reservations
+                .values()
+                .any(|claim| holds_reservation(claim, task))
+            {
                 blocked_by_conflicts += 1;
-                continue;
-            }
-            if selected.is_none() {
-                selected = Some(task_to_summary(task, &active_claims));
+            } else if selected.is_none() {
+                selected = Some(task_to_summary(task, &reservations));
             }
         }
 
-        // Also consult live expiration on blocking claims so expired locks do not hide ready tasks.
-        let _ = now;
         Ok::<_, HubApiError>(HubNextResponseV2 {
             api_version: API_V2_VERSION.to_owned(),
             project_key: resolved.project_key,
-            state_version: current_state_version(&store),
+            state_version: reader.status().map_err(store_error)?.last_event_seq,
             task: selected,
             ready_count,
             blocked_by_conflicts,
@@ -1801,15 +1817,7 @@ pub fn execute_hub_write(
                     ),
                     &forbidden,
                 )
-                .with_claim_context(
-                    Some(existing_claim.claim_id.as_str().to_owned()),
-                    Some(existing_claim.holder.as_str().to_owned()),
-                    existing_claim
-                        .host_id
-                        .as_ref()
-                        .map(|h| h.as_str().to_owned()),
-                    Some(existing_claim.lease_expires_at.to_rfc3339_z()),
-                ));
+                .with_holder(&existing_claim));
             }
 
             let lease_ttl_secs = request
@@ -1837,19 +1845,13 @@ pub fn execute_hub_write(
                     host_attr,
                 )
                 .map_err(|err| {
-                    let mut hub_err = map_hub_store_error(&err, &forbidden);
-                    if let anvil_store::StoreError::FileConflict { .. }
-                    | anvil_store::StoreError::ClaimConflict { .. } = &err
-                        && let Some(holder) = active_claims_map(&store).values().next()
+                    let error = map_hub_store_error(&err, &forbidden);
+                    if let Some(blocker) = err.conflict_holder()
+                        && let Ok(claim) = store.get_claim(&blocker.claim_id)
                     {
-                        hub_err = hub_err.with_claim_context(
-                            Some(holder.claim_id.as_str().to_owned()),
-                            Some(holder.holder.as_str().to_owned()),
-                            holder.host_id.as_ref().map(|h| h.as_str().to_owned()),
-                            Some(holder.lease_expires_at.to_rfc3339_z()),
-                        );
+                        return error.with_holder(&claim);
                     }
-                    hub_err
+                    error
                 })?;
 
             let claim = store
