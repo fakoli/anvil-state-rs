@@ -45,6 +45,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/ci.yml"
+REPLAY_WORKFLOW = Path(__file__).with_name("t001-ci.txt")
 REPORT = Path(__file__).with_suffix(".json")
 VERSION = "cargo-nextest-0.9.154"
 ARCHIVES = {
@@ -87,12 +88,18 @@ def fingerprint(cases):
     return sha(json.dumps(sorted(cases), separators=(",", ":")).encode())
 
 
-def ci_commands(system):
-    """Read only the known Cargo test command lines, never evaluate workflow shell."""
-    job = {"Linux": "check", "Darwin": "macos-test", "Windows": "windows-test"}[system]
-    workflow = WORKFLOW.read_text(encoding="utf-8")
+def pinned_workflow(path):
+    """Verify the complete T001 workflow, allowing checkout newline conversion."""
+    workflow = path.read_text(encoding="utf-8")
     if sha(workflow.encode()) != WORKFLOW_SHA256:
         raise TrialError("CI workflow differs from the pinned trial")
+    return workflow
+
+
+def ci_commands(system, *, replay=False):
+    """Read only the known Cargo test command lines, never evaluate workflow shell."""
+    job = {"Linux": "check", "Darwin": "macos-test", "Windows": "windows-test"}[system]
+    workflow = pinned_workflow(REPLAY_WORKFLOW if replay else WORKFLOW)
     workflow = workflow.replace("\\\n", " ")
     body = workflow.split(f"\n  {job}:\n", 1)[1]
     body = re.split(r"\n  [\w-]+:\n", body)[0]
@@ -539,7 +546,7 @@ def summarize(record):
         inventory = record["preflight"][0]["sha256"]
         if any(row["sha256"] != inventory for row in samples):
             raise ValueError("mixed execution inventories")
-        for gate in ci_commands(system):
+        for gate in ci_commands(system, replay=True):
             if gate == "debug":
                 continue
             control = record["gates"][gate + "-cargo"]

@@ -15,6 +15,12 @@ digest detects edits but cannot authenticate the original measurements.
 Before any pilot, separately record the baseline **file** digest, model,
 environment and cache preparation and obtain the required approvals.
 
+Offline replay uses the original CI workflow stored in `t001-ci.txt`. This is
+the exact `.github/workflows/ci.yml` blob from the baseline commit `ac5c93d`.
+The cache and runner checks verify its pinned SHA-256 before reading the jobs.
+A fresh runner trial checks the current checkout against the same pin before
+downloading any tools.
+
 ## Local Cargo measurements
 
 To collect fresh samples, use a full repository clone on Linux with Python 3.12+,
