@@ -40,6 +40,10 @@ use tempfile::TempDir;
 use tokio::task::JoinSet;
 use tower::ServiceExt;
 
+#[path = "support/prd.rs"]
+mod prd;
+use prd::{approve_prd, sync_prd};
+
 #[path = "support/live.rs"]
 mod live;
 use live::LiveServer;
@@ -275,32 +279,9 @@ impl TestHarness {
         )
         .expect("init store");
 
-        let parsed = parse_prd(SAMPLE_PRD_MD).expect("parse sample prd");
         let prd_id = PrdId::new("PRD-default").expect("prd id");
-        store
-            .sync_prd_bytes(
-                prd_id.clone(),
-                SAMPLE_PRD_MD.as_bytes(),
-                ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-                actor.clone(),
-                now,
-            )
-            .expect("sync prd");
-        store
-            .transition_prd(&prd_id, PrdStatus::Reviewed, None, None, actor.clone(), now)
-            .expect("review prd");
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Approved,
-                None,
-                Some(&anvil_core::ApprovalAuthority::human_confirmed(
-                    actor.clone(),
-                )),
-                actor.clone(),
-                now,
-            )
-            .expect("approve prd");
+        sync_prd(&store, &prd_id, SAMPLE_PRD_MD, &actor, now);
+        approve_prd(&store, &prd_id, &actor, now);
 
         for (id, title, criterion, file, group) in [
             (
@@ -2290,16 +2271,7 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
 
     // Add an UNAPPROVED secondary PRD with one drafted task to verify atomic Ready rejection.
     let unapproved_pid = PrdId::new("PRD-unapproved").expect("unapproved pid");
-    let parsed = parse_prd(SAMPLE_PRD_MD).expect("parse");
-    store
-        .sync_prd_bytes(
-            unapproved_pid.clone(),
-            SAMPLE_PRD_MD.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-            h.actor.clone(),
-            now,
-        )
-        .expect("sync unapproved");
+    sync_prd(&store, &unapproved_pid, SAMPLE_PRD_MD, &h.actor, now);
     let unapp_tid = TaskId::new("unapproved:T001").expect("unapp tid");
     store
         .create_task(
@@ -2674,16 +2646,13 @@ Keep verification commands intact.
 
     let store = Store::open(&h.state_dir).expect("open store");
     let pid = PrdId::new("PRD-dec").expect("pid");
-    let parsed = parse_prd(prd_with_decisions_before_tasks).expect("parse");
-    store
-        .sync_prd_bytes(
-            pid.clone(),
-            prd_with_decisions_before_tasks.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-            h.actor.clone(),
-            Timestamp::now(),
-        )
-        .expect("sync");
+    sync_prd(
+        &store,
+        &pid,
+        prd_with_decisions_before_tasks,
+        &h.actor,
+        Timestamp::now(),
+    );
 
     let server = h.build_server(true);
     let router = server.router();
@@ -2884,7 +2853,6 @@ Second task.
     .await;
     let store = Store::open(&h.state_dir).unwrap();
     let prd_id = PrdId::new("PRD-cyc").unwrap();
-    let authority = anvil_core::ApprovalAuthority::human_confirmed(h.actor.clone());
     let request = || {
         post_json_req(
             &h.url("plan/preview"),
@@ -2898,18 +2866,7 @@ Second task.
     let draft_error: ApiV2ErrorEnvelope =
         expect_json(&router, request(), StatusCode::CONFLICT).await;
     assert_eq!(draft_error.error.code, "prd_not_approved");
-    for state in [PrdStatus::Reviewed, PrdStatus::Approved] {
-        store
-            .transition_prd(
-                &prd_id,
-                state,
-                None,
-                (state == PrdStatus::Approved).then_some(&authority),
-                h.actor.clone(),
-                Timestamp::now(),
-            )
-            .unwrap();
-    }
+    approve_prd(&store, &prd_id, &h.actor, Timestamp::now());
     let approved_error: ApiV2ErrorEnvelope =
         expect_json(&router, request(), StatusCode::BAD_REQUEST).await;
     assert_eq!(approved_error.error.code, "invalid_input");
@@ -3390,37 +3347,8 @@ async fn multi_prd_snapshot_dag_features_closures_review_blockers_wire_parity() 
 
     // Sync & approve secondary PRD `PRD-auth-v2`.
     let auth_pid = PrdId::new("PRD-auth-v2").expect("auth pid");
-    let parsed_auth = parse_prd(SECONDARY_WIRE_PRD_MD).expect("parse auth prd");
-    store
-        .sync_prd_bytes(
-            auth_pid.clone(),
-            SECONDARY_WIRE_PRD_MD.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_auth),
-            h.actor.clone(),
-            now,
-        )
-        .expect("sync auth-v2");
-    store
-        .transition_prd(
-            &auth_pid,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            h.actor.clone(),
-            now,
-        )
-        .expect("review auth-v2");
-    let authority = anvil_core::ApprovalAuthority::human_confirmed(h.actor.clone());
-    store
-        .transition_prd(
-            &auth_pid,
-            PrdStatus::Approved,
-            None,
-            Some(&authority),
-            h.actor.clone(),
-            now,
-        )
-        .expect("approve auth-v2");
+    sync_prd(&store, &auth_pid, SECONDARY_WIRE_PRD_MD, &h.actor, now);
+    approve_prd(&store, &auth_pid, &h.actor, now);
 
     // Create secondary PRD tasks with intra-PRD (`auth-v2:T001`) and cross-PRD (`T001`) deps.
     let vc = VerificationContract {
@@ -3792,37 +3720,8 @@ async fn kanban_six_column_moves_preview_and_confirm_cleanly_without_column_mism
 
     // Add a non-default approved PRD `kanban-v2` with two drafted tasks.
     let k_pid = PrdId::new("PRD-kanban-v2").expect("k pid");
-    let parsed = parse_prd(SAMPLE_PRD_MD).expect("parse");
-    store
-        .sync_prd_bytes(
-            k_pid.clone(),
-            SAMPLE_PRD_MD.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-            h.actor.clone(),
-            now,
-        )
-        .expect("sync kanban-v2");
-    store
-        .transition_prd(
-            &k_pid,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            h.actor.clone(),
-            now,
-        )
-        .expect("review kanban-v2");
-    let authority = anvil_core::ApprovalAuthority::human_confirmed(h.actor.clone());
-    store
-        .transition_prd(
-            &k_pid,
-            PrdStatus::Approved,
-            None,
-            Some(&authority),
-            h.actor.clone(),
-            now,
-        )
-        .expect("approve kanban-v2");
+    sync_prd(&store, &k_pid, SAMPLE_PRD_MD, &h.actor, now);
+    approve_prd(&store, &k_pid, &h.actor, now);
 
     for (id, title) in [
         ("kanban-v2:T001", "Kanban round-trip task"),
@@ -4144,30 +4043,8 @@ async fn merge_check_real_merge_tree_conflicts_sibling_overlaps_and_shared_surfa
     .expect("init store");
     let prd_id = PrdId::new("PRD-default").expect("prd");
     let prd_md = "# Project: Merge Check\n\n## Summary\n\nTest real merge-tree.\n\n## Goals\n\n- Check conflicts.\n\n## Requirements\n\n- R001: Real merge-check.\n";
-    let parsed = parse_prd(prd_md).expect("parse prd");
-    store
-        .sync_prd_bytes(
-            prd_id.clone(),
-            prd_md.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-            actor.clone(),
-            now,
-        )
-        .expect("sync prd");
-    store
-        .transition_prd(&prd_id, PrdStatus::Reviewed, None, None, actor.clone(), now)
-        .expect("review prd");
-    let auth = anvil_core::ApprovalAuthority::human_confirmed(actor.clone());
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&auth),
-            actor.clone(),
-            now,
-        )
-        .expect("approve prd");
+    sync_prd(&store, &prd_id, prd_md, &actor, now);
+    approve_prd(&store, &prd_id, &actor, now);
 
     for (tid, branch, claim_id) in [
         ("T001", Some("feat/task-1"), "CLM-MC-1"),
@@ -4654,27 +4531,7 @@ async fn unplanned_tasks_and_a_user_prd_named_small_have_distinct_web_identities
     let slug = anvil_actions::workspace::prd_slug(&owner);
     let user_id = PrdId::new("PRD-small").unwrap();
     create_prd_document(&server, &h.repo_id, "small", SAMPLE_PRD_MD).await;
-    store
-        .transition_prd(
-            &user_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            h.actor.clone(),
-            now,
-        )
-        .unwrap();
-    let authority = anvil_core::ApprovalAuthority::human_confirmed(h.actor.clone());
-    store
-        .transition_prd(
-            &user_id,
-            PrdStatus::Approved,
-            None,
-            Some(&authority),
-            h.actor.clone(),
-            now,
-        )
-        .unwrap();
+    approve_prd(&store, &user_id, &h.actor, now);
     let planned = anvil_actions::plan::plan(
         &store,
         &store.get_prd(&user_id).unwrap(),
@@ -4910,7 +4767,6 @@ async fn retired_score_review_and_settings_writes_are_unregistered() {
 
 #[tokio::test]
 async fn gap_new_16_plan_confirm_rejects_committed_prd_revision_after_preview() {
-    use anvil_core::ApprovalAuthority;
     use serde_json::json;
 
     let h = TestHarness::new();
@@ -4918,33 +4774,13 @@ async fn gap_new_16_plan_confirm_rejects_committed_prd_revision_after_preview() 
     let router = server.router();
     let csrf = server.csrf_token().expect("csrf");
     let store = Store::open(&h.state_dir).unwrap();
-    let authority = ApprovalAuthority::human_confirmed(h.actor.clone());
     let base = format!("/api/v2/repositories/{}", h.repo_id);
 
     // Create, review, and approve PRD at revision 1.
     let created = create_prd_document(&server, &h.repo_id, "plan-cas", SAMPLE_PRD_MD).await;
     let prd_id = PrdId::new(&created.prd_id).unwrap();
     let live_v1 = store.get_prd(&prd_id).unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            h.actor.clone(),
-            Timestamp::now(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&authority),
-            h.actor.clone(),
-            Timestamp::now(),
-        )
-        .unwrap();
+    approve_prd(&store, &prd_id, &h.actor, Timestamp::now());
 
     // Preview plan at revision 1.
     let preview_v1: PreviewResponseV2 = post_json(
@@ -4958,46 +4794,9 @@ async fn gap_new_16_plan_confirm_rejects_committed_prd_revision_after_preview() 
     // Force a committed revision 2 (different bytes) and then revision 3 (identical v1 bytes)
     // between preview and confirm, re-approving at revision 3.
     let v2_md = SAMPLE_PRD_MD.replace("cargo test", "cargo check");
-    let parsed_v2 = parse_prd(&v2_md).unwrap();
-    store
-        .sync_prd_bytes(
-            prd_id.clone(),
-            v2_md.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v2),
-            h.actor.clone(),
-            Timestamp::now(),
-        )
-        .unwrap();
-    let parsed_v1 = parse_prd(SAMPLE_PRD_MD).unwrap();
-    store
-        .sync_prd_bytes(
-            prd_id.clone(),
-            SAMPLE_PRD_MD.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v1),
-            h.actor.clone(),
-            Timestamp::now(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            h.actor.clone(),
-            Timestamp::now(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&authority),
-            h.actor.clone(),
-            Timestamp::now(),
-        )
-        .unwrap();
+    sync_prd(&store, &prd_id, &v2_md, &h.actor, Timestamp::now());
+    sync_prd(&store, &prd_id, SAMPLE_PRD_MD, &h.actor, Timestamp::now());
+    approve_prd(&store, &prd_id, &h.actor, Timestamp::now());
     let live_v3 = store.get_prd(&prd_id).unwrap();
     assert_eq!(live_v3.revision, 3);
     assert_eq!(live_v3.content_sha256, live_v1.content_sha256);
@@ -5052,7 +4851,6 @@ async fn gap_new_16_plan_confirm_rejects_committed_prd_revision_after_preview() 
 
 #[tokio::test]
 async fn gap_new_14_workbench_plan_and_revise_task_align_with_shared_d001_input_rule() {
-    use anvil_core::ApprovalAuthority;
     use serde_json::json;
 
     let h = TestHarness::new();
@@ -5111,27 +4909,7 @@ Operators manage auth settings with Token limit: 4096.
     let created_prd = create_prd_document(&server, &h.repo_id, "d001-wb", &prd_md).await;
     let store = Store::open(&h.state_dir).unwrap();
     let prd_id = PrdId::new(&created_prd.prd_id).unwrap();
-    let authority = ApprovalAuthority::human_confirmed(h.actor.clone());
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            h.actor.clone(),
-            Timestamp::now(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&authority),
-            h.actor.clone(),
-            Timestamp::now(),
-        )
-        .unwrap();
+    approve_prd(&store, &prd_id, &h.actor, Timestamp::now());
 
     let preview: PreviewResponseV2 = post_json(
         &router,
@@ -5311,38 +5089,8 @@ async fn t105_inbox_populates_notices_and_blocked_reasons_readonly_with_strict_a
 
         // Non-default PRD blocked task (`mobile:T001`) verifies qualified `next_command` (`F2`).
         let mobile_prd = PrdId::new("PRD-mobile").unwrap();
-        let parsed = parse_prd(SAMPLE_PRD_MD).unwrap();
-        store
-            .sync_prd_bytes(
-                mobile_prd.clone(),
-                SAMPLE_PRD_MD.as_bytes(),
-                ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-                h.actor.clone(),
-                now,
-            )
-            .unwrap();
-        store
-            .transition_prd(
-                &mobile_prd,
-                PrdStatus::Reviewed,
-                None,
-                None,
-                h.actor.clone(),
-                now,
-            )
-            .unwrap();
-        store
-            .transition_prd(
-                &mobile_prd,
-                PrdStatus::Approved,
-                None,
-                Some(&anvil_core::ApprovalAuthority::human_confirmed(
-                    h.actor.clone(),
-                )),
-                h.actor.clone(),
-                now,
-            )
-            .unwrap();
+        sync_prd(&store, &mobile_prd, SAMPLE_PRD_MD, &h.actor, now);
+        approve_prd(&store, &mobile_prd, &h.actor, now);
         let mobile_task = TaskId::new("mobile:T001").unwrap();
         store
             .create_task(

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use anvil_core::{
     ActorId, EvidenceGatePolicy, PrdId, ProjectId, StateLayout, TaskId, Timestamp,
-    VerificationContract, parse_prd,
+    VerificationContract,
 };
 use anvil_protocol::v2::{
     ApiV2ErrorEnvelope, CatalogResponseV2, FilesystemBrowseResponseV2, RepositoryCloseResponseV2,
@@ -31,13 +31,14 @@ use anvil_server::workspaces::{
     ServeCatalogFile, load_serve_catalog, save_serve_catalog,
 };
 use anvil_server::{AnvilServer, EnrolledRepository, ServerConfig};
-use anvil_store::{
-    ANVIL_STATE_DIRNAME, CreateTaskInput, ParsedPrdSyncMetadata, Store, resolve_workspace_paths,
-};
+use anvil_store::{ANVIL_STATE_DIRNAME, CreateTaskInput, Store, resolve_workspace_paths};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+#[path = "support/prd.rs"]
+pub mod prd;
 
 #[path = "support/live.rs"]
 mod live;
@@ -64,6 +65,25 @@ fn sample_prd_md(label: &str) -> String {
     )
 }
 
+fn add_workspace_task(store: &Store, id: &str, title: String, criterion: &str, timestamp: &str) {
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: TaskId::new(id).expect("task ID"),
+                prd_id: PrdId::new("PRD-default").expect("PRD"),
+                title,
+                acceptance_criteria: vec![criterion.to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract::default(),
+            },
+            actor(),
+            Timestamp::parse_rfc3339_z(timestamp).expect("timestamp"),
+        )
+        .expect("create workspace task");
+}
+
 fn seed_local_repo(
     parent: &Path,
     dir_name: &str,
@@ -85,32 +105,14 @@ fn seed_local_repo(
     .expect("init local store");
     let prd_id = PrdId::new("PRD-default").expect("prd id");
     let md = sample_prd_md(project_name);
-    let parsed = parse_prd(&md).expect("parse prd");
-    store
-        .sync_prd_bytes(
-            prd_id.clone(),
-            md.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-            actor(),
-            now,
-        )
-        .expect("sync prd");
-    store
-        .create_task(
-            CreateTaskInput {
-                task_id: TaskId::new("T001").expect("T001"),
-                prd_id,
-                title: format!("Initial task for {project_id}"),
-                acceptance_criteria: vec!["Done".to_owned()],
-                conflict_files: Vec::new(),
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract::default(),
-            },
-            actor(),
-            Timestamp::parse_rfc3339_z("2026-12-08T12:01:00Z").expect("ts"),
-        )
-        .expect("create T001");
+    prd::sync_prd(&store, &prd_id, &md, &actor(), now);
+    add_workspace_task(
+        &store,
+        "T001",
+        format!("Initial task for {project_id}"),
+        "Done",
+        "2026-12-08T12:01:00Z",
+    );
     let canonical_root = anvil_core::canonicalize_local_path(&repo_root).expect("canon repo");
     let canonical_state = anvil_core::canonicalize_local_path(&state_dir).expect("canon state");
     let repo_id = EnrolledRepository::repository_id_for_root(&canonical_root);
@@ -148,16 +150,7 @@ fn seed_home_layout_repo(
 }
 
 fn percent_encode_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let mut out = String::with_capacity(raw.len() * 2);
-    for b in raw.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
-            out.push(*b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
-    out
+    percent_encode_str(&path.to_string_lossy())
 }
 
 #[tokio::test]
@@ -541,22 +534,13 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
     // 7. Mutate `dynamic-local` externally via `Store` -> hot-reloaded `FrontierWatcher` MUST emit
     //    a new SSE `frontier` with a CHANGED `state_revision_tag`!
     let ext_store = Store::open(&local_state).expect("open ext store");
-    ext_store
-        .create_task(
-            CreateTaskInput {
-                task_id: TaskId::new("T002").expect("T002"),
-                prd_id: PrdId::new("PRD-default").expect("prd"),
-                title: "External write on dynamically opened repo".to_owned(),
-                acceptance_criteria: vec!["SSE updates".to_owned()],
-                conflict_files: Vec::new(),
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract::default(),
-            },
-            actor(),
-            Timestamp::parse_rfc3339_z("2026-12-08T12:05:00Z").expect("ts"),
-        )
-        .expect("create T002");
+    add_workspace_task(
+        &ext_store,
+        "T002",
+        "External write on dynamically opened repo".to_owned(),
+        "SSE updates",
+        "2026-12-08T12:05:00Z",
+    );
 
     let (ev3, frontier_mutated) = read_next_sse_frame(&mut sse, Duration::from_secs(3)).await;
     assert_eq!(ev3, "frontier");
@@ -907,22 +891,13 @@ async fn workspaces_tdd_zero_initial_repos_hot_notify_watcher_starts_cleanly() {
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     let store = Store::open(&state_dir).expect("open store");
-    store
-        .create_task(
-            CreateTaskInput {
-                task_id: TaskId::new("T002").expect("T002"),
-                prd_id: PrdId::new("PRD-default").expect("prd"),
-                title: "Notify watch on 0-initial-repo server".to_owned(),
-                acceptance_criteria: vec!["Fast notify".to_owned()],
-                conflict_files: Vec::new(),
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract::default(),
-            },
-            actor(),
-            Timestamp::parse_rfc3339_z("2026-12-08T12:15:00Z").expect("ts"),
-        )
-        .expect("create T002");
+    add_workspace_task(
+        &store,
+        "T002",
+        "Notify watch on 0-initial-repo server".to_owned(),
+        "Fast notify",
+        "2026-12-08T12:15:00Z",
+    );
 
     // Must arrive within 3s even though `frontier_rescan_interval` is 30s!
     let (_ev2, f2) = read_next_sse_frame(&mut sse, Duration::from_secs(3)).await;
@@ -1085,11 +1060,7 @@ fn percent_encode_str(raw: &str) -> String {
             out.push(b as char);
         } else {
             use std::fmt::Write as _;
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "fmt::Write on String is infallible"
-            )]
-            let _ = write!(out, "%{b:02X}");
+            write!(out, "%{b:02X}").expect("write to string");
         }
     }
     out
