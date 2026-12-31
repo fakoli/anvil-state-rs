@@ -1343,6 +1343,24 @@ proptest! {
 // 9. T004 Bounded Subprocess Verification Engine & Structured Failure Reports
 // ============================================================================
 
+#[test]
+fn verify_expired_deadline_prevents_spawn_and_preserves_launch_errors() {
+    use anvil_core::verify::{CommandError, run_bounded_command};
+    use std::process::Command;
+    use std::time::Instant;
+
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("missing-executable");
+    let run = |deadline| run_bounded_command(Command::new(&missing), deadline, 1024);
+    let expired = run(Instant::now()).unwrap();
+    assert!(expired.timed_out);
+    assert_eq!(expired.exit_code, -1);
+    assert!(matches!(
+        run(Instant::now() + Duration::from_secs(5)),
+        Err(CommandError::Spawn(error)) if error.kind() == std::io::ErrorKind::NotFound
+    ));
+}
+
 /// Lets a loaded CI runner start a shell and record the grandchild PID before the deadline.
 /// Must stay well below the 5 s `sleep` that a broken kill would leave running.
 #[cfg(unix)]

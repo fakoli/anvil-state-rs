@@ -1993,6 +1993,33 @@ fn worktree_timeout_kills_process_group_including_grandchild_holding_pipes() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn git_mutation_deadline_also_bounds_pipes_after_the_leader_exits() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("repo");
+    init_repo(&checkout);
+    let repo = GitRepo::discover(&checkout).unwrap();
+    let mut request = ordinary_claim("T001");
+    request.git_config.git_bin = root.path().join("git");
+    request.git_config.timeout_secs = 1;
+    write_ready_unix_stub(
+        &request.git_config.git_bin,
+        "#!/bin/sh\n[ \"$1\" = --anvil-stub-readiness-probe ] && exit 0\nsleep 3 & exit 0\n",
+    );
+    let error = prepare_claim_worktree(&repo, &request).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            GitError::GitCommandTimedOut {
+                timeout_secs: 1,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn worktree_scrubs_hostile_git_env_end_to_end() {
     const HOSTILE_ENV: &[(&str, &str)] = &[
