@@ -56,8 +56,6 @@ use crate::workspace::{
     CliError, GlobalOpts, normalize_prd_input, read_bounded_utf8_with_limit, resolve_actor,
 };
 
-const DEFAULT_LIST_LIMIT: usize = 50;
-
 /// Resolved operator-only Central Hub client context for a CLI invocation.
 #[derive(Debug)]
 pub struct HubCliContext {
@@ -646,31 +644,16 @@ fn handle_hub_list(
         .map(normalize_prd_input)
         .transpose()?
         .map(|p| p.to_string());
-    let status_filter = match args.status.as_deref() {
-        Some(raw) => Some(parse_task_status_arg(raw)?),
-        None => None,
-    };
+    let status_filter = args
+        .status
+        .as_deref()
+        .map(parse_task_status_arg)
+        .transpose()?;
     let resp = ctx
         .client
         .list_tasks(&ctx.project_key, prd_scope.as_deref(), status_filter)?;
-    let mut tasks: Vec<HubTaskSummaryV2> = resp
-        .tasks
-        .into_iter()
-        .filter(|t| {
-            if args.open {
-                !matches!(t.status, TaskStatus::Done | TaskStatus::Closed)
-            } else {
-                true
-            }
-        })
-        .collect();
-    let total = tasks.len();
-    let limit = args
-        .limit
-        .or_else(|| (global.json && !global.full).then_some(DEFAULT_LIST_LIMIT));
-    if let Some(max) = limit {
-        tasks.truncate(max);
-    }
+    let mut tasks = resp.tasks;
+    let total = args.filter_open_and_limit(global, &mut tasks, |task| task.status);
     let lines: Vec<String> = tasks.iter().map(format_hub_task_row).collect();
     let text = lines.join("\n");
     if text.is_empty() && !global.json {
@@ -1838,21 +1821,8 @@ fn resolve_hub_task_id(
 
 fn parse_task_status_arg(raw: &str) -> Result<TaskStatus, CliError> {
     let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
-    match normalized.as_str() {
-        "drafted" => Ok(TaskStatus::Drafted),
-        "reviewed" => Ok(TaskStatus::Reviewed),
-        "ready" => Ok(TaskStatus::Ready),
-        "in_progress" => Ok(TaskStatus::InProgress),
-        "blocked" => Ok(TaskStatus::Blocked),
-        "needs_review" => Ok(TaskStatus::NeedsReview),
-        "accepted" => Ok(TaskStatus::Accepted),
-        "rejected" => Ok(TaskStatus::Rejected),
-        "done" => Ok(TaskStatus::Done),
-        "closed" => Ok(TaskStatus::Closed),
-        _ => Err(CliError::InvalidInput(format!(
-            "unknown task status '{raw}'"
-        ))),
-    }
+    serde_json::from_value(Value::String(normalized))
+        .map_err(|_error| CliError::InvalidInput(format!("unknown task status '{raw}'")))
 }
 
 fn format_hub_task_row(task: &HubTaskSummaryV2) -> String {

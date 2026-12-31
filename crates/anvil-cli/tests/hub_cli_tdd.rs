@@ -291,6 +291,26 @@ fn satellite_end_to_end_hub_workflow_with_local_worktree_and_local_checks_zero_l
         "claim must isolate into a separate local Git worktree"
     );
 
+    // The Hub accepts the same lifecycle statuses as the local CLI, even with no matching tasks.
+    let listed = satellite(&sat_home, &sat_repo).json(&["list"]);
+    let tasks = listed["data"]["tasks"].as_array().unwrap();
+    for status in anvil_core::TaskStatus::ALL {
+        let label = status.to_string();
+        let expected: Vec<_> = tasks
+            .iter()
+            .filter(|task| task["status"] == label)
+            .collect();
+        let filtered = satellite(&sat_home, &sat_repo).json(&["list", "--status", &label]);
+        assert_eq!(
+            filtered["data"]["tasks"],
+            serde_json::json!(expected),
+            "{label}"
+        );
+        assert_eq!(filtered["data"]["total"], expected.len());
+    }
+    let invalid = satellite(&sat_home, &sat_repo).refused(&["list", "--status", "stale"]);
+    assert_eq!(invalid["error"]["code"], "invalid_input");
+
     // 5. Packet & Ask / Answer.
     let packet_json = satellite(&sat_home, &worktree_root).json(&["packet", "T001"]);
     assert_eq!(packet_json["data"]["active_claim"]["claim_id"], claim_id);
@@ -356,6 +376,17 @@ fn satellite_end_to_end_hub_workflow_with_local_worktree_and_local_checks_zero_l
         "approved",
     ]);
     assert_eq!(apply_json["data"]["status"], "done");
+
+    let open_tasks = satellite(&sat_home, &sat_repo).json(&["list", "--open", "--limit", "1"]);
+    assert_eq!(open_tasks["data"]["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(open_tasks["data"]["total"], tasks.len() - 1);
+    assert!(
+        open_tasks["data"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task["id"] != "T001")
+    );
 
     // 10. Claim T002 and release it cleanly back to ready.
     let claim2_json = satellite(&sat_home, &sat_repo).json(&["--actor", "alice", "claim", "T002"]);

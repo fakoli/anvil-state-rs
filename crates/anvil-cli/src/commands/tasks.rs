@@ -107,7 +107,7 @@ pub struct ListArgs {
     #[arg(long, conflicts_with = "waves")]
     pub status: Option<String>,
 
-    /// Exclude terminal tasks (`done`, `closed`).
+    /// Exclude terminal tasks (`done`, `closed`, `withdrawn`).
     #[arg(long, conflicts_with = "waves")]
     pub open: bool,
 
@@ -126,6 +126,28 @@ pub struct ListArgs {
     /// Maximum distinct normalized files grouped into one stacked PR slice (defaults to 12).
     #[arg(long, requires = "waves")]
     pub max_slice_files: Option<usize>,
+}
+
+impl ListArgs {
+    // Both CLI backends report the filtered total before applying the row limit.
+    pub(crate) fn filter_open_and_limit<T>(
+        &self,
+        global: &GlobalOpts,
+        tasks: &mut Vec<T>,
+        status: impl Fn(&T) -> TaskStatus,
+    ) -> usize {
+        if self.open {
+            tasks.retain(|task| !status(task).is_terminal());
+        }
+        let total = tasks.len();
+        if let Some(limit) = self
+            .limit
+            .or((global.json && !global.full).then_some(DEFAULT_LIST_LIMIT))
+        {
+            tasks.truncate(limit);
+        }
+        total
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1162,33 +1184,23 @@ pub fn handle_list(
         return Ok((text, payload));
     }
 
-    if args.open {
-        tasks.retain(|t| !t.status.is_terminal());
-    }
     if let Some(ref status_filter) = args.status {
         let wanted = status_filter.trim().to_ascii_lowercase();
         tasks.retain(|t| t.status.to_string() == wanted);
     }
 
-    let total_count = tasks.len();
-    let effective_limit = if global.full || !global.json {
-        args.limit.unwrap_or(total_count)
-    } else {
-        args.limit.unwrap_or(DEFAULT_LIST_LIMIT)
-    };
-    let truncated = total_count > effective_limit;
-    let slice = &tasks[..total_count.min(effective_limit)];
-
+    let total_count = args.filter_open_and_limit(global, &mut tasks, |task| task.status);
+    let truncated = total_count > tasks.len();
     let holders = super::lookup_holders(&store)?;
     if !global.json {
-        let rows = slice
+        let rows = tasks
             .iter()
             .map(|task| task_lookup_row(task, holders.get(&task.task_id)))
             .collect::<Vec<_>>();
         return Ok((rows.join("\n"), Value::Null));
     }
-    let mut items = Vec::with_capacity(slice.len());
-    for task in slice {
+    let mut items = Vec::with_capacity(tasks.len());
+    for task in &tasks {
         let holder = holders.get(&task.task_id);
         let mut item = if global.full {
             serde_json::to_value(task)?
