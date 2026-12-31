@@ -24,14 +24,13 @@ use std::time::Duration;
 use anvil_core::verify::{CommandRunner, CommandSpec, LocalCommandRunner};
 use anvil_core::{
     ConfigError, ConfigLayer, DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES,
-    GitProvenanceChecker, HostId, MAX_CONFIG_BYTES, MAX_PRD_BYTES, ProjectId,
+    GitProvenanceChecker, HostId, MAX_CONFIG_BYTES, MAX_PRD_BYTES, PrdId, ProjectId,
     RepoProvenanceChecker, TaskId, TaskPriority, TaskStatus, TaskType, YamlLimits,
     load_config_layer_from_str, parse_prd, redact_text, rust_home_config_path, sha256_hex,
 };
 use anvil_git::{
-    ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitRepo,
-    IsolationAction, PreparedClaimWorktree, format_agent_branch_name, plan_claim_isolation,
-    prepare_claim_worktree,
+    ClaimIsolationInput, ClaimWorktreeRequest, GitRepo, IsolationAction, format_agent_branch_name,
+    plan_claim_isolation, prepare_claim_worktree,
 };
 use anvil_protocol::v2::{
     HubAddTaskRequestV2, HubAnswerQuestionRequestV2, HubApplyDecisionV2, HubApplyRequestV2,
@@ -81,12 +80,8 @@ pub fn resolve_hub_context(global: &GlobalOpts) -> Result<Option<HubCliContext>,
     };
 
     let git_repo = GitRepo::discover(&working_dir).ok();
-    let repo_root = git_repo
-        .as_ref()
-        .map(|repo| repo.canonical_repo_root().to_path_buf());
-    let checkout_root = git_repo
-        .as_ref()
-        .map(|repo| repo.worktree_root().to_path_buf());
+    let repo_root = git_repo.as_ref().map(GitRepo::canonical_repo_root);
+    let checkout_root = git_repo.as_ref().map(GitRepo::worktree_root);
 
     let rust_home_cfg_path = rust_home_config_path();
 
@@ -95,8 +90,8 @@ pub fn resolve_hub_context(global: &GlobalOpts) -> Result<Option<HubCliContext>,
     //    checking whether CLI flags or global config enabled Hub mode (`R005`).
     let project_layer = inspect_repo_config_for_hub_overrides(
         &working_dir,
-        repo_root.as_deref(),
-        checkout_root.as_deref(),
+        repo_root,
+        checkout_root,
         rust_home_cfg_path.as_deref(),
     )?;
 
@@ -109,19 +104,12 @@ pub fn resolve_hub_context(global: &GlobalOpts) -> Result<Option<HubCliContext>,
     };
 
     // 3. Determine whether Hub mode is active (`--server` / `ANVIL_RS_SERVER` > operator global config).
-    let raw_server = global
-        .server
-        .as_deref()
+    let Some(raw_server) = [global.server.as_deref(), operator_layer.server.as_deref()]
+        .into_iter()
+        .flatten()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            operator_layer
-                .server
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
-    let Some(raw_server) = raw_server else {
+        .find(|server| !server.is_empty())
+    else {
         return Ok(None);
     };
 
@@ -603,13 +591,10 @@ fn handle_hub_status(ctx: &HubCliContext) -> Result<CommandOutput, CliError> {
 }
 
 fn handle_hub_next(global: &GlobalOpts, ctx: &HubCliContext) -> Result<CommandOutput, CliError> {
-    let prd_scope = global
-        .prd
-        .as_deref()
-        .map(normalize_prd_input)
-        .transpose()?
-        .map(|p| p.to_string());
-    let resp = ctx.client.next(&ctx.project_key, prd_scope.as_deref())?;
+    let prd_scope = global.prd_scope()?;
+    let resp = ctx
+        .client
+        .next(&ctx.project_key, prd_scope.as_ref().map(PrdId::as_str))?;
     let text = match resp.task {
         Some(ref task) => format!("Next eligible task: {} — {}", task.id, task.title),
         None => "No available work".to_owned(),
@@ -638,20 +623,17 @@ fn handle_hub_list(
             "list --waves is not yet supported in Central Hub mode.".to_owned(),
         ));
     }
-    let prd_scope = global
-        .prd
-        .as_deref()
-        .map(normalize_prd_input)
-        .transpose()?
-        .map(|p| p.to_string());
+    let prd_scope = global.prd_scope()?;
     let status_filter = args
         .status
         .as_deref()
         .map(parse_task_status_arg)
         .transpose()?;
-    let resp = ctx
-        .client
-        .list_tasks(&ctx.project_key, prd_scope.as_deref(), status_filter)?;
+    let resp = ctx.client.list_tasks(
+        &ctx.project_key,
+        prd_scope.as_ref().map(PrdId::as_str),
+        status_filter,
+    )?;
     let mut tasks = resp.tasks;
     let total = args.filter_open_and_limit(global, &mut tasks, |task| task.status);
     let lines: Vec<String> = tasks.iter().map(format_hub_task_row).collect();
@@ -794,20 +776,10 @@ fn handle_hub_add(
         "event_id": added.event_id,
     });
     if args.claim {
-        let claim_out = execute_hub_claim(
+        let claim_out = handle_hub_claim(
             ClaimArgs {
                 task_id: Some(added.task.id.clone()),
-                claim_id: None,
-                acknowledge_release: None,
-                ttl_secs: None,
-                max_age_secs: None,
-                worktree: false,
-                shared_tree: false,
-                worktree_path: None,
-                base_ref: None,
-                harness: None,
-                session_id: None,
-                worktree_kind: None,
+                ..ClaimArgs::default()
             },
             global,
             ctx,
@@ -1049,20 +1021,12 @@ fn handle_hub_prd(
     }
 }
 
-fn handle_hub_claim(
-    args: ClaimArgs,
-    global: &GlobalOpts,
-    ctx: &HubCliContext,
-) -> Result<CommandOutput, CliError> {
-    execute_hub_claim(args, global, ctx)
-}
-
 /// Central Hub lease arbitration + local isolated Git worktree creation (`R004`).
 ///
 /// Never creates or modifies any local `.anvil-rs` directory. If local worktree
 /// creation fails after the Hub grants the lease, issues a compensating release so
 /// no orphaned central claim remains.
-fn execute_hub_claim(
+fn handle_hub_claim(
     args: ClaimArgs,
     global: &GlobalOpts,
     ctx: &HubCliContext,
@@ -1110,27 +1074,16 @@ fn execute_hub_claim(
             ctx.client.show_task(&ctx.project_key, &resolved_id)?.task
         }
         None => {
-            let prd_scope = global
-                .prd
-                .as_deref()
-                .map(normalize_prd_input)
-                .transpose()?
-                .map(|p| p.to_string());
-            let next = ctx.client.next(&ctx.project_key, prd_scope.as_deref())?;
+            let prd_scope = global.prd_scope()?;
+            let next = ctx
+                .client
+                .next(&ctx.project_key, prd_scope.as_ref().map(PrdId::as_str))?;
             next.task
                 .ok_or_else(|| CliError::NotFound("no available work on Central Hub".to_owned()))?
         }
     };
 
     let parsed_task_id = TaskId::new(task_summary.id.clone())?;
-    let mode = if args.shared_tree {
-        ClaimIsolationMode::SharedTree
-    } else if args.worktree || args.worktree_path.is_some() {
-        ClaimIsolationMode::Worktree
-    } else {
-        ClaimIsolationMode::Auto
-    };
-
     // 2. Plan local Git worktree isolation read-only BEFORE taking a central lease,
     //    so invalid local worktree options fail cleanly without acquiring a lease.
     let git_repo = GitRepo::discover(&ctx.working_dir).ok();
@@ -1145,47 +1098,36 @@ fn execute_hub_claim(
                 .to_owned(),
         ));
     }
-    let worktree_req = if let Some(ref repo) = git_repo {
+    let (branch, worktree) = if let Some(ref repo) = git_repo {
         if let Some(ref base_ref) = args.base_ref {
             repo.rev_parse_commit(base_ref)?;
         }
         let isolation = ClaimIsolationInput {
             task_id: parsed_task_id.clone(),
             task_title: task_summary.title.clone(),
-            mode,
-            custom_worktree_path: args.worktree_path.clone(),
+            mode: args.isolation_mode(),
+            custom_worktree_path: args.worktree_path,
         };
         let plan = plan_claim_isolation(repo, &isolation)?;
-        let planned_branch = plan
-            .branch
-            .unwrap_or_else(|| format_agent_branch_name(&parsed_task_id, &task_summary.title));
         let mut req = ClaimWorktreeRequest::new(isolation);
-        req.base_ref = args.base_ref.clone();
-        req.git_config = GitCommandConfig::default();
-        Some((planned_branch, req))
+        req.base_ref = args.base_ref;
+        (plan.branch, Some((repo, req)))
     } else {
-        None
+        (None, None)
     };
-
-    let branch = worktree_req.as_ref().map(|(b, _)| b.clone()).or_else(|| {
-        Some(format_agent_branch_name(
-            &parsed_task_id,
-            &task_summary.title,
-        ))
-    });
-
-    let lease_minutes = args
+    let branch =
+        branch.unwrap_or_else(|| format_agent_branch_name(&parsed_task_id, &task_summary.title));
+    let lease_secs = args
         .ttl_secs
-        .or(Some(i64::try_from(ctx.default_lease_secs).unwrap_or(3600)))
-        .map(|secs| (secs as f64) / 60.0);
+        .unwrap_or_else(|| i64::try_from(ctx.default_lease_secs).unwrap_or(3600));
 
     // 3. Arbitrate the claim centrally on the Hub.
     let claim_req = HubClaimRequestV2 {
         actor: actor.as_str().to_owned(),
         host: ctx.host.clone(),
         session_id,
-        branch: branch.clone(),
-        lease_minutes,
+        branch: Some(branch),
+        lease_minutes: Some(lease_secs as f64 / 60.0),
         expected_state_version: None,
     };
     let claimed = ctx
@@ -1193,10 +1135,8 @@ fn execute_hub_claim(
         .claim_task(&ctx.project_key, &task_summary.id, &claim_req)?;
 
     // 4. Create/prepare the local isolated Git worktree after central arbitration succeeds.
-    let prepared: Option<PreparedClaimWorktree> = if let (Some(repo), Some((_, req))) =
-        (git_repo.as_ref(), worktree_req.as_ref())
-    {
-        match prepare_claim_worktree(repo, req) {
+    let prepared = if let Some((repo, request)) = worktree {
+        match prepare_claim_worktree(repo, &request) {
             Ok(wt) => Some(wt),
             Err(git_err) => {
                 // Compensating release so we never leave an orphaned lease on the Hub.
@@ -1218,30 +1158,23 @@ fn execute_hub_claim(
         None
     };
 
-    let worktree_path_str = prepared
-        .as_ref()
-        .map(|w| w.worktree_root.display().to_string());
-    let text = match prepared.as_ref() {
-        Some(wt) => {
-            let action = match wt.action {
-                IsolationAction::CreateAnvilWorktree => "created worktree",
-                IsolationAction::ReuseLinkedHarness => "reused linked checkout",
-                IsolationAction::ReuseAnvilWorktree => "resumed worktree",
-            };
-            format!(
-                "Claimed {} ({}) on hub as {}@{} | {action}: {} | branch: {}",
-                claimed.claim.task_id,
-                claimed.claim.claim_id,
-                claimed.claim.actor,
-                ctx.host.host_id,
-                wt.worktree_root.display(),
-                wt.branch.as_deref().unwrap_or("-"),
-            )
-        }
-        None => format!(
-            "Claimed {} ({}) on hub as {}@{}",
-            claimed.claim.task_id, claimed.claim.claim_id, claimed.claim.actor, ctx.host.host_id,
-        ),
+    let text = format!(
+        "Claimed {} ({}) on hub as {}@{}",
+        claimed.claim.task_id, claimed.claim.claim_id, claimed.claim.actor, ctx.host.host_id,
+    );
+    let text = if let Some(wt) = &prepared {
+        let action = match wt.action {
+            IsolationAction::CreateAnvilWorktree => "created worktree",
+            IsolationAction::ReuseLinkedHarness => "reused linked checkout",
+            IsolationAction::ReuseAnvilWorktree => "resumed worktree",
+        };
+        format!(
+            "{text} | {action}: {} | branch: {}",
+            wt.worktree_root.display(),
+            wt.branch.as_deref().unwrap_or("-"),
+        )
+    } else {
+        text
     };
 
     Ok(CommandOutput::ok(
@@ -1255,9 +1188,9 @@ fn execute_hub_claim(
             "actor": claimed.claim.actor,
             "host_id": claimed.claim.host_id,
             "session_id": claimed.claim.session_id,
-            "branch": prepared.as_ref().and_then(|w| w.branch.clone()).or(claimed.claim.branch),
+            "branch": prepared.as_ref().and_then(|w| w.branch.as_ref()).or(claimed.claim.branch.as_ref()),
             "lease_expires_at": claimed.claim.lease_expires_at,
-            "worktree_root": worktree_path_str,
+            "worktree_root": prepared.as_ref().map(|w| w.worktree_root.display().to_string()),
             "worktree_created": prepared.as_ref().map(|w| w.created),
             "worktree_kind": prepared.as_ref().map(|w| w.worktree_kind),
             "event_id": claimed.event_id,
@@ -1302,22 +1235,19 @@ fn handle_hub_submit(
     // 1. F004: Only require an active claim and custody validation for actual submissions;
     //    `--check-only` runs local verification cleanly on unclaimed Hub tasks too.
     let active_claim = packet.active_claim.as_ref();
-    let explicit_claim = args
+    let claim_id = args
         .claim
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let claim_id: Option<String> = if args.check_only {
-        explicit_claim.or_else(|| active_claim.map(|c| c.claim_id.clone()))
-    } else {
-        let resolved = explicit_claim
-            .or_else(|| active_claim.map(|c| c.claim_id.clone()))
-            .ok_or_else(|| {
-                CliError::InvalidInput(format!(
-                    "task '{task_id}' has no active claim on Central Hub; claim it first or pass --claim <CLM-...>"
-                ))
-            })?;
+        .filter(|id| !id.is_empty())
+        .or_else(|| active_claim.map(|claim| claim.claim_id.as_str()));
+    let missing_claim = || {
+        CliError::InvalidInput(format!(
+            "task '{task_id}' has no active claim on Central Hub; claim it first or pass --claim <CLM-...>"
+        ))
+    };
+    if !args.check_only {
+        let resolved = claim_id.ok_or_else(missing_claim)?;
         if let Some(active) = active_claim {
             let actor_mismatch = active.actor != actor.as_str();
             let host_mismatch = active
@@ -1351,16 +1281,14 @@ fn handle_hub_submit(
                 .into());
             }
         }
-        Some(resolved)
-    };
+    }
 
     // 2. Run verification commands locally with scrubbed env & bounded capture.
-    let commands_to_run: Vec<String> = if !args.cmds.is_empty() {
-        args.cmds.clone()
+    let commands_to_run = if args.cmds.is_empty() {
+        packet.verification_commands
     } else {
-        packet.verification_commands.clone()
+        args.cmds
     };
-
     let timeout_secs = args
         .timeout_secs
         .unwrap_or(ctx.max_command_timeout_secs)
@@ -1369,28 +1297,19 @@ fn handle_hub_submit(
     let mut proofs: Vec<HubCommandProofV2> = Vec::with_capacity(commands_to_run.len());
     let mut failures: Vec<Value> = Vec::new();
 
-    for cmd in &commands_to_run {
+    for command in commands_to_run {
         let spec = CommandSpec {
-            command: cmd.clone(),
+            command,
             cwd: ctx.working_dir.clone(),
             timeout: Duration::from_secs(timeout_secs),
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
         };
         let exec = runner.run(&spec)?;
-        let stdout_digest = sha256_hex(&exec.stdout);
-        let stderr_digest = sha256_hex(&exec.stderr);
-        proofs.push(HubCommandProofV2 {
-            command: cmd.clone(),
-            exit_code: exec.exit_code,
-            stdout_digest,
-            stderr_digest,
-            duration_ms: exec.duration_ms,
-        });
         if exec.timed_out || exec.exit_code != 0 {
             let stdout_tail = bounded_tail_text(&exec.stdout, 512);
             let stderr_tail = bounded_tail_text(&exec.stderr, 512);
             failures.push(json!({
-                "command": redact_text(cmd),
+                "command": redact_text(&spec.command),
                 "exit_code": exec.exit_code,
                 "timed_out": exec.timed_out,
                 "duration_ms": exec.duration_ms,
@@ -1398,6 +1317,13 @@ fn handle_hub_submit(
                 "stderr_tail": stderr_tail,
             }));
         }
+        proofs.push(HubCommandProofV2 {
+            command: spec.command,
+            exit_code: exec.exit_code,
+            stdout_digest: sha256_hex(&exec.stdout),
+            stderr_digest: sha256_hex(&exec.stderr),
+            duration_ms: exec.duration_ms,
+        });
     }
 
     if !failures.is_empty() {
@@ -1447,37 +1373,26 @@ fn handle_hub_submit(
     }
 
     // 4. Commit proof receipts centrally to the Hub.
-    let summary = if git_meta.changed_tests.is_empty() {
-        format!(
-            "Verified locally on {} ({} check(s) passed, {} file(s) changed)",
-            ctx.host.host_id,
-            proofs.len(),
-            git_meta.files_changed.len(),
-        )
+    let test_summary = if git_meta.changed_tests.is_empty() {
+        String::new()
     } else {
-        format!(
-            "Verified locally on {} ({} check(s) passed, {} file(s) changed, tests changed: {})",
-            ctx.host.host_id,
-            proofs.len(),
-            git_meta.files_changed.len(),
-            git_meta.changed_tests.join(", "),
-        )
+        format!(", tests changed: {}", git_meta.changed_tests.join(", "))
     };
-
-    let resolved_claim_id = claim_id.ok_or_else(|| {
-        CliError::InvalidInput(format!(
-            "task '{task_id}' has no active claim on Central Hub; claim it first or pass --claim <CLM-...>"
-        ))
-    })?;
+    let summary = format!(
+        "Verified locally on {} ({} check(s) passed, {} file(s) changed{test_summary})",
+        ctx.host.host_id,
+        proofs.len(),
+        git_meta.files_changed.len(),
+    );
 
     let submit_req = HubSubmitRequestV2 {
         actor: actor.as_str().to_owned(),
         host: ctx.host.clone(),
-        claim_id: resolved_claim_id,
+        claim_id: claim_id.ok_or_else(missing_claim)?.to_owned(),
         summary,
-        files_changed: git_meta.files_changed.clone(),
-        commit_sha: git_meta.commit_sha.clone(),
-        commands_run: proofs.clone(),
+        files_changed: git_meta.files_changed,
+        commit_sha: git_meta.commit_sha,
+        commands_run: proofs,
         pushed_commit_verified: git_meta.pushed_commit_verified,
     };
     let submitted = ctx
@@ -1503,11 +1418,11 @@ fn handle_hub_submit(
             "host_id": submitted.host_id,
             "status": submitted.status,
             "evidence_digest": submitted.evidence_digest,
-            "commit_sha": git_meta.commit_sha,
-            "files_changed": git_meta.files_changed,
+            "commit_sha": submit_req.commit_sha,
+            "files_changed": submit_req.files_changed,
             "changed_tests": git_meta.changed_tests,
             "pushed_commit_verified": git_meta.pushed_commit_verified,
-            "commands_run": proofs,
+            "commands_run": submit_req.commands_run,
             "event_id": submitted.event_id,
         }),
     ))
@@ -1891,13 +1806,10 @@ fn collect_local_git_proof(
         .filter(|path| is_probable_test_path(path))
         .cloned()
         .collect();
-    let pushed_commit_verified = if check_pushed {
-        commit_sha
+    let pushed_commit_verified = check_pushed
+        && commit_sha
             .as_deref()
-            .is_some_and(|sha| is_commit_on_remote(working_dir, sha))
-    } else {
-        false
-    };
+            .is_some_and(|sha| is_commit_on_remote(working_dir, sha));
 
     LocalGitProof {
         commit_sha,
@@ -1928,10 +1840,6 @@ fn is_commit_on_remote(working_dir: &Path, commit_sha: &str) -> bool {
 }
 
 fn bounded_tail_text(bytes: &[u8], max_bytes: usize) -> String {
-    let slice = if bytes.len() > max_bytes {
-        &bytes[bytes.len() - max_bytes..]
-    } else {
-        bytes
-    };
+    let slice = &bytes[bytes.len().saturating_sub(max_bytes)..];
     redact_text(String::from_utf8_lossy(slice).trim())
 }

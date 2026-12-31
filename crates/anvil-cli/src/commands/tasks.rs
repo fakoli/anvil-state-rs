@@ -24,9 +24,9 @@ use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
 use crate::workspace::{
-    CliError, GlobalOpts, JsonOkEnvelope, ResolvedWorkspace, build_claim_identity,
-    normalize_prd_input, resolve_actor, resolve_bare_task, resolve_task_id,
-    resolve_task_id_from_views, safe_task_filename, write_symlink_safe_file,
+    CliError, GlobalOpts, JsonOkEnvelope, ResolvedWorkspace, build_claim_identity, resolve_actor,
+    resolve_bare_task, resolve_task_id, resolve_task_id_from_views, safe_task_filename,
+    write_symlink_safe_file,
 };
 
 const DEFAULT_LIST_LIMIT: usize = 50;
@@ -165,7 +165,7 @@ pub struct AddArgs {
     pub claim: bool,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default)]
 pub struct ClaimArgs {
     /// Task ID. Omit it to claim the next available task.
     pub task_id: Option<String>,
@@ -213,6 +213,18 @@ pub struct ClaimArgs {
     /// Require the selected worktree kind (`primary`, `linked-harness`, `anvil-managed`).
     #[arg(long, value_enum)]
     pub worktree_kind: Option<WorktreeKindArg>,
+}
+
+impl ClaimArgs {
+    pub(crate) fn isolation_mode(&self) -> ClaimIsolationMode {
+        if self.shared_tree {
+            ClaimIsolationMode::SharedTree
+        } else if self.worktree || self.worktree_path.is_some() {
+            ClaimIsolationMode::Worktree
+        } else {
+            ClaimIsolationMode::Auto
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -672,7 +684,7 @@ fn handle_show_timeline(
             })
         })
         .transpose()?;
-    let prd_override: Option<PrdId> = global.prd.as_deref().map(normalize_prd_input).transpose()?;
+    let prd_override: Option<PrdId> = global.prd_scope()?;
 
     // Open strictly read-only and map store failures directly into the typed timeline unavailable
     // refusal without reopening the store.
@@ -1142,8 +1154,7 @@ pub fn handle_list(
     ws: &ResolvedWorkspace,
 ) -> Result<(String, Value), CliError> {
     let store = super::open_lookup(ws)?;
-    let mut tasks = if let Some(ref raw_prd) = global.prd {
-        let prd_id = normalize_prd_input(raw_prd)?;
+    let mut tasks = if let Some(prd_id) = global.prd_scope()? {
         store.list_tasks_for_prd(&prd_id)?
     } else {
         store.list_tasks()?
@@ -1371,7 +1382,7 @@ pub fn handle_next(
         global.session_tag.as_deref(),
         None,
     )?;
-    let scope = global.prd.as_deref().map(normalize_prd_input).transpose()?;
+    let scope = global.prd_scope()?;
     let task = claims::next(
         &ws.state_dir,
         scope.as_ref(),
@@ -1429,17 +1440,11 @@ pub fn handle_claim(
         global.session_tag.as_deref(),
         worktree_kind,
     )?;
-    let mode = if args.shared_tree {
-        ClaimIsolationMode::SharedTree
-    } else if args.worktree || args.worktree_path.is_some() {
-        ClaimIsolationMode::Worktree
-    } else {
-        ClaimIsolationMode::Auto
-    };
+    let mode = args.isolation_mode();
     let (task_id, precondition) = match args.task_id {
         Some(raw) => (resolve_task_id(&store, &raw, global.prd.as_deref())?, None),
         None => {
-            let scope = global.prd.as_deref().map(normalize_prd_input).transpose()?;
+            let scope = global.prd_scope()?;
             let task = claims::next_with_checkout(
                 &ws.state_dir,
                 scope.as_ref(),

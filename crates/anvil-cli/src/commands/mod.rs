@@ -48,7 +48,7 @@ use crate::mcp::{McpArgs, handle_mcp};
 use crate::serve::{ServeArgs, handle_serve};
 use crate::workspace::{
     CliError, GlobalOpts, ResolvedWorkspace, count_tasks_by_status, is_initialized_state_dir,
-    normalize_prd_input, resolve_actor, resolve_workspace, resolve_workspace_lenient_config,
+    resolve_actor, resolve_workspace, resolve_workspace_lenient_config,
 };
 
 /// Uniform rendered output & exit code produced by every CLI command handler.
@@ -837,8 +837,7 @@ fn handle_status(
     let mut prds = store.list_prds()?;
     let pending_checks = store.list_pending_checks(None).unwrap_or_default();
     let check_results = store.list_check_results(None).unwrap_or_default();
-    let tasks = if let Some(ref raw_prd) = global.prd {
-        let pid = normalize_prd_input(raw_prd)?;
+    let tasks = if let Some(pid) = global.prd_scope()? {
         store.list_tasks_for_prd(&pid)?
     } else {
         store.list_tasks()?
