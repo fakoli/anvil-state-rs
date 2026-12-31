@@ -31,8 +31,13 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
-use tower::ServiceExt;
+#[path = "support/http.rs"]
+pub mod http;
+use http::{expect_json, get_json, get_req, post_json_req, send};
+
+#[path = "support/live.rs"]
+mod live;
+use live::LiveServer;
 
 fn actor() -> ActorId {
     ActorId::new("proxy-tester").expect("valid actor")
@@ -89,35 +94,12 @@ fn init_sample_repo(dir: &Path, project_id: &str) -> (EnrolledRepository, Store)
     (enrolled, store)
 }
 
-async fn spawn_live_server(
-    cfg: ServerConfig,
-) -> (
-    SocketAddr,
-    Option<String>,
-    oneshot::Sender<()>,
-    tokio::task::JoinHandle<()>,
-) {
+async fn spawn_live_server(cfg: ServerConfig) -> (SocketAddr, Option<String>, LiveServer) {
     let server = AnvilServer::new(cfg).expect("build server");
     let bound = server.bind_loopback().await.expect("bind loopback");
     let addr = bound.local_addr();
     let csrf = bound.csrf_token().map(ToOwned::to_owned);
-    let (tx, rx) = oneshot::channel::<()>();
-    let handle = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = rx.await;
-            })
-            .await;
-    });
-    (addr, csrf, tx, handle)
+    (addr, csrf, LiveServer::spawn(bound))
 }
 
 async fn send_http1(
@@ -215,8 +197,7 @@ async fn proxy_tdd_default_port_is_8780_and_live_two_instance_catalog_writes_and
     remote_cfg.enable_fs_watcher = false;
     remote_cfg.frontier_rescan_interval = Duration::from_millis(250);
     remote_cfg.repositories = vec![remote_repo.clone()];
-    let (remote_addr, remote_csrf_opt, remote_stop, remote_task) =
-        spawn_live_server(remote_cfg).await;
+    let (remote_addr, remote_csrf_opt, remote) = spawn_live_server(remote_cfg).await;
     let remote_csrf = remote_csrf_opt.expect("remote csrf");
 
     // 2. Start Gateway Instance A pointing to Remote B via `proxy_hosts`.
@@ -234,7 +215,7 @@ async fn proxy_tdd_default_port_is_8780_and_live_two_instance_catalog_writes_and
         label: "Companion Node".to_owned(),
         url: format!("http://127.0.0.1:{}", remote_addr.port()),
     }];
-    let (gw_addr, gw_csrf_opt, gw_stop, gw_task) = spawn_live_server(gw_cfg).await;
+    let (gw_addr, gw_csrf_opt, gateway) = spawn_live_server(gw_cfg).await;
     let gw_csrf = gw_csrf_opt.expect("gateway csrf");
     assert_ne!(
         gw_csrf, remote_csrf,
@@ -438,27 +419,11 @@ async fn proxy_tdd_default_port_is_8780_and_live_two_instance_catalog_writes_and
     );
 
     // 11. Graceful shutdown cleanly terminates active proxied SSE streams without hanging!
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test gateway shutdown signal"
-    )]
-    let _ = gw_stop.send(());
-    tokio::time::timeout(Duration::from_secs(5), gw_task)
-        .await
-        .expect("gateway graceful shutdown must not hang on active proxied SSE")
-        .expect("gateway task join");
+    gateway.shutdown(Duration::from_secs(5)).await;
     drop(sse_body);
     sse_conn_task.abort();
 
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test remote server shutdown signal"
-    )]
-    let _ = remote_stop.send(());
-    tokio::time::timeout(Duration::from_secs(5), remote_task)
-        .await
-        .expect("remote graceful shutdown")
-        .expect("remote task join");
+    remote.shutdown(Duration::from_secs(5)).await;
 }
 
 #[tokio::test]
@@ -620,22 +585,12 @@ async fn proxy_tdd_rejects_disallowed_urls_redirects_traversal_headers_and_overs
     let app = server.router();
 
     // 3a. Unknown host_id returns 404 host_not_found.
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/hosts/unknown-host/api/v2/catalog")
-                .header(header::HOST, "127.0.0.1:8780")
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("resp");
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    let body: Value =
-        serde_json::from_slice(&resp.into_body().collect().await.expect("body").to_bytes())
-            .expect("json");
+    let body: Value = expect_json(
+        &app,
+        get_req("/hosts/unknown-host/api/v2/catalog"),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
     assert_eq!(body["error"]["code"], "host_not_found");
 
     // 3b. HTTP 3xx redirect is refused fail-closed 502 on both JSON and SSE, zero trap hits, no Location leak!
@@ -643,21 +598,7 @@ async fn proxy_tdd_rejects_disallowed_urls_redirects_traversal_headers_and_overs
         "/hosts/redir-host/api/v2/catalog",
         "/hosts/redir-host/api/v2/events",
     ] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(path)
-                    .header(header::HOST, "127.0.0.1:8780")
-                    .body(Body::empty())
-                    .expect("req"),
-            )
-            .await
-            .expect("resp");
-        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
-        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
-        let body: Value = serde_json::from_slice(&bytes).expect("json");
+        let body: Value = expect_json(&app, get_req(path), StatusCode::BAD_GATEWAY).await;
         assert_eq!(body["error"]["code"], "remote_redirect_refused");
         assert!(!body.to_string().contains(&trap_port.to_string()));
     }
@@ -668,27 +609,25 @@ async fn proxy_tdd_rejects_disallowed_urls_redirects_traversal_headers_and_overs
     );
 
     // 3c. Hop-by-hop headers, Cookie, Authorization, and X-Forwarded-* are stripped both ways.
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/hosts/inspect-host/api/v2/catalog")
-                .header(header::HOST, "127.0.0.1:8780")
-                .header(header::COOKIE, "browser=secret-cookie")
-                .header(
-                    header::AUTHORIZATION,
-                    "Bearer ghp_1234567890abcdefghijklmnopqrstuvwxyz",
-                )
-                .header("x-forwarded-for", "198.51.100.7")
-                .header(header::ACCEPT_ENCODING, "gzip, br")
-                .header(header::CONNECTION, "keep-alive, x-hop-secret")
-                .header("x-hop-secret", "drop-me")
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("resp");
+    let resp = send(
+        &app,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/hosts/inspect-host/api/v2/catalog")
+            .header(header::HOST, "127.0.0.1:8780")
+            .header(header::COOKIE, "browser=secret-cookie")
+            .header(
+                header::AUTHORIZATION,
+                "Bearer ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+            )
+            .header("x-forwarded-for", "198.51.100.7")
+            .header(header::ACCEPT_ENCODING, "gzip, br")
+            .header(header::CONNECTION, "keep-alive, x-hop-secret")
+            .header("x-hop-secret", "drop-me")
+            .body(Body::empty())
+            .expect("req"),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(resp.headers().get(header::SET_COOKIE).is_none());
     assert!(resp.headers().get("x-upstream-secret").is_none());
@@ -717,22 +656,7 @@ async fn proxy_tdd_rejects_disallowed_urls_redirects_traversal_headers_and_overs
         ),
         ("/hosts/inspect-host/api/v2/huge", "remote_response_limit"),
     ] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(path)
-                    .header(header::HOST, "127.0.0.1:8780")
-                    .body(Body::empty())
-                    .expect("req"),
-            )
-            .await
-            .expect("resp");
-        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "path {path}");
-        let body: Value =
-            serde_json::from_slice(&resp.into_body().collect().await.expect("body").to_bytes())
-                .expect("json");
+        let body: Value = expect_json(&app, get_req(path), StatusCode::BAD_GATEWAY).await;
         assert_eq!(body["error"]["code"], expected_code, "path {path}");
     }
 
@@ -744,18 +668,7 @@ async fn proxy_tdd_rejects_disallowed_urls_redirects_traversal_headers_and_overs
         "/hosts/inspect-host/api/v2/hosts/other/api/v2/catalog",
         "/hosts/inspect-host/not-api",
     ] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(bad_path)
-                    .header(header::HOST, "127.0.0.1:8780")
-                    .body(Body::empty())
-                    .expect("req"),
-            )
-            .await
-            .expect("resp");
+        let resp = send(&app, get_req(bad_path)).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path {bad_path}");
         assert!(
             resp.headers()
@@ -767,76 +680,49 @@ async fn proxy_tdd_rejects_disallowed_urls_redirects_traversal_headers_and_overs
     }
 
     // 3f. Oversized inbound POST returns 413 payload_too_large JSON, and POST /events returns 405.
-    let huge_post = format!("{{\"x\":\"{}\"}}", "z".repeat(400));
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/hosts/inspect-host/api/v2/repositories/open")
-                .header(header::HOST, "127.0.0.1:8780")
-                .header(header::ORIGIN, "http://127.0.0.1:8780")
-                .header("x-anvil-csrf", "remote-csrf-token-value")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(huge_post))
-                .expect("req"),
-        )
-        .await
-        .expect("resp");
-    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    let body: Value =
-        serde_json::from_slice(&resp.into_body().collect().await.expect("body").to_bytes())
-            .expect("json");
+    let huge_post = json!({"x": "z".repeat(400)});
+    let body: Value = expect_json(
+        &app,
+        post_json_req(
+            "/hosts/inspect-host/api/v2/repositories/open",
+            "remote-csrf-token-value",
+            &huge_post,
+        ),
+        StatusCode::PAYLOAD_TOO_LARGE,
+    )
+    .await;
     assert_eq!(body["error"]["code"], "payload_too_large");
 
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/hosts/inspect-host/api/v2/events")
-                .header(header::HOST, "127.0.0.1:8780")
-                .header(header::ORIGIN, "http://127.0.0.1:8780")
-                .header("x-anvil-csrf", "remote-csrf-token-value")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from("{}"))
-                .expect("req"),
-        )
-        .await
-        .expect("resp");
+    let resp = send(
+        &app,
+        post_json_req(
+            "/hosts/inspect-host/api/v2/events",
+            "remote-csrf-token-value",
+            &json!({}),
+        ),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 
-    let head_sse_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::HEAD)
-                .uri("/hosts/inspect-host/api/v2/events")
-                .header(header::HOST, "127.0.0.1:8780")
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("resp");
+    let head_sse_resp = send(
+        &app,
+        Request::builder()
+            .method(Method::HEAD)
+            .uri("/hosts/inspect-host/api/v2/events")
+            .header(header::HOST, "127.0.0.1:8780")
+            .body(Body::empty())
+            .expect("req"),
+    )
+    .await;
     assert_eq!(head_sse_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 
     // 3g. HTTPS target against plaintext TCP listener runs real rustls TLS handshake and fails closed 502 (never downgrades).
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/hosts/tls-mismatch/api/v2/catalog")
-                .header(header::HOST, "127.0.0.1:8780")
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("resp");
-    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
-    let body: Value =
-        serde_json::from_slice(&resp.into_body().collect().await.expect("body").to_bytes())
-            .expect("json");
+    let body: Value = expect_json(
+        &app,
+        get_req("/hosts/tls-mismatch/api/v2/catalog"),
+        StatusCode::BAD_GATEWAY,
+    )
+    .await;
     assert_eq!(body["error"]["code"], "remote_host_unreachable");
 
     // 3h. Runtime-tampered serve-catalog.json with disallowed http://example.test or http://localhost fails closed 400!
@@ -855,18 +741,7 @@ async fn proxy_tdd_rejects_disallowed_urls_redirects_traversal_headers_and_overs
             .to_string(),
         )
         .expect("write tampered catalog");
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri("/hosts/tampered-host/api/v2/catalog")
-                    .header(header::HOST, "127.0.0.1:8780")
-                    .body(Body::empty())
-                    .expect("req"),
-            )
-            .await
-            .expect("resp");
+        let resp = send(&app, get_req("/hosts/tampered-host/api/v2/catalog")).await;
         assert_eq!(
             resp.status(),
             StatusCode::BAD_REQUEST,
@@ -892,28 +767,7 @@ async fn proxy_tdd_rejects_disallowed_urls_redirects_traversal_headers_and_overs
     };
     save_serve_catalog(&live_catalog_path, &live_cat).expect("save live catalog");
 
-    let hosts_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v2/hosts")
-                .header(header::HOST, "127.0.0.1:8780")
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("resp");
-    assert_eq!(hosts_resp.status(), StatusCode::OK);
-    let hosts_val: Value = serde_json::from_slice(
-        &hosts_resp
-            .into_body()
-            .collect()
-            .await
-            .expect("body")
-            .to_bytes(),
-    )
-    .expect("json");
+    let hosts_val: Value = get_json(&app, "/api/v2/hosts").await;
     assert!(
         hosts_val["remote_hosts"]
             .as_array()
@@ -922,18 +776,7 @@ async fn proxy_tdd_rejects_disallowed_urls_redirects_traversal_headers_and_overs
             .any(|h| h["id"] == "disk-node" && h["proxy_path"] == "/hosts/disk-node")
     );
 
-    let disk_proxy_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/hosts/disk-node/api/v2/catalog")
-                .header(header::HOST, "127.0.0.1:8780")
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("resp");
+    let disk_proxy_resp = send(&app, get_req("/hosts/disk-node/api/v2/catalog")).await;
     assert_eq!(disk_proxy_resp.status(), StatusCode::OK);
 
     trap_task.abort();
@@ -951,7 +794,7 @@ async fn proxy_tdd_enforces_read_only_gateway_and_sse_permit_saturation_and_rele
     remote_cfg.actor = Some(actor());
     remote_cfg.enable_fs_watcher = false;
     remote_cfg.repositories = vec![remote_repo];
-    let (remote_addr, remote_csrf, remote_stop, remote_task) = spawn_live_server(remote_cfg).await;
+    let (remote_addr, remote_csrf, remote) = spawn_live_server(remote_cfg).await;
     let remote_csrf = remote_csrf.expect("remote csrf");
 
     // Read-only gateway with max_sse_connections = 1.
@@ -964,7 +807,7 @@ async fn proxy_tdd_enforces_read_only_gateway_and_sse_permit_saturation_and_rele
         label: "RO Remote".to_owned(),
         url: format!("http://127.0.0.1:{}", remote_addr.port()),
     }];
-    let (gw_addr, _, gw_stop, gw_task) = spawn_live_server(gw_cfg).await;
+    let (gw_addr, _, gateway) = spawn_live_server(gw_cfg).await;
 
     // 1. Read-only gateway still proxies GET 200, but blocks POST 403 read_only_session.
     let (get_status, _, _) = send_raw_get(gw_addr, "/hosts/ro-remote/api/v2/catalog").await;
@@ -1064,26 +907,8 @@ async fn proxy_tdd_enforces_read_only_gateway_and_sse_permit_saturation_and_rele
         "dropping proxied SSE client must release SSE semaphore permit"
     );
 
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test gateway shutdown signal"
-    )]
-    let _ = gw_stop.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort bounded wait for test gateway teardown"
-    )]
-    let _ = tokio::time::timeout(Duration::from_secs(5), gw_task).await;
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test remote server shutdown signal"
-    )]
-    let _ = remote_stop.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort bounded wait for test remote server teardown"
-    )]
-    let _ = tokio::time::timeout(Duration::from_secs(5), remote_task).await;
+    gateway.shutdown(Duration::from_secs(5)).await;
+    remote.shutdown(Duration::from_secs(5)).await;
 }
 
 #[tokio::test]
@@ -1129,7 +954,7 @@ async fn proxy_tdd_slow_sse_consumer_does_not_block_graceful_shutdown() {
         label: "Flood Node".to_owned(),
         url: format!("http://127.0.0.1:{flood_port}"),
     }];
-    let (gw_addr, _, gw_stop, gw_task) = spawn_live_server(gw_cfg).await;
+    let (gw_addr, _, gateway) = spawn_live_server(gw_cfg).await;
 
     // Connect a slow consumer that reads only headers and never drains the body.
     let s = TcpStream::connect(gw_addr).await.expect("connect");
@@ -1161,15 +986,7 @@ async fn proxy_tdd_slow_sse_consumer_does_not_block_graceful_shutdown() {
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     // Graceful shutdown must complete promptly despite the stalled SSE consumer.
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test gateway shutdown signal"
-    )]
-    let _ = gw_stop.send(());
-    tokio::time::timeout(Duration::from_secs(3), gw_task)
-        .await
-        .expect("graceful shutdown must not block on slow SSE consumer")
-        .expect("gw join");
+    gateway.shutdown(Duration::from_secs(3)).await;
 
     drop(resp);
     drop(sender);

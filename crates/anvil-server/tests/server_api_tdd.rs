@@ -18,7 +18,7 @@ use anvil_core::{
 use anvil_protocol::v2::{
     API_V2_ENDPOINT_COUNT, ActionConfirmation, ApiV2ErrorEnvelope, CatalogResponseV2,
     ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2, ClaimRenewPreviewRequestV2, CloseResolution,
-    ConfirmTaskActionOutcomeV2, ConflictsResponseV2, FrontierEventV2, GlobalSettingsResponseV2,
+    ConfirmTaskActionOutcomeV2, ConflictsResponseV2, GlobalSettingsResponseV2,
     HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogSourceV2, InboxResponseV2,
     MergeCheckResponseV2, PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2,
     PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2,
@@ -37,10 +37,20 @@ use http_body_util::BodyExt;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tower::ServiceExt;
+
+#[path = "support/live.rs"]
+mod live;
+use live::LiveServer;
+
+#[path = "support/sse.rs"]
+mod sse;
+use sse::{connect_live_sse, read_next_sse_frame};
+
+#[path = "support/http.rs"]
+pub mod http;
+use http::{expect_json, get_json, get_req, post_json, post_json_req, read_json, send};
 
 const SAMPLE_PRD_MD: &str = r#"# Project: Demo Project PRD
 
@@ -214,15 +224,15 @@ impl TestHarness {
         }
     }
 
-    fn build_server(&self, allow_writes: bool) -> AnvilServer {
+    fn url(&self, path: &str) -> String {
+        format!("/api/v2/repositories/{}/{path}", self.repo_id)
+    }
+
+    fn config(&self, allow_writes: bool) -> ServerConfig {
         let mut cfg = ServerConfig::loopback(self.settings_path.clone());
         cfg.bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 8780));
         cfg.allow_writes = allow_writes;
-        cfg.actor = if allow_writes {
-            Some(self.actor.clone())
-        } else {
-            None
-        };
+        cfg.actor = allow_writes.then(|| self.actor.clone());
         cfg.allowed_https_origins = vec!["https://anvil.example.test".to_owned()];
         cfg.repositories = vec![EnrolledRepository::new(
             "demo-repo",
@@ -230,47 +240,40 @@ impl TestHarness {
             self.state_dir.clone(),
             "demo-proj",
         )];
-        AnvilServer::new(cfg).expect("build server")
+        cfg
+    }
+
+    fn build_server(&self, allow_writes: bool) -> AnvilServer {
+        AnvilServer::new(self.config(allow_writes)).expect("build server")
     }
 }
 
-fn get_req(uri: &str) -> Request<Body> {
-    Request::builder()
-        .method(Method::GET)
-        .uri(uri)
-        .header(header::HOST, "127.0.0.1:8780")
-        .body(Body::empty())
-        .expect("build get")
+async fn assert_write_guards(h: &TestHarness, server: &AnvilServer, uri: &str, body: &Value) {
+    let csrf = server.csrf_token().expect("writable server");
+    let mut missing_token = post_json_req(uri, csrf, body);
+    missing_token.headers_mut().remove("x-anvil-csrf");
+    let missing: ApiV2ErrorEnvelope =
+        expect_json(&server.router(), missing_token, StatusCode::FORBIDDEN).await;
+    assert_eq!(missing.error.code, "invalid_csrf_token");
+
+    let read_only = h.build_server(false);
+    let disabled: ApiV2ErrorEnvelope = expect_json(
+        &read_only.router(),
+        post_json_req(uri, csrf, body),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(disabled.error.code, "read_only_session");
 }
 
-fn post_json_req(uri: &str, csrf: &str, body: &impl serde::Serialize) -> Request<Body> {
-    let bytes = serde_json::to_vec(body).expect("serialize body");
-    Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .header(header::HOST, "127.0.0.1:8780")
-        .header(header::ORIGIN, "http://127.0.0.1:8780")
-        .header("X-Anvil-CSRF", csrf)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(bytes))
-        .expect("build post")
-}
-
-async fn read_json<T: DeserializeOwned>(resp: axum::response::Response) -> (StatusCode, T) {
-    let status = resp.status();
-    let bytes = resp
-        .into_body()
-        .collect()
-        .await
-        .expect("collect body")
-        .to_bytes();
-    let parsed = serde_json::from_slice::<T>(&bytes).unwrap_or_else(|err| {
-        panic!(
-            "failed to deserialize status={status} body={}: {err}",
-            String::from_utf8_lossy(&bytes)
-        )
-    });
-    (status, parsed)
+fn confirm_action(preview_id: String) -> ActionConfirmation {
+    ActionConfirmation {
+        preview_id,
+        confirmed: true,
+        reason: None,
+        resolution: None,
+        duplicate_of: None,
+    }
 }
 
 #[test]
@@ -341,7 +344,7 @@ async fn openapi_v2_all_routes_mounted_and_method_enforced() {
                     .expect("post req")
             };
 
-            let resp = router.clone().oneshot(req).await.expect("oneshot");
+            let resp = send(&router, req).await;
             // Every route MUST be mounted (never 405; and if 404 it must be a domain
             // JSON ApiV2ErrorEnvelope, never Axum's empty route-not-found 404).
             assert_ne!(
@@ -376,7 +379,7 @@ async fn openapi_v2_all_routes_mounted_and_method_enforced() {
     assert_eq!(total_ops, API_V2_ENDPOINT_COUNT);
 
     // All former read and mutation routes are unavailable, even with valid CSRF.
-    let retired = format!("/api/v2/repositories/{}/bundles", h.repo_id);
+    let retired = h.url("bundles");
     for suffix in [
         "",
         "/create/preview",
@@ -391,11 +394,7 @@ async fn openapi_v2_all_routes_mounted_and_method_enforced() {
         } else {
             post_json_req(&format!("{retired}{suffix}"), &csrf, &serde_json::json!({}))
         };
-        let response = router
-            .clone()
-            .oneshot(request)
-            .await
-            .expect("retired route");
+        let response = send(&router, request).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{suffix}");
     }
     // Wrong method on GET-only route returns 405 Method Not Allowed.
@@ -407,7 +406,7 @@ async fn openapi_v2_all_routes_mounted_and_method_enforced() {
         .header("X-Anvil-CSRF", &csrf)
         .body(Body::empty())
         .expect("wrong method");
-    let resp = router.oneshot(wrong_method).await.expect("oneshot");
+    let resp = send(&router, wrong_method).await;
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
 
@@ -417,11 +416,7 @@ async fn read_endpoints_match_frozen_protocol_dtos_and_security_headers() {
     let server = h.build_server(false);
     let router = server.router();
 
-    let resp = router
-        .clone()
-        .oneshot(get_req("/api/v2/catalog"))
-        .await
-        .expect("catalog");
+    let resp = send(&router, get_req("/api/v2/catalog")).await;
     assert_eq!(
         resp.headers()
             .get(header::CACHE_CONTROL)
@@ -441,149 +436,52 @@ async fn read_endpoints_match_frozen_protocol_dtos_and_security_headers() {
     assert!(!catalog.workflow.enabled);
     assert!(catalog.csrf_token.is_none());
 
-    let (status, hosts): (_, HostDirectoryResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req("/api/v2/hosts"))
-            .await
-            .expect("hosts"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let hosts: HostDirectoryResponseV2 = get_json(&router, "/api/v2/hosts").await;
     assert_eq!(hosts.local.kind, "local");
 
-    let (status, diag): (_, HostDiagnosticsResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req("/api/v2/host"))
-            .await
-            .expect("host"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let diag: HostDiagnosticsResponseV2 = get_json(&router, "/api/v2/host").await;
     assert_eq!(diag.schema_version, 2);
     assert_eq!(diag.enrolled_repositories, 1);
 
-    let (status, harnesses_err): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(get_req("/api/v2/harnesses"))
-            .await
-            .expect("harnesses"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let harnesses_err: ApiV2ErrorEnvelope =
+        expect_json(&router, get_req("/api/v2/harnesses"), StatusCode::NOT_FOUND).await;
     assert!(!harnesses_err.ok);
 
-    let (status, settings): (_, GlobalSettingsResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req("/api/v2/settings"))
-            .await
-            .expect("settings"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let settings: GlobalSettingsResponseV2 = get_json(&router, "/api/v2/settings").await;
     assert!(!settings.writable);
     assert_eq!(settings.config_digest.len(), 64);
 
-    let (status, inbox): (_, InboxResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req("/api/v2/inbox"))
-            .await
-            .expect("inbox"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let inbox: InboxResponseV2 = get_json(&router, "/api/v2/inbox").await;
     assert_eq!(inbox.summary.repositories_total, 1);
     assert_eq!(inbox.summary.repositories_ok, 1);
 
-    let (status, snap): (_, RepositorySnapshotResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/snapshot",
-                h.repo_id
-            )))
-            .await
-            .expect("snapshot"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let snap: RepositorySnapshotResponseV2 = get_json(&router, &h.url("snapshot")).await;
     assert_eq!(snap.task_revisions.len(), 2);
     assert_eq!(snap.task_editability.len(), 2);
 
-    let (status, insp): (_, TaskInspectionResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/default/T001/inspection",
-                h.repo_id
-            )))
-            .await
-            .expect("inspection"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let insp: TaskInspectionResponseV2 =
+        get_json(&router, &h.url("tasks/default/T001/inspection")).await;
     assert_eq!(insp.task_id, "T001");
 
-    let (status, merge_chk): (_, MergeCheckResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/default/T001/merge-check",
-                h.repo_id
-            )))
-            .await
-            .expect("merge-check"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let merge_chk: MergeCheckResponseV2 =
+        get_json(&router, &h.url("tasks/default/T001/merge-check")).await;
     assert_eq!(merge_chk.task_id, "T001");
 
-    let (status, conflicts): (_, ConflictsResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/conflicts?prd_id=default",
-                h.repo_id
-            )))
-            .await
-            .expect("conflicts"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let conflicts: ConflictsResponseV2 =
+        get_json(&router, &h.url("conflicts?prd_id=default")).await;
     assert_eq!(conflicts.prd_id.as_deref(), Some("default"));
 
-    let (status, prd_doc): (_, PrdDocumentResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/prds/default",
-                h.repo_id
-            )))
-            .await
-            .expect("prd doc"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let prd_doc: PrdDocumentResponseV2 = get_json(&router, &h.url("prds/default")).await;
     assert!(prd_doc.content_available);
     assert!(prd_doc.is_default);
     assert!(prd_doc.rich_context.is_none() && prd_doc.readiness.is_none());
 
-    let (status, missing): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/default/T999/inspection",
-                h.repo_id
-            )))
-            .await
-            .expect("missing task"),
+    let missing: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        get_req(&h.url("tasks/default/T999/inspection")),
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(missing.error.code, "task_not_found");
 }
 
@@ -612,7 +510,7 @@ async fn enforces_origin_host_csrf_read_only_and_body_limit_guards() {
             .header(header::ORIGIN, origin)
             .body(Body::empty())
             .expect("req");
-        let resp = router.clone().oneshot(req).await.expect("oneshot");
+        let resp = send(&router, req).await;
         assert_eq!(
             resp.status(),
             StatusCode::FORBIDDEN,
@@ -628,15 +526,7 @@ async fn enforces_origin_host_csrf_read_only_and_body_limit_guards() {
         .header(header::ORIGIN, "https://anvil.example.test")
         .body(Body::empty())
         .expect("https req");
-    assert_eq!(
-        router
-            .clone()
-            .oneshot(https_ok)
-            .await
-            .expect("oneshot")
-            .status(),
-        StatusCode::OK
-    );
+    assert_eq!(send(&router, https_ok).await.status(), StatusCode::OK);
 
     // Sec-Fetch-Site: cross-site is rejected 403.
     let cross_site = Request::builder()
@@ -647,12 +537,7 @@ async fn enforces_origin_host_csrf_read_only_and_body_limit_guards() {
         .body(Body::empty())
         .expect("cross-site");
     assert_eq!(
-        router
-            .clone()
-            .oneshot(cross_site)
-            .await
-            .expect("oneshot")
-            .status(),
+        send(&router, cross_site).await.status(),
         StatusCode::FORBIDDEN
     );
 
@@ -666,12 +551,7 @@ async fn enforces_origin_host_csrf_read_only_and_body_limit_guards() {
         .body(Body::from(r#"{"path":"."}"#))
         .expect("missing origin");
     assert_eq!(
-        router
-            .clone()
-            .oneshot(missing_origin)
-            .await
-            .expect("oneshot")
-            .status(),
+        send(&router, missing_origin).await.status(),
         StatusCode::FORBIDDEN
     );
 
@@ -686,10 +566,7 @@ async fn enforces_origin_host_csrf_read_only_and_body_limit_guards() {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"path":"."}"#))
             .expect("bad csrf");
-        assert_eq!(
-            router.clone().oneshot(req).await.expect("oneshot").status(),
-            StatusCode::FORBIDDEN
-        );
+        assert_eq!(send(&router, req).await.status(), StatusCode::FORBIDDEN);
     }
 
     // Read-only server refuses POST mutations with 403.
@@ -700,12 +577,7 @@ async fn enforces_origin_host_csrf_read_only_and_body_limit_guards() {
         &serde_json::json!({ "path": "." }),
     );
     assert_eq!(
-        ro_server
-            .router()
-            .oneshot(ro_req)
-            .await
-            .expect("ro")
-            .status(),
+        send(&ro_server.router(), ro_req).await.status(),
         StatusCode::FORBIDDEN
     );
 
@@ -728,12 +600,7 @@ async fn enforces_origin_host_csrf_read_only_and_body_limit_guards() {
         .body(Body::from(format!(r#"{{"path":"{big_body}"}}"#)))
         .expect("big req");
     assert_eq!(
-        small_server
-            .router()
-            .oneshot(big_req)
-            .await
-            .expect("big")
-            .status(),
+        send(&small_server.router(), big_req).await.status(),
         StatusCode::PAYLOAD_TOO_LARGE
     );
 }
@@ -747,34 +614,22 @@ async fn task_confirmation_refuses_repo_replaced_by_symlink_into_legacy_state() 
     let csrf = server.csrf_token().expect("csrf");
     let repo_uri = format!("/api/v2/repositories/{}", h.repo_id);
     let task_uri = format!("{repo_uri}/tasks/default/T001");
-    let (_, snapshot): (_, RepositorySnapshotResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!("{repo_uri}/snapshot")))
-            .await
-            .expect("snapshot"),
+    let snapshot: RepositorySnapshotResponseV2 =
+        get_json(&router, &format!("{repo_uri}/snapshot")).await;
+    let preview: PreviewResponseV2 = post_json(
+        &router,
+        &format!("{task_uri}/preview"),
+        csrf,
+        &TaskActionPreviewRequestV2 {
+            action: TaskActionKind::Ready,
+            task_version: snapshot.workflow["versions"]["default:T001"]
+                .as_str()
+                .expect("task version")
+                .to_owned(),
+            snapshot_digest: None,
+        },
     )
     .await;
-    let (status, preview): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("{task_uri}/preview"),
-                csrf,
-                &TaskActionPreviewRequestV2 {
-                    action: TaskActionKind::Ready,
-                    task_version: snapshot.workflow["versions"]["default:T001"]
-                        .as_str()
-                        .expect("task version")
-                        .to_owned(),
-                    snapshot_digest: None,
-                },
-            ))
-            .await
-            .expect("preview"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
 
     // Keep the exact previewed state and version. Only its parent path changes.
     let legacy_repo = h._tmp.path().join(".anvil/repo");
@@ -785,20 +640,15 @@ async fn task_confirmation_refuses_repo_replaced_by_symlink_into_legacy_state() 
         .join(anvil_store::ANVIL_STATE_DIRNAME)
         .join(anvil_store::EVENTS_LOG_FILENAME);
     let before = std::fs::read(&events).expect("events before confirmation");
-    let response = router
-        .oneshot(post_json_req(
+    let response = send(
+        &router,
+        post_json_req(
             &format!("{task_uri}/confirm"),
             csrf,
-            &ActionConfirmation {
-                preview_id: preview.preview_id,
-                confirmed: true,
-                reason: None,
-                resolution: None,
-                duplicate_of: None,
-            },
-        ))
-        .await
-        .expect("confirm");
+            &confirm_action(preview.preview_id),
+        ),
+    )
+    .await;
     let after = std::fs::read(&events).expect("events after confirmation");
     assert!(
         before == after,
@@ -820,17 +670,7 @@ async fn enforces_single_use_preview_confirm_and_cas_digests_on_task_actions() {
     let csrf = server.csrf_token().expect("csrf").to_owned();
 
     // Fetch live task_version from snapshot.
-    let (_, snap): (_, RepositorySnapshotResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/snapshot",
-                h.repo_id
-            )))
-            .await
-            .expect("snap"),
-    )
-    .await;
+    let snap: RepositorySnapshotResponseV2 = get_json(&router, &h.url("snapshot")).await;
     let versions = snap.workflow["versions"].as_object().expect("versions map");
     let t1_ver = versions["default:T001"]
         .as_str()
@@ -844,22 +684,16 @@ async fn enforces_single_use_preview_confirm_and_cas_digests_on_task_actions() {
         task_version: "0".repeat(64),
         snapshot_digest: None,
     };
-    let (status, err): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &stale_preview_req,
-            ))
-            .await
-            .expect("stale preview"),
+    let err: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_json_req(
+            &h.url("tasks/default/T001/preview"),
+            &csrf,
+            &stale_preview_req,
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
     assert!(!err.ok);
 
     // Create TWO previews against the same initial task_version to verify CAS drift!
@@ -868,163 +702,81 @@ async fn enforces_single_use_preview_confirm_and_cas_digests_on_task_actions() {
         task_version: t1_ver.clone(),
         snapshot_digest: None,
     };
-    let (st1, prev1): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &preview_req,
-            ))
-            .await
-            .expect("prev1"),
+    let prev1: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("tasks/default/T001/preview"),
+        &csrf,
+        &preview_req,
     )
     .await;
-    assert_eq!(st1, StatusCode::OK);
-    let (st2, prev2): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &preview_req,
-            ))
-            .await
-            .expect("prev2"),
+    let prev2: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("tasks/default/T001/preview"),
+        &csrf,
+        &preview_req,
     )
     .await;
-    assert_eq!(st2, StatusCode::OK);
 
     // Confirming with confirmed: false must fail 400.
     let bad_confirm = serde_json::json!({ "preview_id": prev1.preview_id, "confirmed": false });
-    let resp = router
-        .clone()
-        .oneshot(post_json_req(
-            &format!(
-                "/api/v2/repositories/{}/tasks/default/T001/confirm",
-                h.repo_id
-            ),
-            &csrf,
-            &bad_confirm,
-        ))
-        .await
-        .expect("bad confirm");
+    let resp = send(
+        &router,
+        post_json_req(&h.url("tasks/default/T001/confirm"), &csrf, &bad_confirm),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
     // Confirm prev1 succeeds (drafted -> reviewed -> ready).
-    let (st, outcome): (_, ConfirmTaskActionOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ActionConfirmation {
-                    preview_id: prev1.preview_id.clone(),
-                    confirmed: true,
-                    reason: None,
-                    resolution: None,
-                    duplicate_of: None,
-                },
-            ))
-            .await
-            .expect("confirm1"),
+    let outcome: ConfirmTaskActionOutcomeV2 = post_json(
+        &router,
+        &h.url("tasks/default/T001/confirm"),
+        &csrf,
+        &confirm_action(prev1.preview_id.clone()),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
     assert!(matches!(outcome, ConfirmTaskActionOutcomeV2::Action(_)));
 
     // Replaying prev1 MUST fail 409 (single-use token consumed!).
-    let (st, replay_err): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ActionConfirmation {
-                    preview_id: prev1.preview_id,
-                    confirmed: true,
-                    reason: None,
-                    resolution: None,
-                    duplicate_of: None,
-                },
-            ))
-            .await
-            .expect("replay"),
+    let replay_err: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_json_req(
+            &h.url("tasks/default/T001/confirm"),
+            &csrf,
+            &confirm_action(prev1.preview_id),
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(replay_err.error.code, "preview_expired");
 
     // Confirming prev2 MUST ALSO fail 409 because live task_version drifted (CAS)!
-    let (st, cas_err): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ActionConfirmation {
-                    preview_id: prev2.preview_id,
-                    confirmed: true,
-                    reason: None,
-                    resolution: None,
-                    duplicate_of: None,
-                },
-            ))
-            .await
-            .expect("cas drift"),
+    let cas_err: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_json_req(
+            &h.url("tasks/default/T001/confirm"),
+            &csrf,
+            &confirm_action(prev2.preview_id),
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st, StatusCode::CONFLICT);
     assert!(!cas_err.ok);
 
     // Now claim T001 via preview -> confirm and verify TaskLockOutcomeV2.
-    let (_, snap2): (_, RepositorySnapshotResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/snapshot",
-                h.repo_id
-            )))
-            .await
-            .expect("snap2"),
-    )
-    .await;
+    let snap2: RepositorySnapshotResponseV2 = get_json(&router, &h.url("snapshot")).await;
     let ready_ver = snap2.workflow["versions"]["default:T001"]
         .as_str()
         .expect("ready ver")
         .to_owned();
-    let (_, claim_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &TaskActionPreviewRequestV2 {
-                    action: TaskActionKind::Claim,
-                    task_version: ready_ver,
-                    snapshot_digest: None,
-                },
-            ))
-            .await
-            .expect("claim prev"),
+    let claim_prev: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("tasks/default/T001/preview"),
+        &csrf,
+        &TaskActionPreviewRequestV2 {
+            action: TaskActionKind::Claim,
+            task_version: ready_ver,
+            snapshot_digest: None,
+        },
     )
     .await;
     assert!(
@@ -1033,28 +785,13 @@ async fn enforces_single_use_preview_confirm_and_cas_digests_on_task_actions() {
             .iter()
             .any(|line| line == anvil_store::UNCHECKED_OVERLAP_WARNING)
     );
-    let (st, lock_out): (_, ConfirmTaskActionOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ActionConfirmation {
-                    preview_id: claim_prev.preview_id,
-                    confirmed: true,
-                    reason: None,
-                    resolution: None,
-                    duplicate_of: None,
-                },
-            ))
-            .await
-            .expect("claim confirm"),
+    let lock_out: ConfirmTaskActionOutcomeV2 = post_json(
+        &router,
+        &h.url("tasks/default/T001/confirm"),
+        &csrf,
+        &confirm_action(claim_prev.preview_id),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
     match lock_out {
         ConfirmTaskActionOutcomeV2::Lock(lock) => {
             assert_eq!(lock.action, TaskLockActionKind::Claim);
@@ -1068,102 +805,63 @@ async fn enforces_single_use_preview_confirm_and_cas_digests_on_task_actions() {
         .as_str()
         .expect("T002 ver")
         .to_owned();
-    let (_, close_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &TaskActionPreviewRequestV2 {
-                    action: TaskActionKind::Close,
-                    task_version: t2_ver.clone(),
-                    snapshot_digest: None,
-                },
-            ))
-            .await
-            .expect("close prev"),
+    let close_prev: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("tasks/default/T002/preview"),
+        &csrf,
+        &TaskActionPreviewRequestV2 {
+            action: TaskActionKind::Close,
+            task_version: t2_ver.clone(),
+            snapshot_digest: None,
+        },
     )
     .await;
     assert!(close_prev.requires_reason);
     assert!(close_prev.resolutions.is_some());
 
-    let (st, _): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ActionConfirmation {
-                    preview_id: close_prev.preview_id,
-                    confirmed: true,
-                    reason: None,
-                    resolution: None,
-                    duplicate_of: None,
-                },
-            ))
-            .await
-            .expect("close no reason"),
+    let _: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_json_req(
+            &h.url("tasks/default/T002/confirm"),
+            &csrf,
+            &confirm_action(close_prev.preview_id),
+        ),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
 
     // Re-preview and close cleanly with reason.
-    let (_, close_prev2): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &TaskActionPreviewRequestV2 {
-                    action: TaskActionKind::Close,
-                    task_version: t2_ver,
-                    snapshot_digest: None,
-                },
-            ))
-            .await
-            .expect("close prev2"),
+    let close_prev2: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("tasks/default/T002/preview"),
+        &csrf,
+        &TaskActionPreviewRequestV2 {
+            action: TaskActionKind::Close,
+            task_version: t2_ver,
+            snapshot_digest: None,
+        },
     )
     .await;
-    let (st, _): (_, ConfirmTaskActionOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ActionConfirmation {
-                    preview_id: close_prev2.preview_id,
-                    confirmed: true,
-                    reason: Some("Superseded by unified validation".to_owned()),
-                    resolution: Some(CloseResolution::Obsolete),
-                    duplicate_of: None,
-                },
-            ))
-            .await
-            .expect("close confirm"),
+    let _: ConfirmTaskActionOutcomeV2 = post_json(
+        &router,
+        &h.url("tasks/default/T002/confirm"),
+        &csrf,
+        &ActionConfirmation {
+            preview_id: close_prev2.preview_id,
+            confirmed: true,
+            reason: Some("Superseded by unified validation".to_owned()),
+            resolution: Some(CloseResolution::Obsolete),
+            duplicate_of: None,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
 }
 
 async fn request_prd_document(
     server: &AnvilServer,
     request: Request<Body>,
 ) -> PrdDocumentResponseV2 {
-    let (status, document) = read_json(server.router().oneshot(request).await.expect("PRD")).await;
-    assert_eq!(status, StatusCode::OK);
-    document
+    expect_json(&server.router(), request, StatusCode::OK).await
 }
 
 async fn create_prd_document(
@@ -1174,24 +872,18 @@ async fn create_prd_document(
 ) -> PrdDocumentResponseV2 {
     let csrf = server.csrf_token().expect("csrf");
     let create = format!("/api/v2/repositories/{repository_id}/prds/create");
-    let (status, preview): (_, PreviewResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &format!("{create}/preview"),
-                csrf,
-                &PrdCreatePreviewRequestV2 {
-                    prd_id: prd_id.to_owned(),
-                    title: None,
-                    summary: None,
-                    markdown: Some(markdown.to_owned()),
-                },
-            ))
-            .await
-            .expect("preview"),
+    let preview: PreviewResponseV2 = post_json(
+        &server.router(),
+        &format!("{create}/preview"),
+        csrf,
+        &PrdCreatePreviewRequestV2 {
+            prd_id: prd_id.to_owned(),
+            title: None,
+            summary: None,
+            markdown: Some(markdown.to_owned()),
+        },
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
     request_prd_document(
         server,
         post_json_req(
@@ -1249,7 +941,7 @@ fn assert_rich_document(document: &PrdDocumentResponseV2, source: &str) {
 async fn rich_prd_document_tracks_managed_source_across_create_revise_and_read() {
     let h = TestHarness::new();
     let server = h.build_server(true);
-    let uri = format!("/api/v2/repositories/{}/prds/design", h.repo_id);
+    let uri = h.url("prds/design");
     let source = format!(
         "{SAMPLE_PRD_MD}\n## Target Users & Journeys\n\nOperators inspect a plan.\n\n## Architecture & Technical Constraints\n\n### Layout\n**Requirements:** R001\n\n```text\nsrc/\n  view.rs\n```\n[View][design]\n\n## Notes\n[design]: docs/view.svg\n"
     );
@@ -1280,11 +972,7 @@ async fn rich_prd_document_tracks_managed_source_across_create_revise_and_read()
     assert_eq!(diverged.markdown.as_deref(), Some(edited.as_str()));
     assert!(!diverged.parse_warnings.is_empty());
     let stale_write = revise_prd_request(&server, &uri, &revised, edited.clone());
-    let response = server
-        .router()
-        .oneshot(stale_write)
-        .await
-        .expect("divergent local save");
+    let response = send(&server.router(), stale_write).await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(std::fs::read_to_string(&managed).expect("managed"), source);
 
@@ -1305,11 +993,7 @@ async fn rich_prd_document_tracks_managed_source_across_create_revise_and_read()
             .any(|item| item.prd_id == revised.prd_id)
     );
     let stale_write = revise_prd_request(&server, &uri, &revised, edited);
-    let response = server
-        .router()
-        .oneshot(stale_write)
-        .await
-        .expect("stale save");
+    let response = send(&server.router(), stale_write).await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(std::fs::read_to_string(&managed).expect("managed"), source);
 
@@ -1319,26 +1003,13 @@ async fn rich_prd_document_tracks_managed_source_across_create_revise_and_read()
     assert!(missing.rich_context.is_none() && missing.readiness.is_none());
 
     let save = revise_prd_request(&server, &uri, &revised, source);
-    let response = server
-        .router()
-        .oneshot(save)
-        .await
-        .expect("missing source save");
+    let response = send(&server.router(), save).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(managed.exists());
 }
 
 async fn read_prd_inbox(server: &AnvilServer) -> InboxResponseV2 {
-    let (status, inbox): (_, InboxResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(get_req("/api/v2/inbox"))
-            .await
-            .expect("inbox"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    inbox
+    get_json(&server.router(), "/api/v2/inbox").await
 }
 
 // The writer opens state.lock read-write after checking the source, just before
@@ -1396,21 +1067,16 @@ async fn rich_prd_document_review_rechecks_source_after_status_transition() {
     let server = h.build_server(true);
     let source = format!("{SAMPLE_PRD_MD}\n## Problem Statement\n\nOriginal context.\n");
     let created = create_prd_document(&server, &h.repo_id, "pending", &source).await;
-    let uri = format!("/api/v2/repositories/{}/prds/pending", h.repo_id);
+    let uri = h.url("prds/pending");
     let csrf = server.csrf_token().expect("csrf");
-    let (_, preview): (_, PreviewResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &format!("{uri}/actions/preview"),
-                csrf,
-                &serde_json::json!({
-                    "action": "review",
-                    "expected_revision": created.revision,
-                }),
-            ))
-            .await
-            .expect("review preview"),
+    let preview: PreviewResponseV2 = post_json(
+        &server.router(),
+        &format!("{uri}/actions/preview"),
+        csrf,
+        &serde_json::json!({
+            "action": "review",
+            "expected_revision": created.revision,
+        }),
     )
     .await;
     let managed = h.state_dir.join("prds/PRD-pending.md");
@@ -1471,9 +1137,8 @@ async fn approval_and_plan_refuse_source_changes_under_the_writer_lock() {
         csrf,
         &json!({"action": "approve", "expected_revision": created.revision}),
     );
-    let (status, approve_preview): (_, PreviewResponseV2) =
-        read_json(server.router().oneshot(approve_preview).await.unwrap()).await;
-    assert_eq!(status, StatusCode::OK);
+    let approve_preview: PreviewResponseV2 =
+        expect_json(&server.router(), approve_preview, StatusCode::OK).await;
     let competing_md = SAMPLE_PRD_MD.replace("cargo test", "cargo check");
     let competing_meta = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&competing_md).unwrap());
     store
@@ -1504,7 +1169,7 @@ async fn approval_and_plan_refuse_source_changes_under_the_writer_lock() {
         csrf,
         &json!({"preview_id": approve_preview.preview_id, "confirmed": true}),
     );
-    let approve_resp = server.router().oneshot(approve_confirm).await.unwrap();
+    let approve_resp = send(&server.router(), approve_confirm).await;
     assert_eq!(approve_resp.status(), StatusCode::CONFLICT);
     let (_, approve_err): (_, ApiV2ErrorEnvelope) = read_json(approve_resp).await;
     assert_eq!(approve_err.error.code, "stale_state");
@@ -1531,9 +1196,7 @@ async fn approval_and_plan_refuse_source_changes_under_the_writer_lock() {
         csrf,
         &json!({"prd_id": "pending"}),
     );
-    let (status, preview): (_, PreviewResponseV2) =
-        read_json(server.router().oneshot(preview).await.unwrap()).await;
-    assert_eq!(status, StatusCode::OK);
+    let preview: PreviewResponseV2 = expect_json(&server.router(), preview, StatusCode::OK).await;
     let confirm = post_json_req(
         &format!("{base}/plan/confirm"),
         csrf,
@@ -1641,7 +1304,7 @@ async fn rich_prd_document_withholds_sensitive_markdown_decisions_and_resolved_l
 
         let masked = source.replace("synthetic_test_value", anvil_core::REDACTED);
         let save = revise_prd_request(&server, &uri, &fetched, masked);
-        let response = server.router().oneshot(save).await.expect("redacted save");
+        let response = send(&server.router(), save).await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(
             std::fs::read_to_string(h.state_dir.join(format!("prds/PRD-{id}.md")))
@@ -1651,7 +1314,7 @@ async fn rich_prd_document_withholds_sensitive_markdown_decisions_and_resolved_l
         let mut blind = fetched.clone();
         blind.source_digest = None;
         let save = revise_prd_request(&server, &uri, &blind, SAMPLE_PRD_MD.to_owned());
-        let response = server.router().oneshot(save).await.expect("blind save");
+        let response = send(&server.router(), save).await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         // A deliberate full replacement using the original digest can repair the document.
         let repaired = request_prd_document(
@@ -1672,108 +1335,74 @@ async fn prd_plan_and_execution_flows_preserve_store_parity() {
     let csrf = server.csrf_token().expect("csrf").to_owned();
 
     // 1. Create a new PRD via preview -> confirm.
-    let (_, prd_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/prds/create/preview", h.repo_id),
-                &csrf,
-                &PrdCreatePreviewRequestV2 {
-                    prd_id: "auth-v2".to_owned(),
-                    title: Some("Auth V2".to_owned()),
-                    summary: Some("Add session hardening.".to_owned()),
-                    markdown: None,
-                },
-            ))
-            .await
-            .expect("prd create prev"),
+    let prd_prev: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("prds/create/preview"),
+        &csrf,
+        &PrdCreatePreviewRequestV2 {
+            prd_id: "auth-v2".to_owned(),
+            title: Some("Auth V2".to_owned()),
+            summary: Some("Add session hardening.".to_owned()),
+            markdown: None,
+        },
     )
     .await;
-    let (st, prd_doc): (_, PrdDocumentResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/prds/create/confirm", h.repo_id),
-                &csrf,
-                &PrdCreateConfirmRequestV2 {
-                    preview_id: prd_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("prd create confirm"),
+    let prd_doc: PrdDocumentResponseV2 = post_json(
+        &router,
+        &h.url("prds/create/confirm"),
+        &csrf,
+        &PrdCreateConfirmRequestV2 {
+            preview_id: prd_prev.preview_id,
+            confirmed: true,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
     assert_eq!(prd_doc.prd_id, "PRD-auth-v2");
     assert_eq!(prd_doc.revision, 1);
 
     // 2. Revise PRD with optimistic CAS -> bumps to revision 2.
     let revised_md = "# Project: Auth V2\n\n## Summary\n\nAdd session hardening to the loopback API server.\n\n## Goals\n\n- Harden auth sessions with strict token validation.\n\n## Requirements\n\n- R001: Harden auth sessions.\n\n## Features\n\n### F001: Auth\n\nSession token checks.\n\n**Requirements:** R001\n\n## Tasks\n\n### T010: Add session token check\n\n**Feature:** F001\n**Priority:** high\n**Type:** feature\n\nValidate session tokens strictly.\n\n**Acceptance criteria:**\n\n- Invalid tokens fail closed.\n\n**Verification:**\n\n- `cargo test -p anvil-server`\n\n## Problem Statement\n\nOperators need session validation.\n";
-    let (st, revised_doc): (_, PrdDocumentResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/prds/auth-v2/revise", h.repo_id),
-                &csrf,
-                &PrdReviseRequestV2 {
-                    expected_revision: 1,
-                    expected_source_digest: prd_doc.source_digest.clone(),
-                    markdown: revised_md.to_owned(),
-                },
-            ))
-            .await
-            .expect("prd revise"),
+    let revised_doc: PrdDocumentResponseV2 = post_json(
+        &router,
+        &h.url("prds/auth-v2/revise"),
+        &csrf,
+        &PrdReviseRequestV2 {
+            expected_revision: 1,
+            expected_source_digest: prd_doc.source_digest.clone(),
+            markdown: revised_md.to_owned(),
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
     assert_eq!(revised_doc.revision, 2);
 
     // 3. Review and Approve PRD via actions preview/confirm.
     for action in [PrdActionKind::Review, PrdActionKind::Approve] {
-        let (_, act_prev): (_, PreviewResponseV2) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req(
-                    &format!(
-                        "/api/v2/repositories/{}/prds/auth-v2/actions/preview",
-                        h.repo_id
-                    ),
-                    &csrf,
-                    &PrdActionPreviewRequestV2 {
-                        action,
-                        expected_revision: 2,
-                        expected_status: None,
-                        decision_id: None,
-                        resolution: None,
-                        notes: Some("Looks good".to_owned()),
-                    },
-                ))
-                .await
-                .expect("prd action prev"),
+        let act_prev: PreviewResponseV2 = post_json(
+            &router,
+            &h.url("prds/auth-v2/actions/preview"),
+            &csrf,
+            &PrdActionPreviewRequestV2 {
+                action,
+                expected_revision: 2,
+                expected_status: None,
+                decision_id: None,
+                resolution: None,
+                notes: Some("Looks good".to_owned()),
+            },
         )
         .await;
-        let (st, updated): (_, PrdDocumentResponseV2) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req(
-                    &format!(
-                        "/api/v2/repositories/{}/prds/auth-v2/actions/confirm",
-                        h.repo_id
-                    ),
-                    &csrf,
-                    &PrdActionConfirmRequestV2 {
-                        preview_id: act_prev.preview_id,
-                        confirmed: true,
-                        notes: Some("Approved".to_owned()),
-                        resolution: None,
-                    },
-                ))
-                .await
-                .expect("prd action confirm"),
+        let updated: PrdDocumentResponseV2 = post_json(
+            &router,
+            &h.url("prds/auth-v2/actions/confirm"),
+            &csrf,
+            &PrdActionConfirmRequestV2 {
+                preview_id: act_prev.preview_id,
+                confirmed: true,
+                notes: Some("Approved".to_owned()),
+                resolution: None,
+            },
         )
         .await;
-        assert_eq!(st, StatusCode::OK);
         assert_rich_document(&updated, revised_md);
         if action == PrdActionKind::Approve {
             assert_eq!(updated.status, "approved");
@@ -1781,38 +1410,27 @@ async fn prd_plan_and_execution_flows_preserve_store_parity() {
     }
 
     // 4. Plan auth-v2 PRD via preview -> confirm (creates T010).
-    let (_, plan_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/plan/preview", h.repo_id),
-                &csrf,
-                &PlanPreviewRequestV2 {
-                    prd_id: Some("auth-v2".to_owned()),
-                    expected_prd_revision: Some(2),
-                    ..Default::default()
-                },
-            ))
-            .await
-            .expect("plan prev"),
+    let plan_prev: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("plan/preview"),
+        &csrf,
+        &PlanPreviewRequestV2 {
+            prd_id: Some("auth-v2".to_owned()),
+            expected_prd_revision: Some(2),
+            ..Default::default()
+        },
     )
     .await;
-    let (st, plan_out): (_, PlanOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/plan/confirm", h.repo_id),
-                &csrf,
-                &PlanConfirmRequestV2 {
-                    preview_id: plan_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("plan confirm"),
+    let plan_out: PlanOutcomeV2 = post_json(
+        &router,
+        &h.url("plan/confirm"),
+        &csrf,
+        &PlanConfirmRequestV2 {
+            preview_id: plan_prev.preview_id,
+            confirmed: true,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
     assert_eq!(plan_out.prd_id, "PRD-auth-v2");
     assert!(plan_out.tasks >= 1);
 
@@ -1828,25 +1446,14 @@ async fn prd_plan_and_execution_flows_preserve_store_parity() {
 
     // 5. Retired execution & execution metadata routes return 404 Not Found.
     for path in [
-        format!(
-            "/api/v2/repositories/{}/execution/metadata/preview",
-            h.repo_id
-        ),
-        format!(
-            "/api/v2/repositories/{}/execution/metadata/confirm",
-            h.repo_id
-        ),
-        format!("/api/v2/repositories/{}/execution/preview", h.repo_id),
-        format!("/api/v2/repositories/{}/execution/confirm", h.repo_id),
+        h.url("execution/metadata/preview"),
+        h.url("execution/metadata/confirm"),
+        h.url("execution/preview"),
+        h.url("execution/confirm"),
     ] {
-        let (st, err): (_, ApiV2ErrorEnvelope) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req(&path, &csrf, &serde_json::json!({})))
-                .await
-                .expect("retired execution route"),
-        )
-        .await;
+        let (st, err): (_, ApiV2ErrorEnvelope) =
+            read_json(send(&router, post_json_req(&path, &csrf, &serde_json::json!({}))).await)
+                .await;
         assert_eq!(st, StatusCode::NOT_FOUND, "path={path}");
         assert!(!err.ok);
     }
@@ -1900,18 +1507,7 @@ async fn folder_conflicts_report_each_child_without_linking_siblings() {
         .unwrap();
 
     let server = h.build_server(true);
-    let (status, conflicts): (_, ConflictsResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/conflicts",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let conflicts: ConflictsResponseV2 = get_json(&server.router(), &h.url("conflicts")).await;
     let files: Vec<_> = conflicts
         .conflict_groups
         .iter()
@@ -2004,14 +1600,8 @@ async fn preview_claim(
     let csrf = server.csrf_token().unwrap();
     let repo_url = format!("/api/v2/repositories/{}", h.repo_id);
     let task_url = format!("{repo_url}/tasks/default/T001");
-    let (_, snapshot): (_, RepositorySnapshotResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(get_req(&format!("{repo_url}/snapshot")))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let snapshot: RepositorySnapshotResponseV2 =
+        get_json(&server.router(), &format!("{repo_url}/snapshot")).await;
     let mut request =
         json!({"action":"claim","task_version":snapshot.workflow["versions"]["default:T001"]});
     if bind_snapshot {
@@ -2019,8 +1609,7 @@ async fn preview_claim(
         assert!(request["snapshot_digest"].is_string());
     }
     let preview = post_json_req(&format!("{task_url}/preview"), csrf, &request);
-    let (_, preview): (_, PreviewResponseV2) =
-        read_json(server.router().oneshot(preview).await.unwrap()).await;
+    let preview: PreviewResponseV2 = expect_json(&server.router(), preview, StatusCode::OK).await;
     post_json_req(
         &format!("{task_url}/confirm"),
         csrf,
@@ -2099,14 +1688,8 @@ async fn pre_v03_task_previews_use_revision_one_until_writer_upgrade() {
     let csrf = server.csrf_token().unwrap();
     let repo_url = format!("/api/v2/repositories/{}", h.repo_id);
     let task_url = format!("{repo_url}/tasks/default/T001");
-    let (_, snapshot): (_, RepositorySnapshotResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(get_req(&format!("{repo_url}/snapshot")))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let snapshot: RepositorySnapshotResponseV2 =
+        get_json(&server.router(), &format!("{repo_url}/snapshot")).await;
     // The public digest helper must agree with the API on legacy projections.
     assert_eq!(
         anvil_server::snapshot::compute_snapshot_digest_in_conn(&db, &[]).unwrap(),
@@ -2120,9 +1703,8 @@ async fn pre_v03_task_previews_use_revision_one_until_writer_upgrade() {
             &json!({"action":"claim","task_version":version,"snapshot_digest":snapshot.snapshot["digest"]}),
         )
     };
-    let (status, preview): (_, PreviewResponseV2) =
-        read_json(server.router().oneshot(claim_preview()).await.unwrap()).await;
-    assert_eq!(status, StatusCode::OK);
+    let preview: PreviewResponseV2 =
+        expect_json(&server.router(), claim_preview(), StatusCode::OK).await;
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM pragma_table_info('tasks') WHERE name='revision'",
@@ -2137,21 +1719,15 @@ async fn pre_v03_task_previews_use_revision_one_until_writer_upgrade() {
     // The very same server must see real revisions once a writer upgrades the schema.
     let store = Store::open(&h.state_dir).unwrap();
     let revised_log = revise_previewed_files(&h, &store);
-    let (status, error): (_, ApiV2ErrorEnvelope) =
-        read_json(server.router().oneshot(claim_preview()).await.unwrap()).await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    let error: ApiV2ErrorEnvelope =
+        expect_json(&server.router(), claim_preview(), StatusCode::CONFLICT).await;
     assert_eq!(error.error.code, "stale_state");
     let confirm = post_json_req(
         &format!("{task_url}/confirm"),
         csrf,
         &json!({"preview_id":preview.preview_id,"confirmed":true}),
     );
-    assert_stale_claim(
-        server.router().oneshot(confirm).await.unwrap(),
-        &store,
-        revised_log,
-    )
-    .await;
+    assert_stale_claim(send(&server.router(), confirm).await, &store, revised_log).await;
 }
 
 #[tokio::test]
@@ -2161,7 +1737,7 @@ async fn web_claim_rejects_same_timestamp_revision_before_confirmation() {
     let server = h.build_server(true);
     let confirm = preview_claim(&h, &server, &store, false).await;
     let revised_log = revise_previewed_files(&h, &store);
-    let response = server.router().oneshot(confirm).await.unwrap();
+    let response = send(&server.router(), confirm).await;
     assert_stale_claim(response, &store, revised_log).await;
 }
 
@@ -2264,17 +1840,7 @@ async fn single_writer_actor_serializes_concurrent_claims_without_double_claim()
     let router = server.router();
     let csrf = server.csrf_token().expect("csrf").to_owned();
 
-    let (_, snap): (_, RepositorySnapshotResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/snapshot",
-                h.repo_id
-            )))
-            .await
-            .expect("snap"),
-    )
-    .await;
+    let snap: RepositorySnapshotResponseV2 = get_json(&router, &h.url("snapshot")).await;
     let ready_ver = snap.workflow["versions"]["default:T001"]
         .as_str()
         .expect("ready ver")
@@ -2283,26 +1849,17 @@ async fn single_writer_actor_serializes_concurrent_claims_without_double_claim()
     // Mint 8 independent valid claim previews against the same ready task.
     let mut preview_ids = Vec::new();
     for _ in 0..8 {
-        let (st, prev): (_, PreviewResponseV2) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req(
-                    &format!(
-                        "/api/v2/repositories/{}/tasks/default/T001/preview",
-                        h.repo_id
-                    ),
-                    &csrf,
-                    &TaskActionPreviewRequestV2 {
-                        action: TaskActionKind::Claim,
-                        task_version: ready_ver.clone(),
-                        snapshot_digest: None,
-                    },
-                ))
-                .await
-                .expect("preview"),
+        let prev: PreviewResponseV2 = post_json(
+            &router,
+            &h.url("tasks/default/T001/preview"),
+            &csrf,
+            &TaskActionPreviewRequestV2 {
+                action: TaskActionKind::Claim,
+                task_version: ready_ver.clone(),
+                snapshot_digest: None,
+            },
         )
         .await;
-        assert_eq!(st, StatusCode::OK);
         preview_ids.push(prev.preview_id);
     }
 
@@ -2313,20 +1870,15 @@ async fn single_writer_actor_serializes_concurrent_claims_without_double_claim()
         let c = csrf.clone();
         let repo_id = h.repo_id.clone();
         join_set.spawn(async move {
-            let resp = r
-                .oneshot(post_json_req(
+            let resp = send(
+                &r,
+                post_json_req(
                     &format!("/api/v2/repositories/{repo_id}/tasks/default/T001/confirm"),
                     &c,
-                    &ActionConfirmation {
-                        preview_id: pid,
-                        confirmed: true,
-                        reason: None,
-                        resolution: None,
-                        duplicate_of: None,
-                    },
-                ))
-                .await
-                .expect("confirm");
+                    &confirm_action(pid),
+                ),
+            )
+            .await;
             resp.status()
         });
     }
@@ -2374,81 +1926,12 @@ async fn live_loopback_bind_and_sse_frontier_stream_work_end_to_end() {
     assert_ne!(addr.port(), 0);
     let frontier_tx = bound.frontier_sender();
 
-    let (tx_shutdown, rx_shutdown) = tokio::sync::oneshot::channel::<()>();
-    let serve_handle = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = rx_shutdown.await;
-            })
-            .await;
-    });
+    let live = LiveServer::spawn(bound);
 
-    // Open live SSE stream to GET /api/v2/events?repository_id=<id>.
-    let mut stream = TcpStream::connect(addr).await.expect("connect");
-    let raw_req = format!(
-        "GET /api/v2/events?repository_id={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
-        h.repo_id,
-        addr.port()
-    );
-    stream.write_all(raw_req.as_bytes()).await.expect("write");
-
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line).await.expect("status");
-    assert!(
-        status_line.contains("200"),
-        "unexpected status: {status_line}"
-    );
-
-    // Read headers until blank line.
-    let mut is_sse = false;
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).await.expect("header");
-        if line == "\r\n" || line == "\n" || line.is_empty() {
-            break;
-        }
-        if line.to_ascii_lowercase().starts_with("content-type:")
-            && line.to_ascii_lowercase().contains("text/event-stream")
-        {
-            is_sse = true;
-        }
-    }
-    assert!(is_sse, "expected text/event-stream content-type");
-
-    // Read initial hello SSE frame and deserialize payload as FrontierEventV2.
-    let mut event_name = String::new();
-    let mut data_line = String::new();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).await.expect("sse line");
-            if n == 0 {
-                break;
-            }
-            let trimmed = line.trim();
-            if let Some(ev) = trimmed.strip_prefix("event:") {
-                event_name = ev.trim().to_owned();
-            } else if let Some(d) = trimmed.strip_prefix("data:") {
-                data_line = d.trim().to_owned();
-            } else if trimmed.is_empty() && !data_line.is_empty() {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for hello SSE frame");
-
+    let path = format!("/api/v2/events?repository_id={}", h.repo_id);
+    let mut reader = connect_live_sse(addr, &path).await;
+    let (event_name, hello) = read_next_sse_frame(&mut reader, Duration::from_secs(3)).await;
     assert_eq!(event_name, "hello");
-    let hello: FrontierEventV2 = serde_json::from_str(&data_line).expect("parse FrontierEventV2");
     assert_eq!(hello.repositories.len(), 1);
     assert_eq!(hello.repositories[0].repository_id, h.repo_id);
     assert!(hello.repositories[0].available);
@@ -2476,29 +1959,8 @@ async fn live_loopback_bind_and_sse_frontier_stream_work_end_to_end() {
         reason: "task_action".to_owned(),
     });
 
-    event_name.clear();
-    data_line.clear();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).await.expect("sse line 2");
-            if n == 0 {
-                break;
-            }
-            let trimmed = line.trim();
-            if let Some(ev) = trimmed.strip_prefix("event:") {
-                event_name = ev.trim().to_owned();
-            } else if let Some(d) = trimmed.strip_prefix("data:") {
-                data_line = d.trim().to_owned();
-            } else if trimmed.is_empty() && !data_line.is_empty() {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for frontier SSE frame");
+    let (event_name, update) = read_next_sse_frame(&mut reader, Duration::from_secs(3)).await;
     assert_eq!(event_name, "frontier");
-    let update: FrontierEventV2 = serde_json::from_str(&data_line).expect("parse frontier update");
     assert_eq!(update.repositories.len(), 1);
     assert_eq!(
         update.repositories[0].event_count,
@@ -2509,16 +1971,7 @@ async fn live_loopback_bind_and_sse_frontier_stream_work_end_to_end() {
         hello.repositories[0].frontier_sha256
     );
 
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server shutdown signal"
-    )]
-    let _ = tx_shutdown.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort bounded wait for test server teardown"
-    )]
-    let _ = tokio::time::timeout(Duration::from_secs(3), serve_handle).await;
+    live.shutdown(Duration::from_secs(3)).await;
 }
 
 #[cfg(unix)]
@@ -2529,31 +1982,18 @@ async fn refuses_symlinked_settings_file_cross_origin_get_and_sse_saturation() {
     std::fs::write(&real_target, "default_lease_secs: 300\n").expect("write outside");
     std::os::unix::fs::symlink(&real_target, &h.settings_path).expect("symlink settings");
 
-    let mut cfg = ServerConfig::loopback(h.settings_path.clone());
-    cfg.bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 8780));
-    cfg.allow_writes = true;
-    cfg.actor = Some(h.actor.clone());
-    cfg.allowed_https_origins = vec!["https://anvil.example.test".to_owned()];
+    let mut cfg = h.config(true);
     cfg.max_sse_connections = 1;
-    cfg.repositories = vec![EnrolledRepository::new(
-        "demo-repo",
-        h.repo_root.clone(),
-        h.state_dir.clone(),
-        "demo-proj",
-    )];
     let server = AnvilServer::new(cfg).expect("server");
     let router = server.router();
 
     // Symlinked settings path must be refused fail-closed on GET.
-    let (st_get, err_get): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(get_req("/api/v2/settings"))
-            .await
-            .expect("get symlink settings"),
+    let err_get: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        get_req("/api/v2/settings"),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(st_get, StatusCode::BAD_REQUEST);
     assert_eq!(err_get.error.code, "symlink_refused");
 
     // Cross-origin GET between loopback Host and allowed https:// Origin must be rejected 403.
@@ -2565,27 +2005,14 @@ async fn refuses_symlinked_settings_file_cross_origin_get_and_sse_saturation() {
         .body(Body::empty())
         .expect("cross get");
     assert_eq!(
-        router
-            .clone()
-            .oneshot(cross_get)
-            .await
-            .expect("oneshot")
-            .status(),
+        send(&router, cross_get).await.status(),
         StatusCode::FORBIDDEN
     );
 
     // SSE connection cap (max_sse_connections = 1): second concurrent stream returns 503 + Retry-After.
-    let sse1 = router
-        .clone()
-        .oneshot(get_req("/api/v2/events"))
-        .await
-        .expect("sse1");
+    let sse1 = send(&router, get_req("/api/v2/events")).await;
     assert_eq!(sse1.status(), StatusCode::OK);
-    let sse2 = router
-        .clone()
-        .oneshot(get_req("/api/v2/events"))
-        .await
-        .expect("sse2");
+    let sse2 = send(&router, get_req("/api/v2/events")).await;
     assert_eq!(sse2.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         sse2.headers()
@@ -2714,17 +2141,7 @@ async fn gap_surface_1_web_approval_requires_trust_independent_proof_and_current
             && !h.state_dir.join("trusted_reviewers.txt").exists(),
         "no signing keys or trust lists should exist in state_dir"
     );
-    let (_, snap): (_, RepositorySnapshotResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/snapshot",
-                h.repo_id
-            )))
-            .await
-            .expect("snap"),
-    )
-    .await;
+    let snap: RepositorySnapshotResponseV2 = get_json(&router, &h.url("snapshot")).await;
     let t1_ver = snap.workflow["versions"]["default:T001"]
         .as_str()
         .expect("t1 ver")
@@ -2735,37 +2152,32 @@ async fn gap_surface_1_web_approval_requires_trust_independent_proof_and_current
     let before = std::fs::read(store.events_log_path()).unwrap();
     for (id, refusal) in [("T002", "evidence_gate_failed"), ("T001", "stale_revision")] {
         let task_url = format!("/api/v2/repositories/{}/tasks/default/{id}", h.repo_id);
-        let (_, preview): (_, PreviewResponseV2) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req(
-                    &format!("{task_url}/preview"),
-                    &csrf,
-                    &TaskActionPreviewRequestV2 {
-                        action: TaskActionKind::Approve,
-                        task_version: snap.workflow["versions"][format!("default:{id}")]
-                            .as_str()
-                            .unwrap()
-                            .to_owned(),
-                        snapshot_digest: None,
-                    },
-                ))
-                .await
-                .unwrap(),
+        let preview: PreviewResponseV2 = post_json(
+            &router,
+            &format!("{task_url}/preview"),
+            &csrf,
+            &TaskActionPreviewRequestV2 {
+                action: TaskActionKind::Approve,
+                task_version: snap.workflow["versions"][format!("default:{id}")]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                snapshot_digest: None,
+            },
         )
         .await;
         if id == "T001" {
             std::fs::write(&source, SAMPLE_PRD_MD.replace("cargo test", "cargo check")).unwrap();
         }
-        let response = router
-            .clone()
-            .oneshot(post_json_req(
+        let response = send(
+            &router,
+            post_json_req(
                 &format!("{task_url}/confirm"),
                 &csrf,
                 &serde_json::json!({"preview_id": preview.preview_id, "confirmed": true}),
-            ))
-            .await
-            .unwrap();
+            ),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let (_, error): (_, ApiV2ErrorEnvelope) = read_json(response).await;
         assert_eq!(error.error.code, refusal);
@@ -2774,48 +2186,30 @@ async fn gap_surface_1_web_approval_requires_trust_independent_proof_and_current
     std::fs::write(&source, SAMPLE_PRD_MD).unwrap();
 
     // Approve T001 without completing it.
-    let (st, prev_ok): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &TaskActionPreviewRequestV2 {
-                    action: TaskActionKind::Approve,
-                    task_version: t1_ver,
-                    snapshot_digest: None,
-                },
-            ))
-            .await
-            .expect("prev approve ok"),
+    let prev_ok: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("tasks/default/T001/preview"),
+        &csrf,
+        &TaskActionPreviewRequestV2 {
+            action: TaskActionKind::Approve,
+            task_version: t1_ver,
+            snapshot_digest: None,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, _): (_, ConfirmTaskActionOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ActionConfirmation {
-                    preview_id: prev_ok.preview_id,
-                    confirmed: true,
-                    reason: Some("Independent verifier proof verified.".to_owned()),
-                    resolution: None,
-                    duplicate_of: None,
-                },
-            ))
-            .await
-            .expect("confirm approve ok"),
+    let _: ConfirmTaskActionOutcomeV2 = post_json(
+        &router,
+        &h.url("tasks/default/T001/confirm"),
+        &csrf,
+        &ActionConfirmation {
+            preview_id: prev_ok.preview_id,
+            confirmed: true,
+            reason: Some("Independent verifier proof verified.".to_owned()),
+            resolution: None,
+            duplicate_of: None,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
     let t1_after = store.get_task(&t1).expect("t1 after");
     assert_eq!(t1_after.status, TaskStatus::Accepted);
 
@@ -2824,91 +2218,55 @@ async fn gap_surface_1_web_approval_requires_trust_independent_proof_and_current
         .as_str()
         .expect("t2 ver")
         .to_owned();
-    let (st, rej_prev1): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &TaskActionPreviewRequestV2 {
-                    action: TaskActionKind::Reject,
-                    task_version: t2_ver.clone(),
-                    snapshot_digest: None,
-                },
-            ))
-            .await
-            .expect("rej prev 1"),
+    let rej_prev1: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("tasks/default/T002/preview"),
+        &csrf,
+        &TaskActionPreviewRequestV2 {
+            action: TaskActionKind::Reject,
+            task_version: t2_ver.clone(),
+            snapshot_digest: None,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
     assert_eq!(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/confirm",
-                    h.repo_id
-                ),
+        send(
+            &router,
+            post_json_req(
+                &h.url("tasks/default/T002/confirm"),
                 &csrf,
-                &ActionConfirmation {
-                    preview_id: rej_prev1.preview_id,
-                    confirmed: true,
-                    reason: None,
-                    resolution: None,
-                    duplicate_of: None,
-                },
-            ))
-            .await
-            .expect("rej empty reason")
-            .status(),
+                &confirm_action(rej_prev1.preview_id),
+            )
+        )
+        .await
+        .status(),
         StatusCode::BAD_REQUEST
     );
 
-    let (st, rej_prev2): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &TaskActionPreviewRequestV2 {
-                    action: TaskActionKind::Reject,
-                    task_version: t2_ver,
-                    snapshot_digest: None,
-                },
-            ))
-            .await
-            .expect("rej prev 2"),
+    let rej_prev2: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("tasks/default/T002/preview"),
+        &csrf,
+        &TaskActionPreviewRequestV2 {
+            action: TaskActionKind::Reject,
+            task_version: t2_ver,
+            snapshot_digest: None,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, _): (_, ConfirmTaskActionOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ActionConfirmation {
-                    preview_id: rej_prev2.preview_id,
-                    confirmed: true,
-                    reason: Some("Missing regression coverage.".to_owned()),
-                    resolution: None,
-                    duplicate_of: None,
-                },
-            ))
-            .await
-            .expect("rej ok"),
+    let _: ConfirmTaskActionOutcomeV2 = post_json(
+        &router,
+        &h.url("tasks/default/T002/confirm"),
+        &csrf,
+        &ActionConfirmation {
+            preview_id: rej_prev2.preview_id,
+            confirmed: true,
+            reason: Some("Missing regression coverage.".to_owned()),
+            resolution: None,
+            duplicate_of: None,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
     assert_eq!(
         store.get_task(&t2).expect("t2 after").status,
         TaskStatus::Rejected
@@ -2955,45 +2313,17 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
     let router = server.router();
     let csrf = server.csrf_token().expect("csrf").to_owned();
 
-    let (_, snap): (_, RepositorySnapshotResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/snapshot",
-                h.repo_id
-            )))
-            .await
-            .expect("snap"),
-    )
-    .await;
+    let snap: RepositorySnapshotResponseV2 = get_json(&router, &h.url("snapshot")).await;
 
     // 1. Truthful task_editability (`editable: true` for editable drafted tasks) & merge-check (`has_conflicts: None`).
     assert!(snap.task_editability["default:T001"].editable);
     assert!(snap.task_editability["default:T001"].reason.is_none());
-    let (_, insp): (_, TaskInspectionResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/default/T001/inspection",
-                h.repo_id
-            )))
-            .await
-            .expect("insp"),
-    )
-    .await;
+    let insp: TaskInspectionResponseV2 =
+        get_json(&router, &h.url("tasks/default/T001/inspection")).await;
     assert!(insp.editable);
     assert_eq!(insp.revision, 1);
-    let (_, mc): (_, MergeCheckResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/default/T001/merge-check",
-                h.repo_id
-            )))
-            .await
-            .expect("merge check"),
-    )
-    .await;
+    let mc: MergeCheckResponseV2 =
+        get_json(&router, &h.url("tasks/default/T001/merge-check")).await;
     assert_eq!(mc.has_conflicts, None);
 
     // POST /revise commits v2 TaskRevised atomically and increments revision 1 -> 2,
@@ -3003,100 +2333,72 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
         .expect("t1")
         .updated_at
         .to_rfc3339_z();
-    let (st, rev_ok): (_, TaskInspectionResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/revise",
-                    h.repo_id
-                ),
-                &csrf,
-                &TaskReviseRequestV2 {
-                    expected_revision: 1,
-                    expected_status: "drafted".to_owned(),
-                    expected_updated_at: t1_updated.clone(),
-                    title: Some("Renamed title".to_owned()),
-                    description: None,
-                    priority: None,
-                    acceptance_criteria: None,
-                    verification_commands: None,
-                    likely_files: None,
-                    note: None,
-                },
-            ))
-            .await
-            .expect("revise task"),
+    let rev_ok: TaskInspectionResponseV2 = post_json(
+        &router,
+        &h.url("tasks/default/T001/revise"),
+        &csrf,
+        &TaskReviseRequestV2 {
+            expected_revision: 1,
+            expected_status: "drafted".to_owned(),
+            expected_updated_at: t1_updated.clone(),
+            title: Some("Renamed title".to_owned()),
+            description: None,
+            priority: None,
+            acceptance_criteria: None,
+            verification_commands: None,
+            likely_files: None,
+            note: None,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
     assert_eq!(rev_ok.revision, 2);
     assert_eq!(rev_ok.task["title"].as_str(), Some("Renamed title"));
 
-    let (st_stale, rev_err): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/revise",
-                    h.repo_id
-                ),
-                &csrf,
-                &TaskReviseRequestV2 {
-                    expected_revision: 1,
-                    expected_status: "drafted".to_owned(),
-                    expected_updated_at: t1_updated,
-                    title: Some("Stale write".to_owned()),
-                    description: None,
-                    priority: None,
-                    acceptance_criteria: None,
-                    verification_commands: None,
-                    likely_files: None,
-                    note: None,
-                },
-            ))
-            .await
-            .expect("stale revise task"),
+    let rev_err: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_json_req(
+            &h.url("tasks/default/T001/revise"),
+            &csrf,
+            &TaskReviseRequestV2 {
+                expected_revision: 1,
+                expected_status: "drafted".to_owned(),
+                expected_updated_at: t1_updated,
+                title: Some("Stale write".to_owned()),
+                description: None,
+                priority: None,
+                acceptance_criteria: None,
+                verification_commands: None,
+                likely_files: None,
+                note: None,
+            },
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st_stale, StatusCode::CONFLICT);
     assert_eq!(rev_err.error.code, "stale_state");
 
     // Refresh snapshot after revising T001 so step 3's task_version & snapshot_digest match current state.
-    let (_, snap): (_, RepositorySnapshotResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/snapshot",
-                h.repo_id
-            )))
-            .await
-            .expect("snap refreshed"),
-    )
-    .await;
+    let snap: RepositorySnapshotResponseV2 = get_json(&router, &h.url("snapshot")).await;
 
     // 2. Atomic Ready on unapproved PRD must fail 409 and NOT partially mutate Drafted -> Reviewed.
     let unapp_ver = snap.workflow["versions"]["unapproved:T001"]
         .as_str()
         .expect("unapp ver")
         .to_owned();
-    let st_unapp = router
-        .clone()
-        .oneshot(post_json_req(
-            &format!(
-                "/api/v2/repositories/{}/tasks/unapproved/T001/preview",
-                h.repo_id
-            ),
+    let st_unapp = send(
+        &router,
+        post_json_req(
+            &h.url("tasks/unapproved/T001/preview"),
             &csrf,
             &TaskActionPreviewRequestV2 {
                 action: TaskActionKind::Ready,
                 task_version: unapp_ver,
                 snapshot_digest: None,
             },
-        ))
-        .await
-        .expect("ready unapproved")
-        .status();
+        ),
+    )
+    .await
+    .status();
     assert_eq!(st_unapp, StatusCode::CONFLICT);
     assert_eq!(
         store.get_task(&unapp_tid).expect("unapp task").status,
@@ -3113,142 +2415,88 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
         .expect("t2 ver")
         .to_owned();
     assert_eq!(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/preview",
-                    h.repo_id
-                ),
+        send(
+            &router,
+            post_json_req(
+                &h.url("tasks/default/T001/preview"),
                 &csrf,
                 &TaskActionPreviewRequestV2 {
                     action: TaskActionKind::Ready,
                     task_version: t1_ver.to_ascii_uppercase(),
                     snapshot_digest: None,
                 },
-            ))
-            .await
-            .expect("uppercase digest")
-            .status(),
+            )
+        )
+        .await
+        .status(),
         StatusCode::BAD_REQUEST
     );
     // Stale snapshot_digest rejected at preview with 409 stale_state.
-    let (st_stale_prev, err_stale_prev): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &TaskActionPreviewRequestV2 {
-                    action: TaskActionKind::Ready,
-                    task_version: t1_ver.clone(),
-                    snapshot_digest: Some("0".repeat(64)),
-                },
-            ))
-            .await
-            .expect("stale sd preview"),
+    let err_stale_prev: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_json_req(
+            &h.url("tasks/default/T001/preview"),
+            &csrf,
+            &TaskActionPreviewRequestV2 {
+                action: TaskActionKind::Ready,
+                task_version: t1_ver.clone(),
+                snapshot_digest: Some("0".repeat(64)),
+            },
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st_stale_prev, StatusCode::CONFLICT);
     assert_eq!(err_stale_prev.error.code, "stale_state");
 
     // Valid snapshot_digest at preview, then another task (T002) mutates board before T001 confirms ->
     // T001 confirm MUST fail 409 stale_state even though T001 itself didn't change!
-    let (st, t1_prev_sd): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &TaskActionPreviewRequestV2 {
-                    action: TaskActionKind::Ready,
-                    task_version: t1_ver.clone(),
-                    snapshot_digest: snap
-                        .snapshot
-                        .get("digest")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                },
-            ))
-            .await
-            .expect("t1 prev sd"),
+    let t1_prev_sd: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("tasks/default/T001/preview"),
+        &csrf,
+        &TaskActionPreviewRequestV2 {
+            action: TaskActionKind::Ready,
+            task_version: t1_ver.clone(),
+            snapshot_digest: snap
+                .snapshot
+                .get("digest")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
 
     // Mutate T002 -> Ready, changing the board snapshot digest.
-    let (st, t2_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &TaskActionPreviewRequestV2 {
-                    action: TaskActionKind::Ready,
-                    task_version: t2_ver,
-                    snapshot_digest: None,
-                },
-            ))
-            .await
-            .expect("t2 prev"),
+    let t2_prev: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("tasks/default/T002/preview"),
+        &csrf,
+        &TaskActionPreviewRequestV2 {
+            action: TaskActionKind::Ready,
+            task_version: t2_ver,
+            snapshot_digest: None,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, _): (_, ConfirmTaskActionOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ActionConfirmation {
-                    preview_id: t2_prev.preview_id,
-                    confirmed: true,
-                    reason: None,
-                    resolution: None,
-                    duplicate_of: None,
-                },
-            ))
-            .await
-            .expect("t2 confirm"),
+    let _: ConfirmTaskActionOutcomeV2 = post_json(
+        &router,
+        &h.url("tasks/default/T002/confirm"),
+        &csrf,
+        &confirm_action(t2_prev.preview_id),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
 
     // Now confirming T001's preview bound to the old snapshot_digest MUST fail 409 stale_state!
-    let (st_sd_conf, err_sd_conf): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ActionConfirmation {
-                    preview_id: t1_prev_sd.preview_id,
-                    confirmed: true,
-                    reason: None,
-                    resolution: None,
-                    duplicate_of: None,
-                },
-            ))
-            .await
-            .expect("t1 confirm stale sd"),
+    let err_sd_conf: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_json_req(
+            &h.url("tasks/default/T001/confirm"),
+            &csrf,
+            &confirm_action(t1_prev_sd.preview_id),
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st_sd_conf, StatusCode::CONFLICT);
     assert_eq!(err_sd_conf.error.code, "stale_state");
 
     // 4. Exercise Claim -> Start -> Block -> Resume -> Release -> Close (+ invalid lease_minutes rejection).
@@ -3258,54 +2506,36 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
                      task: &'static str,
                      action: TaskActionKind,
                      reason: Option<String>| async move {
-        let (_, s): (_, RepositorySnapshotResponseV2) = read_json(
-            router
-                .clone()
-                .oneshot(get_req(&format!("/api/v2/repositories/{repo_id}/snapshot")))
-                .await
-                .expect("s"),
-        )
-        .await;
+        let s: RepositorySnapshotResponseV2 =
+            get_json(&router, &format!("/api/v2/repositories/{repo_id}/snapshot")).await;
         let ver = s.workflow["versions"][format!("default:{task}")]
             .as_str()
             .expect("ver")
             .to_owned();
-        let (st_p, prev): (_, PreviewResponseV2) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req(
-                    &format!("/api/v2/repositories/{repo_id}/tasks/default/{task}/preview"),
-                    &csrf,
-                    &TaskActionPreviewRequestV2 {
-                        action,
-                        task_version: ver,
-                        snapshot_digest: None,
-                    },
-                ))
-                .await
-                .expect("p"),
+        let prev: PreviewResponseV2 = post_json(
+            &router,
+            &format!("/api/v2/repositories/{repo_id}/tasks/default/{task}/preview"),
+            &csrf,
+            &TaskActionPreviewRequestV2 {
+                action,
+                task_version: ver,
+                snapshot_digest: None,
+            },
         )
         .await;
-        assert_eq!(st_p, StatusCode::OK);
-        let (st_c, out): (_, ConfirmTaskActionOutcomeV2) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req(
-                    &format!("/api/v2/repositories/{repo_id}/tasks/default/{task}/confirm"),
-                    &csrf,
-                    &ActionConfirmation {
-                        preview_id: prev.preview_id,
-                        confirmed: true,
-                        reason,
-                        resolution: None,
-                        duplicate_of: None,
-                    },
-                ))
-                .await
-                .expect("c"),
+        let out: ConfirmTaskActionOutcomeV2 = post_json(
+            &router,
+            &format!("/api/v2/repositories/{repo_id}/tasks/default/{task}/confirm"),
+            &csrf,
+            &ActionConfirmation {
+                preview_id: prev.preview_id,
+                confirmed: true,
+                reason,
+                resolution: None,
+                duplicate_of: None,
+            },
         )
         .await;
-        assert_eq!(st_c, StatusCode::OK);
         out
     };
 
@@ -3319,66 +2549,45 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
     )
     .await;
     // Claim renew BEFORE progress -> NoOp (`renewed == false`).
-    let (st, rn_prev1): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/claim/renew/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &ClaimRenewPreviewRequestV2 {
-                    claim_id: None,
-                    lease_minutes: Some(30.0),
-                },
-            ))
-            .await
-            .expect("renew prev noop"),
+    let rn_prev1: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("tasks/default/T002/claim/renew/preview"),
+        &csrf,
+        &ClaimRenewPreviewRequestV2 {
+            claim_id: None,
+            lease_minutes: Some(30.0),
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, rn_noop): (_, ClaimRenewOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/claim/renew/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ClaimRenewConfirmRequestV2 {
-                    preview_id: rn_prev1.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("renew conf noop"),
+    let rn_noop: ClaimRenewOutcomeV2 = post_json(
+        &router,
+        &h.url("tasks/default/T002/claim/renew/confirm"),
+        &csrf,
+        &ClaimRenewConfirmRequestV2 {
+            preview_id: rn_prev1.preview_id,
+            confirmed: true,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
     assert!(rn_noop.ok);
     assert!(!rn_noop.renewed, "renew without progress must be NoOp");
 
     // Reject invalid lease_minutes (0.0, -1.0, 2000.0) with 400.
     for bad_mins in [0.0, -5.0, 2000.0] {
         assert_eq!(
-            router
-                .clone()
-                .oneshot(post_json_req(
-                    &format!(
-                        "/api/v2/repositories/{}/tasks/default/T002/claim/renew/preview",
-                        h.repo_id
-                    ),
+            send(
+                &router,
+                post_json_req(
+                    &h.url("tasks/default/T002/claim/renew/preview"),
                     &csrf,
                     &ClaimRenewPreviewRequestV2 {
                         claim_id: None,
                         lease_minutes: Some(bad_mins),
                     },
-                ))
-                .await
-                .expect("bad lease_minutes")
-                .status(),
+                )
+            )
+            .await
+            .status(),
             StatusCode::BAD_REQUEST
         );
     }
@@ -3411,44 +2620,26 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
             now: Timestamp::now(),
         })
         .expect("record file progress");
-    let (st, rn_prev2): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/claim/renew/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &ClaimRenewPreviewRequestV2 {
-                    claim_id: None,
-                    lease_minutes: Some(120.0),
-                },
-            ))
-            .await
-            .expect("renew prev ok"),
+    let rn_prev2: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("tasks/default/T002/claim/renew/preview"),
+        &csrf,
+        &ClaimRenewPreviewRequestV2 {
+            claim_id: None,
+            lease_minutes: Some(120.0),
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, rn_ok): (_, ClaimRenewOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/claim/renew/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ClaimRenewConfirmRequestV2 {
-                    preview_id: rn_prev2.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("renew conf ok"),
+    let rn_ok: ClaimRenewOutcomeV2 = post_json(
+        &router,
+        &h.url("tasks/default/T002/claim/renew/confirm"),
+        &csrf,
+        &ClaimRenewConfirmRequestV2 {
+            preview_id: rn_prev2.preview_id,
+            confirmed: true,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
     assert!(rn_ok.ok);
     assert!(rn_ok.renewed, "post-progress renew must succeed");
     assert_eq!(rn_ok.renewal_count, 1);
@@ -3573,30 +2764,17 @@ Keep verification commands intact.
     let csrf = server.csrf_token().expect("csrf").to_owned();
 
     // Verify both OQ001 and OQ002 are initially open in GET /prds/dec and GET /inbox.
-    let (_, doc0): (_, PrdDocumentResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/prds/dec",
-                h.repo_id
-            )))
-            .await
-            .expect("get prd"),
-    )
-    .await;
+    let doc0: PrdDocumentResponseV2 = get_json(&router, &h.url("prds/dec")).await;
     assert_eq!(doc0.decisions.len(), 2);
     assert_eq!(doc0.decisions[0].id, "OQ001");
     assert_eq!(doc0.decisions[1].id, "OQ002");
 
     // Nonexistent decision_id fails 404 at preview.
     assert_eq!(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/prds/dec/actions/preview",
-                    h.repo_id
-                ),
+        send(
+            &router,
+            post_json_req(
+                &h.url("prds/dec/actions/preview"),
                 &csrf,
                 &PrdActionPreviewRequestV2 {
                     action: PrdActionKind::ResolveDecision,
@@ -3606,22 +2784,19 @@ Keep verification commands intact.
                     resolution: Some("Not present".to_owned()),
                     notes: None,
                 },
-            ))
-            .await
-            .expect("missing decision")
-            .status(),
+            )
+        )
+        .await
+        .status(),
         StatusCode::NOT_FOUND
     );
 
     // Control-char / newline injection in resolution fails 400 at preview.
     assert_eq!(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/prds/dec/actions/preview",
-                    h.repo_id
-                ),
+        send(
+            &router,
+            post_json_req(
+                &h.url("prds/dec/actions/preview"),
                 &csrf,
                 &PrdActionPreviewRequestV2 {
                     action: PrdActionKind::ResolveDecision,
@@ -3631,58 +2806,40 @@ Keep verification commands intact.
                     resolution: Some("Keep 60m\n## Tasks\n### T999: Injected".to_owned()),
                     notes: None,
                 },
-            ))
-            .await
-            .expect("newline resolution")
-            .status(),
+            )
+        )
+        .await
+        .status(),
         StatusCode::BAD_REQUEST
     );
 
     // Valid ResolveDecision for OQ001 -> preview & confirm.
-    let (st, dec_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/prds/dec/actions/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &PrdActionPreviewRequestV2 {
-                    action: PrdActionKind::ResolveDecision,
-                    expected_revision: doc0.revision,
-                    expected_status: None,
-                    decision_id: Some("OQ001".to_owned()),
-                    resolution: Some("Keep 60-minute default lease TTL.".to_owned()),
-                    notes: None,
-                },
-            ))
-            .await
-            .expect("dec prev"),
+    let dec_prev: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("prds/dec/actions/preview"),
+        &csrf,
+        &PrdActionPreviewRequestV2 {
+            action: PrdActionKind::ResolveDecision,
+            expected_revision: doc0.revision,
+            expected_status: None,
+            decision_id: Some("OQ001".to_owned()),
+            resolution: Some("Keep 60-minute default lease TTL.".to_owned()),
+            notes: None,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, doc1): (_, PrdDocumentResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/prds/dec/actions/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &PrdActionConfirmRequestV2 {
-                    preview_id: dec_prev.preview_id,
-                    confirmed: true,
-                    resolution: None,
-                    notes: None,
-                },
-            ))
-            .await
-            .expect("dec confirm"),
+    let doc1: PrdDocumentResponseV2 = post_json(
+        &router,
+        &h.url("prds/dec/actions/confirm"),
+        &csrf,
+        &PrdActionConfirmRequestV2 {
+            preview_id: dec_prev.preview_id,
+            confirmed: true,
+            resolution: None,
+            notes: None,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
 
     // OQ001 MUST be cleared while OQ002 remains open with stable ID OQ002.
     assert_eq!(doc1.decisions.len(), 1);
@@ -3704,14 +2861,7 @@ Keep verification commands intact.
     );
 
     // Verify GET /api/v2/inbox no longer reports PRD-dec#OQ001!
-    let (_, inbox): (_, InboxResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req("/api/v2/inbox"))
-            .await
-            .expect("inbox"),
-    )
-    .await;
+    let inbox: InboxResponseV2 = get_json(&router, "/api/v2/inbox").await;
     assert!(
         !inbox
             .decisions
@@ -3784,46 +2934,34 @@ Second task.
 
 - Never created.
 "#;
-    let (st, cyc_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/prds/create/preview", h.repo_id),
-                &csrf,
-                &PrdCreatePreviewRequestV2 {
-                    prd_id: "cyc".to_owned(),
-                    title: None,
-                    summary: None,
-                    markdown: Some(cyclic_md.to_owned()),
-                },
-            ))
-            .await
-            .expect("cyc create prev"),
+    let cyc_prev: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("prds/create/preview"),
+        &csrf,
+        &PrdCreatePreviewRequestV2 {
+            prd_id: "cyc".to_owned(),
+            title: None,
+            summary: None,
+            markdown: Some(cyclic_md.to_owned()),
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, _): (_, PrdDocumentResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/prds/create/confirm", h.repo_id),
-                &csrf,
-                &PrdCreateConfirmRequestV2 {
-                    preview_id: cyc_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("cyc create conf"),
+    let _: PrdDocumentResponseV2 = post_json(
+        &router,
+        &h.url("prds/create/confirm"),
+        &csrf,
+        &PrdCreateConfirmRequestV2 {
+            preview_id: cyc_prev.preview_id,
+            confirmed: true,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
     let store = Store::open(&h.state_dir).unwrap();
     let prd_id = PrdId::new("PRD-cyc").unwrap();
     let authority = anvil_core::ApprovalAuthority::human_confirmed(h.actor.clone());
     let request = || {
         post_json_req(
-            &format!("/api/v2/repositories/{}/plan/preview", h.repo_id),
+            &h.url("plan/preview"),
             &csrf,
             &PlanPreviewRequestV2 {
                 prd_id: Some("cyc".to_owned()),
@@ -3831,9 +2969,8 @@ Second task.
             },
         )
     };
-    let (status, draft_error): (_, ApiV2ErrorEnvelope) =
-        read_json(router.clone().oneshot(request()).await.unwrap()).await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    let draft_error: ApiV2ErrorEnvelope =
+        expect_json(&router, request(), StatusCode::CONFLICT).await;
     assert_eq!(draft_error.error.code, "prd_not_approved");
     for state in [PrdStatus::Reviewed, PrdStatus::Approved] {
         store
@@ -3847,9 +2984,8 @@ Second task.
             )
             .unwrap();
     }
-    let (status, approved_error): (_, ApiV2ErrorEnvelope) =
-        read_json(router.clone().oneshot(request()).await.unwrap()).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let approved_error: ApiV2ErrorEnvelope =
+        expect_json(&router, request(), StatusCode::BAD_REQUEST).await;
     assert_eq!(approved_error.error.code, "invalid_input");
     assert!(store.list_tasks_for_prd(&prd_id).unwrap().is_empty());
 
@@ -3911,118 +3047,79 @@ Wire middleware.
 
 - `cargo test -p anvil-server`
 "#;
-    let (_, ap): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/prds/create/preview", h.repo_id),
-                &csrf,
-                &PrdCreatePreviewRequestV2 {
-                    prd_id: "auth-v2".to_owned(),
-                    title: None,
-                    summary: None,
-                    markdown: Some(auth_md.to_owned()),
-                },
-            ))
-            .await
-            .expect("auth create prev"),
+    let ap: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("prds/create/preview"),
+        &csrf,
+        &PrdCreatePreviewRequestV2 {
+            prd_id: "auth-v2".to_owned(),
+            title: None,
+            summary: None,
+            markdown: Some(auth_md.to_owned()),
+        },
     )
     .await;
-    let (_, auth_doc): (_, PrdDocumentResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/prds/create/confirm", h.repo_id),
-                &csrf,
-                &PrdCreateConfirmRequestV2 {
-                    preview_id: ap.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("auth create conf"),
+    let auth_doc: PrdDocumentResponseV2 = post_json(
+        &router,
+        &h.url("prds/create/confirm"),
+        &csrf,
+        &PrdCreateConfirmRequestV2 {
+            preview_id: ap.preview_id,
+            confirmed: true,
+        },
     )
     .await;
     // Review + Approve `auth-v2` PRD.
     for action in [PrdActionKind::Review, PrdActionKind::Approve] {
-        let (_, p): (_, PreviewResponseV2) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req(
-                    &format!(
-                        "/api/v2/repositories/{}/prds/auth-v2/actions/preview",
-                        h.repo_id
-                    ),
-                    &csrf,
-                    &PrdActionPreviewRequestV2 {
-                        action,
-                        expected_revision: auth_doc.revision,
-                        expected_status: None,
-                        decision_id: None,
-                        resolution: None,
-                        notes: None,
-                    },
-                ))
-                .await
-                .expect("auth prd action prev"),
+        let p: PreviewResponseV2 = post_json(
+            &router,
+            &h.url("prds/auth-v2/actions/preview"),
+            &csrf,
+            &PrdActionPreviewRequestV2 {
+                action,
+                expected_revision: auth_doc.revision,
+                expected_status: None,
+                decision_id: None,
+                resolution: None,
+                notes: None,
+            },
         )
         .await;
-        let (st, _): (_, PrdDocumentResponseV2) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req(
-                    &format!(
-                        "/api/v2/repositories/{}/prds/auth-v2/actions/confirm",
-                        h.repo_id
-                    ),
-                    &csrf,
-                    &PrdActionConfirmRequestV2 {
-                        preview_id: p.preview_id,
-                        confirmed: true,
-                        resolution: None,
-                        notes: None,
-                    },
-                ))
-                .await
-                .expect("auth prd action conf"),
+        let _: PrdDocumentResponseV2 = post_json(
+            &router,
+            &h.url("prds/auth-v2/actions/confirm"),
+            &csrf,
+            &PrdActionConfirmRequestV2 {
+                preview_id: p.preview_id,
+                confirmed: true,
+                resolution: None,
+                notes: None,
+            },
         )
         .await;
-        assert_eq!(st, StatusCode::OK);
     }
 
     // Plan `auth-v2` -> creates `auth-v2:T010` (NOT double-qualified!) and `auth-v2:T011` with trimmed `src/auth`.
-    let (st, plan_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/plan/preview", h.repo_id),
-                &csrf,
-                &PlanPreviewRequestV2 {
-                    prd_id: Some("auth-v2".to_owned()),
-                    ..Default::default()
-                },
-            ))
-            .await
-            .expect("auth plan prev"),
+    let plan_prev: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("plan/preview"),
+        &csrf,
+        &PlanPreviewRequestV2 {
+            prd_id: Some("auth-v2".to_owned()),
+            ..Default::default()
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, plan_out): (_, PlanOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/plan/confirm", h.repo_id),
-                &csrf,
-                &PlanConfirmRequestV2 {
-                    preview_id: plan_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("auth plan conf"),
+    let plan_out: PlanOutcomeV2 = post_json(
+        &router,
+        &h.url("plan/confirm"),
+        &csrf,
+        &PlanConfirmRequestV2 {
+            preview_id: plan_prev.preview_id,
+            confirmed: true,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
     assert_eq!(
         plan_out.created_tasks,
         vec!["auth-v2:T010".to_owned(), "auth-v2:T011".to_owned()]
@@ -4039,17 +3136,8 @@ Wire middleware.
     assert_eq!(t11.status, TaskStatus::Ready);
     assert_eq!(t11.depends_on, [t10.task_id]);
 
-    let (status, inspection): (_, TaskInspectionResponseV2) = read_json(
-        router
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/auth-v2/T011/inspection",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let inspection: TaskInspectionResponseV2 =
+        get_json(&router, &h.url("tasks/auth-v2/T011/inspection")).await;
     let task = inspection.task;
     assert_eq!(task["status"], "ready");
     assert_eq!(
@@ -4108,15 +3196,12 @@ async fn security_hardening_settings_redaction_symlinks_and_config_validation() 
         "llm_model: \"sk-proj-supersecretvalue1234567890abcd\"\n",
     )
     .expect("write poisoned settings");
-    let (st_secret, secret_err): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(get_req("/api/v2/settings"))
-            .await
-            .expect("get poisoned settings"),
+    let secret_err: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        get_req("/api/v2/settings"),
+        StatusCode::BAD_GATEWAY,
     )
     .await;
-    assert_eq!(st_secret, StatusCode::BAD_GATEWAY);
     assert_eq!(secret_err.error.code, "settings_parse_failed");
     assert!(!secret_err.error.message.contains("sk-proj-"));
     std::fs::remove_file(&h.settings_path).expect("cleanup settings");
@@ -4200,14 +3285,7 @@ async fn security_hardening_settings_redaction_symlinks_and_config_validation() 
         )
         .expect("submit evidence");
 
-    let snap_resp = router
-        .clone()
-        .oneshot(get_req(&format!(
-            "/api/v2/repositories/{}/snapshot",
-            h.repo_id
-        )))
-        .await
-        .expect("snap");
+    let snap_resp = send(&router, get_req(&h.url("snapshot"))).await;
     let snap_bytes = snap_resp
         .into_body()
         .collect()
@@ -4220,14 +3298,7 @@ async fn security_hardening_settings_redaction_symlinks_and_config_validation() 
         "snapshot active_claims must scrub repo_root"
     );
 
-    let insp_resp = router
-        .clone()
-        .oneshot(get_req(&format!(
-            "/api/v2/repositories/{}/tasks/default/T001/inspection",
-            h.repo_id
-        )))
-        .await
-        .expect("insp");
+    let insp_resp = send(&router, get_req(&h.url("tasks/default/T001/inspection"))).await;
     let insp_bytes = insp_resp
         .into_body()
         .collect()
@@ -4274,17 +3345,12 @@ async fn security_hardening_settings_redaction_symlinks_and_config_validation() 
         let sym_repo_id = sym_cfg.repositories[0].id.clone();
         let sym_server = AnvilServer::new(sym_cfg).expect("sym server");
         let sym_router = sym_server.router();
-        let (st_sym, sym_err): (_, ApiV2ErrorEnvelope) = read_json(
-            sym_router
-                .clone()
-                .oneshot(get_req(&format!(
-                    "/api/v2/repositories/{sym_repo_id}/snapshot"
-                )))
-                .await
-                .expect("sym snap"),
+        let sym_err: ApiV2ErrorEnvelope = expect_json(
+            &sym_router,
+            get_req(&format!("/api/v2/repositories/{sym_repo_id}/snapshot")),
+            StatusCode::BAD_REQUEST,
         )
         .await;
-        assert_eq!(st_sym, StatusCode::BAD_REQUEST);
         assert_eq!(sym_err.error.code, "symlink_refused");
 
         let frontier = anvil_server::snapshot::scan_frontier(
@@ -4558,123 +3624,69 @@ async fn multi_prd_snapshot_dag_features_closures_review_blockers_wire_parity() 
     let csrf = server.csrf_token().expect("csrf").to_owned();
 
     // Close `default:T002` with WontDo and `auth-v2:T004` as Duplicate of `auth-v2:T001` via API v2.
-    let (_, snap_pre): (_, RepositorySnapshotResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/snapshot",
-                h.repo_id
-            )))
-            .await
-            .expect("snap pre"),
-    )
-    .await;
+    let snap_pre: RepositorySnapshotResponseV2 = get_json(&router, &h.url("snapshot")).await;
     let t2_ver = snap_pre.workflow["versions"]["default:T002"]
         .as_str()
         .expect("default:T002 ver")
         .to_owned();
-    let (_, p_t2): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &TaskActionPreviewRequestV2 {
-                    action: TaskActionKind::Close,
-                    task_version: t2_ver,
-                    snapshot_digest: snap_pre
-                        .snapshot
-                        .get("snapshot_digest")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                },
-            ))
-            .await
-            .expect("prev close T002"),
+    let p_t2: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("tasks/default/T002/preview"),
+        &csrf,
+        &TaskActionPreviewRequestV2 {
+            action: TaskActionKind::Close,
+            task_version: t2_ver,
+            snapshot_digest: snap_pre
+                .snapshot
+                .get("snapshot_digest")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+        },
     )
     .await;
-    let (st_c2, _): (_, ConfirmTaskActionOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ActionConfirmation {
-                    preview_id: p_t2.preview_id,
-                    confirmed: true,
-                    reason: Some("Replaced by auth-v2".to_owned()),
-                    resolution: Some(CloseResolution::WontDo),
-                    duplicate_of: None,
-                },
-            ))
-            .await
-            .expect("confirm close T002"),
+    let _: ConfirmTaskActionOutcomeV2 = post_json(
+        &router,
+        &h.url("tasks/default/T002/confirm"),
+        &csrf,
+        &ActionConfirmation {
+            preview_id: p_t2.preview_id,
+            confirmed: true,
+            reason: Some("Replaced by auth-v2".to_owned()),
+            resolution: Some(CloseResolution::WontDo),
+            duplicate_of: None,
+        },
     )
     .await;
-    assert_eq!(st_c2, StatusCode::OK);
 
-    let (_, snap_mid): (_, RepositorySnapshotResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/snapshot",
-                h.repo_id
-            )))
-            .await
-            .expect("snap mid"),
-    )
-    .await;
+    let snap_mid: RepositorySnapshotResponseV2 = get_json(&router, &h.url("snapshot")).await;
     let t4_ver = snap_mid.workflow["versions"]["auth-v2:T004"]
         .as_str()
         .expect("auth-v2:T004 ver")
         .to_owned();
-    let (_, p_t4): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/auth-v2/T004/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &TaskActionPreviewRequestV2 {
-                    action: TaskActionKind::Close,
-                    task_version: t4_ver,
-                    snapshot_digest: None,
-                },
-            ))
-            .await
-            .expect("prev close auth T004"),
+    let p_t4: PreviewResponseV2 = post_json(
+        &router,
+        &h.url("tasks/auth-v2/T004/preview"),
+        &csrf,
+        &TaskActionPreviewRequestV2 {
+            action: TaskActionKind::Close,
+            task_version: t4_ver,
+            snapshot_digest: None,
+        },
     )
     .await;
-    let (st_c4, _): (_, ConfirmTaskActionOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/auth-v2/T004/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ActionConfirmation {
-                    preview_id: p_t4.preview_id,
-                    confirmed: true,
-                    reason: Some("Duplicate of align task refs".to_owned()),
-                    resolution: Some(CloseResolution::Duplicate),
-                    duplicate_of: Some("auth-v2:T001".to_owned()),
-                },
-            ))
-            .await
-            .expect("confirm close auth T004"),
+    let _: ConfirmTaskActionOutcomeV2 = post_json(
+        &router,
+        &h.url("tasks/auth-v2/T004/confirm"),
+        &csrf,
+        &ActionConfirmation {
+            preview_id: p_t4.preview_id,
+            confirmed: true,
+            reason: Some("Duplicate of align task refs".to_owned()),
+            resolution: Some(CloseResolution::Duplicate),
+            duplicate_of: Some("auth-v2:T001".to_owned()),
+        },
     )
     .await;
-    assert_eq!(st_c4, StatusCode::OK);
 
     let auth_t1 = TaskId::new("auth-v2:T001").expect("auth T001");
     let auth_t1_claim = anvil_core::ClaimId::new("CLM-WIRE-A1").expect("cid");
@@ -4762,18 +3774,7 @@ async fn multi_prd_snapshot_dag_features_closures_review_blockers_wire_parity() 
         .expect("record local check for auth-v2:T001");
 
     // 1. Assert full multi-PRD snapshot wire parity.
-    let (status, snap): (_, RepositorySnapshotResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/snapshot",
-                h.repo_id
-            )))
-            .await
-            .expect("snapshot"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let snap: RepositorySnapshotResponseV2 = get_json(&router, &h.url("snapshot")).await;
 
     // 1a. snapshot.snapshot_digest matches snapshot.digest and is 64 lowercase hex chars.
     let snap_digest = snap
@@ -4956,17 +3957,7 @@ async fn multi_prd_snapshot_dag_features_closures_review_blockers_wire_parity() 
             now,
         )
         .expect("record local check for default:T001");
-    let (_, snap_checked): (_, RepositorySnapshotResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/snapshot",
-                h.repo_id
-            )))
-            .await
-            .expect("snap checked"),
-    )
-    .await;
+    let snap_checked: RepositorySnapshotResponseV2 = get_json(&router, &h.url("snapshot")).await;
     assert!(
         !snap_checked.workflow["review_blockers"]
             .as_object()
@@ -5097,14 +4088,8 @@ async fn kanban_six_column_moves_preview_and_confirm_cleanly_without_column_mism
                           target_col: &'static str,
                           reason: Option<&'static str>,
                           resolution: Option<CloseResolution>| async move {
-        let (_, snap): (_, RepositorySnapshotResponseV2) = read_json(
-            router
-                .clone()
-                .oneshot(get_req(&format!("/api/v2/repositories/{repo_id}/snapshot")))
-                .await
-                .expect("snap"),
-        )
-        .await;
+        let snap: RepositorySnapshotResponseV2 =
+            get_json(&router, &format!("/api/v2/repositories/{repo_id}/snapshot")).await;
         let key = format!("{prd}:{local_id}");
         let actions = snap.workflow["actions"][&key]
             .as_array()
@@ -5140,9 +4125,9 @@ async fn kanban_six_column_moves_preview_and_confirm_cleanly_without_column_mism
             .map(ToOwned::to_owned);
 
         let (st_p, prev): (_, PreviewResponseV2) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req(
+            send(
+                &router,
+                post_json_req(
                     &format!("/api/v2/repositories/{repo_id}/tasks/{prd}/{local_id}/preview"),
                     &csrf,
                     &TaskActionPreviewRequestV2 {
@@ -5150,9 +4135,9 @@ async fn kanban_six_column_moves_preview_and_confirm_cleanly_without_column_mism
                         task_version: ver,
                         snapshot_digest: snap_digest,
                     },
-                ))
-                .await
-                .expect("preview"),
+                ),
+            )
+            .await,
         )
         .await;
         assert_eq!(
@@ -5169,9 +4154,9 @@ async fn kanban_six_column_moves_preview_and_confirm_cleanly_without_column_mism
         );
 
         let (st_c, _): (_, ConfirmTaskActionOutcomeV2) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req(
+            send(
+                &router,
+                post_json_req(
                     &format!("/api/v2/repositories/{repo_id}/tasks/{prd}/{local_id}/confirm"),
                     &csrf,
                     &ActionConfirmation {
@@ -5181,9 +4166,9 @@ async fn kanban_six_column_moves_preview_and_confirm_cleanly_without_column_mism
                         resolution,
                         duplicate_of: None,
                     },
-                ))
-                .await
-                .expect("confirm"),
+                ),
+            )
+            .await,
         )
         .await;
         assert_eq!(
@@ -5807,17 +4792,11 @@ async fn merge_check_real_merge_tree_conflicts_sibling_overlaps_and_shared_surfa
     let server = AnvilServer::new(cfg).expect("server");
     let router = server.router();
 
-    let (status, inspection): (_, TaskInspectionResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{repo_id}/tasks/default/T001/inspection"
-            )))
-            .await
-            .expect("inspect the task branch"),
+    let inspection: TaskInspectionResponseV2 = get_json(
+        &router,
+        &format!("/api/v2/repositories/{repo_id}/tasks/default/T001/inspection"),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
     let task_tip = run_git_cmd(&repo_root, &["rev-parse", "refs/heads/feat/task-1"]);
     assert_eq!(
         inspection.git_diff.head_ref.as_deref(),
@@ -5826,17 +4805,11 @@ async fn merge_check_real_merge_tree_conflicts_sibling_overlaps_and_shared_surfa
 
     // 3. Query T001: behind=1, has_conflicts=true vs main, sibling conflict + shared surface vs T002,
     //    and unbranched sibling T003 recorded under siblings.skipped!
-    let (st1, mc1): (_, MergeCheckResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{repo_id}/tasks/default/T001/merge-check"
-            )))
-            .await
-            .expect("mc1"),
+    let mc1: MergeCheckResponseV2 = get_json(
+        &router,
+        &format!("/api/v2/repositories/{repo_id}/tasks/default/T001/merge-check"),
     )
     .await;
-    assert_eq!(st1, StatusCode::OK);
     assert!(mc1.available);
     assert!(!mc1.ok);
     assert_eq!(mc1.branch.as_deref(), Some("feat/task-1"));
@@ -5889,17 +4862,11 @@ async fn merge_check_real_merge_tree_conflicts_sibling_overlaps_and_shared_surfa
     );
 
     // 4. Query T004 (clean diverging branch): behind=1, has_conflicts=false, ok=false (stale).
-    let (st4, mc4): (_, MergeCheckResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{repo_id}/tasks/default/T004/merge-check"
-            )))
-            .await
-            .expect("mc4"),
+    let mc4: MergeCheckResponseV2 = get_json(
+        &router,
+        &format!("/api/v2/repositories/{repo_id}/tasks/default/T004/merge-check"),
     )
     .await;
-    assert_eq!(st4, StatusCode::OK);
     assert!(mc4.available);
     assert!(!mc4.ok);
     assert_eq!(mc4.behind_count, Some(1));
@@ -5907,17 +4874,11 @@ async fn merge_check_real_merge_tree_conflicts_sibling_overlaps_and_shared_surfa
     assert_eq!(mc4.conflict_probe.as_deref(), Some("merge-tree"));
 
     // 5. Query T005 (unsafe branch ref): fails closed gracefully with available=false, ok=false!
-    let (st5, mc5): (_, MergeCheckResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{repo_id}/tasks/default/T005/merge-check"
-            )))
-            .await
-            .expect("mc5"),
+    let mc5: MergeCheckResponseV2 = get_json(
+        &router,
+        &format!("/api/v2/repositories/{repo_id}/tasks/default/T005/merge-check"),
     )
     .await;
-    assert_eq!(st5, StatusCode::OK);
     assert!(!mc5.available);
     assert!(!mc5.ok);
     assert_eq!(mc5.has_conflicts, None);
@@ -5937,17 +4898,11 @@ async fn merge_check_real_merge_tree_conflicts_sibling_overlaps_and_shared_surfa
     );
     run_git_cmd(&repo_root, &["branch", "origin/trunk", &task_tip]);
     run_git_cmd(&repo_root, &["tag", "origin/trunk", &task_tip]);
-    let (status, remote): (_, MergeCheckResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{repo_id}/tasks/default/T001/merge-check"
-            )))
-            .await
-            .expect("remote base"),
+    let remote: MergeCheckResponseV2 = get_json(
+        &router,
+        &format!("/api/v2/repositories/{repo_id}/tasks/default/T001/merge-check"),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
     assert_eq!(remote.base_ref.as_deref(), Some("origin/trunk"));
     assert_eq!(remote.behind_count, Some(1));
     assert_eq!(remote.has_conflicts, Some(true));
@@ -5956,31 +4911,20 @@ async fn merge_check_real_merge_tree_conflicts_sibling_overlaps_and_shared_surfa
     // would accept for both the short name and the fully qualified ref.
     run_git_cmd(&repo_root, &["tag", "refs/heads/feat/task-1", "HEAD"]);
     run_git_cmd(&repo_root, &["branch", "-D", "feat/task-1"]);
-    let (status, missing): (_, MergeCheckResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{repo_id}/tasks/default/T001/merge-check"
-            )))
-            .await
-            .expect("missing branch"),
+    let missing: MergeCheckResponseV2 = get_json(
+        &router,
+        &format!("/api/v2/repositories/{repo_id}/tasks/default/T001/merge-check"),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
     assert!(!missing.available);
     assert!(!missing.ok);
 
     // 6. Query T006 (unrecorded branch in DB, discovered via `git for-each-ref` fallback): behind=0, clean, ok=true!
-    let (st6, mc6): (_, MergeCheckResponseV2) = read_json(
-        router
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{repo_id}/tasks/default/T006/merge-check"
-            )))
-            .await
-            .expect("mc6"),
+    let mc6: MergeCheckResponseV2 = get_json(
+        &router,
+        &format!("/api/v2/repositories/{repo_id}/tasks/default/T006/merge-check"),
     )
     .await;
-    assert_eq!(st6, StatusCode::OK);
     assert!(mc6.available);
     assert!(mc6.ok);
     assert_eq!(mc6.branch.as_deref(), Some("agent/T006-fallback"));
@@ -6083,14 +5027,7 @@ async fn host_diagnostics_merges_redacted_events_jsonl_tails_and_controller_logs
     let router = server.router();
 
     // Query GET /api/v2/host and verify both sources merged, sorted descending, and strictly redacted!
-    let (st_host, diag): (_, HostDiagnosticsResponseV2) = read_json(
-        router
-            .oneshot(get_req("/api/v2/host"))
-            .await
-            .expect("get host"),
-    )
-    .await;
-    assert_eq!(st_host, StatusCode::OK);
+    let diag: HostDiagnosticsResponseV2 = get_json(&router, "/api/v2/host").await;
     assert_eq!(diag.enrolled_repositories, 2);
     assert!(
         diag.logs
@@ -6185,23 +5122,11 @@ async fn web_cannot_borrow_a_stored_session_to_start_renew_or_release_a_lease() 
     let before = std::fs::read(store.events_log_path()).unwrap();
     let csrf = server.csrf_token().unwrap();
     let repo_url = format!("/api/v2/repositories/{}", h.repo_id);
-    let (_, snapshot): (_, RepositorySnapshotResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(get_req(&format!("{repo_url}/snapshot")))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let snapshot: RepositorySnapshotResponseV2 =
+        get_json(&server.router(), &format!("{repo_url}/snapshot")).await;
     let task_url = format!("{repo_url}/tasks/default/T001");
-    let (_, inspection): (_, TaskInspectionResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(get_req(&format!("{task_url}/inspection")))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let inspection: TaskInspectionResponseV2 =
+        get_json(&server.router(), &format!("{task_url}/inspection")).await;
     assert!(inspection.claim_telemetry.unwrap().session_id.is_some());
     let board_actions = snapshot.workflow["actions"]["default:T001"]
         .as_array()
@@ -6231,15 +5156,14 @@ async fn web_cannot_borrow_a_stored_session_to_start_renew_or_release_a_lease() 
         ),
     ] {
         let preview = post_json_req(&format!("{url}/preview"), csrf, &input);
-        let (status, preview): (_, PreviewResponseV2) =
-            read_json(server.router().oneshot(preview).await.unwrap()).await;
-        assert_eq!(status, StatusCode::OK);
+        let preview: PreviewResponseV2 =
+            expect_json(&server.router(), preview, StatusCode::OK).await;
         let confirm = post_json_req(
             &format!("{url}/confirm"),
             csrf,
             &json!({"preview_id":preview.preview_id,"confirmed":true}),
         );
-        let response = server.router().oneshot(confirm).await.unwrap();
+        let response = send(&server.router(), confirm).await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let (_, error): (_, ApiV2ErrorEnvelope) = read_json(response).await;
         assert_eq!(error.error.code, "stale_claim");
@@ -6257,28 +5181,21 @@ async fn web_cannot_borrow_a_stored_session_to_start_renew_or_release_a_lease() 
         )
         .unwrap();
     let before = std::fs::read(store.events_log_path()).unwrap();
-    let (_, snapshot): (_, RepositorySnapshotResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(get_req(&format!("{repo_url}/snapshot")))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let snapshot: RepositorySnapshotResponseV2 =
+        get_json(&server.router(), &format!("{repo_url}/snapshot")).await;
     let url = format!("{repo_url}/tasks/default/T001");
     let preview = post_json_req(
         &format!("{url}/preview"),
         csrf,
         &json!({"action":"resume","task_version":snapshot.workflow["versions"]["default:T001"]}),
     );
-    let (_, preview): (_, PreviewResponseV2) =
-        read_json(server.router().oneshot(preview).await.unwrap()).await;
+    let preview: PreviewResponseV2 = expect_json(&server.router(), preview, StatusCode::OK).await;
     let confirm = post_json_req(
         &format!("{url}/confirm"),
         csrf,
         &json!({"preview_id":preview.preview_id,"confirmed":true}),
     );
-    let response = server.router().oneshot(confirm).await.unwrap();
+    let response = send(&server.router(), confirm).await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(std::fs::read(store.events_log_path()).unwrap(), before);
 }
@@ -6538,17 +5455,13 @@ async fn retired_score_review_and_settings_writes_are_unregistered() {
         };
         for step in ["preview", "confirm"] {
             let path = format!("{base}/{step}");
-            let response = router
-                .clone()
-                .oneshot(post_json_req(&path, csrf, &serde_json::json!({})))
-                .await
-                .unwrap();
+            let response = send(&router, post_json_req(&path, csrf, &serde_json::json!({}))).await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         }
     }
     for suffix in ["jobs", "jobs/00000000000000000000000000000000"] {
         let path = format!("/api/v2/repositories/{}/score/{suffix}", h.repo_id);
-        let response = router.clone().oneshot(get_req(&path)).await.unwrap();
+        let response = send(&router, get_req(&path)).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
     }
     assert_eq!(
@@ -6598,19 +5511,13 @@ async fn gap_new_16_plan_confirm_rejects_committed_prd_revision_after_preview() 
         .unwrap();
 
     // Preview plan at revision 1.
-    let (prev_status, preview_v1): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("{base}/plan/preview"),
-                csrf,
-                &json!({"prd_id": "plan-cas"}),
-            ))
-            .await
-            .unwrap(),
+    let preview_v1: PreviewResponseV2 = post_json(
+        &router,
+        &format!("{base}/plan/preview"),
+        csrf,
+        &json!({"prd_id": "plan-cas"}),
     )
     .await;
-    assert_eq!(prev_status, StatusCode::OK);
 
     // Force a committed revision 2 (different bytes) and then revision 3 (identical v1 bytes)
     // between preview and confirm, re-approving at revision 3.
@@ -6662,15 +5569,15 @@ async fn gap_new_16_plan_confirm_rejects_committed_prd_revision_after_preview() 
     let events_before_confirm = std::fs::read(store.events_log_path()).unwrap();
 
     // Confirming the revision-1 preview MUST return 409 CONFLICT and append zero task events.
-    let stale_resp = router
-        .clone()
-        .oneshot(post_json_req(
+    let stale_resp = send(
+        &router,
+        post_json_req(
             &format!("{base}/plan/confirm"),
             csrf,
             &json!({"preview_id": preview_v1.preview_id, "confirmed": true}),
-        ))
-        .await
-        .unwrap();
+        ),
+    )
+    .await;
     assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
     let (_, stale_err): (_, ApiV2ErrorEnvelope) = read_json(stale_resp).await;
     assert_eq!(stale_err.error.code, "stale_revision");
@@ -6682,32 +5589,20 @@ async fn gap_new_16_plan_confirm_rejects_committed_prd_revision_after_preview() 
     assert!(store.list_tasks_for_prd(&prd_id).unwrap().is_empty());
 
     // Fresh preview + confirm at revision 3 succeeds and replays tasks exactly once.
-    let (prev3_status, preview_v3): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("{base}/plan/preview"),
-                csrf,
-                &json!({"prd_id": "plan-cas"}),
-            ))
-            .await
-            .unwrap(),
+    let preview_v3: PreviewResponseV2 = post_json(
+        &router,
+        &format!("{base}/plan/preview"),
+        csrf,
+        &json!({"prd_id": "plan-cas"}),
     )
     .await;
-    assert_eq!(prev3_status, StatusCode::OK);
-    let (conf_status, outcome): (_, PlanOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("{base}/plan/confirm"),
-                csrf,
-                &json!({"preview_id": preview_v3.preview_id, "confirmed": true}),
-            ))
-            .await
-            .unwrap(),
+    let outcome: PlanOutcomeV2 = post_json(
+        &router,
+        &format!("{base}/plan/confirm"),
+        csrf,
+        &json!({"preview_id": preview_v3.preview_id, "confirmed": true}),
     )
     .await;
-    assert_eq!(conf_status, StatusCode::OK);
     assert!(outcome.ok);
     assert!(!outcome.created_tasks.is_empty());
 
@@ -6802,32 +5697,20 @@ Operators manage auth settings with Token limit: 4096.
         )
         .unwrap();
 
-    let (prev_status, preview): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("{base}/plan/preview"),
-                csrf,
-                &json!({"prd_id": "d001-wb"}),
-            ))
-            .await
-            .unwrap(),
+    let preview: PreviewResponseV2 = post_json(
+        &router,
+        &format!("{base}/plan/preview"),
+        csrf,
+        &json!({"prd_id": "d001-wb"}),
     )
     .await;
-    assert_eq!(prev_status, StatusCode::OK);
-    let (conf_status, plan_out): (_, PlanOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("{base}/plan/confirm"),
-                csrf,
-                &json!({"preview_id": preview.preview_id, "confirmed": true}),
-            ))
-            .await
-            .unwrap(),
+    let plan_out: PlanOutcomeV2 = post_json(
+        &router,
+        &format!("{base}/plan/confirm"),
+        csrf,
+        &json!({"preview_id": preview.preview_id, "confirmed": true}),
     )
     .await;
-    assert_eq!(conf_status, StatusCode::OK);
     assert!(plan_out.ok);
 
     let created = store.list_tasks_for_prd(&prd_id).unwrap();
@@ -6840,28 +5723,22 @@ Operators manage auth settings with Token limit: 4096.
     let updated_desc = "Auth policy: reject unauthenticated requests\nToken limit: 4096\npassword: hashed before storage\nClone ssh://git@example.test/org/repo.git";
     let updated_note = "Updated --token-env ANTHROPIC_API_KEY and max_tokens=4096";
     let revise_url = format!("{base}/tasks/d001-wb/T001/revise");
-    let (rev_status, rev_body): (_, TaskInspectionResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &revise_url,
-                csrf,
-                &json!({
-                    "expected_revision": task.revision,
-                    "expected_status": task.status.to_string(),
-                    "expected_updated_at": task.updated_at.to_rfc3339_z(),
-                    "title": allowed_title,
-                    "description": updated_desc,
-                    "acceptance_criteria": ["When max_tokens=4096, return ok"],
-                    "verification_commands": ["cargo test -- --api-key-env=ANVIL_SERVER_TOKEN"],
-                    "note": updated_note,
-                }),
-            ))
-            .await
-            .unwrap(),
+    let rev_body: TaskInspectionResponseV2 = post_json(
+        &router,
+        &revise_url,
+        csrf,
+        &json!({
+            "expected_revision": task.revision,
+            "expected_status": task.status.to_string(),
+            "expected_updated_at": task.updated_at.to_rfc3339_z(),
+            "title": allowed_title,
+            "description": updated_desc,
+            "acceptance_criteria": ["When max_tokens=4096, return ok"],
+            "verification_commands": ["cargo test -- --api-key-env=ANVIL_SERVER_TOKEN"],
+            "note": updated_note,
+        }),
     )
     .await;
-    assert_eq!(rev_status, StatusCode::OK);
     assert_eq!(rev_body.task["title"], allowed_title);
     assert_eq!(rev_body.task["description"], updated_desc);
     assert_eq!(
@@ -6889,9 +5766,9 @@ Operators manage auth settings with Token limit: 4096.
         "[REDACTED]ghp_0123456789abcdef0123456789abcdef0123",
         "password=[REDACTED]hunter2",
     ] {
-        let resp = router
-            .clone()
-            .oneshot(post_json_req(
+        let resp = send(
+            &router,
+            post_json_req(
                 &revise_url,
                 csrf,
                 &json!({
@@ -6900,9 +5777,9 @@ Operators manage auth settings with Token limit: 4096.
                     "expected_updated_at": revised_task.updated_at.to_rfc3339_z(),
                     "description": format!("Bad value {secret}"),
                 }),
-            ))
-            .await
-            .unwrap();
+            ),
+        )
+        .await;
         assert_eq!(
             resp.status(),
             StatusCode::BAD_REQUEST,
@@ -6920,9 +5797,9 @@ Operators manage auth settings with Token limit: 4096.
     // PRD action notes with a disallowed secret literal also fail closed without echoing.
     let prd_live = store.get_prd(&prd_id).unwrap();
     let bad_prd_secret = "token=12345678";
-    let bad_prd_resp = router
-        .clone()
-        .oneshot(post_json_req(
+    let bad_prd_resp = send(
+        &router,
+        post_json_req(
             &format!("{base}/prds/d001-wb/actions/preview"),
             csrf,
             &json!({
@@ -6930,9 +5807,9 @@ Operators manage auth settings with Token limit: 4096.
                 "expected_revision": prd_live.revision,
                 "notes": format!("Leaked {bad_prd_secret}"),
             }),
-        ))
-        .await
-        .unwrap();
+        ),
+    )
+    .await;
     assert_eq!(bad_prd_resp.status(), StatusCode::BAD_REQUEST);
     let (_, bad_prd_err): (_, ApiV2ErrorEnvelope) = read_json(bad_prd_resp).await;
     assert_eq!(bad_prd_err.error.code, "secret_literal_forbidden");
@@ -7140,15 +6017,7 @@ async fn t105_inbox_populates_notices_and_blocked_reasons_readonly_with_strict_a
     // project-wide notice + blocked task with redacted single-line reason + next_command,
     // and NEVER mutates `notices.jsonl`.
     let ro_router = make_router(false, None);
-    let (st_ro, ro_inbox): (_, InboxResponseV2) = read_json(
-        ro_router
-            .clone()
-            .oneshot(get_req("/api/v2/inbox"))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_ro, StatusCode::OK);
+    let ro_inbox: InboxResponseV2 = get_json(&ro_router, "/api/v2/inbox").await;
     assert_eq!(
         std::fs::read(notices_file_path(&h.state_dir)).unwrap(),
         notices_before,
@@ -7185,23 +6054,13 @@ async fn t105_inbox_populates_notices_and_blocked_reasons_readonly_with_strict_a
     );
 
     // Query parameter spoofing (`?actor=bob`) must fail closed with 400.
-    let spoof_resp = ro_router
-        .oneshot(get_req("/api/v2/inbox?actor=bob"))
-        .await
-        .unwrap();
+    let spoof_resp = send(&ro_router, get_req("/api/v2/inbox?actor=bob")).await;
     assert_eq!(spoof_resp.status(), StatusCode::BAD_REQUEST);
 
     // 2. Authorized `alice` server sees project-wide + alice's notice, NEVER bob's notice,
     // and still does NOT mutate notices.jsonl on GET.
     let alice_router = make_router(false, Some("alice"));
-    let (st_a, alice_inbox): (_, InboxResponseV2) = read_json(
-        alice_router
-            .oneshot(get_req("/api/v2/inbox"))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_a, StatusCode::OK);
+    let alice_inbox: InboxResponseV2 = get_json(&alice_router, "/api/v2/inbox").await;
     assert!(
         alice_inbox
             .notices
@@ -7230,15 +6089,7 @@ async fn t105_inbox_populates_notices_and_blocked_reasons_readonly_with_strict_a
     // 3. Unrelated Workbench write (`POST .../tasks/default/T001/revise`) does NOT display
     // notices and must leave unread OneTimeEvent notices intact (`F9`).
     let alice_rw_router = make_router(true, Some("alice"));
-    let (st_cat, catalog): (_, CatalogResponseV2) = read_json(
-        alice_rw_router
-            .clone()
-            .oneshot(get_req("/api/v2/catalog"))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_cat, StatusCode::OK);
+    let catalog: CatalogResponseV2 = get_json(&alice_rw_router, "/api/v2/catalog").await;
     let csrf = catalog.csrf_token.expect("csrf token");
     let t1_updated_at = Store::open(&h.state_dir)
         .unwrap()
@@ -7252,17 +6103,11 @@ async fn t105_inbox_populates_notices_and_blocked_reasons_readonly_with_strict_a
         "expected_updated_at": t1_updated_at,
         "title": "Build HTTP router (revised)",
     });
-    let revise_resp = alice_rw_router
-        .oneshot(post_json_req(
-            &format!(
-                "/api/v2/repositories/{}/tasks/default/T001/revise",
-                h.repo_id
-            ),
-            &csrf,
-            &revise_req,
-        ))
-        .await
-        .unwrap();
+    let revise_resp = send(
+        &alice_rw_router,
+        post_json_req(&h.url("tasks/default/T001/revise"), &csrf, &revise_req),
+    )
+    .await;
     assert_eq!(revise_resp.status(), StatusCode::OK);
 
     let alice_open_after_revise = inspect_open_notices(&h.state_dir, Some("alice"), false).unwrap();
@@ -7304,14 +6149,7 @@ async fn t105_inbox_populates_notices_and_blocked_reasons_readonly_with_strict_a
     // notices.jsonl alongside repository_errors!
     std::fs::write(h.state_dir.join("state.db"), b"corrupted-sqlite-header").unwrap();
     let degraded_router = make_router(false, None);
-    let (st_deg, deg_inbox): (_, InboxResponseV2) = read_json(
-        degraded_router
-            .oneshot(get_req("/api/v2/inbox"))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_deg, StatusCode::OK);
+    let deg_inbox: InboxResponseV2 = get_json(&degraded_router, "/api/v2/inbox").await;
     assert_eq!(deg_inbox.repository_errors.len(), 1);
     assert!(
         deg_inbox.notices.iter().any(|n| n.code == "prd_unreadable"),
@@ -7337,17 +6175,8 @@ async fn t110_server_proof_projection_inbox_restrictions_and_owner_decisions() {
     let app = server.router();
 
     // 0. Task without any proof returns proof: None (never invents a passing result).
-    let (st_no_proof, insp_no_proof): (_, TaskInspectionResponseV2) = read_json(
-        app.clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/default/T001/inspection",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_no_proof, StatusCode::OK);
+    let insp_no_proof: TaskInspectionResponseV2 =
+        get_json(&app, &h.url("tasks/default/T001/inspection")).await;
     assert!(
         insp_no_proof.proof.is_none(),
         "missing proof must remain None"
@@ -7460,9 +6289,7 @@ async fn t110_server_proof_projection_inbox_restrictions_and_owner_decisions() {
         .unwrap();
 
     // 2. GET /api/v2/inbox shows blocked T002 (with last_failing_output + resume) and labelled T001 (with dismiss_label).
-    let (st_inbox, inbox): (_, InboxResponseV2) =
-        read_json(app.clone().oneshot(get_req("/api/v2/inbox")).await.unwrap()).await;
-    assert_eq!(st_inbox, StatusCode::OK);
+    let inbox: InboxResponseV2 = get_json(&app, "/api/v2/inbox").await;
     assert_eq!(inbox.summary.blocked_count, 1);
     assert_eq!(inbox.summary.labelled_count, 1);
     let t2_row = inbox
@@ -7491,16 +6318,8 @@ async fn t110_server_proof_projection_inbox_restrictions_and_owner_decisions() {
     assert!(t1_row.actions.iter().any(|a| a["id"] == "dismiss_label"));
 
     // 3. Task inspection for T001 projects full R015 proof fields.
-    let (_, insp_t1): (_, TaskInspectionResponseV2) = read_json(
-        app.clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/default/T001/inspection",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let insp_t1: TaskInspectionResponseV2 =
+        get_json(&app, &h.url("tasks/default/T001/inspection")).await;
     let proof_t1 = insp_t1.proof.expect("T001 proof summary");
     assert_eq!(
         proof_t1.checked_commit.as_deref(),
@@ -7524,53 +6343,23 @@ async fn t110_server_proof_projection_inbox_restrictions_and_owner_decisions() {
     assert!(proof_t1.labels[0].active);
 
     // 4. Dismiss label on T001 via preview + confirm -> removed from inbox while label preserved on task!
-    let (_, snap): (_, RepositorySnapshotResponseV2) = read_json(
-        app.clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/snapshot",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let snap: RepositorySnapshotResponseV2 = get_json(&app, &h.url("snapshot")).await;
     let t1_ver = snap.workflow["versions"]["default:T001"]
         .as_str()
         .unwrap()
         .to_owned();
-    let (st_prev, prev_dismiss): (_, PreviewResponseV2) = read_json(
-        app.clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &serde_json::json!({"action": "dismiss_label", "task_version": t1_ver}),
-            ))
-            .await
-            .unwrap(),
+    let prev_dismiss: PreviewResponseV2 = post_json(
+        &app,
+        &h.url("tasks/default/T001/preview"),
+        &csrf,
+        &serde_json::json!({"action": "dismiss_label", "task_version": t1_ver}),
     )
     .await;
-    assert_eq!(st_prev, StatusCode::OK);
-    let (st_conf, _): (_, serde_json::Value) = read_json(
-        app.clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/confirm",
-                    h.repo_id
-                ),
+    let _: serde_json::Value = post_json(&app, &h.url("tasks/default/T001/confirm"),
                 &csrf,
-                &serde_json::json!({"preview_id": prev_dismiss.preview_id, "confirmed": true, "reason": "Reviewed test changes"}),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_conf, StatusCode::OK);
+                &serde_json::json!({"preview_id": prev_dismiss.preview_id, "confirmed": true, "reason": "Reviewed test changes"})).await;
 
-    let (_, inbox_after_dismiss): (_, InboxResponseV2) =
-        read_json(app.clone().oneshot(get_req("/api/v2/inbox")).await.unwrap()).await;
+    let inbox_after_dismiss: InboxResponseV2 = get_json(&app, "/api/v2/inbox").await;
     assert!(
         !inbox_after_dismiss
             .tasks
@@ -7578,16 +6367,8 @@ async fn t110_server_proof_projection_inbox_restrictions_and_owner_decisions() {
             .any(|t| t.stored_task_id == "T001"),
         "dismissing label must remove T001 from inbox"
     );
-    let (_, insp_t1_after): (_, TaskInspectionResponseV2) = read_json(
-        app.clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/default/T001/inspection",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let insp_t1_after: TaskInspectionResponseV2 =
+        get_json(&app, &h.url("tasks/default/T001/inspection")).await;
     let proof_t1_after = insp_t1_after.proof.expect("T001 proof after dismiss");
     assert_eq!(proof_t1_after.labels.len(), 1, "label preserved on task");
     assert!(!proof_t1_after.labels[0].active, "label marked inactive");
@@ -7599,48 +6380,20 @@ async fn t110_server_proof_projection_inbox_restrictions_and_owner_decisions() {
         .as_str()
         .unwrap()
         .to_owned();
-    let (st_prev_af, prev_af): (_, PreviewResponseV2) = read_json(
-        app.clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &serde_json::json!({"action": "accept_failure", "task_version": t2_ver}),
-            ))
-            .await
-            .unwrap(),
+    let prev_af: PreviewResponseV2 = post_json(
+        &app,
+        &h.url("tasks/default/T002/preview"),
+        &csrf,
+        &serde_json::json!({"action": "accept_failure", "task_version": t2_ver}),
     )
     .await;
-    assert_eq!(st_prev_af, StatusCode::OK);
     assert!(prev_af.requires_reason);
-    let (st_conf_af, _): (_, serde_json::Value) = read_json(
-        app.clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T002/confirm",
-                    h.repo_id
-                ),
+    let _: serde_json::Value = post_json(&app, &h.url("tasks/default/T002/confirm"),
                 &csrf,
-                &serde_json::json!({"preview_id": prev_af.preview_id, "confirmed": true, "reason": "Known environmental flake"}),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_conf_af, StatusCode::OK);
+                &serde_json::json!({"preview_id": prev_af.preview_id, "confirmed": true, "reason": "Known environmental flake"})).await;
 
-    let (_, insp_t2_after): (_, TaskInspectionResponseV2) = read_json(
-        app.clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/default/T002/inspection",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let insp_t2_after: TaskInspectionResponseV2 =
+        get_json(&app, &h.url("tasks/default/T002/inspection")).await;
     assert_eq!(insp_t2_after.task["status"], "done");
     let proof_t2_after = insp_t2_after
         .proof
@@ -7652,8 +6405,7 @@ async fn t110_server_proof_projection_inbox_restrictions_and_owner_decisions() {
         vec!["cargo test --locked (check_failed)".to_owned()]
     );
 
-    let (_, inbox_empty): (_, InboxResponseV2) =
-        read_json(app.clone().oneshot(get_req("/api/v2/inbox")).await.unwrap()).await;
+    let inbox_empty: InboxResponseV2 = get_json(&app, "/api/v2/inbox").await;
     assert!(
         inbox_empty.tasks.is_empty(),
         "unlabelled done tasks must produce no inbox rows: {inbox_empty:?}"
@@ -7764,16 +6516,8 @@ async fn t110_r2_checked_commit_ignores_failures_uses_claim_branch_and_rejects_d
     let csrf = server.csrf_token().expect("csrf").to_owned();
     let app = server.router();
 
-    let (_, insp_a): (_, TaskInspectionResponseV2) = read_json(
-        app.clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/default/T001/inspection",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let insp_a: TaskInspectionResponseV2 =
+        get_json(&app, &h.url("tasks/default/T001/inspection")).await;
     let proof_a = insp_a.proof.expect("proof on commit A");
     assert_eq!(proof_a.checked_commit.as_deref(), Some(commit_a.as_str()));
     assert_eq!(proof_a.head_commit.as_deref(), Some(commit_a.as_str()));
@@ -7827,16 +6571,8 @@ async fn t110_r2_checked_commit_ignores_failures_uses_claim_branch_and_rejects_d
         )
         .unwrap();
 
-    let (_, insp_b): (_, TaskInspectionResponseV2) = read_json(
-        app.clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/default/T001/inspection",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let insp_b: TaskInspectionResponseV2 =
+        get_json(&app, &h.url("tasks/default/T001/inspection")).await;
     let proof_b = insp_b.proof.expect("proof after fail on B");
     assert_eq!(
         proof_b.checked_commit.as_deref(),
@@ -7877,61 +6613,35 @@ async fn t110_r2_checked_commit_ignores_failures_uses_claim_branch_and_rejects_d
         .unwrap();
     git(&["branch", "-D", "anvil/t001"]);
 
-    let (_, insp_landed): (_, TaskInspectionResponseV2) = read_json(
-        app.clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/default/T001/inspection",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let insp_landed: TaskInspectionResponseV2 =
+        get_json(&app, &h.url("tasks/default/T001/inspection")).await;
     let proof_landed = insp_landed.proof.expect("proof after landing");
     assert!(proof_landed.landed);
     assert!(!proof_landed.head_unchecked);
     assert!(!proof_landed.labels[0].active);
 
-    let (_, snap): (_, RepositorySnapshotResponseV2) = read_json(
-        app.clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/snapshot",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let snap: RepositorySnapshotResponseV2 = get_json(&app, &h.url("snapshot")).await;
     let t1_ver = snap.workflow["versions"]["default:T001"]
         .as_str()
         .unwrap()
         .to_owned();
-    let (_, prev): (_, PreviewResponseV2) = read_json(
-        app.clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &serde_json::json!({"action": "dismiss_label", "task_version": t1_ver}),
-            ))
-            .await
-            .unwrap(),
+    let prev: PreviewResponseV2 = post_json(
+        &app,
+        &h.url("tasks/default/T001/preview"),
+        &csrf,
+        &serde_json::json!({"action": "dismiss_label", "task_version": t1_ver}),
     )
     .await;
     let (st_dismiss, _): (_, serde_json::Value) = read_json(
-        app.clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/confirm",
-                    h.repo_id
-                ),
+        send(
+            &app,
+            post_json_req(
+                &h.url("tasks/default/T001/confirm"),
                 &csrf,
                 &serde_json::json!({"preview_id": prev.preview_id, "confirmed": true}),
-            ))
-            .await
-            .unwrap(),
+            ),
+        )
+        .await,
     )
     .await;
     assert_eq!(
@@ -8112,8 +6822,7 @@ async fn t110_r3_anvil_review_fixes_f002_f003_f004_f005_f006() {
     let app = server.router();
 
     // Verify F003 & F004 on inbox and inspection.
-    let (_, inbox): (_, InboxResponseV2) =
-        read_json(app.clone().oneshot(get_req("/api/v2/inbox")).await.unwrap()).await;
+    let inbox: InboxResponseV2 = get_json(&app, "/api/v2/inbox").await;
     assert_eq!(
         inbox.summary.needs_review_count, 1,
         "labelled needs_review task must still count toward needs_review_count (F003)"
@@ -8138,62 +6847,36 @@ async fn t110_r3_anvil_review_fixes_f002_f003_f004_f005_f006() {
     );
     assert!(t2_inbox.actions.iter().any(|a| a["id"] == "accept_failure"));
 
-    let (_, insp_t1): (_, TaskInspectionResponseV2) = read_json(
-        app.clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/default/T001/inspection",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let insp_t1: TaskInspectionResponseV2 =
+        get_json(&app, &h.url("tasks/default/T001/inspection")).await;
     assert!(
         insp_t1.actions.iter().any(|a| a["id"] == "accept_failure"),
         "claimed task inspection must advertise accept_failure (F004)"
     );
 
     // F002: DismissLabel on T001 with >2048B of distinct active labels succeeds cleanly!
-    let (_, snap): (_, RepositorySnapshotResponseV2) = read_json(
-        app.clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/snapshot",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let snap: RepositorySnapshotResponseV2 = get_json(&app, &h.url("snapshot")).await;
     let t1_ver = snap.workflow["versions"]["default:T001"]
         .as_str()
         .unwrap()
         .to_owned();
-    let (_, prev_d): (_, PreviewResponseV2) = read_json(
-        app.clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &serde_json::json!({"action": "dismiss_label", "task_version": t1_ver}),
-            ))
-            .await
-            .unwrap(),
+    let prev_d: PreviewResponseV2 = post_json(
+        &app,
+        &h.url("tasks/default/T001/preview"),
+        &csrf,
+        &serde_json::json!({"action": "dismiss_label", "task_version": t1_ver}),
     )
     .await;
     let (st_d, _): (_, serde_json::Value) = read_json(
-        app.clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/confirm",
-                    h.repo_id
-                ),
+        send(
+            &app,
+            post_json_req(
+                &h.url("tasks/default/T001/confirm"),
                 &csrf,
                 &serde_json::json!({"preview_id": prev_d.preview_id, "confirmed": true}),
-            ))
-            .await
-            .unwrap(),
+            ),
+        )
+        .await,
     )
     .await;
     assert_eq!(
@@ -8203,35 +6886,16 @@ async fn t110_r3_anvil_review_fixes_f002_f003_f004_f005_f006() {
     );
 
     // F005: AcceptFailure on T001 preserves `;` inside command cleanly!
-    let (_, prev_a): (_, PreviewResponseV2) = read_json(
-        app.clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &serde_json::json!({"action": "accept_failure", "task_version": t1_ver}),
-            ))
-            .await
-            .unwrap(),
+    let prev_a: PreviewResponseV2 = post_json(
+        &app,
+        &h.url("tasks/default/T001/preview"),
+        &csrf,
+        &serde_json::json!({"action": "accept_failure", "task_version": t1_ver}),
     )
     .await;
-    let (st_a, _): (_, serde_json::Value) = read_json(
-        app.clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/confirm",
-                    h.repo_id
-                ),
+    let _: serde_json::Value = post_json(&app, &h.url("tasks/default/T001/confirm"),
                 &csrf,
-                &serde_json::json!({"preview_id": prev_a.preview_id, "confirmed": true, "reason": "F005 semicolon test"}),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_a, StatusCode::OK);
+                &serde_json::json!({"preview_id": prev_a.preview_id, "confirmed": true, "reason": "F005 semicolon test"})).await;
 
     // F006: Land both T001 (dismissed) and T002 (not dismissed) -> T001 labels have dismissed=true, T002 has dismissed=false!
     store
@@ -8261,16 +6925,8 @@ async fn t110_r3_anvil_review_fixes_f002_f003_f004_f005_f006() {
         )
         .unwrap();
 
-    let (_, insp_t1_after): (_, TaskInspectionResponseV2) = read_json(
-        app.clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/default/T001/inspection",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let insp_t1_after: TaskInspectionResponseV2 =
+        get_json(&app, &h.url("tasks/default/T001/inspection")).await;
     let proof1 = insp_t1_after.proof.expect("T001 proof");
     let af_dec = proof1
         .owner_decisions
@@ -8288,16 +6944,8 @@ async fn t110_r3_anvil_review_fixes_f002_f003_f004_f005_f006() {
     );
     assert!(!proof1.labels[0].active);
 
-    let (_, insp_t2_after): (_, TaskInspectionResponseV2) = read_json(
-        app.clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/default/T002/inspection",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let insp_t2_after: TaskInspectionResponseV2 =
+        get_json(&app, &h.url("tasks/default/T002/inspection")).await;
     let proof2 = insp_t2_after.proof.expect("T002 proof");
     assert!(!proof2.labels[0].active);
     assert!(
@@ -8312,7 +6960,7 @@ async fn t003_competing_create_save_and_decision_resolution_return_409_and_prese
     let server = h.build_server(true);
     let competing_store = Store::open(&h.state_dir).unwrap();
     let csrf = server.csrf_token().unwrap();
-    let base_url = format!("/api/v2/repositories/{}/prds", h.repo_id);
+    let base_url = h.url("prds");
     let prd_uri = format!("{base_url}/compete");
     let pid = PrdId::new("PRD-compete").unwrap();
     let host_prefix = h.state_dir.display().to_string();
@@ -8321,24 +6969,18 @@ async fn t003_competing_create_save_and_decision_resolution_return_409_and_prese
     //    first, then HTTP confirm returns 409 `prd_already_exists` and keeps winner intact.
     let md_winner_v1 = SAMPLE_PRD_MD.to_owned();
     let md_loser_v1 = SAMPLE_PRD_MD.replace("Demo Project PRD", "Loser Create Title");
-    let (status, create_preview): (_, PreviewResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &format!("{base_url}/create/preview"),
-                csrf,
-                &PrdCreatePreviewRequestV2 {
-                    prd_id: "compete".to_owned(),
-                    title: None,
-                    summary: None,
-                    markdown: Some(md_loser_v1.clone()),
-                },
-            ))
-            .await
-            .unwrap(),
+    let create_preview: PreviewResponseV2 = post_json(
+        &server.router(),
+        &format!("{base_url}/create/preview"),
+        csrf,
+        &PrdCreatePreviewRequestV2 {
+            prd_id: "compete".to_owned(),
+            title: None,
+            summary: None,
+            markdown: Some(md_loser_v1.clone()),
+        },
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
 
     competing_store
         .sync_prd_bytes_if_base(
@@ -8352,22 +6994,19 @@ async fn t003_competing_create_save_and_decision_resolution_return_409_and_prese
         .unwrap();
     let events_after_v1 = std::fs::read(competing_store.events_log_path()).unwrap();
 
-    let (status, err_create): (_, ApiV2ErrorEnvelope) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &format!("{base_url}/create/confirm"),
-                csrf,
-                &PrdCreateConfirmRequestV2 {
-                    preview_id: create_preview.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .unwrap(),
+    let err_create: ApiV2ErrorEnvelope = expect_json(
+        &server.router(),
+        post_json_req(
+            &format!("{base_url}/create/confirm"),
+            csrf,
+            &PrdCreateConfirmRequestV2 {
+                preview_id: create_preview.preview_id,
+                confirmed: true,
+            },
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(err_create.error.code, "prd_already_exists");
     assert!(err_create.error.message.contains("PRD-compete"));
     assert!(!err_create.error.message.contains(&host_prefix));
@@ -8385,23 +7024,20 @@ async fn t003_competing_create_save_and_decision_resolution_return_409_and_prese
     );
 
     // 2. Missing base digest on existing PRD update rejects without writing (T003 AC #2).
-    let (status, err_no_base): (_, ApiV2ErrorEnvelope) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &format!("{prd_uri}/revise"),
-                csrf,
-                &PrdReviseRequestV2 {
-                    expected_revision: 1,
-                    expected_source_digest: None,
-                    markdown: md_loser_v1.clone(),
-                },
-            ))
-            .await
-            .unwrap(),
+    let err_no_base: ApiV2ErrorEnvelope = expect_json(
+        &server.router(),
+        post_json_req(
+            &format!("{prd_uri}/revise"),
+            csrf,
+            &PrdReviseRequestV2 {
+                expected_revision: 1,
+                expected_source_digest: None,
+                markdown: md_loser_v1.clone(),
+            },
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(err_no_base.error.code, "stale_state");
     assert!(err_no_base.error.message.contains("Reload"));
     assert_eq!(
@@ -8426,15 +7062,12 @@ async fn t003_competing_create_save_and_decision_resolution_return_409_and_prese
         .unwrap();
     let events_after_v2 = std::fs::read(competing_store.events_log_path()).unwrap();
 
-    let (status, err_save): (_, ApiV2ErrorEnvelope) = read_json(
-        server
-            .router()
-            .oneshot(revise_prd_request(&server, &prd_uri, &read_v1, md_loser_v1))
-            .await
-            .unwrap(),
+    let err_save: ApiV2ErrorEnvelope = expect_json(
+        &server.router(),
+        revise_prd_request(&server, &prd_uri, &read_v1, md_loser_v1),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(err_save.error.code, "stale_state");
     assert!(err_save.error.message.contains("PRD-compete"));
     assert!(err_save.error.message.contains("expected revision 1"));
@@ -8462,24 +7095,18 @@ async fn t003_competing_create_save_and_decision_resolution_return_409_and_prese
     // 5. Competing decision edit: preview ResolveDecision on rev 3, competing writer commits rev 4,
     //    confirm ResolveDecision -> 409 `stale_state`, rev 4 stays intact across replay.
     let dec_id = rev3.decisions[0].id.clone();
-    let (status, dec_preview): (_, PreviewResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &format!("{prd_uri}/actions/preview"),
-                csrf,
-                &serde_json::json!({
-                    "action": "resolve_decision",
-                    "expected_revision": rev3.revision,
-                    "decision_id": dec_id,
-                    "resolution": "Yes, keep winner.",
-                }),
-            ))
-            .await
-            .unwrap(),
+    let dec_preview: PreviewResponseV2 = post_json(
+        &server.router(),
+        &format!("{prd_uri}/actions/preview"),
+        csrf,
+        &serde_json::json!({
+            "action": "resolve_decision",
+            "expected_revision": rev3.revision,
+            "decision_id": dec_id,
+            "resolution": "Yes, keep winner.",
+        }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
 
     let md_winner_v4 = md_reconciled_v3.replace("Reconciled Rev 3", "Competing Rev 4");
     competing_store
@@ -8494,22 +7121,19 @@ async fn t003_competing_create_save_and_decision_resolution_return_409_and_prese
         .unwrap();
     let events_after_v4 = std::fs::read(competing_store.events_log_path()).unwrap();
 
-    let (status, err_dec): (_, ApiV2ErrorEnvelope) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &format!("{prd_uri}/actions/confirm"),
-                csrf,
-                &serde_json::json!({
-                    "preview_id": dec_preview.preview_id,
-                    "confirmed": true,
-                }),
-            ))
-            .await
-            .unwrap(),
+    let err_dec: ApiV2ErrorEnvelope = expect_json(
+        &server.router(),
+        post_json_req(
+            &format!("{prd_uri}/actions/confirm"),
+            csrf,
+            &serde_json::json!({
+                "preview_id": dec_preview.preview_id,
+                "confirmed": true,
+            }),
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(err_dec.error.code, "stale_state");
     assert!(err_dec.error.message.contains("expected revision 3"));
     assert!(err_dec.error.message.contains("current revision 4"));
@@ -8536,7 +7160,7 @@ async fn t004_stale_review_and_approval_confirmations_rejected_even_when_newer_r
     let server = h.build_server(true);
     let competing_store = Store::open(&h.state_dir).unwrap();
     let csrf = server.csrf_token().unwrap();
-    let uri = format!("/api/v2/repositories/{}/prds/status-race", h.repo_id);
+    let uri = h.url("prds/status-race");
     let pid = PrdId::new("PRD-status-race").unwrap();
 
     let v1 = create_prd_document(&server, &h.repo_id, "status-race", SAMPLE_PRD_MD).await;
@@ -8545,22 +7169,16 @@ async fn t004_stale_review_and_approval_confirmations_rejected_even_when_newer_r
 
     // 1. Preview `review` on rev 1, competing writer commits rev 2 (`draft`), confirm returns
     //    409 `stale_state` and rev 2 remains `draft` with zero status events added.
-    let (status, rev_preview): (_, PreviewResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &format!("{uri}/actions/preview"),
-                csrf,
-                &serde_json::json!({
-                    "action": "review",
-                    "expected_revision": 1,
-                }),
-            ))
-            .await
-            .unwrap(),
+    let rev_preview: PreviewResponseV2 = post_json(
+        &server.router(),
+        &format!("{uri}/actions/preview"),
+        csrf,
+        &serde_json::json!({
+            "action": "review",
+            "expected_revision": 1,
+        }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
 
     let md_v2 = SAMPLE_PRD_MD.replace("Demo Project PRD", "Status Race v2");
     competing_store
@@ -8575,22 +7193,19 @@ async fn t004_stale_review_and_approval_confirmations_rejected_even_when_newer_r
         .unwrap();
     let events_after_v2 = std::fs::read(competing_store.events_log_path()).unwrap();
 
-    let (status, err_rev): (_, ApiV2ErrorEnvelope) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &format!("{uri}/actions/confirm"),
-                csrf,
-                &serde_json::json!({
-                    "preview_id": rev_preview.preview_id,
-                    "confirmed": true,
-                }),
-            ))
-            .await
-            .unwrap(),
+    let err_rev: ApiV2ErrorEnvelope = expect_json(
+        &server.router(),
+        post_json_req(
+            &format!("{uri}/actions/confirm"),
+            csrf,
+            &serde_json::json!({
+                "preview_id": rev_preview.preview_id,
+                "confirmed": true,
+            }),
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(err_rev.error.code, "stale_state");
     assert_eq!(
         competing_store.get_prd(&pid).unwrap().status,
@@ -8615,22 +7230,16 @@ async fn t004_stale_review_and_approval_confirmations_rejected_even_when_newer_r
             Timestamp::now(),
         )
         .unwrap();
-    let (status, app_preview): (_, PreviewResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &format!("{uri}/actions/preview"),
-                csrf,
-                &serde_json::json!({
-                    "action": "approve",
-                    "expected_revision": 2,
-                }),
-            ))
-            .await
-            .unwrap(),
+    let app_preview: PreviewResponseV2 = post_json(
+        &server.router(),
+        &format!("{uri}/actions/preview"),
+        csrf,
+        &serde_json::json!({
+            "action": "approve",
+            "expected_revision": 2,
+        }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
 
     let md_v3 = SAMPLE_PRD_MD.replace("Demo Project PRD", "Status Race v3");
     competing_store
@@ -8656,22 +7265,19 @@ async fn t004_stale_review_and_approval_confirmations_rejected_even_when_newer_r
         .unwrap();
     let events_after_v3_reviewed = std::fs::read(competing_store.events_log_path()).unwrap();
 
-    let (status, err_app): (_, ApiV2ErrorEnvelope) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &format!("{uri}/actions/confirm"),
-                csrf,
-                &serde_json::json!({
-                    "preview_id": app_preview.preview_id,
-                    "confirmed": true,
-                }),
-            ))
-            .await
-            .unwrap(),
+    let err_app: ApiV2ErrorEnvelope = expect_json(
+        &server.router(),
+        post_json_req(
+            &format!("{uri}/actions/confirm"),
+            csrf,
+            &serde_json::json!({
+                "preview_id": app_preview.preview_id,
+                "confirmed": true,
+            }),
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(err_app.error.code, "stale_state");
     assert_eq!(
         competing_store.get_prd(&pid).unwrap().status,
@@ -8683,38 +7289,26 @@ async fn t004_stale_review_and_approval_confirmations_rejected_even_when_newer_r
     );
 
     // 3. Refreshing on rev 3 and confirming approve succeeds with one status event.
-    let (status, fresh_preview): (_, PreviewResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &format!("{uri}/actions/preview"),
-                csrf,
-                &serde_json::json!({
-                    "action": "approve",
-                    "expected_revision": 3,
-                }),
-            ))
-            .await
-            .unwrap(),
+    let fresh_preview: PreviewResponseV2 = post_json(
+        &server.router(),
+        &format!("{uri}/actions/preview"),
+        csrf,
+        &serde_json::json!({
+            "action": "approve",
+            "expected_revision": 3,
+        }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, approved_doc): (_, PrdDocumentResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &format!("{uri}/actions/confirm"),
-                csrf,
-                &serde_json::json!({
-                    "preview_id": fresh_preview.preview_id,
-                    "confirmed": true,
-                }),
-            ))
-            .await
-            .unwrap(),
+    let approved_doc: PrdDocumentResponseV2 = post_json(
+        &server.router(),
+        &format!("{uri}/actions/confirm"),
+        csrf,
+        &serde_json::json!({
+            "preview_id": fresh_preview.preview_id,
+            "confirmed": true,
+        }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
     assert_eq!(approved_doc.revision, 3);
     assert_eq!(approved_doc.status, "approved");
 }
@@ -8724,7 +7318,7 @@ async fn t101_verified_source_comparison_after_competing_write_and_divergent_loc
     let h = TestHarness::new();
     let server = h.build_server(true);
     let competing_store = Store::open(&h.state_dir).unwrap();
-    let uri = format!("/api/v2/repositories/{}/prds/compare", h.repo_id);
+    let uri = h.url("prds/compare");
     let pid = PrdId::new("PRD-compare").unwrap();
 
     let v1 = create_prd_document(&server, &h.repo_id, "compare", SAMPLE_PRD_MD).await;
@@ -8782,46 +7376,40 @@ async fn t101_verified_source_comparison_after_competing_write_and_divergent_loc
 
     // F001: Revising a non-existent PRD returns HTTP 404 `prd_not_found` (not 409 `stale_state`).
     let csrf = server.csrf_token().unwrap();
-    let (status, not_found_err): (_, ApiV2ErrorEnvelope) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/prds/no-such-prd/revise", h.repo_id),
-                csrf,
-                &PrdReviseRequestV2 {
-                    expected_revision: 1,
-                    expected_source_digest: Some(sha256_hex(SAMPLE_PRD_MD.as_bytes())),
-                    markdown: SAMPLE_PRD_MD.to_owned(),
-                },
-            ))
-            .await
-            .unwrap(),
+    let not_found_err: ApiV2ErrorEnvelope = expect_json(
+        &server.router(),
+        post_json_req(
+            &h.url("prds/no-such-prd/revise"),
+            csrf,
+            &PrdReviseRequestV2 {
+                expected_revision: 1,
+                expected_source_digest: Some(sha256_hex(SAMPLE_PRD_MD.as_bytes())),
+                markdown: SAMPLE_PRD_MD.to_owned(),
+            },
+        ),
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(not_found_err.error.code, "prd_not_found");
     assert!(not_found_err.error.message.contains("PRD-no-such-prd"));
     assert!(!not_found_err.error.message.contains("Reload"));
 
     // F003: A stale request carrying `[REDACTED]` on an unavailable PRD returns 409 `stale_state`
     // rather than `content_unavailable`.
-    let (status, stale_redacted_err): (_, ApiV2ErrorEnvelope) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &format!("{uri}/revise"),
-                csrf,
-                &PrdReviseRequestV2 {
-                    expected_revision: 1,
-                    expected_source_digest: Some(sha256_hex(SAMPLE_PRD_MD.as_bytes())),
-                    markdown: format!("{SAMPLE_PRD_MD}\n{}\n", anvil_core::REDACTED),
-                },
-            ))
-            .await
-            .unwrap(),
+    let stale_redacted_err: ApiV2ErrorEnvelope = expect_json(
+        &server.router(),
+        post_json_req(
+            &format!("{uri}/revise"),
+            csrf,
+            &PrdReviseRequestV2 {
+                expected_revision: 1,
+                expected_source_digest: Some(sha256_hex(SAMPLE_PRD_MD.as_bytes())),
+                markdown: format!("{SAMPLE_PRD_MD}\n{}\n", anvil_core::REDACTED),
+            },
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(stale_redacted_err.error.code, "stale_state");
 }
 
@@ -8833,7 +7421,7 @@ async fn t011_two_author_workbench_and_cli_rev5_to_rev7_both_directions_detached
         let server = h.build_server(true);
         let csrf = server.csrf_token().unwrap().to_owned();
         let cli_store = Store::open(&h.state_dir).unwrap();
-        let uri = format!("/api/v2/repositories/{}/prds/collab", h.repo_id);
+        let uri = h.url("prds/collab");
         let pid = PrdId::new("PRD-collab").unwrap();
 
         let rev_md = |rev: u64| {
@@ -8849,23 +7437,17 @@ async fn t011_two_author_workbench_and_cli_rev5_to_rev7_both_directions_detached
         let mut prev_sha = v1.source_digest.clone().unwrap();
         for rev in 2..=5 {
             let md = rev_md(rev);
-            let (st, doc): (_, PrdDocumentResponseV2) = read_json(
-                server
-                    .router()
-                    .oneshot(post_json_req(
-                        &format!("{uri}/revise"),
-                        &csrf,
-                        &PrdReviseRequestV2 {
-                            expected_revision: rev - 1,
-                            expected_source_digest: Some(prev_sha.clone()),
-                            markdown: md,
-                        },
-                    ))
-                    .await
-                    .unwrap(),
+            let doc: PrdDocumentResponseV2 = post_json(
+                &server.router(),
+                &format!("{uri}/revise"),
+                &csrf,
+                &PrdReviseRequestV2 {
+                    expected_revision: rev - 1,
+                    expected_source_digest: Some(prev_sha.clone()),
+                    markdown: md,
+                },
             )
             .await;
-            assert_eq!(st, StatusCode::OK);
             assert_eq!(doc.revision, rev);
             prev_sha = doc.source_digest.clone().unwrap();
         }
@@ -8874,38 +7456,26 @@ async fn t011_two_author_workbench_and_cli_rev5_to_rev7_both_directions_detached
         assert_eq!(prev_sha, rev5_sha);
 
         for action in ["review", "approve"] {
-            let (st, preview): (_, PreviewResponseV2) = read_json(
-                server
-                    .router()
-                    .oneshot(post_json_req(
-                        &format!("{uri}/actions/preview"),
-                        &csrf,
-                        &serde_json::json!({
-                            "action": action,
-                            "expected_revision": 5,
-                        }),
-                    ))
-                    .await
-                    .unwrap(),
+            let preview: PreviewResponseV2 = post_json(
+                &server.router(),
+                &format!("{uri}/actions/preview"),
+                &csrf,
+                &serde_json::json!({
+                    "action": action,
+                    "expected_revision": 5,
+                }),
             )
             .await;
-            assert_eq!(st, StatusCode::OK);
-            let (st, _): (_, PrdDocumentResponseV2) = read_json(
-                server
-                    .router()
-                    .oneshot(post_json_req(
-                        &format!("{uri}/actions/confirm"),
-                        &csrf,
-                        &serde_json::json!({
-                            "preview_id": preview.preview_id,
-                            "confirmed": true,
-                        }),
-                    ))
-                    .await
-                    .unwrap(),
+            let _: PrdDocumentResponseV2 = post_json(
+                &server.router(),
+                &format!("{uri}/actions/confirm"),
+                &csrf,
+                &serde_json::json!({
+                    "preview_id": preview.preview_id,
+                    "confirmed": true,
+                }),
             )
             .await;
-            assert_eq!(st, StatusCode::OK);
         }
 
         // Both Workbench and CLI read verified rev 5.
@@ -8922,23 +7492,17 @@ async fn t011_two_author_workbench_and_cli_rev5_to_rev7_both_directions_detached
 
         if workbench_wins_first {
             // Workbench wins rev 6.
-            let (st, v6): (_, PrdDocumentResponseV2) = read_json(
-                server
-                    .router()
-                    .oneshot(post_json_req(
-                        &format!("{uri}/revise"),
-                        &csrf,
-                        &PrdReviseRequestV2 {
-                            expected_revision: 5,
-                            expected_source_digest: Some(rev5_sha.clone()),
-                            markdown: wb_edit.clone(),
-                        },
-                    ))
-                    .await
-                    .unwrap(),
+            let v6: PrdDocumentResponseV2 = post_json(
+                &server.router(),
+                &format!("{uri}/revise"),
+                &csrf,
+                &PrdReviseRequestV2 {
+                    expected_revision: 5,
+                    expected_source_digest: Some(rev5_sha.clone()),
+                    markdown: wb_edit.clone(),
+                },
             )
             .await;
-            assert_eq!(st, StatusCode::OK);
             assert_eq!(v6.revision, 6);
             assert_eq!(v6.status, "draft");
 
@@ -8992,23 +7556,20 @@ async fn t011_two_author_workbench_and_cli_rev5_to_rev7_both_directions_detached
             let events_at_rev6 = std::fs::read(cli_store.events_log_path()).unwrap();
 
             // Workbench submits stale rev 5 base -> HTTP 409 stale_state, zero event writes.
-            let (st, conflict): (_, ApiV2ErrorEnvelope) = read_json(
-                server
-                    .router()
-                    .oneshot(post_json_req(
-                        &format!("{uri}/revise"),
-                        &csrf,
-                        &PrdReviseRequestV2 {
-                            expected_revision: 5,
-                            expected_source_digest: Some(rev5_sha.clone()),
-                            markdown: wb_edit.clone(),
-                        },
-                    ))
-                    .await
-                    .unwrap(),
+            let conflict: ApiV2ErrorEnvelope = expect_json(
+                &server.router(),
+                post_json_req(
+                    &format!("{uri}/revise"),
+                    &csrf,
+                    &PrdReviseRequestV2 {
+                        expected_revision: 5,
+                        expected_source_digest: Some(rev5_sha.clone()),
+                        markdown: wb_edit.clone(),
+                    },
+                ),
+                StatusCode::CONFLICT,
             )
             .await;
-            assert_eq!(st, StatusCode::CONFLICT);
             assert_eq!(conflict.error.code, "stale_state");
             assert_eq!(
                 std::fs::read(cli_store.events_log_path()).unwrap(),
@@ -9019,23 +7580,17 @@ async fn t011_two_author_workbench_and_cli_rev5_to_rev7_both_directions_detached
             let wb_v6 = request_prd_document(&server, get_req(&uri)).await;
             assert_eq!(wb_v6.revision, 6);
             assert_eq!(wb_v6.markdown.as_deref(), Some(cli_edit.as_str()));
-            let (st, v7): (_, PrdDocumentResponseV2) = read_json(
-                server
-                    .router()
-                    .oneshot(post_json_req(
-                        &format!("{uri}/revise"),
-                        &csrf,
-                        &PrdReviseRequestV2 {
-                            expected_revision: 6,
-                            expected_source_digest: wb_v6.source_digest.clone(),
-                            markdown: reconciled_v7.clone(),
-                        },
-                    ))
-                    .await
-                    .unwrap(),
+            let v7: PrdDocumentResponseV2 = post_json(
+                &server.router(),
+                &format!("{uri}/revise"),
+                &csrf,
+                &PrdReviseRequestV2 {
+                    expected_revision: 6,
+                    expected_source_digest: wb_v6.source_digest.clone(),
+                    markdown: reconciled_v7.clone(),
+                },
             )
             .await;
-            assert_eq!(st, StatusCode::OK);
             assert_eq!(v7.revision, 7);
             assert_eq!(v7.status, "draft");
         }
@@ -9075,38 +7630,26 @@ async fn t011_two_author_workbench_and_cli_rev5_to_rev7_both_directions_detached
         assert!(verified_v7.markdown.contains("CLI Author Change"));
 
         // Separate Workbench review marks ONLY revision 7 `reviewed`, preserving rev 5 approval.
-        let (st, rev_preview): (_, PreviewResponseV2) = read_json(
-            server
-                .router()
-                .oneshot(post_json_req(
-                    &format!("{uri}/actions/preview"),
-                    &csrf,
-                    &serde_json::json!({
-                        "action": "review",
-                        "expected_revision": 7,
-                    }),
-                ))
-                .await
-                .unwrap(),
+        let rev_preview: PreviewResponseV2 = post_json(
+            &server.router(),
+            &format!("{uri}/actions/preview"),
+            &csrf,
+            &serde_json::json!({
+                "action": "review",
+                "expected_revision": 7,
+            }),
         )
         .await;
-        assert_eq!(st, StatusCode::OK);
-        let (st, reviewed_doc): (_, PrdDocumentResponseV2) = read_json(
-            server
-                .router()
-                .oneshot(post_json_req(
-                    &format!("{uri}/actions/confirm"),
-                    &csrf,
-                    &serde_json::json!({
-                        "preview_id": rev_preview.preview_id,
-                        "confirmed": true,
-                    }),
-                ))
-                .await
-                .unwrap(),
+        let reviewed_doc: PrdDocumentResponseV2 = post_json(
+            &server.router(),
+            &format!("{uri}/actions/confirm"),
+            &csrf,
+            &serde_json::json!({
+                "preview_id": rev_preview.preview_id,
+                "confirmed": true,
+            }),
         )
         .await;
-        assert_eq!(st, StatusCode::OK);
         assert_eq!(reviewed_doc.revision, 7);
         assert_eq!(reviewed_doc.status, "reviewed");
 
@@ -9159,23 +7702,17 @@ async fn t011_two_author_workbench_and_cli_rev5_to_rev7_both_directions_detached
         );
 
         let fresh_v7 = request_prd_document(&server, get_req(&uri)).await;
-        let (st, v8): (_, PrdDocumentResponseV2) = read_json(
-            server
-                .router()
-                .oneshot(post_json_req(
-                    &format!("{uri}/revise"),
-                    &csrf,
-                    &PrdReviseRequestV2 {
-                        expected_revision: fresh_v7.revision,
-                        expected_source_digest: fresh_v7.source_digest.clone(),
-                        markdown: detached_md,
-                    },
-                ))
-                .await
-                .unwrap(),
+        let v8: PrdDocumentResponseV2 = post_json(
+            &server.router(),
+            &format!("{uri}/revise"),
+            &csrf,
+            &PrdReviseRequestV2 {
+                expected_revision: fresh_v7.revision,
+                expected_source_digest: fresh_v7.source_digest.clone(),
+                markdown: detached_md,
+            },
         )
         .await;
-        assert_eq!(st, StatusCode::OK);
         assert_eq!(v8.revision, 8);
         assert_eq!(v8.status, "draft");
     }
@@ -9218,17 +7755,8 @@ async fn gap_new_18_t111_workbench_snapshot_preserves_topological_order_and_unme
     }
 
     let server = h.build_server(true);
-    let (status, snap): (StatusCode, RepositorySnapshotResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/snapshot",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let (status, snap): (StatusCode, RepositorySnapshotResponseV2) =
+        read_json(send(&server.router(), get_req(&h.url("snapshot"))).await).await;
     assert_eq!(status, StatusCode::OK);
 
     let payload = &snap.snapshot["payload"];
@@ -9318,16 +7846,8 @@ async fn gap_trust_3_proof_projection_attests_checked_commit_and_commands() {
 
     let server = h.build_server(false);
     let app = server.router();
-    let (status, insp): (_, TaskInspectionResponseV2) = read_json(
-        app.oneshot(get_req(&format!(
-            "/api/v2/repositories/{}/tasks/default/T001/inspection",
-            h.repo_id
-        )))
-        .await
-        .unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let insp: TaskInspectionResponseV2 =
+        get_json(&app, &h.url("tasks/default/T001/inspection")).await;
     let proof = insp.proof.expect("proof summary must be present");
     assert_eq!(
         proof.checked_commit.as_deref(),
@@ -9468,16 +7988,8 @@ async fn gap_trust_11_review_screen_surfaces_zero_code_change_state() {
     let server = h.build_server(false);
     let app = server.router();
 
-    let (status, insp): (_, TaskInspectionResponseV2) = read_json(
-        app.oneshot(get_req(&format!(
-            "/api/v2/repositories/{}/tasks/default/T001/inspection",
-            h.repo_id
-        )))
-        .await
-        .unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let insp: TaskInspectionResponseV2 =
+        get_json(&app, &h.url("tasks/default/T001/inspection")).await;
     assert_eq!(insp.task["status"], "needs_review");
     assert!(
         insp.git_diff.available,
@@ -9564,16 +8076,8 @@ async fn gap_surface_13_web_review_screen_exposes_complete_proof_on_one_page() {
 
     let server = h.build_server(true);
     let app = server.router();
-    let (status, insp): (_, TaskInspectionResponseV2) = read_json(
-        app.oneshot(get_req(&format!(
-            "/api/v2/repositories/{}/tasks/default/T001/inspection",
-            h.repo_id
-        )))
-        .await
-        .unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let insp: TaskInspectionResponseV2 =
+        get_json(&app, &h.url("tasks/default/T001/inspection")).await;
     assert_eq!(insp.stored_task_id, "T001");
     let proof = insp.proof.expect("one-page inspection must include proof");
     assert_eq!(
@@ -9600,17 +8104,8 @@ async fn gap_chk_22_review_projection_reports_honest_check_proof_without_fake_pa
     let app = server.router();
 
     // 1. Before any check runs, proof is None (never invents an "Evidence ready" badge).
-    let (st1, insp1): (_, TaskInspectionResponseV2) = read_json(
-        app.clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/tasks/default/T001/inspection",
-                h.repo_id
-            )))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st1, StatusCode::OK);
+    let insp1: TaskInspectionResponseV2 =
+        get_json(&app, &h.url("tasks/default/T001/inspection")).await;
     assert!(insp1.proof.is_none());
     assert!(insp1.reviews.is_empty());
 
@@ -9652,16 +8147,8 @@ async fn gap_chk_22_review_projection_reports_honest_check_proof_without_fake_pa
         )
         .unwrap();
 
-    let (st2, insp2): (_, TaskInspectionResponseV2) = read_json(
-        app.oneshot(get_req(&format!(
-            "/api/v2/repositories/{}/tasks/default/T002/inspection",
-            h.repo_id
-        )))
-        .await
-        .unwrap(),
-    )
-    .await;
-    assert_eq!(st2, StatusCode::OK);
+    let insp2: TaskInspectionResponseV2 =
+        get_json(&app, &h.url("tasks/default/T002/inspection")).await;
     let proof2 = insp2
         .proof
         .expect("failing check must still project honestly");
@@ -9695,9 +8182,7 @@ async fn gap_chk_21_blocked_tasks_surface_in_server_inbox() {
 
     let server = h.build_server(false);
     let app = server.router();
-    let (st_inbox, inbox): (_, InboxResponseV2) =
-        read_json(app.oneshot(get_req("/api/v2/inbox")).await.unwrap()).await;
-    assert_eq!(st_inbox, StatusCode::OK);
+    let inbox: InboxResponseV2 = get_json(&app, "/api/v2/inbox").await;
     assert_eq!(inbox.summary.blocked_count, 1);
     let row = inbox
         .tasks
@@ -9778,7 +8263,7 @@ Initial approved plan for T183.
         .unwrap();
 
     let server = h.build_server(true);
-    let uri = format!("/api/v2/repositories/{}/prds/PRD-t183", h.repo_id);
+    let uri = h.url("prds/PRD-t183");
 
     // 1. Initial unapproved draft reports `no_approved_revision` (never verified empty).
     let doc_v1_draft = request_prd_document(&server, get_req(&uri)).await;
@@ -10006,7 +8491,7 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
     // 1. While planned tasks are still open, GET /api/v2/repositories/{id}/prds/default reports `building`.
     let server = h.build_server(true);
     let csrf = server.csrf_token().unwrap().to_owned();
-    let prd_url = format!("/api/v2/repositories/{}/prds/default", h.repo_id);
+    let prd_url = h.url("prds/default");
     let doc_building = request_prd_document(&server, get_req(&prd_url)).await;
     let delivery_building = doc_building
         .delivery
@@ -10421,15 +8906,7 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
     );
 
     // 5. Verify GET /api/v2/inbox lists ONLY active awaiting_owner findings (F001 + F002; excludes F-OLD & F003).
-    let (st_inbox, inbox_before): (_, InboxResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(get_req("/api/v2/inbox"))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_inbox, StatusCode::OK);
+    let inbox_before: InboxResponseV2 = get_json(&server.router(), "/api/v2/inbox").await;
     assert_eq!(inbox_before.summary.closing_finding_count, 2);
     assert_eq!(inbox_before.closing_findings.len(), 2);
     let inbox_f1 = inbox_before
@@ -10458,14 +8935,8 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
     );
 
     // 6. Security & validation refusals on POST .../closing-findings/{finding_id}/decision:
-    let f1_url = format!(
-        "/api/v2/repositories/{}/prds/default/closing-findings/F001/decision",
-        h.repo_id
-    );
-    let f2_url = format!(
-        "/api/v2/repositories/{}/prds/default/closing-findings/F002/decision",
-        h.repo_id
-    );
+    let f1_url = h.url("prds/default/closing-findings/F001/decision");
+    let f2_url = h.url("prds/default/closing-findings/F002/decision");
     let valid_f1_body = json!({
         "review_id": active_review_id,
         "finding_id": "F001",
@@ -10473,26 +8944,7 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
         "reason": "Must protect durability before next release."
     });
 
-    // 6a. Missing CSRF -> 403 Forbidden.
-    let no_csrf_req = Request::builder()
-        .method(Method::POST)
-        .uri(&f1_url)
-        .header(header::HOST, "127.0.0.1:8787")
-        .header(header::ORIGIN, "http://127.0.0.1:8787")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(valid_f1_body.to_string()))
-        .unwrap();
-    let no_csrf_resp = server.router().oneshot(no_csrf_req).await.unwrap();
-    assert_eq!(no_csrf_resp.status(), StatusCode::FORBIDDEN);
-
-    // 6b. Read-only server -> 403 Forbidden (writes disabled).
-    let ro_server = h.build_server(false);
-    let ro_resp = ro_server
-        .router()
-        .oneshot(post_json_req(&f1_url, &csrf, &valid_f1_body))
-        .await
-        .unwrap();
-    assert_eq!(ro_resp.status(), StatusCode::FORBIDDEN);
+    assert_write_guards(&h, &server, &f1_url, &valid_f1_body).await;
 
     // 6c. Blank reason -> 400 Bad Request.
     let blank_reason = json!({
@@ -10501,15 +8953,12 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
         "decision": "leave_it",
         "reason": "   "
     });
-    let (st_blank, _err_blank): (_, ApiV2ErrorEnvelope) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(&f1_url, &csrf, &blank_reason))
-            .await
-            .unwrap(),
+    let _err_blank: ApiV2ErrorEnvelope = expect_json(
+        &server.router(),
+        post_json_req(&f1_url, &csrf, &blank_reason),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(st_blank, StatusCode::BAD_REQUEST);
 
     // 6d. Mismatched finding_id in body vs URL -> 400 Bad Request.
     let mismatch_body = json!({
@@ -10518,49 +8967,33 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
         "decision": "fix_it",
         "reason": "Mismatch check."
     });
-    let (st_mismatch, err_mismatch): (_, ApiV2ErrorEnvelope) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(&f1_url, &csrf, &mismatch_body))
-            .await
-            .unwrap(),
+    let err_mismatch: ApiV2ErrorEnvelope = expect_json(
+        &server.router(),
+        post_json_req(&f1_url, &csrf, &mismatch_body),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(st_mismatch, StatusCode::BAD_REQUEST);
     assert_eq!(err_mismatch.error.code, "finding_id_mismatch");
 
     // 6e. Superseded review -> 409 Conflict (`stale_closing_finding`).
-    let stale_url = format!(
-        "/api/v2/repositories/{}/prds/default/closing-findings/F-OLD/decision",
-        h.repo_id
-    );
+    let stale_url = h.url("prds/default/closing-findings/F-OLD/decision");
     let stale_body = json!({
         "review_id": superseded_review_id,
         "finding_id": "F-OLD",
         "decision": "leave_it",
         "reason": "Trying to answer superseded review."
     });
-    let (st_stale, err_stale): (_, ApiV2ErrorEnvelope) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(&stale_url, &csrf, &stale_body))
-            .await
-            .unwrap(),
+    let err_stale: ApiV2ErrorEnvelope = expect_json(
+        &server.router(),
+        post_json_req(&stale_url, &csrf, &stale_body),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st_stale, StatusCode::CONFLICT);
     assert_eq!(err_stale.error.code, "stale_closing_finding");
 
     // 7. Authenticated "fix_it" with reason on F001 -> returns ready small task & removes pending decision.
-    let (st_fix, outcome_fix): (_, ClosingFindingDecisionOutcomeV2) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(&f1_url, &csrf, &valid_f1_body))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_fix, StatusCode::OK);
+    let outcome_fix: ClosingFindingDecisionOutcomeV2 =
+        post_json(&server.router(), &f1_url, &csrf, &valid_f1_body).await;
     assert_eq!(outcome_fix.decision, ClosingOwnerDecisionKind::FixIt);
     assert_eq!(outcome_fix.status, ClosingFindingStatus::Linked);
     let created_tid = outcome_fix
@@ -10573,14 +9006,7 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
     assert_eq!(created_task.status, TaskStatus::Ready);
     assert!(created_task.closing_review);
 
-    let (_, inbox_after_fix): (_, InboxResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(get_req("/api/v2/inbox"))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let inbox_after_fix: InboxResponseV2 = get_json(&server.router(), "/api/v2/inbox").await;
     assert_eq!(inbox_after_fix.summary.closing_finding_count, 1);
     assert!(
         inbox_after_fix
@@ -10605,15 +9031,8 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
         "decision": "leave_it",
         "reason": long_multiline_reason
     });
-    let (st_leave, outcome_leave): (_, ClosingFindingDecisionOutcomeV2) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(&f2_url, &csrf, &leave_body))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_leave, StatusCode::OK);
+    let outcome_leave: ClosingFindingDecisionOutcomeV2 =
+        post_json(&server.router(), &f2_url, &csrf, &leave_body).await;
     assert_eq!(outcome_leave.decision, ClosingOwnerDecisionKind::LeaveIt);
     assert_eq!(outcome_leave.status, ClosingFindingStatus::LeftByOwner);
     assert!(outcome_leave.task_id.is_none());
@@ -10632,14 +9051,7 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
             .all(|t| t.outcome != CheckOutcomeKind::Passed)
     );
 
-    let (_, inbox_after_leave): (_, InboxResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(get_req("/api/v2/inbox"))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let inbox_after_leave: InboxResponseV2 = get_json(&server.router(), "/api/v2/inbox").await;
     assert_eq!(inbox_after_leave.summary.closing_finding_count, 0);
     assert!(inbox_after_leave.closing_findings.is_empty());
 
@@ -10679,15 +9091,12 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
         "decision": "fix_it",
         "reason": "Late conflicting decision."
     });
-    let (st_dup, err_dup): (_, ApiV2ErrorEnvelope) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(&f2_url, &csrf, &dup_body))
-            .await
-            .unwrap(),
+    let err_dup: ApiV2ErrorEnvelope = expect_json(
+        &server.router(),
+        post_json_req(&f2_url, &csrf, &dup_body),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st_dup, StatusCode::CONFLICT);
     assert_eq!(err_dup.error.code, "stale_closing_finding");
     assert_eq!(
         store
@@ -10829,15 +9238,7 @@ async fn t107_questions_inbox_and_authenticated_answer_api() {
     let csrf = server.csrf_token().unwrap().to_owned();
 
     // 4. GET /api/v2/inbox exposes unanswered questions & count.
-    let (st_inbox, inbox): (_, InboxResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(get_req("/api/v2/inbox"))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_inbox, StatusCode::OK);
+    let inbox: InboxResponseV2 = get_json(&server.router(), "/api/v2/inbox").await;
     let expected_open = if server_q.is_some() { 3 } else { 2 };
     assert_eq!(inbox.summary.question_count, expected_open as u64);
     assert_eq!(inbox.questions.len(), expected_open);
@@ -10872,26 +9273,7 @@ async fn t107_questions_inbox_and_authenticated_answer_api() {
         "answer": "Yes, list questions first."
     });
 
-    // 5a. Missing CSRF -> 403 Forbidden.
-    let no_csrf_req = Request::builder()
-        .method(Method::POST)
-        .uri(&q1_url)
-        .header(header::HOST, "127.0.0.1:8787")
-        .header(header::ORIGIN, "http://127.0.0.1:8787")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(valid_q1.to_string()))
-        .unwrap();
-    let no_csrf_resp = server.router().oneshot(no_csrf_req).await.unwrap();
-    assert_eq!(no_csrf_resp.status(), StatusCode::FORBIDDEN);
-
-    // 5b. Read-only server -> 403 Forbidden.
-    let ro_server = h.build_server(false);
-    let ro_resp = ro_server
-        .router()
-        .oneshot(post_json_req(&q1_url, &csrf, &valid_q1))
-        .await
-        .unwrap();
-    assert_eq!(ro_resp.status(), StatusCode::FORBIDDEN);
+    assert_write_guards(&h, &server, &q1_url, &valid_q1).await;
 
     // 5c. Invalid decision / blank answer / unknown field -> 400 Bad Request.
     for bad_body in [
@@ -10899,14 +9281,8 @@ async fn t107_questions_inbox_and_authenticated_answer_api() {
         json!({ "decision": "agree", "answer": "   " }),
         json!({ "decision": "agree", "answer": "Ok", "extra": true }),
     ] {
-        let (st_bad, _): (_, ApiV2ErrorEnvelope) = read_json(
-            server
-                .router()
-                .oneshot(post_json_req(&q1_url, &csrf, &bad_body))
-                .await
-                .unwrap(),
-        )
-        .await;
+        let (st_bad, _): (_, ApiV2ErrorEnvelope) =
+            read_json(send(&server.router(), post_json_req(&q1_url, &csrf, &bad_body)).await).await;
         assert!(
             st_bad == StatusCode::BAD_REQUEST || st_bad == StatusCode::UNPROCESSABLE_ENTITY,
             "expected 400/422 for {bad_body}, got {st_bad}"
@@ -10914,19 +9290,16 @@ async fn t107_questions_inbox_and_authenticated_answer_api() {
     }
 
     // 5d. Disagree on a question without an assumption -> 400 Bad Request.
-    let (st_no_assume, _): (_, ApiV2ErrorEnvelope) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &q2_url,
-                &csrf,
-                &json!({ "decision": "disagree", "answer": "Use 30s." }),
-            ))
-            .await
-            .unwrap(),
+    let _: ApiV2ErrorEnvelope = expect_json(
+        &server.router(),
+        post_json_req(
+            &q2_url,
+            &csrf,
+            &json!({ "decision": "disagree", "answer": "Use 30s." }),
+        ),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(st_no_assume, StatusCode::BAD_REQUEST);
 
     // 5e. Self-answer rejected -> 400 Bad Request.
     if let Some(sq) = &server_q {
@@ -10934,50 +9307,38 @@ async fn t107_questions_inbox_and_authenticated_answer_api() {
             "/api/v2/repositories/{}/questions/{}/answer",
             h.repo_id, sq.question_id
         );
-        let (st_self, _): (_, ApiV2ErrorEnvelope) = read_json(
-            server
-                .router()
-                .oneshot(post_json_req(
-                    &sq_url,
-                    &csrf,
-                    &json!({ "decision": "agree", "answer": "Self reply." }),
-                ))
-                .await
-                .unwrap(),
+        let _: ApiV2ErrorEnvelope = expect_json(
+            &server.router(),
+            post_json_req(
+                &sq_url,
+                &csrf,
+                &json!({ "decision": "agree", "answer": "Self reply." }),
+            ),
+            StatusCode::BAD_REQUEST,
         )
         .await;
-        assert_eq!(st_self, StatusCode::BAD_REQUEST);
     }
 
     // 5f. Unknown question -> 404 Not Found.
-    let missing_url = format!("/api/v2/repositories/{}/questions/Q-999/answer", h.repo_id);
-    let (st_404, _): (_, ApiV2ErrorEnvelope) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(&missing_url, &csrf, &valid_q1))
-            .await
-            .unwrap(),
+    let missing_url = h.url("questions/Q-999/answer");
+    let _: ApiV2ErrorEnvelope = expect_json(
+        &server.router(),
+        post_json_req(&missing_url, &csrf, &valid_q1),
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(st_404, StatusCode::NOT_FOUND);
 
     // 6. Owner disagrees on Q-1 (held task) -> 200 OK, notifies holder, writes TaskQuestionAnswered.
-    let (st_q1, out_q1): (_, QuestionAnswerOutcomeV2) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &q1_url,
-                &csrf,
-                &json!({
-                    "decision": "disagree",
-                    "answer": "Show blocked tasks first."
-                }),
-            ))
-            .await
-            .unwrap(),
+    let out_q1: QuestionAnswerOutcomeV2 = post_json(
+        &server.router(),
+        &q1_url,
+        &csrf,
+        &json!({
+            "decision": "disagree",
+            "answer": "Show blocked tasks first."
+        }),
     )
     .await;
-    assert_eq!(st_q1, StatusCode::OK);
     assert_eq!(out_q1.question_id, q_assumed.question_id);
     assert_eq!(out_q1.task_id, t_assumed.to_string());
     assert_eq!(out_q1.decision, QuestionAnswerDecisionV2::Disagree);
@@ -11004,48 +9365,32 @@ async fn t107_questions_inbox_and_authenticated_answer_api() {
     assert!(answered_events[0].disagrees);
 
     // 7. Repeating answer on Q-1 -> 409 Conflict without recording a second event.
-    let (st_dup, err_dup): (_, ApiV2ErrorEnvelope) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(&q1_url, &csrf, &valid_q1))
-            .await
-            .unwrap(),
+    let err_dup: ApiV2ErrorEnvelope = expect_json(
+        &server.router(),
+        post_json_req(&q1_url, &csrf, &valid_q1),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st_dup, StatusCode::CONFLICT);
     assert_eq!(err_dup.error.code, "question_already_answered");
     assert_eq!(read_answered_for(&q_assumed.question_id).len(), 1);
 
     // 8. Owner answers blocked Q-2 with agree -> 200 OK, task reopens to Ready, removed from inbox.
-    let (st_q2, out_q2): (_, QuestionAnswerOutcomeV2) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &q2_url,
-                &csrf,
-                &json!({
-                    "decision": "agree",
-                    "answer": "Use 30 seconds."
-                }),
-            ))
-            .await
-            .unwrap(),
+    let out_q2: QuestionAnswerOutcomeV2 = post_json(
+        &server.router(),
+        &q2_url,
+        &csrf,
+        &json!({
+            "decision": "agree",
+            "answer": "Use 30 seconds."
+        }),
     )
     .await;
-    assert_eq!(st_q2, StatusCode::OK);
     assert_eq!(out_q2.question_id, q_blocked.question_id);
     assert!(!out_q2.disagrees);
     assert!(out_q2.reopened_to_ready);
     assert_eq!(store.get_task(t_blocked).unwrap().status, TaskStatus::Ready);
 
-    let (_, inbox_after): (_, InboxResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(get_req("/api/v2/inbox"))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let inbox_after: InboxResponseV2 = get_json(&server.router(), "/api/v2/inbox").await;
     assert!(
         inbox_after
             .questions
@@ -11147,15 +9492,7 @@ async fn t107_agree_preserves_unredacted_assumption_and_multiline_answer_works()
     let csrf = server.csrf_token().unwrap().to_owned();
 
     // Verify inbox exposes the scrubbed `[path]` assumption, never the raw repo path.
-    let (st_inbox, inbox): (_, InboxResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(get_req("/api/v2/inbox"))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_inbox, StatusCode::OK);
+    let inbox: InboxResponseV2 = get_json(&server.router(), "/api/v2/inbox").await;
     let scrubbed_assumption = inbox
         .questions
         .iter()
@@ -11174,22 +9511,16 @@ async fn t107_agree_preserves_unredacted_assumption_and_multiline_answer_works()
         "/api/v2/repositories/{}/questions/{}/answer",
         h.repo_id, q_path.question_id
     );
-    let (st_agree, _out_agree): (_, QuestionAnswerOutcomeV2) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &q_path_url,
-                &csrf,
-                &json!({
-                    "decision": "agree",
-                    "answer": scrubbed_assumption
-                }),
-            ))
-            .await
-            .unwrap(),
+    let _out_agree: QuestionAnswerOutcomeV2 = post_json(
+        &server.router(),
+        &q_path_url,
+        &csrf,
+        &json!({
+            "decision": "agree",
+            "answer": scrubbed_assumption
+        }),
     )
     .await;
-    assert_eq!(st_agree, StatusCode::OK);
 
     let read_answered_for = |qid: &str| {
         std::fs::read_to_string(store.events_log_path())
@@ -11214,41 +9545,32 @@ async fn t107_agree_preserves_unredacted_assumption_and_multiline_answer_works()
     );
     // Reject non-whitespace control char and bidi override first.
     for bad_answer in ["bad\u{0007}bell", "bad\u{202e}bidi"] {
-        let (st_bad, _): (_, ApiV2ErrorEnvelope) = read_json(
-            server
-                .router()
-                .oneshot(post_json_req(
-                    &q_multi_url,
-                    &csrf,
-                    &json!({
-                        "decision": "disagree",
-                        "answer": bad_answer
-                    }),
-                ))
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
-    }
-
-    let multiline_answer = "Timeout policy:\n\tUse 45s timeout.\nRetry count: 3.";
-    let (st_multi, _out_multi): (_, QuestionAnswerOutcomeV2) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
+        let _: ApiV2ErrorEnvelope = expect_json(
+            &server.router(),
+            post_json_req(
                 &q_multi_url,
                 &csrf,
                 &json!({
                     "decision": "disagree",
-                    "answer": multiline_answer
+                    "answer": bad_answer
                 }),
-            ))
-            .await
-            .unwrap(),
+            ),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+
+    let multiline_answer = "Timeout policy:\n\tUse 45s timeout.\nRetry count: 3.";
+    let _out_multi: QuestionAnswerOutcomeV2 = post_json(
+        &server.router(),
+        &q_multi_url,
+        &csrf,
+        &json!({
+            "decision": "disagree",
+            "answer": multiline_answer
+        }),
     )
     .await;
-    assert_eq!(st_multi, StatusCode::OK);
     let f3_events = read_answered_for(&q_multiline.question_id);
     assert_eq!(f3_events.len(), 1);
     assert_eq!(f3_events[0].answer, multiline_answer);
@@ -11261,23 +9583,9 @@ async fn t107_agree_preserves_unredacted_assumption_and_multiline_answer_works()
 const HUB_TEST_API_KEY: &str = "anvil-hub-test-token-0123456789abcdef";
 
 fn build_hub_server(h: &TestHarness, allow_writes: bool) -> AnvilServer {
-    let mut cfg = ServerConfig::loopback(h.settings_path.clone());
-    cfg.bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 8780));
-    cfg.allow_writes = allow_writes;
-    cfg.actor = if allow_writes {
-        Some(h.actor.clone())
-    } else {
-        None
-    };
+    let mut cfg = h.config(allow_writes);
     cfg.auth_mode = anvil_server::WebAuthMode::ApiKey;
     cfg.api_key = Some(anvil_server::ApiKeySecret::new(HUB_TEST_API_KEY).expect("api key"));
-    cfg.allowed_https_origins = vec!["https://anvil.example.test".to_owned()];
-    cfg.repositories = vec![EnrolledRepository::new(
-        "demo-repo",
-        h.repo_root.clone(),
-        h.state_dir.clone(),
-        "demo-proj",
-    )];
     AnvilServer::new(cfg).expect("build hub server")
 }
 
@@ -11303,6 +9611,28 @@ fn hub_post_req(uri: &str, token: Option<&str>, body: &impl serde::Serialize) ->
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {t}"));
     }
     builder.body(Body::from(bytes)).expect("build hub post")
+}
+
+async fn hub_get<T: DeserializeOwned>(router: &axum::Router, uri: &str) -> T {
+    expect_json(
+        router,
+        hub_get_req(uri, Some(HUB_TEST_API_KEY)),
+        StatusCode::OK,
+    )
+    .await
+}
+
+async fn hub_post<T: DeserializeOwned>(
+    router: &axum::Router,
+    uri: &str,
+    body: &impl serde::Serialize,
+) -> T {
+    expect_json(
+        router,
+        hub_post_req(uri, Some(HUB_TEST_API_KEY), body),
+        StatusCode::OK,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -11340,7 +9670,7 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
             "query-smuggled key",
         ),
     ] {
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = send(&router, req).await;
         let status = resp.status();
         let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let raw_text = String::from_utf8_lossy(&body_bytes);
@@ -11360,226 +9690,120 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
     }
 
     // 2. Malformed/unknown JSON field fails closed with 400 invalid_request in HubErrorEnvelopeV2.
-    let (st_bad, err_bad): (_, HubErrorEnvelopeV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/add"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "agent-alpha",
-                    "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
-                    "title": "Bad request",
-                    "unexpected_extra_field": true
-                }),
-            ))
-            .await
-            .unwrap(),
+    let err_bad: HubErrorEnvelopeV2 = expect_json(
+        &router,
+        hub_post_req(
+            &format!("{base}/tasks/add"),
+            Some(HUB_TEST_API_KEY),
+            &json!({
+                "actor": "agent-alpha",
+                "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
+                "title": "Bad request",
+                "unexpected_extra_field": true
+            }),
+        ),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(st_bad, StatusCode::BAD_REQUEST);
     assert_eq!(err_bad.error.code, HubErrorCodeV2::InvalidRequest);
 
     // 3. GET /status
-    let (st_status, status_resp): (_, HubStatusResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/status"),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_status, StatusCode::OK);
+    let status_resp: HubStatusResponseV2 = hub_get(&router, &format!("{base}/status")).await;
     assert_eq!(status_resp.project_id, "demo-proj");
     assert_eq!(status_resp.prd_count, 1);
 
     // 4. PRD lifecycle: parse -> list -> show -> approve -> plan
-    let (st_parse, parse_resp): (_, anvil_protocol::v2::HubPrdParseResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/prds/hub-demo/parse"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "owner",
-                    "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
-                    "markdown": SAMPLE_PRD_MD
-                }),
-            ))
-            .await
-            .unwrap(),
+    let parse_resp: anvil_protocol::v2::HubPrdParseResponseV2 = hub_post(
+        &router,
+        &format!("{base}/prds/hub-demo/parse"),
+        &json!({
+            "actor": "owner",
+            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
+            "markdown": SAMPLE_PRD_MD
+        }),
     )
     .await;
-    assert_eq!(st_parse, StatusCode::OK);
     assert_eq!(parse_resp.prd.prd_id, "PRD-hub-demo");
     assert_eq!(parse_resp.prd.status, PrdStatus::Draft);
 
-    let (st_prds, prds_resp): (_, HubPrdListResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(&format!("{base}/prds"), Some(HUB_TEST_API_KEY)))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_prds, StatusCode::OK);
+    let prds_resp: HubPrdListResponseV2 = hub_get(&router, &format!("{base}/prds")).await;
     assert!(prds_resp.total >= 2);
 
-    let (st_prd_show, prd_show): (_, HubPrdShowResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/prds/hub-demo"),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_prd_show, StatusCode::OK);
+    let prd_show: HubPrdShowResponseV2 = hub_get(&router, &format!("{base}/prds/hub-demo")).await;
     assert!(prd_show.markdown.contains("Demo Project PRD"));
 
-    let (st_app_prd, app_prd): (_, HubPrdApproveResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/prds/hub-demo/approve"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "owner",
-                    "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
-                    "action": "approve",
-                    "notes": "Approved over Hub"
-                }),
-            ))
-            .await
-            .unwrap(),
+    let app_prd: HubPrdApproveResponseV2 = hub_post(
+        &router,
+        &format!("{base}/prds/hub-demo/approve"),
+        &json!({
+            "actor": "owner",
+            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
+            "action": "approve",
+            "notes": "Approved over Hub"
+        }),
     )
     .await;
-    assert_eq!(st_app_prd, StatusCode::OK);
     assert_eq!(app_prd.prd.status, PrdStatus::Approved);
 
-    let (st_plan, plan_resp): (_, HubPlanResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/prds/hub-demo/plan"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "owner",
-                    "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" }
-                }),
-            ))
-            .await
-            .unwrap(),
+    let plan_resp: HubPlanResponseV2 = hub_post(
+        &router,
+        &format!("{base}/prds/hub-demo/plan"),
+        &json!({
+            "actor": "owner",
+            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" }
+        }),
     )
     .await;
-    assert_eq!(st_plan, StatusCode::OK);
     assert!(plan_resp.tasks >= 2);
     assert!(!plan_resp.created_tasks.is_empty());
 
     // 5. Add standalone task -> list -> next -> show
-    let (st_add, add_resp): (_, HubAddTaskResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/add"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "agent-alpha",
-                    "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
-                    "title": "Standalone hub task",
-                    "conflict_files": ["docs/hub-note.md"],
-                    "verification_commands": ["cargo test -p anvil-server"]
-                }),
-            ))
-            .await
-            .unwrap(),
+    let add_resp: HubAddTaskResponseV2 = hub_post(
+        &router,
+        &format!("{base}/tasks/add"),
+        &json!({
+            "actor": "agent-alpha",
+            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
+            "title": "Standalone hub task",
+            "conflict_files": ["docs/hub-note.md"],
+            "verification_commands": ["cargo test -p anvil-server"]
+        }),
     )
     .await;
-    assert_eq!(st_add, StatusCode::OK);
     let added_tid = add_resp.task.id.clone();
 
-    let (st_list, list_resp): (_, HubTaskListResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/tasks?status=ready"),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_list, StatusCode::OK);
+    let list_resp: HubTaskListResponseV2 =
+        hub_get(&router, &format!("{base}/tasks?status=ready")).await;
     assert!(list_resp.tasks.iter().any(|t| t.id == added_tid));
 
-    let (st_next, next_resp): (_, HubNextResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(&format!("{base}/next"), Some(HUB_TEST_API_KEY)))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_next, StatusCode::OK);
+    let next_resp: HubNextResponseV2 = hub_get(&router, &format!("{base}/next")).await;
     assert!(next_resp.task.is_some());
 
     // 6. Claim -> packet -> ask -> answer -> submit -> apply(approved)
     let target_tid = plan_resp.created_tasks[0].clone();
-    let (st_claim, claim_resp): (_, HubClaimResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/{target_tid}/claim"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "agent-alpha",
-                    "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
-                    "session_id": "sess-alpha",
-                    "branch": "agent/hub-t001"
-                }),
-            ))
-            .await
-            .unwrap(),
+    let claim_resp: HubClaimResponseV2 = hub_post(
+        &router,
+        &format!("{base}/tasks/{target_tid}/claim"),
+        &json!({
+            "actor": "agent-alpha",
+            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
+            "session_id": "sess-alpha",
+            "branch": "agent/hub-t001"
+        }),
     )
     .await;
-    assert_eq!(st_claim, StatusCode::OK);
     assert_eq!(claim_resp.claim.host_id.as_deref(), Some("sat-alpha"));
     let claim_id = claim_resp.claim.claim_id.clone();
 
-    let (st_show, show_resp): (_, HubTaskShowResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/tasks/{target_tid}"),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_show, StatusCode::OK);
+    let show_resp: HubTaskShowResponseV2 =
+        hub_get(&router, &format!("{base}/tasks/{target_tid}")).await;
     assert_eq!(
         show_resp.task.active_claim_host_id.as_deref(),
         Some("sat-alpha")
     );
 
-    let (st_pkt, pkt_resp): (_, HubPacketResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/tasks/{target_tid}/packet"),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_pkt, StatusCode::OK);
+    let pkt_resp: HubPacketResponseV2 =
+        hub_get(&router, &format!("{base}/tasks/{target_tid}/packet")).await;
     assert_eq!(
         pkt_resp
             .active_claim
@@ -11588,158 +9812,109 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
         Some("sat-alpha")
     );
 
-    let (st_ask, ask_resp): (_, HubAskQuestionResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/{target_tid}/ask"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "agent-alpha",
-                    "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
-                    "claim_id": claim_id,
-                    "question": "Keep default timeout?",
-                    "assumption": "Yes, keep 60s.",
-                    "block_task": false
-                }),
-            ))
-            .await
-            .unwrap(),
+    let ask_resp: HubAskQuestionResponseV2 = hub_post(
+        &router,
+        &format!("{base}/tasks/{target_tid}/ask"),
+        &json!({
+            "actor": "agent-alpha",
+            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
+            "claim_id": claim_id,
+            "question": "Keep default timeout?",
+            "assumption": "Yes, keep 60s.",
+            "block_task": false
+        }),
     )
     .await;
-    assert_eq!(st_ask, StatusCode::OK);
     let qid = ask_resp.question.question_id.clone();
 
-    let (st_ans, ans_resp): (_, HubAnswerQuestionResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/questions/{qid}/answer"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "owner",
-                    "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
-                    "decision": "agree",
-                    "answer": "Yes, keep 60s."
-                }),
-            ))
-            .await
-            .unwrap(),
+    let ans_resp: HubAnswerQuestionResponseV2 = hub_post(
+        &router,
+        &format!("{base}/questions/{qid}/answer"),
+        &json!({
+            "actor": "owner",
+            "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
+            "decision": "agree",
+            "answer": "Yes, keep 60s."
+        }),
     )
     .await;
-    assert_eq!(st_ans, StatusCode::OK);
     assert!(!ans_resp.disagrees);
 
     let commit_sha = "1111111111111111111111111111111111111111";
-    let (st_sub, sub_resp): (_, HubSubmitResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/{target_tid}/submit"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "agent-alpha",
-                    "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
-                    "claim_id": claim_id,
-                    "summary": "Implemented HTTP router on satellite host.",
-                    "files_changed": ["crates/anvil-server/src/lib.rs"],
-                    "commit_sha": commit_sha,
-                    "commands_run": [{
-                        "command": "cargo test -p anvil-server",
-                        "exit_code": 0,
-                        "stdout_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                        "stderr_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                        "duration_ms": 250
-                    }],
-                    "pushed_commit_verified": false
-                }),
-            ))
-            .await
-            .unwrap(),
+    let sub_resp: HubSubmitResponseV2 = hub_post(
+        &router,
+        &format!("{base}/tasks/{target_tid}/submit"),
+        &json!({
+            "actor": "agent-alpha",
+            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
+            "claim_id": claim_id,
+            "summary": "Implemented HTTP router on satellite host.",
+            "files_changed": ["crates/anvil-server/src/lib.rs"],
+            "commit_sha": commit_sha,
+            "commands_run": [{
+                "command": "cargo test -p anvil-server",
+                "exit_code": 0,
+                "stdout_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "stderr_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "duration_ms": 250
+            }],
+            "pushed_commit_verified": false
+        }),
     )
     .await;
-    assert_eq!(st_sub, StatusCode::OK);
     assert_eq!(sub_resp.status, TaskStatus::NeedsReview);
     assert_eq!(sub_resp.host_id, "sat-alpha");
 
-    let (st_apply, apply_resp): (_, HubApplyResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/{target_tid}/apply"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "reviewer-beta",
-                    "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
-                    "decision": "approved",
-                    "notes": "Verified clean."
-                }),
-            ))
-            .await
-            .unwrap(),
+    let apply_resp: HubApplyResponseV2 = hub_post(
+        &router,
+        &format!("{base}/tasks/{target_tid}/apply"),
+        &json!({
+            "actor": "reviewer-beta",
+            "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
+            "decision": "approved",
+            "notes": "Verified clean."
+        }),
     )
     .await;
-    assert_eq!(st_apply, StatusCode::OK);
     assert_eq!(apply_resp.decision, HubApplyDecisionV2::Approved);
     assert_eq!(apply_resp.status, TaskStatus::Done);
 
     // 7. Claim + release standalone task
-    let (st_c2, c2): (_, HubClaimResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/{added_tid}/claim"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "agent-alpha",
-                    "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" }
-                }),
-            ))
-            .await
-            .unwrap(),
+    let c2: HubClaimResponseV2 = hub_post(
+        &router,
+        &format!("{base}/tasks/{added_tid}/claim"),
+        &json!({
+            "actor": "agent-alpha",
+            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" }
+        }),
     )
     .await;
-    assert_eq!(st_c2, StatusCode::OK);
 
-    let (st_rel, rel_resp): (_, HubReleaseResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/{added_tid}/release"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "agent-alpha",
-                    "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
-                    "claim_id": c2.claim.claim_id,
-                    "reason": "Handing off"
-                }),
-            ))
-            .await
-            .unwrap(),
+    let rel_resp: HubReleaseResponseV2 = hub_post(
+        &router,
+        &format!("{base}/tasks/{added_tid}/release"),
+        &json!({
+            "actor": "agent-alpha",
+            "host": { "host_id": "sat-alpha", "os": "linux", "arch": "x86_64" },
+            "claim_id": c2.claim.claim_id,
+            "reason": "Handing off"
+        }),
     )
     .await;
-    assert_eq!(st_rel, StatusCode::OK);
     assert_eq!(rel_resp.status, TaskStatus::Ready);
 
     // 8. Close PRD
-    let (st_close, close_resp): (_, HubPrdCloseResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/prds/hub-demo/close"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "owner",
-                    "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
-                    "resolution": "archived",
-                    "reason": "Completed hub demo."
-                }),
-            ))
-            .await
-            .unwrap(),
+    let close_resp: HubPrdCloseResponseV2 = hub_post(
+        &router,
+        &format!("{base}/prds/hub-demo/close"),
+        &json!({
+            "actor": "owner",
+            "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
+            "resolution": "archived",
+            "reason": "Completed hub demo."
+        }),
     )
     .await;
-    assert_eq!(st_close, StatusCode::OK);
     assert_eq!(close_resp.prd.status, PrdStatus::Archived);
 }
 
@@ -11849,15 +10024,15 @@ async fn t005_hub_single_writer_arbitration_and_host_custody_and_lease_expiry() 
         ),
     ] {
         let (st, err): (_, HubErrorEnvelopeV2) = read_json(
-            router
-                .clone()
-                .oneshot(hub_post_req(
+            send(
+                &router,
+                hub_post_req(
                     &format!("{base}/tasks/T001/{suffix}"),
                     Some(HUB_TEST_API_KEY),
                     &body,
-                ))
-                .await
-                .unwrap(),
+                ),
+            )
+            .await,
         )
         .await;
         assert_eq!(
@@ -11877,26 +10052,23 @@ async fn t005_hub_single_writer_arbitration_and_host_custody_and_lease_expiry() 
     }
 
     // Wrong actor on the winning host is also rejected with host_custody_mismatch.
-    let (st_wrong_actor, err_wrong_actor): (_, HubErrorEnvelopeV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/T001/submit"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "impostor-actor",
-                    "host": { "host_id": winning_host, "os": "linux", "arch": "x86_64" },
-                    "claim_id": winning_cid,
-                    "summary": "Impostor submit",
-                    "files_changed": [],
-                    "commands_run": []
-                }),
-            ))
-            .await
-            .unwrap(),
+    let err_wrong_actor: HubErrorEnvelopeV2 = expect_json(
+        &router,
+        hub_post_req(
+            &format!("{base}/tasks/T001/submit"),
+            Some(HUB_TEST_API_KEY),
+            &json!({
+                "actor": "impostor-actor",
+                "host": { "host_id": winning_host, "os": "linux", "arch": "x86_64" },
+                "claim_id": winning_cid,
+                "summary": "Impostor submit",
+                "files_changed": [],
+                "commands_run": []
+            }),
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st_wrong_actor, StatusCode::CONFLICT);
     assert_eq!(
         err_wrong_actor.error.code,
         HubErrorCodeV2::HostCustodyMismatch
@@ -11926,26 +10098,23 @@ async fn t005_hub_single_writer_arbitration_and_host_custody_and_lease_expiry() 
         )
         .unwrap();
 
-    let (st_exp, err_exp): (_, HubErrorEnvelopeV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/T002/submit"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "agent-stale",
-                    "host": { "host_id": "host-stale", "os": "linux", "arch": "x86_64" },
-                    "claim_id": expired_cid.as_str(),
-                    "summary": "Late submit",
-                    "files_changed": [],
-                    "commands_run": []
-                }),
-            ))
-            .await
-            .unwrap(),
+    let err_exp: HubErrorEnvelopeV2 = expect_json(
+        &router,
+        hub_post_req(
+            &format!("{base}/tasks/T002/submit"),
+            Some(HUB_TEST_API_KEY),
+            &json!({
+                "actor": "agent-stale",
+                "host": { "host_id": "host-stale", "os": "linux", "arch": "x86_64" },
+                "claim_id": expired_cid.as_str(),
+                "summary": "Late submit",
+                "files_changed": [],
+                "commands_run": []
+            }),
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st_exp, StatusCode::CONFLICT);
     assert_eq!(err_exp.error.code, HubErrorCodeV2::LeaseExpired);
     assert_eq!(err_exp.error.claim_id.as_deref(), Some("CLM-expired0001"));
     assert!(err_exp.error.lease_expires_at.is_some());
@@ -11953,35 +10122,22 @@ async fn t005_hub_single_writer_arbitration_and_host_custody_and_lease_expiry() 
     // 4. Read-only Hub session rejects Hub writes with 403 read_only_session while allowing GET.
     let ro_server = build_hub_server(&h, false);
     let ro_router = ro_server.router();
-    let (st_ro_get, _): (_, anvil_protocol::v2::HubStatusResponseV2) = read_json(
-        ro_router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/status"),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
+    let _: anvil_protocol::v2::HubStatusResponseV2 =
+        hub_get(&ro_router, &format!("{base}/status")).await;
+    let err_ro_post: HubErrorEnvelopeV2 = expect_json(
+        &ro_router,
+        hub_post_req(
+            &format!("{base}/tasks/add"),
+            Some(HUB_TEST_API_KEY),
+            &json!({
+                "actor": "agent-a",
+                "host": { "host_id": "host-alpha" },
+                "title": "Should fail read-only"
+            }),
+        ),
+        StatusCode::FORBIDDEN,
     )
     .await;
-    assert_eq!(st_ro_get, StatusCode::OK);
-    let (st_ro_post, err_ro_post): (_, HubErrorEnvelopeV2) = read_json(
-        ro_router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/add"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "agent-a",
-                    "host": { "host_id": "host-alpha" },
-                    "title": "Should fail read-only"
-                }),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_ro_post, StatusCode::FORBIDDEN);
     assert_eq!(err_ro_post.error.code, HubErrorCodeV2::ReadOnlySession);
 }
 
@@ -12055,89 +10211,61 @@ async fn t005_hub_require_pushed_commit_enforces_remote_push_before_approval() {
     // Resolve using the configured canonical hub_project key!
     let base = "/api/v2/hub/projects/org-demo-pushed";
 
-    let (st_status, status_resp): (_, HubStatusResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/status"),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_status, StatusCode::OK);
+    let status_resp: HubStatusResponseV2 = hub_get(&router, &format!("{base}/status")).await;
     assert!(status_resp.require_pushed_commit);
     assert_eq!(status_resp.project_key, "org-demo-pushed");
 
     // Claim & submit T001 referencing the unpushed commit.
-    let (st_claim, claim_resp): (_, HubClaimResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/T001/claim"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "agent-push",
-                    "host": { "host_id": "sat-push", "os": "linux", "arch": "x86_64" }
-                }),
-            ))
-            .await
-            .unwrap(),
+    let claim_resp: HubClaimResponseV2 = hub_post(
+        &router,
+        &format!("{base}/tasks/T001/claim"),
+        &json!({
+            "actor": "agent-push",
+            "host": { "host_id": "sat-push", "os": "linux", "arch": "x86_64" }
+        }),
     )
     .await;
-    assert_eq!(st_claim, StatusCode::OK);
 
-    let (st_sub, _): (_, HubSubmitResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/T001/submit"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "agent-push",
-                    "host": { "host_id": "sat-push", "os": "linux", "arch": "x86_64" },
-                    "claim_id": claim_resp.claim.claim_id,
-                    "summary": "Ready for review",
-                    "files_changed": ["crates/anvil-server/src/lib.rs"],
-                    "commit_sha": unpushed_sha,
-                    "commands_run": [{
-                        "command": "cargo test -p anvil-server",
-                        "exit_code": 0,
-                        "stdout_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                        "stderr_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                        "duration_ms": 180
-                    }],
-                    "pushed_commit_verified": false
-                }),
-            ))
-            .await
-            .unwrap(),
+    let _: HubSubmitResponseV2 = hub_post(
+        &router,
+        &format!("{base}/tasks/T001/submit"),
+        &json!({
+            "actor": "agent-push",
+            "host": { "host_id": "sat-push", "os": "linux", "arch": "x86_64" },
+            "claim_id": claim_resp.claim.claim_id,
+            "summary": "Ready for review",
+            "files_changed": ["crates/anvil-server/src/lib.rs"],
+            "commit_sha": unpushed_sha,
+            "commands_run": [{
+                "command": "cargo test -p anvil-server",
+                "exit_code": 0,
+                "stdout_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "stderr_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "duration_ms": 180
+            }],
+            "pushed_commit_verified": false
+        }),
     )
     .await;
-    assert_eq!(st_sub, StatusCode::OK);
 
     // F001 regression: passing a DIFFERENT, already-pushed commit_sha in the apply request
     // must NEVER bypass verification of the reviewed evidence's unpushed commit!
-    let (st_spoofed, err_spoofed): (_, HubErrorEnvelopeV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/T001/apply"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "reviewer",
-                    "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
-                    "decision": "approved",
-                    "commit_sha": initial_pushed_sha,
-                    "pushed_commit_verified": true
-                }),
-            ))
-            .await
-            .unwrap(),
+    let err_spoofed: HubErrorEnvelopeV2 = expect_json(
+        &router,
+        hub_post_req(
+            &format!("{base}/tasks/T001/apply"),
+            Some(HUB_TEST_API_KEY),
+            &json!({
+                "actor": "reviewer",
+                "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
+                "decision": "approved",
+                "commit_sha": initial_pushed_sha,
+                "pushed_commit_verified": true
+            }),
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st_spoofed, StatusCode::CONFLICT);
     assert_eq!(err_spoofed.error.code, HubErrorCodeV2::StateConflict);
     assert_eq!(
         err_spoofed.error.expected_commit_sha.as_deref(),
@@ -12149,24 +10277,21 @@ async fn t005_hub_require_pushed_commit_enforces_remote_push_before_approval() {
     );
 
     // Attempt approval BEFORE pushing (with commit_sha omitted, resolving from evidence): must fail closed!
-    let (st_unpushed_omitted, err_unpushed_omitted): (_, HubErrorEnvelopeV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/T001/apply"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "reviewer",
-                    "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
-                    "decision": "approved",
-                    "pushed_commit_verified": true
-                }),
-            ))
-            .await
-            .unwrap(),
+    let err_unpushed_omitted: HubErrorEnvelopeV2 = expect_json(
+        &router,
+        hub_post_req(
+            &format!("{base}/tasks/T001/apply"),
+            Some(HUB_TEST_API_KEY),
+            &json!({
+                "actor": "reviewer",
+                "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
+                "decision": "approved",
+                "pushed_commit_verified": true
+            }),
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st_unpushed_omitted, StatusCode::CONFLICT);
     assert_eq!(
         err_unpushed_omitted.error.code,
         HubErrorCodeV2::CommitNotPushed
@@ -12177,25 +10302,22 @@ async fn t005_hub_require_pushed_commit_enforces_remote_push_before_approval() {
     );
 
     // Attempt approval BEFORE pushing (with matching unpushed commit_sha): must fail closed!
-    let (st_unpushed, err_unpushed): (_, HubErrorEnvelopeV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/T001/apply"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "reviewer",
-                    "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
-                    "decision": "approved",
-                    "commit_sha": unpushed_sha,
-                    "pushed_commit_verified": true
-                }),
-            ))
-            .await
-            .unwrap(),
+    let err_unpushed: HubErrorEnvelopeV2 = expect_json(
+        &router,
+        hub_post_req(
+            &format!("{base}/tasks/T001/apply"),
+            Some(HUB_TEST_API_KEY),
+            &json!({
+                "actor": "reviewer",
+                "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
+                "decision": "approved",
+                "commit_sha": unpushed_sha,
+                "pushed_commit_verified": true
+            }),
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st_unpushed, StatusCode::CONFLICT);
     assert_eq!(err_unpushed.error.code, HubErrorCodeV2::CommitNotPushed);
     assert_eq!(
         err_unpushed.error.expected_commit_sha.as_deref(),
@@ -12208,24 +10330,17 @@ async fn t005_hub_require_pushed_commit_enforces_remote_push_before_approval() {
 
     // Push the commit to origin, then approve without repeating commit_sha -> resolves evidence commit and succeeds!
     run_git(&h.repo_root, &["push", "origin", "main"]);
-    let (st_pushed, apply_resp): (_, HubApplyResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/T001/apply"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "reviewer",
-                    "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
-                    "decision": "approved",
-                    "pushed_commit_verified": false
-                }),
-            ))
-            .await
-            .unwrap(),
+    let apply_resp: HubApplyResponseV2 = hub_post(
+        &router,
+        &format!("{base}/tasks/T001/apply"),
+        &json!({
+            "actor": "reviewer",
+            "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
+            "decision": "approved",
+            "pushed_commit_verified": false
+        }),
     )
     .await;
-    assert_eq!(st_pushed, StatusCode::OK);
     assert!(apply_resp.pushed_commit_verified);
     assert_eq!(
         apply_resp.commit_sha.as_deref(),
@@ -12250,93 +10365,52 @@ async fn t005_hub_review_findings_f002_f003_f004_f005_regressions() {
     let base = "/api/v2/hub/projects/demo-proj";
 
     // --- F002: task_type persists & round-trips for both PRD-scoped and unplanned tasks ---
-    let (st_prd_bugfix, prd_bugfix): (_, HubAddTaskResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/add"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "agent-1",
-                    "host": { "host_id": "sat-1" },
-                    "prd_id": "PRD-default",
-                    "title": "Fix header parsing bug",
-                    "description": "Reject malformed headers cleanly.",
-                    "priority": "high",
-                    "task_type": "bugfix",
-                    "conflict_files": ["crates/anvil-server/src/security.rs"],
-                    "verification_commands": ["cargo test -p anvil-server"]
-                }),
-            ))
-            .await
-            .unwrap(),
+    let prd_bugfix: HubAddTaskResponseV2 = hub_post(
+        &router,
+        &format!("{base}/tasks/add"),
+        &json!({
+            "actor": "agent-1",
+            "host": { "host_id": "sat-1" },
+            "prd_id": "PRD-default",
+            "title": "Fix header parsing bug",
+            "description": "Reject malformed headers cleanly.",
+            "priority": "high",
+            "task_type": "bugfix",
+            "conflict_files": ["crates/anvil-server/src/security.rs"],
+            "verification_commands": ["cargo test -p anvil-server"]
+        }),
     )
     .await;
-    assert_eq!(st_prd_bugfix, StatusCode::OK);
     assert_eq!(prd_bugfix.task.task_type, TaskType::Bugfix);
 
-    let (st_small_refactor, small_refactor): (_, HubAddTaskResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/tasks/add"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "agent-1",
-                    "host": { "host_id": "sat-1" },
-                    "title": "Refactor helper",
-                    "task_type": "refactor",
-                    "conflict_files": ["crates/anvil-server/src/hub.rs"],
-                    "verification_commands": ["cargo test -p anvil-server"]
-                }),
-            ))
-            .await
-            .unwrap(),
+    let small_refactor: HubAddTaskResponseV2 = hub_post(
+        &router,
+        &format!("{base}/tasks/add"),
+        &json!({
+            "actor": "agent-1",
+            "host": { "host_id": "sat-1" },
+            "title": "Refactor helper",
+            "task_type": "refactor",
+            "conflict_files": ["crates/anvil-server/src/hub.rs"],
+            "verification_commands": ["cargo test -p anvil-server"]
+        }),
     )
     .await;
-    assert_eq!(st_small_refactor, StatusCode::OK);
     assert_eq!(small_refactor.task.task_type, TaskType::Refactor);
 
     // Verify round-trip via GET /tasks/{id}, GET /tasks, and GET /tasks/{id}/packet.
-    let (st_show_bf, show_bf): (_, HubTaskShowResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/tasks/{}", prd_bugfix.task.id),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_show_bf, StatusCode::OK);
+    let show_bf: HubTaskShowResponseV2 =
+        hub_get(&router, &format!("{base}/tasks/{}", prd_bugfix.task.id)).await;
     assert_eq!(show_bf.task.task_type, TaskType::Bugfix);
 
-    let (st_pkt_rf, pkt_rf): (_, HubPacketResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/tasks/{}/packet", small_refactor.task.id),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
+    let pkt_rf: HubPacketResponseV2 = hub_get(
+        &router,
+        &format!("{base}/tasks/{}/packet", small_refactor.task.id),
     )
     .await;
-    assert_eq!(st_pkt_rf, StatusCode::OK);
     assert_eq!(pkt_rf.task.task_type, TaskType::Refactor);
 
-    let (_, list_before): (_, HubTaskListResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/tasks"),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let list_before: HubTaskListResponseV2 = hub_get(&router, &format!("{base}/tasks")).await;
     assert!(
         list_before
             .tasks
@@ -12413,15 +10487,15 @@ async fn t005_hub_review_findings_f002_f003_f004_f005_regressions() {
         ),
     ] {
         let (st, err): (_, HubErrorEnvelopeV2) = read_json(
-            router
-                .clone()
-                .oneshot(hub_post_req(
+            send(
+                &router,
+                hub_post_req(
                     &format!("{base}/tasks/add"),
                     Some(HUB_TEST_API_KEY),
                     &payload,
-                ))
-                .await
-                .unwrap(),
+                ),
+            )
+            .await,
         )
         .await;
         assert_eq!(
@@ -12432,17 +10506,7 @@ async fn t005_hub_review_findings_f002_f003_f004_f005_regressions() {
         assert_eq!(err.error.code, HubErrorCodeV2::InvalidRequest);
     }
 
-    let (_, list_after_f003): (_, HubTaskListResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/tasks"),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let list_after_f003: HubTaskListResponseV2 = hub_get(&router, &format!("{base}/tasks")).await;
     assert_eq!(
         list_after_f003.total, count_before_f003,
         "rejected unplanned tasks must not mutate store"
@@ -12551,80 +10615,56 @@ Keep this task.
 - `cargo test -p anvil-server`
 "#;
 
-    let (st_p1, _): (_, HubPrdParseResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/prds/plan-reg/parse"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "owner",
-                    "host": { "host_id": "hub-node" },
-                    "markdown": prd_v1
-                }),
-            ))
-            .await
-            .unwrap(),
+    let _: HubPrdParseResponseV2 = hub_post(
+        &router,
+        &format!("{base}/prds/plan-reg/parse"),
+        &json!({
+            "actor": "owner",
+            "host": { "host_id": "hub-node" },
+            "markdown": prd_v1
+        }),
     )
     .await;
-    assert_eq!(st_p1, StatusCode::OK);
 
-    let (st_a1, _): (_, HubPrdApproveResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/prds/plan-reg/approve"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "owner",
-                    "host": { "host_id": "hub-node" },
-                    "action": "approve"
-                }),
-            ))
-            .await
-            .unwrap(),
+    let _: HubPrdApproveResponseV2 = hub_post(
+        &router,
+        &format!("{base}/prds/plan-reg/approve"),
+        &json!({
+            "actor": "owner",
+            "host": { "host_id": "hub-node" },
+            "action": "approve"
+        }),
     )
     .await;
-    assert_eq!(st_a1, StatusCode::OK);
 
     // F005: prune_force=true must fail closed with 400 and never alter ID qualification.
-    let (st_pf, err_pf): (_, HubErrorEnvelopeV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/prds/plan-reg/plan"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "owner",
-                    "host": { "host_id": "hub-node" },
-                    "prune_force": true
-                }),
-            ))
-            .await
-            .unwrap(),
+    let err_pf: HubErrorEnvelopeV2 = expect_json(
+        &router,
+        hub_post_req(
+            &format!("{base}/prds/plan-reg/plan"),
+            Some(HUB_TEST_API_KEY),
+            &json!({
+                "actor": "owner",
+                "host": { "host_id": "hub-node" },
+                "prune_force": true
+            }),
+        ),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(st_pf, StatusCode::BAD_REQUEST);
     assert_eq!(err_pf.error.code, HubErrorCodeV2::InvalidRequest);
 
     // Plan v1 normally (prune_force: false) -> creates 2 tasks.
-    let (st_plan1, plan1): (_, HubPlanResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/prds/plan-reg/plan"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "owner",
-                    "host": { "host_id": "hub-node" },
-                    "prune_force": false
-                }),
-            ))
-            .await
-            .unwrap(),
+    let plan1: HubPlanResponseV2 = hub_post(
+        &router,
+        &format!("{base}/prds/plan-reg/plan"),
+        &json!({
+            "actor": "owner",
+            "host": { "host_id": "hub-node" },
+            "prune_force": false
+        }),
     )
     .await;
-    assert_eq!(st_plan1, StatusCode::OK);
     assert_eq!(plan1.created_tasks.len(), 2);
     let kept_tid = plan1
         .created_tasks
@@ -12640,35 +10680,15 @@ Keep this task.
         .expect("T002 created");
 
     // F006 regression: PRD parse -> approve -> plan -> show preserves non-feature task_type!
-    let (st_show_t1, show_t1): (_, HubTaskShowResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/tasks/{kept_tid}"),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_show_t1, StatusCode::OK);
+    let show_t1: HubTaskShowResponseV2 =
+        hub_get(&router, &format!("{base}/tasks/{kept_tid}")).await;
     assert_eq!(
         show_t1.task.task_type,
         TaskType::Bugfix,
         "planned task T001 must preserve parsed Type: bugfix"
     );
-    let (st_show_t2, show_t2): (_, HubTaskShowResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/tasks/{removed_tid}"),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st_show_t2, StatusCode::OK);
+    let show_t2: HubTaskShowResponseV2 =
+        hub_get(&router, &format!("{base}/tasks/{removed_tid}")).await;
     assert_eq!(
         show_t2.task.task_type,
         TaskType::Modify,
@@ -12676,59 +10696,38 @@ Keep this task.
     );
 
     // Revise PRD to remove T002, approve revision 2, and re-plan -> pruned_task_ids reports T002!
-    let (st_p2, _): (_, HubPrdParseResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/prds/plan-reg/parse"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "owner",
-                    "host": { "host_id": "hub-node" },
-                    "markdown": prd_v2
-                }),
-            ))
-            .await
-            .unwrap(),
+    let _: HubPrdParseResponseV2 = hub_post(
+        &router,
+        &format!("{base}/prds/plan-reg/parse"),
+        &json!({
+            "actor": "owner",
+            "host": { "host_id": "hub-node" },
+            "markdown": prd_v2
+        }),
     )
     .await;
-    assert_eq!(st_p2, StatusCode::OK);
 
-    let (st_a2, _): (_, HubPrdApproveResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/prds/plan-reg/approve"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "owner",
-                    "host": { "host_id": "hub-node" },
-                    "action": "approve"
-                }),
-            ))
-            .await
-            .unwrap(),
+    let _: HubPrdApproveResponseV2 = hub_post(
+        &router,
+        &format!("{base}/prds/plan-reg/approve"),
+        &json!({
+            "actor": "owner",
+            "host": { "host_id": "hub-node" },
+            "action": "approve"
+        }),
     )
     .await;
-    assert_eq!(st_a2, StatusCode::OK);
 
-    let (st_plan2, plan2): (_, HubPlanResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/prds/plan-reg/plan"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "owner",
-                    "host": { "host_id": "hub-node" },
-                    "prune_force": false
-                }),
-            ))
-            .await
-            .unwrap(),
+    let plan2: HubPlanResponseV2 = hub_post(
+        &router,
+        &format!("{base}/prds/plan-reg/plan"),
+        &json!({
+            "actor": "owner",
+            "host": { "host_id": "hub-node" },
+            "prune_force": false
+        }),
     )
     .await;
-    assert_eq!(st_plan2, StatusCode::OK);
     assert_eq!(
         plan2.pruned_task_ids,
         vec![removed_tid],
@@ -12740,101 +10739,52 @@ Keep this task.
     let prd_v3_type_only = prd_v2.replace("**Type:** feature", "**Type:** bugfix");
     // In prd_v2 T001 was already `feature` (was `bugfix` in prd_v1, revised to `feature` in prd_v2).
     // Assert prd_v2 revised T001 back to `feature`, then prd_v3 type-only revises it to `bugfix`!
-    let (_, show_v2): (_, HubTaskShowResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/tasks/{kept_tid}"),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let show_v2: HubTaskShowResponseV2 =
+        hub_get(&router, &format!("{base}/tasks/{kept_tid}")).await;
     assert_eq!(
         show_v2.task.task_type,
         TaskType::Feature,
         "rev 2 changed T001 from bugfix to feature"
     );
 
-    let (st_p3, _): (_, HubPrdParseResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/prds/plan-reg/parse"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "owner",
-                    "host": { "host_id": "hub-node" },
-                    "markdown": prd_v3_type_only
-                }),
-            ))
-            .await
-            .unwrap(),
+    let _: HubPrdParseResponseV2 = hub_post(
+        &router,
+        &format!("{base}/prds/plan-reg/parse"),
+        &json!({
+            "actor": "owner",
+            "host": { "host_id": "hub-node" },
+            "markdown": prd_v3_type_only
+        }),
     )
     .await;
-    assert_eq!(st_p3, StatusCode::OK);
 
-    let (st_a3, _): (_, HubPrdApproveResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/prds/plan-reg/approve"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "owner",
-                    "host": { "host_id": "hub-node" },
-                    "action": "approve"
-                }),
-            ))
-            .await
-            .unwrap(),
+    let _: HubPrdApproveResponseV2 = hub_post(
+        &router,
+        &format!("{base}/prds/plan-reg/approve"),
+        &json!({
+            "actor": "owner",
+            "host": { "host_id": "hub-node" },
+            "action": "approve"
+        }),
     )
     .await;
-    assert_eq!(st_a3, StatusCode::OK);
 
-    let (st_plan3, _): (_, HubPlanResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_post_req(
-                &format!("{base}/prds/plan-reg/plan"),
-                Some(HUB_TEST_API_KEY),
-                &json!({
-                    "actor": "owner",
-                    "host": { "host_id": "hub-node" },
-                    "prune_force": false
-                }),
-            ))
-            .await
-            .unwrap(),
+    let _: HubPlanResponseV2 = hub_post(
+        &router,
+        &format!("{base}/prds/plan-reg/plan"),
+        &json!({
+            "actor": "owner",
+            "host": { "host_id": "hub-node" },
+            "prune_force": false
+        }),
     )
     .await;
-    assert_eq!(st_plan3, StatusCode::OK);
 
-    let (_, show_v3): (_, HubTaskShowResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/tasks/{kept_tid}"),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let show_v3: HubTaskShowResponseV2 =
+        hub_get(&router, &format!("{base}/tasks/{kept_tid}")).await;
     assert_eq!(show_v3.task.task_type, TaskType::Bugfix);
 
-    let (_, list_v3): (_, HubTaskListResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/tasks"),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let list_v3: HubTaskListResponseV2 = hub_get(&router, &format!("{base}/tasks")).await;
     assert!(
         list_v3
             .tasks
@@ -12842,16 +10792,7 @@ Keep this task.
             .any(|t| t.id == kept_tid && t.task_type == TaskType::Bugfix)
     );
 
-    let (_, pkt_v3): (_, HubPacketResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(hub_get_req(
-                &format!("{base}/tasks/{kept_tid}/packet"),
-                Some(HUB_TEST_API_KEY),
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let pkt_v3: HubPacketResponseV2 =
+        hub_get(&router, &format!("{base}/tasks/{kept_tid}/packet")).await;
     assert_eq!(pkt_v3.task.task_type, TaskType::Bugfix);
 }
