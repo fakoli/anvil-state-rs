@@ -1791,7 +1791,7 @@ fn read_plan_source(
     repo: &EnrolledRepository,
     id: &anvil_core::PrdId,
 ) -> Result<PlanSource, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let forbidden = repo.forbidden_paths();
     let prd = anvil_store::PrdView::load(conn, id)
         .map_err(|error| crate::error::map_store_error(&error, &forbidden))?;
     plan::require_approved(&prd).map_err(action_error)?;

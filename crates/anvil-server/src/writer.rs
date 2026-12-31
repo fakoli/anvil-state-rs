@@ -506,7 +506,7 @@ fn handle_command(
                 &expected_source_sha256,
             );
             if res.is_ok() {
-                let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+                let forbidden = repo.forbidden_paths();
                 host_logs.record_with_forbidden_paths(
                     HostLogSourceV2::Controller,
                     HostLogLevelV2::Info,
@@ -602,10 +602,7 @@ fn handle_command(
             let target_label = op.target_label();
             let res = execute_hub_write(backends, &resolved, *op);
             if res.is_ok() {
-                let forbidden = [
-                    resolved.repo.repo_root.as_path(),
-                    resolved.repo.state_dir.as_path(),
-                ];
+                let forbidden = resolved.repo.forbidden_paths();
                 host_logs.record_with_forbidden_paths(
                     HostLogSourceV2::Controller,
                     HostLogLevelV2::Info,
@@ -632,7 +629,7 @@ fn exec_answer_question(
     decision: QuestionAnswerDecisionV2,
     answer: &str,
 ) -> Result<QuestionAnswerOutcomeV2, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let forbidden = repo.forbidden_paths();
     let store = backends
         .open_local_store(&repo.id, &repo.state_dir)
         .map_err(|e| map_store_error(&e, &forbidden))?;
@@ -702,7 +699,7 @@ fn exec_decide_closing_finding(
     decision: ClosingOwnerDecisionKind,
     reason: &str,
 ) -> Result<ClosingFindingDecisionOutcomeV2, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let forbidden = repo.forbidden_paths();
     anvil_actions::require_not_closing_process("closing:owner_decision").map_err(action_error)?;
 
     let trimmed_reason = reason.trim();
@@ -872,7 +869,7 @@ fn exec_confirm_task_action(
     resolution: Option<CloseResolution>,
     duplicate_of: Option<String>,
 ) -> Result<ConfirmTaskActionOutcomeV2, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let forbidden = repo.forbidden_paths();
     if let Some(ref r) = reason {
         reject_secret_or_control(r, "reason")?;
     }
@@ -1308,7 +1305,7 @@ fn exec_confirm_claim_renew(
     expected_generation: u64,
     lease_ttl_secs: i64,
 ) -> Result<ClaimRenewOutcomeV2, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let forbidden = repo.forbidden_paths();
     let backend = backends
         .get_or_open(&repo.id, &repo.state_dir)
         .map_err(|e| map_store_error(&e, &forbidden))?;
@@ -1426,7 +1423,7 @@ fn exec_revise_task(
     expected_updated_at: Timestamp,
     req: &TaskReviseRequestV2,
 ) -> Result<u64, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let forbidden = repo.forbidden_paths();
     let store = backends
         .open_local_store(&repo.id, &repo.state_dir)
         .map_err(|e| map_store_error(&e, &forbidden))?;
@@ -1496,7 +1493,7 @@ fn exec_confirm_prd_create(
     prd_id: &str,
     markdown: &str,
 ) -> Result<PrdDocumentResponseV2, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let forbidden = repo.forbidden_paths();
     let backend = backends
         .get_or_open(&repo.id, &repo.state_dir)
         .map_err(|e| map_store_error(&e, &forbidden))?;
@@ -1526,7 +1523,7 @@ fn exec_revise_prd(
     expected_source_digest: Option<&str>,
     markdown: &str,
 ) -> Result<PrdDocumentResponseV2, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let forbidden = repo.forbidden_paths();
     let backend = backends
         .get_or_open(&repo.id, &repo.state_dir)
         .map_err(|e| map_store_error(&e, &forbidden))?;
@@ -1585,7 +1582,7 @@ fn exec_confirm_prd_action(
     resolution: Option<&str>,
     notes: Option<String>,
 ) -> Result<PrdDocumentResponseV2, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let forbidden = repo.forbidden_paths();
     if let Some(ref n) = notes {
         reject_secret_or_control(n, "notes")?;
     }
@@ -1686,7 +1683,7 @@ fn exec_confirm_plan_prd(
     expected_revision: u64,
     expected_source_sha256: &str,
 ) -> Result<PlanOutcomeV2, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let forbidden = repo.forbidden_paths();
     let store = backends
         .open_local_store(&repo.id, &repo.state_dir)
         .map_err(|e| map_store_error(&e, &forbidden))?;

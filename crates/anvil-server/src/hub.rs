@@ -34,7 +34,6 @@ use anvil_store::{
     SCHEMA_VERSION, Store, TaskQuestionView, TaskView, open_readonly_connection,
 };
 use axum::Json;
-use axum::body::Bytes;
 use axum::extract::{FromRequest, Path as AxumPath, Request, State};
 use axum::http::{StatusCode, Uri};
 use serde::de::DeserializeOwned;
@@ -42,7 +41,7 @@ use serde::de::DeserializeOwned;
 use crate::EnrolledRepository;
 use crate::backend::BackendRegistry;
 use crate::error::{HubApiError, map_hub_store_error, sanitize_message};
-use crate::routes::{AppState, parse_allowed_query_hub, reject_any_query_hub};
+use crate::routes::{AppState, StrictJson, parse_allowed_query_hub, reject_any_query_hub};
 use crate::settings::{
     ensure_no_symlink_under, reject_secret_or_control, reject_secret_or_control_multiline,
 };
@@ -63,32 +62,10 @@ where
     type Rejection = HubApiError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let bytes = Bytes::from_request(req, state).await.map_err(|rej| {
-            let text = rej.body_text();
-            if rej.status() == StatusCode::PAYLOAD_TOO_LARGE
-                || text.to_ascii_lowercase().contains("length limit")
-            {
-                HubApiError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    HubErrorCodeV2::InvalidRequest,
-                    "Request body exceeds configured byte limit.",
-                )
-            } else {
-                HubApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    HubErrorCodeV2::InvalidRequest,
-                    text,
-                )
-            }
-        })?;
-        let parsed = serde_json::from_slice::<T>(&bytes).map_err(|err| {
-            HubApiError::new(
-                StatusCode::BAD_REQUEST,
-                HubErrorCodeV2::InvalidRequest,
-                format!("Invalid JSON body: {err}"),
-            )
-        })?;
-        Ok(Self(parsed))
+        StrictJson::<T>::from_request(req, state)
+            .await
+            .map(|StrictJson(value)| Self(value))
+            .map_err(HubApiError::from_api_error)
     }
 }
 
@@ -292,51 +269,48 @@ fn canonical_project_key_for_repo(repo: &EnrolledRepository, config: &AnvilConfi
     repo.project_id.clone()
 }
 
+impl ResolvedHubProject {
+    fn load(repo: EnrolledRepository) -> Result<Self, HubApiError> {
+        let config = load_effective_repo_config(&repo, &repo.forbidden_paths())?;
+        let project_key = canonical_project_key_for_repo(&repo, &config);
+        Ok(Self {
+            repo,
+            project_key,
+            config,
+        })
+    }
+
+    fn open_store(&self, backends: &BackendRegistry) -> Result<Store, HubApiError> {
+        backends
+            .open_local_store(&self.repo.id, &self.repo.state_dir)
+            .map_err(|err| map_hub_store_error(&err, &self.repo.forbidden_paths()))
+    }
+}
+
 fn resolve_hub_project(
     state: &AppState,
     raw_project_key: &str,
 ) -> Result<ResolvedHubProject, HubApiError> {
     let trimmed = raw_project_key.trim();
     if trimmed.is_empty() {
-        return Err(HubApiError::new(
-            StatusCode::BAD_REQUEST,
-            HubErrorCodeV2::InvalidRequest,
+        return Err(HubApiError::invalid_request(
             "Project key must not be empty.",
         ));
     }
     reject_secret_or_control(trimmed, "project_key").map_err(HubApiError::from_api_error)?;
 
-    let managed = state.workspaces.managed_repositories();
-    // Pass 1: exact enrolled repository_id or project_id match
-    for entry in &managed {
-        if entry.repo.id == trimmed || entry.repo.project_id == trimmed {
-            let forbidden = [
-                entry.repo.repo_root.as_path(),
-                entry.repo.state_dir.as_path(),
-            ];
-            let config = load_effective_repo_config(&entry.repo, &forbidden)?;
-            let canonical_key = canonical_project_key_for_repo(&entry.repo, &config);
-            return Ok(ResolvedHubProject {
-                repo: entry.repo.clone(),
-                project_key: canonical_key,
-                config,
-            });
-        }
+    let repos = state.workspaces.enrolled_repositories();
+    // Exact repository and project IDs take precedence over normalized Hub keys.
+    if let Some(repo) = repos
+        .iter()
+        .find(|repo| repo.id == trimmed || repo.project_id == trimmed)
+    {
+        return ResolvedHubProject::load(repo.clone());
     }
-    // Pass 2: canonical hub_project key match (explicit config or normalized git remote)
-    for entry in &managed {
-        let forbidden = [
-            entry.repo.repo_root.as_path(),
-            entry.repo.state_dir.as_path(),
-        ];
-        let config = load_effective_repo_config(&entry.repo, &forbidden)?;
-        let canonical_key = canonical_project_key_for_repo(&entry.repo, &config);
-        if canonical_key.eq_ignore_ascii_case(trimmed) {
-            return Ok(ResolvedHubProject {
-                repo: entry.repo.clone(),
-                project_key: canonical_key,
-                config,
-            });
+    for repo in repos {
+        let resolved = ResolvedHubProject::load(repo)?;
+        if resolved.project_key.eq_ignore_ascii_case(trimmed) {
+            return Ok(resolved);
         }
     }
 
@@ -382,12 +356,12 @@ fn current_state_version(store: &Store) -> u64 {
         .unwrap_or(0)
 }
 
-fn evidence_meta_for_claim(
+fn task_evidence_meta(
     store: &Store,
     task_id: &TaskId,
-    claim_id: &ClaimId,
+    claim_id: Option<&ClaimId>,
 ) -> (Option<String>, Option<String>) {
-    let event_commit = open_readonly_connection(&store.db_path())
+    let latest = open_readonly_connection(&store.db_path())
         .ok()
         .and_then(|conn| {
             let mut stmt = conn
@@ -402,19 +376,24 @@ fn evidence_meta_for_claim(
                 if let Ok(json) = row.get::<_, String>(0)
                     && let Ok(EventPayload::EvidenceSubmitted(data)) = serde_json::from_str(&json)
                     && data.task_id == *task_id
-                    && data.claim_id == *claim_id
+                    && claim_id.is_none_or(|id| data.claim_id == *id)
                 {
-                    return data
+                    let commit = data
                         .commit_sha
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
+                    return Some((data.claim_id, commit));
                 }
             }
             None
         });
-    let bundle = store.get_evidence_bundle(task_id, claim_id).ok();
+    let Some((claim_id, event_commit)) = latest.or_else(|| claim_id.cloned().map(|id| (id, None)))
+    else {
+        return (None, None);
+    };
+    let bundle = store.get_evidence_bundle(task_id, &claim_id).ok();
     let commit_sha = event_commit.or_else(|| {
         bundle.as_ref().and_then(|b| {
             b.diff_proofs
@@ -433,48 +412,17 @@ fn evidence_meta_for_claim(
     (commit_sha, digest)
 }
 
-fn latest_task_evidence_meta(store: &Store, task_id: &TaskId) -> (Option<String>, Option<String>) {
-    let latest_claim_id = open_readonly_connection(&store.db_path())
-        .ok()
-        .and_then(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT payload_json FROM events_index
-                     WHERE action = 'evidence_submitted'
-                     ORDER BY seq DESC",
-                )
-                .ok()?;
-            let mut rows = stmt.query([]).ok()?;
-            while let Ok(Some(row)) = rows.next() {
-                if let Ok(json) = row.get::<_, String>(0)
-                    && let Ok(EventPayload::EvidenceSubmitted(data)) = serde_json::from_str(&json)
-                    && data.task_id == *task_id
-                {
-                    return Some(data.claim_id);
-                }
-            }
-            None
-        });
-    match latest_claim_id {
-        Some(cid) => evidence_meta_for_claim(store, task_id, &cid),
-        None => (None, None),
-    }
-}
-
 fn parse_actor(raw: &str) -> Result<ActorId, HubApiError> {
     reject_secret_or_control(raw, "actor").map_err(HubApiError::from_api_error)?;
-    ActorId::new(raw.trim().to_owned()).map_err(|err| {
-        HubApiError::new(
-            StatusCode::BAD_REQUEST,
-            HubErrorCodeV2::InvalidRequest,
-            format!("Invalid actor: {err}"),
-        )
-    })
+    ActorId::new(raw.trim().to_owned())
+        .map_err(|err| HubApiError::invalid_request(format!("Invalid actor: {err}")))
 }
 
-fn parse_host_attribution(
+fn parse_identity(
+    actor: &str,
     host: &HubHostAttributionV2,
-) -> Result<(HostId, HostAttribution), HubApiError> {
+) -> Result<(ActorId, HostId, HostAttribution), HubApiError> {
+    let actor = parse_actor(actor)?;
     reject_secret_or_control(&host.host_id, "host.host_id").map_err(HubApiError::from_api_error)?;
     if let Some(os) = host.os.as_deref() {
         reject_secret_or_control(os, "host.os").map_err(HubApiError::from_api_error)?;
@@ -482,71 +430,72 @@ fn parse_host_attribution(
     if let Some(arch) = host.arch.as_deref() {
         reject_secret_or_control(arch, "host.arch").map_err(HubApiError::from_api_error)?;
     }
-    let host_id = HostId::new(host.host_id.trim().to_owned()).map_err(|err| {
-        HubApiError::new(
-            StatusCode::BAD_REQUEST,
-            HubErrorCodeV2::InvalidRequest,
-            format!("Invalid host_id: {err}"),
-        )
-    })?;
+    let host_id = HostId::new(host.host_id.trim().to_owned())
+        .map_err(|err| HubApiError::invalid_request(format!("Invalid host_id: {err}")))?;
     let attr = HostAttribution {
         host_id: Some(host_id.clone()),
         os: host.os.clone(),
         arch: host.arch.clone(),
     };
-    attr.validate().map_err(|err| {
-        HubApiError::new(
-            StatusCode::BAD_REQUEST,
-            HubErrorCodeV2::InvalidRequest,
-            format!("Invalid host attribution: {err}"),
-        )
-    })?;
-    Ok((host_id, attr))
+    attr.validate()
+        .map_err(|err| HubApiError::invalid_request(format!("Invalid host attribution: {err}")))?;
+    Ok((actor, host_id, attr))
 }
 
-fn resolve_task_id(
+fn resolve_task(
     store: &Store,
     raw_task_id: &str,
     forbidden: &[&Path],
-) -> Result<TaskId, HubApiError> {
+) -> Result<TaskView, HubApiError> {
     let trimmed = raw_task_id.trim();
     if trimmed.is_empty() {
-        return Err(HubApiError::new(
-            StatusCode::BAD_REQUEST,
-            HubErrorCodeV2::InvalidRequest,
-            "task_id must not be empty.",
-        ));
+        return Err(HubApiError::invalid_request("task_id must not be empty."));
     }
     reject_secret_or_control(trimmed, "task_id").map_err(HubApiError::from_api_error)?;
     if let Ok(exact) = TaskId::new(trimmed.to_owned())
-        && store.get_task(&exact).is_ok()
+        && let Ok(task) = store.get_task(&exact)
     {
-        return Ok(exact);
+        return Ok(task);
     }
     let tasks = store
         .list_tasks()
         .map_err(|err| map_hub_store_error(&err, forbidden))?;
     let suffix = format!(":{trimmed}");
-    let matches: Vec<TaskId> = tasks
-        .into_iter()
-        .filter(|t| t.task_id.as_str() == trimmed || t.task_id.as_str().ends_with(&suffix))
-        .map(|t| t.task_id)
-        .collect();
-    match matches.len() {
-        1 => Ok(matches[0].clone()),
-        0 => Err(HubApiError::new(
+    let mut matches = tasks.into_iter().filter(|task| {
+        task.task_id.as_str().ends_with(&suffix) || task.task_id.as_str() == trimmed
+    });
+    match (matches.next(), matches.next()) {
+        (Some(task), None) => Ok(task),
+        (None, _) => Err(HubApiError::new(
             StatusCode::NOT_FOUND,
             HubErrorCodeV2::NotFound,
             format!("Task `{trimmed}` was not found."),
         )),
-        _ => Err(HubApiError::new(
-            StatusCode::BAD_REQUEST,
-            HubErrorCodeV2::InvalidRequest,
-            format!(
-                "Task identifier `{trimmed}` is ambiguous across PRDs; pass a qualified `prd:TNNN` ID."
-            ),
-        )),
+        _ => Err(HubApiError::invalid_request(format!(
+            "Task identifier `{trimmed}` is ambiguous across PRDs; pass a qualified `prd:TNNN` ID."
+        ))),
     }
+}
+
+fn claimed_task(
+    store: &Store,
+    task_id: &str,
+    forbidden: &[&Path],
+    missing: impl FnOnce(&TaskId) -> String,
+) -> Result<(TaskView, ClaimView), HubApiError> {
+    let task = resolve_task(store, task_id, forbidden)?;
+    let claim_id = task.active_claim_id.as_ref().ok_or_else(|| {
+        HubApiError::with_forbidden_paths(
+            StatusCode::CONFLICT,
+            HubErrorCodeV2::StateConflict,
+            missing(&task.task_id),
+            forbidden,
+        )
+    })?;
+    let claim = store
+        .get_claim(claim_id)
+        .map_err(|err| map_hub_store_error(&err, forbidden))?;
+    Ok((task, claim))
 }
 
 fn task_to_summary(
@@ -768,24 +717,14 @@ fn generate_claim_id(
             .unwrap_or(0)
     );
     let digest = sha256_hex(seed.as_bytes());
-    ClaimId::new(format!("CLM-{}", &digest[..12])).map_err(|err| {
-        HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            format!("Failed to generate claim ID: {err}"),
-        )
-    })
+    ClaimId::new(format!("CLM-{}", &digest[..12]))
+        .map_err(|err| HubApiError::store_error(format!("Failed to generate claim ID: {err}")))
 }
 
 fn generate_proof_id(prefix: &str, seed: &str) -> Result<ProofId, HubApiError> {
     let digest = sha256_hex(seed.as_bytes());
-    ProofId::new(format!("{prefix}-{}", &digest[..12])).map_err(|err| {
-        HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            format!("Failed to generate proof ID: {err}"),
-        )
-    })
+    ProofId::new(format!("{prefix}-{}", &digest[..12]))
+        .map_err(|err| HubApiError::store_error(format!("Failed to generate proof ID: {err}")))
 }
 
 fn map_refusal_to_hub_error(refusal: Refusal, forbidden: &[&Path]) -> HubApiError {
@@ -812,6 +751,26 @@ fn map_refusal_to_hub_error(refusal: Refusal, forbidden: &[&Path]) -> HubApiErro
 }
 
 impl HubApiError {
+    fn invalid_request(message: impl AsRef<str>) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            HubErrorCodeV2::InvalidRequest,
+            message,
+        )
+    }
+
+    fn store_error(message: impl AsRef<str>) -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            HubErrorCodeV2::StoreError,
+            message,
+        )
+    }
+
+    fn unexpected_outcome(action: &str) -> Self {
+        Self::store_error(format!("Unexpected writer outcome for hub {action}."))
+    }
+
     fn with_holder(self, claim: &ClaimView) -> Self {
         self.with_claim_context(
             Some(claim.claim_id.to_string()),
@@ -892,17 +851,30 @@ fn verify_active_claim_custody(
 
 fn parse_task_status_filter(raw: &str) -> Result<TaskStatus, HubApiError> {
     serde_json::from_value::<TaskStatus>(serde_json::Value::String(raw.to_owned())).map_err(|err| {
-        HubApiError::new(
-            StatusCode::BAD_REQUEST,
-            HubErrorCodeV2::InvalidRequest,
-            format!("Invalid task status filter `{raw}`: {err}."),
-        )
+        HubApiError::invalid_request(format!("Invalid task status filter `{raw}`: {err}."))
     })
 }
 
 // ---------------------------------------------------------------------------
 // Read Handlers (7 GET endpoints)
 // ---------------------------------------------------------------------------
+
+async fn read_hub_project<T: Send + 'static>(
+    state: &AppState,
+    project_key: &str,
+    operation: &'static str,
+    read: impl FnOnce(ResolvedHubProject, Store) -> Result<T, HubApiError> + Send + 'static,
+) -> Result<Json<T>, HubApiError> {
+    let resolved = resolve_hub_project(state, project_key)?;
+    let backends = Arc::clone(&state.backends);
+    tokio::task::spawn_blocking(move || {
+        let store = resolved.open_store(&backends)?;
+        read(resolved, store)
+    })
+    .await
+    .map_err(|err| HubApiError::store_error(format!("Hub {operation} failed: {err}")))?
+    .map(Json)
+}
 
 /// `GET /api/v2/hub/projects/{project_key}/status`
 pub async fn hub_get_status(
@@ -911,64 +883,46 @@ pub async fn hub_get_status(
     uri: Uri,
 ) -> Result<Json<HubStatusResponseV2>, HubApiError> {
     reject_any_query_hub(&uri)?;
-    let resolved = resolve_hub_project(&state, &project_key)?;
-    let backends = Arc::clone(&state.backends);
-    let resp = tokio::task::spawn_blocking(move || {
-        let forbidden = [
-            resolved.repo.repo_root.as_path(),
-            resolved.repo.state_dir.as_path(),
-        ];
-        let store = backends
-            .open_local_store(&resolved.repo.id, &resolved.repo.state_dir)
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-        let status = store
-            .status()
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-        let prds = store
-            .list_prds()
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-        let tasks = store
-            .list_tasks()
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-        let active_claims = active_claims_map(&store);
-        let open_questions = store
-            .list_unanswered_questions()
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-        let mut task_counts: BTreeMap<String, u64> = BTreeMap::new();
-        for t in &tasks {
-            *task_counts.entry(t.status.to_string()).or_insert(0) += 1;
-        }
-        let default_prd_id = prds
-            .iter()
-            .find(|p| p.status == PrdStatus::Approved)
-            .or_else(|| prds.first())
-            .map(|p| p.prd_id.as_str().to_owned());
-        Ok::<_, HubApiError>(HubStatusResponseV2 {
-            api_version: API_V2_VERSION.to_owned(),
-            project_key: resolved.project_key,
-            repository_id: resolved.repo.id,
-            project_id: status.project_id.as_str().to_owned(),
-            project_name: status.name,
-            default_prd_id,
-            state_version: current_state_version(&store),
-            schema_version: u64::from(SCHEMA_VERSION),
-            require_pushed_commit: resolved.config.require_pushed_commit,
-            prd_count: u64::try_from(prds.len()).unwrap_or(u64::MAX),
-            task_counts,
-            active_claims: u64::try_from(active_claims.len()).unwrap_or(u64::MAX),
-            open_questions: u64::try_from(open_questions.len()).unwrap_or(u64::MAX),
-            observed_at: Timestamp::now().to_rfc3339_z(),
-        })
-    })
+    read_hub_project(
+        &state,
+        &project_key,
+        "status task",
+        move |resolved, store| {
+            let forbidden = resolved.repo.forbidden_paths();
+            let store_error = |err| map_hub_store_error(&err, &forbidden);
+            let status = store.status().map_err(store_error)?;
+            let prds = store.list_prds().map_err(store_error)?;
+            let tasks = store.list_tasks().map_err(store_error)?;
+            let active_claims = active_claims_map(&store);
+            let open_questions = store.list_unanswered_questions().map_err(store_error)?;
+            let mut task_counts: BTreeMap<String, u64> = BTreeMap::new();
+            for t in &tasks {
+                *task_counts.entry(t.status.to_string()).or_insert(0) += 1;
+            }
+            let default_prd_id = prds
+                .iter()
+                .find(|p| p.status == PrdStatus::Approved)
+                .or_else(|| prds.first())
+                .map(|p| p.prd_id.as_str().to_owned());
+            Ok(HubStatusResponseV2 {
+                api_version: API_V2_VERSION.to_owned(),
+                project_key: resolved.project_key,
+                repository_id: resolved.repo.id,
+                project_id: status.project_id.as_str().to_owned(),
+                project_name: status.name,
+                default_prd_id,
+                state_version: status.last_event_seq,
+                schema_version: u64::from(SCHEMA_VERSION),
+                require_pushed_commit: resolved.config.require_pushed_commit,
+                prd_count: u64::try_from(prds.len()).unwrap_or(u64::MAX),
+                task_counts,
+                active_claims: u64::try_from(active_claims.len()).unwrap_or(u64::MAX),
+                open_questions: u64::try_from(open_questions.len()).unwrap_or(u64::MAX),
+                observed_at: Timestamp::now().to_rfc3339_z(),
+            })
+        },
+    )
     .await
-    .map_err(|err| {
-        HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            format!("Hub status task failed: {err}"),
-        )
-    })??;
-    Ok(Json(resp))
 }
 
 /// `GET /api/v2/hub/projects/{project_key}/next`
@@ -979,19 +933,11 @@ pub async fn hub_get_next(
 ) -> Result<Json<HubNextResponseV2>, HubApiError> {
     let query = parse_allowed_query_hub(&uri, &["prd_id"])?;
     let prd_filter = query.get("prd_id").cloned();
-    let resolved = resolve_hub_project(&state, &project_key)?;
-    let backends = Arc::clone(&state.backends);
-    let resp = tokio::task::spawn_blocking(move || {
-        let forbidden = [
-            resolved.repo.repo_root.as_path(),
-            resolved.repo.state_dir.as_path(),
-        ];
-        let store = backends
-            .open_local_store(&resolved.repo.id, &resolved.repo.state_dir)
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+    read_hub_project(&state, &project_key, "next task", move |resolved, store| {
+        let forbidden = resolved.repo.forbidden_paths();
+        let store_error = |err| map_hub_store_error(&err, &forbidden);
         // Keep the recommendation and version on one snapshot. The writer
         // reaps stale leases, but an accepted task retains its reservations.
-        let store_error = |err| map_hub_store_error(&err, &forbidden);
         let reader = anvil_store::ReadOnlyStore::open_consistent_read(store.state_dir())
             .map_err(store_error)?;
         let all_tasks = reader.list_tasks().map_err(store_error)?;
@@ -1043,7 +989,7 @@ pub async fn hub_get_next(
             }
         }
 
-        Ok::<_, HubApiError>(HubNextResponseV2 {
+        Ok(HubNextResponseV2 {
             api_version: API_V2_VERSION.to_owned(),
             project_key: resolved.project_key,
             state_version: reader.status().map_err(store_error)?.last_event_seq,
@@ -1053,14 +999,6 @@ pub async fn hub_get_next(
         })
     })
     .await
-    .map_err(|err| {
-        HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            format!("Hub next task failed: {err}"),
-        )
-    })??;
-    Ok(Json(resp))
 }
 
 /// `GET /api/v2/hub/projects/{project_key}/tasks`
@@ -1075,47 +1013,37 @@ pub async fn hub_list_tasks(
         .get("status")
         .map(|s| parse_task_status_filter(s))
         .transpose()?;
-    let resolved = resolve_hub_project(&state, &project_key)?;
-    let backends = Arc::clone(&state.backends);
-    let resp = tokio::task::spawn_blocking(move || {
-        let forbidden = [
-            resolved.repo.repo_root.as_path(),
-            resolved.repo.state_dir.as_path(),
-        ];
-        let store = backends
-            .open_local_store(&resolved.repo.id, &resolved.repo.state_dir)
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-        let prd_norm = prd_filter
-            .as_deref()
-            .map(|p| normalize_prd_id(p).map_err(HubApiError::from_api_error))
-            .transpose()?;
-        let active_claims = active_claims_map(&store);
-        let tasks: Vec<HubTaskSummaryV2> = store
-            .list_tasks()
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?
-            .into_iter()
-            .filter(|t| prd_norm.as_ref().is_none_or(|pf| t.prd_id == *pf))
-            .filter(|t| status_filter.is_none_or(|sf| t.status == sf))
-            .map(|t| task_to_summary(&t, &active_claims))
-            .collect();
-        let total = u64::try_from(tasks.len()).unwrap_or(u64::MAX);
-        Ok::<_, HubApiError>(HubTaskListResponseV2 {
-            api_version: API_V2_VERSION.to_owned(),
-            project_key: resolved.project_key,
-            state_version: current_state_version(&store),
-            tasks,
-            total,
-        })
-    })
+    read_hub_project(
+        &state,
+        &project_key,
+        "list tasks",
+        move |resolved, store| {
+            let forbidden = resolved.repo.forbidden_paths();
+            let store_error = |err| map_hub_store_error(&err, &forbidden);
+            let prd_norm = prd_filter
+                .as_deref()
+                .map(|p| normalize_prd_id(p).map_err(HubApiError::from_api_error))
+                .transpose()?;
+            let active_claims = active_claims_map(&store);
+            let tasks: Vec<HubTaskSummaryV2> = store
+                .list_tasks()
+                .map_err(store_error)?
+                .into_iter()
+                .filter(|t| prd_norm.as_ref().is_none_or(|pf| t.prd_id == *pf))
+                .filter(|t| status_filter.is_none_or(|sf| t.status == sf))
+                .map(|t| task_to_summary(&t, &active_claims))
+                .collect();
+            let total = u64::try_from(tasks.len()).unwrap_or(u64::MAX);
+            Ok(HubTaskListResponseV2 {
+                api_version: API_V2_VERSION.to_owned(),
+                project_key: resolved.project_key,
+                state_version: current_state_version(&store),
+                tasks,
+                total,
+            })
+        },
+    )
     .await
-    .map_err(|err| {
-        HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            format!("Hub list tasks failed: {err}"),
-        )
-    })??;
-    Ok(Json(resp))
 }
 
 /// `GET /api/v2/hub/projects/{project_key}/tasks/{task_id}`
@@ -1125,20 +1053,11 @@ pub async fn hub_show_task(
     uri: Uri,
 ) -> Result<Json<HubTaskShowResponseV2>, HubApiError> {
     reject_any_query_hub(&uri)?;
-    let resolved = resolve_hub_project(&state, &project_key)?;
-    let backends = Arc::clone(&state.backends);
-    let resp = tokio::task::spawn_blocking(move || {
-        let forbidden = [
-            resolved.repo.repo_root.as_path(),
-            resolved.repo.state_dir.as_path(),
-        ];
-        let store = backends
-            .open_local_store(&resolved.repo.id, &resolved.repo.state_dir)
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-        let tid = resolve_task_id(&store, &task_id, &forbidden)?;
-        let task = store
-            .get_task(&tid)
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+    read_hub_project(&state, &project_key, "show task", move |resolved, store| {
+        let forbidden = resolved.repo.forbidden_paths();
+        let store_error = |err| map_hub_store_error(&err, &forbidden);
+        let task = resolve_task(&store, &task_id, &forbidden)?;
+        let tid = task.task_id.clone();
         let active_claims = active_claims_map(&store);
         let claims: Vec<HubClaimSummaryV2> = list_all_claims(&store, &forbidden)?
             .into_iter()
@@ -1147,12 +1066,12 @@ pub async fn hub_show_task(
             .collect();
         let questions: Vec<HubQuestionSummaryV2> = store
             .list_task_questions(Some(&tid))
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?
+            .map_err(store_error)?
             .into_iter()
             .map(|q| question_to_summary(&q))
             .collect();
-        let (latest_commit_sha, latest_evidence_digest) = latest_task_evidence_meta(&store, &tid);
-        Ok::<_, HubApiError>(HubTaskShowResponseV2 {
+        let (latest_commit_sha, latest_evidence_digest) = task_evidence_meta(&store, &tid, None);
+        Ok(HubTaskShowResponseV2 {
             api_version: API_V2_VERSION.to_owned(),
             project_key: resolved.project_key,
             state_version: current_state_version(&store),
@@ -1164,14 +1083,6 @@ pub async fn hub_show_task(
         })
     })
     .await
-    .map_err(|err| {
-        HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            format!("Hub show task failed: {err}"),
-        )
-    })??;
-    Ok(Json(resp))
 }
 
 /// `GET /api/v2/hub/projects/{project_key}/tasks/{task_id}/packet`
@@ -1181,76 +1092,64 @@ pub async fn hub_get_packet(
     uri: Uri,
 ) -> Result<Json<HubPacketResponseV2>, HubApiError> {
     reject_any_query_hub(&uri)?;
-    let resolved = resolve_hub_project(&state, &project_key)?;
-    let backends = Arc::clone(&state.backends);
-    let resp = tokio::task::spawn_blocking(move || {
-        let forbidden = [
-            resolved.repo.repo_root.as_path(),
-            resolved.repo.state_dir.as_path(),
-        ];
-        let store = backends
-            .open_local_store(&resolved.repo.id, &resolved.repo.state_dir)
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-        let tid = resolve_task_id(&store, &task_id, &forbidden)?;
-        let task = store
-            .get_task(&tid)
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-        let active_claims = active_claims_map(&store);
-        let active_claim = task
-            .active_claim_id
-            .as_ref()
-            .and_then(|cid| active_claims.get(cid.as_str()))
-            .map(claim_to_summary);
-        let open_questions: Vec<HubQuestionSummaryV2> = store
-            .list_task_questions(Some(&tid))
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?
-            .into_iter()
-            .filter(|q| q.answered_at.is_none())
-            .map(|q| question_to_summary(&q))
-            .collect();
-        let mut md = format!("# Work Packet: {} — {}\n\n", task.task_id, task.title);
-        if !task.description.trim().is_empty() {
-            md.push_str(&task.description);
-            md.push_str("\n\n");
-        }
-        md.push_str("## Acceptance Criteria\n");
-        for ac in &task.acceptance_criteria {
-            md.push_str(&format!("- {ac}\n"));
-        }
-        md.push_str("\n## Verification Commands\n");
-        for cmd in &task.verification_contract.required_commands {
-            md.push_str(&format!("- `{cmd}`\n"));
-        }
-        if resolved.config.require_pushed_commit {
-            md.push_str(
-                "\n> Policy: `require_pushed_commit = true` — push commits before approval.\n",
-            );
-        }
-        let summary = task_to_summary(&task, &active_claims);
-        Ok::<_, HubApiError>(HubPacketResponseV2 {
-            api_version: API_V2_VERSION.to_owned(),
-            project_key: resolved.project_key,
-            state_version: current_state_version(&store),
-            acceptance_criteria: task.acceptance_criteria.clone(),
-            verification_commands: task.verification_contract.required_commands.clone(),
-            dependencies: summary.dependencies.clone(),
-            conflict_files: task.conflict_files.clone(),
-            task: summary,
-            active_claim,
-            open_questions,
-            require_pushed_commit: resolved.config.require_pushed_commit,
-            markdown: sanitize_message(&md, &forbidden),
-        })
-    })
+    read_hub_project(
+        &state,
+        &project_key,
+        "packet generation",
+        move |resolved, store| {
+            let forbidden = resolved.repo.forbidden_paths();
+            let store_error = |err| map_hub_store_error(&err, &forbidden);
+            let task = resolve_task(&store, &task_id, &forbidden)?;
+            let tid = task.task_id.clone();
+            let active_claims = active_claims_map(&store);
+            let active_claim = task
+                .active_claim_id
+                .as_ref()
+                .and_then(|cid| active_claims.get(cid.as_str()))
+                .map(claim_to_summary);
+            let open_questions: Vec<HubQuestionSummaryV2> = store
+                .list_task_questions(Some(&tid))
+                .map_err(store_error)?
+                .into_iter()
+                .filter(|q| q.answered_at.is_none())
+                .map(|q| question_to_summary(&q))
+                .collect();
+            let mut md = format!("# Work Packet: {} — {}\n\n", task.task_id, task.title);
+            if !task.description.trim().is_empty() {
+                md.push_str(&task.description);
+                md.push_str("\n\n");
+            }
+            md.push_str("## Acceptance Criteria\n");
+            for ac in &task.acceptance_criteria {
+                md.push_str(&format!("- {ac}\n"));
+            }
+            md.push_str("\n## Verification Commands\n");
+            for cmd in &task.verification_contract.required_commands {
+                md.push_str(&format!("- `{cmd}`\n"));
+            }
+            if resolved.config.require_pushed_commit {
+                md.push_str(
+                    "\n> Policy: `require_pushed_commit = true` — push commits before approval.\n",
+                );
+            }
+            let summary = task_to_summary(&task, &active_claims);
+            Ok(HubPacketResponseV2 {
+                api_version: API_V2_VERSION.to_owned(),
+                project_key: resolved.project_key,
+                state_version: current_state_version(&store),
+                acceptance_criteria: task.acceptance_criteria,
+                verification_commands: task.verification_contract.required_commands,
+                dependencies: summary.dependencies.clone(),
+                conflict_files: task.conflict_files,
+                task: summary,
+                active_claim,
+                open_questions,
+                require_pushed_commit: resolved.config.require_pushed_commit,
+                markdown: sanitize_message(&md, &forbidden),
+            })
+        },
+    )
     .await
-    .map_err(|err| {
-        HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            format!("Hub packet generation failed: {err}"),
-        )
-    })??;
-    Ok(Json(resp))
 }
 
 /// `GET /api/v2/hub/projects/{project_key}/prds`
@@ -1260,26 +1159,17 @@ pub async fn hub_list_prds(
     uri: Uri,
 ) -> Result<Json<HubPrdListResponseV2>, HubApiError> {
     reject_any_query_hub(&uri)?;
-    let resolved = resolve_hub_project(&state, &project_key)?;
-    let backends = Arc::clone(&state.backends);
-    let resp = tokio::task::spawn_blocking(move || {
-        let forbidden = [
-            resolved.repo.repo_root.as_path(),
-            resolved.repo.state_dir.as_path(),
-        ];
-        let store = backends
-            .open_local_store(&resolved.repo.id, &resolved.repo.state_dir)
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-        let tasks = store
-            .list_tasks()
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+    read_hub_project(&state, &project_key, "list PRDs", move |resolved, store| {
+        let forbidden = resolved.repo.forbidden_paths();
+        let store_error = |err| map_hub_store_error(&err, &forbidden);
+        let tasks = store.list_tasks().map_err(store_error)?;
         let mut counts: HashMap<String, u64> = HashMap::new();
         for t in &tasks {
             *counts.entry(t.prd_id.as_str().to_owned()).or_insert(0) += 1;
         }
         let prds: Vec<HubPrdSummaryV2> = store
             .list_prds()
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?
+            .map_err(store_error)?
             .into_iter()
             .map(|p| {
                 let tc = counts.get(p.prd_id.as_str()).copied().unwrap_or(0);
@@ -1287,7 +1177,7 @@ pub async fn hub_list_prds(
             })
             .collect();
         let total = u64::try_from(prds.len()).unwrap_or(u64::MAX);
-        Ok::<_, HubApiError>(HubPrdListResponseV2 {
+        Ok(HubPrdListResponseV2 {
             api_version: API_V2_VERSION.to_owned(),
             project_key: resolved.project_key,
             state_version: current_state_version(&store),
@@ -1296,14 +1186,6 @@ pub async fn hub_list_prds(
         })
     })
     .await
-    .map_err(|err| {
-        HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            format!("Hub list PRDs failed: {err}"),
-        )
-    })??;
-    Ok(Json(resp))
 }
 
 /// `GET /api/v2/hub/projects/{project_key}/prds/{prd_id}`
@@ -1313,29 +1195,18 @@ pub async fn hub_show_prd(
     uri: Uri,
 ) -> Result<Json<HubPrdShowResponseV2>, HubApiError> {
     reject_any_query_hub(&uri)?;
-    let resolved = resolve_hub_project(&state, &project_key)?;
-    let backends = Arc::clone(&state.backends);
-    let resp = tokio::task::spawn_blocking(move || {
-        let forbidden = [
-            resolved.repo.repo_root.as_path(),
-            resolved.repo.state_dir.as_path(),
-        ];
-        let store = backends
-            .open_local_store(&resolved.repo.id, &resolved.repo.state_dir)
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+    read_hub_project(&state, &project_key, "show PRD", move |resolved, store| {
+        let forbidden = resolved.repo.forbidden_paths();
+        let store_error = |err| map_hub_store_error(&err, &forbidden);
         let pid = normalize_prd_id(&prd_id).map_err(HubApiError::from_api_error)?;
-        let prd = store
-            .get_prd(&pid)
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-        let tasks = store
-            .list_tasks_for_prd(&pid)
-            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+        let prd = store.get_prd(&pid).map_err(store_error)?;
+        let tasks = store.list_tasks_for_prd(&pid).map_err(store_error)?;
         let markdown = read_managed_prd_markdown(&resolved.repo.state_dir, pid.as_str())
             .map_err(HubApiError::from_api_error)?
             .unwrap_or_default();
         let open_decisions = u64::try_from(extract_prd_decisions(pid.as_str(), &markdown).0.len())
             .unwrap_or(u64::MAX);
-        Ok::<_, HubApiError>(HubPrdShowResponseV2 {
+        Ok(HubPrdShowResponseV2 {
             api_version: API_V2_VERSION.to_owned(),
             project_key: resolved.project_key,
             state_version: current_state_version(&store),
@@ -1345,14 +1216,6 @@ pub async fn hub_show_prd(
         })
     })
     .await
-    .map_err(|err| {
-        HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            format!("Hub show PRD failed: {err}"),
-        )
-    })??;
-    Ok(Json(resp))
 }
 
 // ---------------------------------------------------------------------------
@@ -1362,8 +1225,10 @@ pub async fn hub_show_prd(
 async fn dispatch_hub_write(
     state: &AppState,
     project_key: &str,
+    uri: &Uri,
     op: HubWriteOp,
 ) -> Result<HubWriteOutcome, HubApiError> {
+    reject_any_query_hub(uri)?;
     let resolved = resolve_hub_project(state, project_key)?;
     require_hub_writable(state, &resolved)?;
     state.writer.execute_hub(resolved, op).await
@@ -1376,14 +1241,10 @@ pub async fn hub_add_task(
     uri: Uri,
     StrictHubJson(request): StrictHubJson<HubAddTaskRequestV2>,
 ) -> Result<Json<HubAddTaskResponseV2>, HubApiError> {
-    reject_any_query_hub(&uri)?;
-    match dispatch_hub_write(&state, &project_key, HubWriteOp::AddTask { request }).await? {
+    let op = HubWriteOp::AddTask { request };
+    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
         HubWriteOutcome::AddTask(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            "Unexpected writer outcome for hub add task.",
-        )),
+        _ => Err(HubApiError::unexpected_outcome("add task")),
     }
 }
 
@@ -1394,14 +1255,10 @@ pub async fn hub_claim_task(
     uri: Uri,
     StrictHubJson(request): StrictHubJson<HubClaimRequestV2>,
 ) -> Result<Json<HubClaimResponseV2>, HubApiError> {
-    reject_any_query_hub(&uri)?;
-    match dispatch_hub_write(&state, &project_key, HubWriteOp::Claim { task_id, request }).await? {
+    let op = HubWriteOp::Claim { task_id, request };
+    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
         HubWriteOutcome::Claim(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            "Unexpected writer outcome for hub claim.",
-        )),
+        _ => Err(HubApiError::unexpected_outcome("claim")),
     }
 }
 
@@ -1412,20 +1269,10 @@ pub async fn hub_submit_task(
     uri: Uri,
     StrictHubJson(request): StrictHubJson<HubSubmitRequestV2>,
 ) -> Result<Json<HubSubmitResponseV2>, HubApiError> {
-    reject_any_query_hub(&uri)?;
-    match dispatch_hub_write(
-        &state,
-        &project_key,
-        HubWriteOp::Submit { task_id, request },
-    )
-    .await?
-    {
+    let op = HubWriteOp::Submit { task_id, request };
+    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
         HubWriteOutcome::Submit(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            "Unexpected writer outcome for hub submit.",
-        )),
+        _ => Err(HubApiError::unexpected_outcome("submit")),
     }
 }
 
@@ -1436,14 +1283,10 @@ pub async fn hub_apply_task(
     uri: Uri,
     StrictHubJson(request): StrictHubJson<HubApplyRequestV2>,
 ) -> Result<Json<HubApplyResponseV2>, HubApiError> {
-    reject_any_query_hub(&uri)?;
-    match dispatch_hub_write(&state, &project_key, HubWriteOp::Apply { task_id, request }).await? {
+    let op = HubWriteOp::Apply { task_id, request };
+    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
         HubWriteOutcome::Apply(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            "Unexpected writer outcome for hub apply.",
-        )),
+        _ => Err(HubApiError::unexpected_outcome("apply")),
     }
 }
 
@@ -1454,20 +1297,10 @@ pub async fn hub_release_task(
     uri: Uri,
     StrictHubJson(request): StrictHubJson<HubReleaseRequestV2>,
 ) -> Result<Json<HubReleaseResponseV2>, HubApiError> {
-    reject_any_query_hub(&uri)?;
-    match dispatch_hub_write(
-        &state,
-        &project_key,
-        HubWriteOp::Release { task_id, request },
-    )
-    .await?
-    {
+    let op = HubWriteOp::Release { task_id, request };
+    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
         HubWriteOutcome::Release(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            "Unexpected writer outcome for hub release.",
-        )),
+        _ => Err(HubApiError::unexpected_outcome("release")),
     }
 }
 
@@ -1478,20 +1311,10 @@ pub async fn hub_ask_question(
     uri: Uri,
     StrictHubJson(request): StrictHubJson<HubAskQuestionRequestV2>,
 ) -> Result<Json<HubAskQuestionResponseV2>, HubApiError> {
-    reject_any_query_hub(&uri)?;
-    match dispatch_hub_write(
-        &state,
-        &project_key,
-        HubWriteOp::AskQuestion { task_id, request },
-    )
-    .await?
-    {
+    let op = HubWriteOp::AskQuestion { task_id, request };
+    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
         HubWriteOutcome::AskQuestion(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            "Unexpected writer outcome for hub ask question.",
-        )),
+        _ => Err(HubApiError::unexpected_outcome("ask question")),
     }
 }
 
@@ -1502,23 +1325,13 @@ pub async fn hub_answer_question(
     uri: Uri,
     StrictHubJson(request): StrictHubJson<HubAnswerQuestionRequestV2>,
 ) -> Result<Json<HubAnswerQuestionResponseV2>, HubApiError> {
-    reject_any_query_hub(&uri)?;
-    match dispatch_hub_write(
-        &state,
-        &project_key,
-        HubWriteOp::AnswerQuestion {
-            question_id,
-            request,
-        },
-    )
-    .await?
-    {
+    let op = HubWriteOp::AnswerQuestion {
+        question_id,
+        request,
+    };
+    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
         HubWriteOutcome::AnswerQuestion(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            "Unexpected writer outcome for hub answer question.",
-        )),
+        _ => Err(HubApiError::unexpected_outcome("answer question")),
     }
 }
 
@@ -1529,20 +1342,10 @@ pub async fn hub_parse_prd(
     uri: Uri,
     StrictHubJson(request): StrictHubJson<HubPrdParseRequestV2>,
 ) -> Result<Json<HubPrdParseResponseV2>, HubApiError> {
-    reject_any_query_hub(&uri)?;
-    match dispatch_hub_write(
-        &state,
-        &project_key,
-        HubWriteOp::PrdParse { prd_id, request },
-    )
-    .await?
-    {
+    let op = HubWriteOp::PrdParse { prd_id, request };
+    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
         HubWriteOutcome::PrdParse(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            "Unexpected writer outcome for hub PRD parse.",
-        )),
+        _ => Err(HubApiError::unexpected_outcome("PRD parse")),
     }
 }
 
@@ -1553,20 +1356,10 @@ pub async fn hub_approve_prd(
     uri: Uri,
     StrictHubJson(request): StrictHubJson<HubPrdApproveRequestV2>,
 ) -> Result<Json<HubPrdApproveResponseV2>, HubApiError> {
-    reject_any_query_hub(&uri)?;
-    match dispatch_hub_write(
-        &state,
-        &project_key,
-        HubWriteOp::PrdApprove { prd_id, request },
-    )
-    .await?
-    {
+    let op = HubWriteOp::PrdApprove { prd_id, request };
+    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
         HubWriteOutcome::PrdApprove(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            "Unexpected writer outcome for hub PRD approve.",
-        )),
+        _ => Err(HubApiError::unexpected_outcome("PRD approve")),
     }
 }
 
@@ -1577,20 +1370,10 @@ pub async fn hub_close_prd(
     uri: Uri,
     StrictHubJson(request): StrictHubJson<HubPrdCloseRequestV2>,
 ) -> Result<Json<HubPrdCloseResponseV2>, HubApiError> {
-    reject_any_query_hub(&uri)?;
-    match dispatch_hub_write(
-        &state,
-        &project_key,
-        HubWriteOp::PrdClose { prd_id, request },
-    )
-    .await?
-    {
+    let op = HubWriteOp::PrdClose { prd_id, request };
+    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
         HubWriteOutcome::PrdClose(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            "Unexpected writer outcome for hub PRD close.",
-        )),
+        _ => Err(HubApiError::unexpected_outcome("PRD close")),
     }
 }
 
@@ -1601,14 +1384,10 @@ pub async fn hub_plan_prd(
     uri: Uri,
     StrictHubJson(request): StrictHubJson<HubPlanRequestV2>,
 ) -> Result<Json<HubPlanResponseV2>, HubApiError> {
-    reject_any_query_hub(&uri)?;
-    match dispatch_hub_write(&state, &project_key, HubWriteOp::Plan { prd_id, request }).await? {
+    let op = HubWriteOp::Plan { prd_id, request };
+    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
         HubWriteOutcome::Plan(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            HubErrorCodeV2::StoreError,
-            "Unexpected writer outcome for hub plan.",
-        )),
+        _ => Err(HubApiError::unexpected_outcome("plan")),
     }
 }
 
@@ -1624,16 +1403,14 @@ pub fn execute_hub_write(
 ) -> Result<HubWriteOutcome, HubApiError> {
     let repo = &resolved.repo;
     let project_key = &resolved.project_key;
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let store = backends
-        .open_local_store(&repo.id, &repo.state_dir)
-        .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+    let forbidden = repo.forbidden_paths();
+    let store = resolved.open_store(backends)?;
+    let store_error = |err| map_hub_store_error(&err, &forbidden);
     let now = Timestamp::now();
 
     match op {
         HubWriteOp::AddTask { request } => {
-            let actor = parse_actor(&request.actor)?;
-            let _ = parse_host_attribution(&request.host)?;
+            let (actor, _, _) = parse_identity(&request.actor, &request.host)?;
             reject_secret_or_control(&request.title, "title")
                 .map_err(HubApiError::from_api_error)?;
             reject_secret_or_control_multiline(&request.description, "description")
@@ -1641,12 +1418,8 @@ pub fn execute_hub_write(
 
             let (task_id, event_id) = if let Some(raw_prd_id) = request.prd_id.as_deref() {
                 let pid = normalize_prd_id(raw_prd_id).map_err(HubApiError::from_api_error)?;
-                let prd = store
-                    .get_prd(&pid)
-                    .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-                let existing = store
-                    .list_tasks_for_prd(&pid)
-                    .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+                let prd = store.get_prd(&pid).map_err(store_error)?;
+                let existing = store.list_tasks_for_prd(&pid).map_err(store_error)?;
                 let mut next_num: u64 = 1;
                 for t in &existing {
                     if let Some(num_str) = t
@@ -1661,17 +1434,11 @@ pub fn execute_hub_write(
                         next_num = next_num.max(n.saturating_add(1));
                     }
                 }
-                let tid =
-                    TaskId::new(format!("{}:T{next_num:03}", pid.as_str())).map_err(|err| {
-                        HubApiError::new(
-                            StatusCode::BAD_REQUEST,
-                            HubErrorCodeV2::InvalidRequest,
-                            err.to_string(),
-                        )
-                    })?;
+                let tid = TaskId::new(format!("{}:T{next_num:03}", pid.as_str()))
+                    .map_err(|err| HubApiError::invalid_request(err.to_string()))?;
                 let mut depends_on = Vec::with_capacity(request.dependencies.len());
                 for dep in &request.dependencies {
-                    depends_on.push(resolve_task_id(&store, dep, &forbidden)?);
+                    depends_on.push(resolve_task(&store, dep, &forbidden)?.task_id);
                 }
                 let criteria = if request.acceptance_criteria.is_empty() {
                     vec![format!("Complete task: {}", request.title.trim())]
@@ -1699,51 +1466,41 @@ pub fn execute_hub_write(
                         actor.clone(),
                         now,
                     )
-                    .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+                    .map_err(store_error)?;
                 if prd.status == PrdStatus::Approved {
                     store
                         .transition_task(&tid, TaskStatus::Reviewed, None, actor.clone(), now)
-                        .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+                        .map_err(store_error)?;
                     store
                         .transition_task(&tid, TaskStatus::Ready, None, actor, now)
-                        .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+                        .map_err(store_error)?;
                 }
                 (tid, ev.id.as_str().to_owned())
             } else {
                 // Unplanned small tasks only store title, task_type, conflict_files, and one
                 // verification command. Fail closed instead of silently dropping other fields.
                 if !request.description.trim().is_empty() {
-                    return Err(HubApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        HubErrorCodeV2::InvalidRequest,
+                    return Err(HubApiError::invalid_request(
                         "Standalone unplanned tasks do not support `description`; pass `prd_id` for full task metadata.",
                     ));
                 }
                 if request.priority != TaskPriority::Medium {
-                    return Err(HubApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        HubErrorCodeV2::InvalidRequest,
+                    return Err(HubApiError::invalid_request(
                         "Standalone unplanned tasks only support default `medium` priority; pass `prd_id` for custom priority.",
                     ));
                 }
                 if !request.dependencies.is_empty() {
-                    return Err(HubApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        HubErrorCodeV2::InvalidRequest,
+                    return Err(HubApiError::invalid_request(
                         "Standalone unplanned tasks do not support `dependencies`; pass `prd_id` to declare dependencies.",
                     ));
                 }
                 if !request.acceptance_criteria.is_empty() {
-                    return Err(HubApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        HubErrorCodeV2::InvalidRequest,
+                    return Err(HubApiError::invalid_request(
                         "Standalone unplanned tasks do not support custom `acceptance_criteria`; pass `prd_id` for full task metadata.",
                     ));
                 }
                 if request.verification_commands.len() != 1 {
-                    return Err(HubApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        HubErrorCodeV2::InvalidRequest,
+                    return Err(HubApiError::invalid_request(
                         "Standalone unplanned tasks require exactly one verification command in `verification_commands`; pass `prd_id` for multi-command contracts.",
                     ));
                 }
@@ -1757,13 +1514,11 @@ pub fn execute_hub_write(
                         actor,
                         now,
                     )
-                    .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+                    .map_err(store_error)?;
                 (tid, format!("EVT-{}", current_state_version(&store)))
             };
 
-            let task = store
-                .get_task(&task_id)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+            let task = store.get_task(&task_id).map_err(store_error)?;
             let active_claims = active_claims_map(&store);
             Ok(HubWriteOutcome::AddTask(HubAddTaskResponseV2 {
                 api_version: API_V2_VERSION.to_owned(),
@@ -1776,8 +1531,7 @@ pub fn execute_hub_write(
         }
 
         HubWriteOp::Claim { task_id, request } => {
-            let actor = parse_actor(&request.actor)?;
-            let (host_id, host_attr) = parse_host_attribution(&request.host)?;
+            let (actor, host_id, host_attr) = parse_identity(&request.actor, &request.host)?;
             if let Some(ref branch) = request.branch {
                 reject_secret_or_control(branch, "branch").map_err(HubApiError::from_api_error)?;
             }
@@ -1785,7 +1539,8 @@ pub fn execute_hub_write(
                 reject_secret_or_control(session_id, "session_id")
                     .map_err(HubApiError::from_api_error)?;
             }
-            let tid = resolve_task_id(&store, &task_id, &forbidden)?;
+            let task = resolve_task(&store, &task_id, &forbidden)?;
+            let tid = task.task_id.clone();
             let live_ver = current_state_version(&store);
             if let Some(expected_ver) = request.expected_state_version
                 && expected_ver != live_ver
@@ -1799,9 +1554,6 @@ pub fn execute_hub_write(
                     &forbidden,
                 ));
             }
-            let task = store
-                .get_task(&tid)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
             if let Some(ref existing_cid) = task.active_claim_id
                 && let Ok(existing_claim) = store.get_claim(existing_cid)
                 && existing_claim.status == anvil_core::ClaimStatus::Active
@@ -1854,9 +1606,7 @@ pub fn execute_hub_write(
                     error
                 })?;
 
-            let claim = store
-                .get_claim(&claim_id)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+            let claim = store.get_claim(&claim_id).map_err(store_error)?;
             Ok(HubWriteOutcome::Claim(HubClaimResponseV2 {
                 api_version: API_V2_VERSION.to_owned(),
                 ok: true,
@@ -1868,8 +1618,7 @@ pub fn execute_hub_write(
         }
 
         HubWriteOp::Submit { task_id, request } => {
-            let actor = parse_actor(&request.actor)?;
-            let (host_id, host_attr) = parse_host_attribution(&request.host)?;
+            let (actor, host_id, host_attr) = parse_identity(&request.actor, &request.host)?;
             reject_secret_or_control(&request.claim_id, "claim_id")
                 .map_err(HubApiError::from_api_error)?;
             reject_secret_or_control_multiline(&request.summary, "summary")
@@ -1877,29 +1626,16 @@ pub fn execute_hub_write(
             if let Some(ref sha) = request.commit_sha {
                 reject_secret_or_control(sha, "commit_sha").map_err(HubApiError::from_api_error)?;
                 if !is_valid_commit_sha(sha) {
-                    return Err(HubApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        HubErrorCodeV2::InvalidRequest,
+                    return Err(HubApiError::invalid_request(
                         "commit_sha must be a 40- or 64-character lowercase hex SHA.",
                     ));
                 }
             }
 
-            let tid = resolve_task_id(&store, &task_id, &forbidden)?;
-            let task = store
-                .get_task(&tid)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-            let Some(active_cid) = task.active_claim_id.clone() else {
-                return Err(HubApiError::with_forbidden_paths(
-                    StatusCode::CONFLICT,
-                    HubErrorCodeV2::StateConflict,
-                    format!("Task `{tid}` has no active claim."),
-                    &forbidden,
-                ));
-            };
-            let claim = store
-                .get_claim(&active_cid)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+            let (task, claim) = claimed_task(&store, &task_id, &forbidden, |tid| {
+                format!("Task `{tid}` has no active claim.")
+            })?;
+            let tid = task.task_id;
 
             verify_active_claim_custody(
                 &claim,
@@ -2019,7 +1755,7 @@ pub fn execute_hub_write(
                         actor.clone(),
                         now,
                     )
-                    .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+                    .map_err(store_error)?;
             }
 
             let diff_proof_id = generate_proof_id(
@@ -2047,18 +1783,12 @@ pub fn execute_hub_write(
                 }],
                 assertion_proofs: Vec::new(),
             };
-            let evidence_digest = evidence.digest().map_err(|err| {
-                HubApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    HubErrorCodeV2::StoreError,
-                    err.to_string(),
-                )
-            })?;
+            let evidence_digest = evidence
+                .digest()
+                .map_err(|err| HubApiError::store_error(err.to_string()))?;
 
             let ev = if !task.unplanned {
-                let prd = store
-                    .get_prd(&task.prd_id)
-                    .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+                let prd = store.get_prd(&task.prd_id).map_err(store_error)?;
                 store
                     .submit_captured_evidence_with_host(
                         &prd,
@@ -2071,7 +1801,7 @@ pub fn execute_hub_write(
                         actor,
                         now,
                     )
-                    .map_err(|err| map_hub_store_error(&err, &forbidden))?
+                    .map_err(store_error)?
             } else {
                 store
                     .submit_evidence_with_host(
@@ -2083,12 +1813,10 @@ pub fn execute_hub_write(
                         actor,
                         now,
                     )
-                    .map_err(|err| map_hub_store_error(&err, &forbidden))?
+                    .map_err(store_error)?
             };
 
-            let updated_task = store
-                .get_task(&tid)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+            let updated_task = store.get_task(&tid).map_err(store_error)?;
             Ok(HubWriteOutcome::Submit(HubSubmitResponseV2 {
                 api_version: API_V2_VERSION.to_owned(),
                 ok: true,
@@ -2104,8 +1832,7 @@ pub fn execute_hub_write(
         }
 
         HubWriteOp::Apply { task_id, request } => {
-            let actor = parse_actor(&request.actor)?;
-            let _ = parse_host_attribution(&request.host)?;
+            let (actor, _, _) = parse_identity(&request.actor, &request.host)?;
             if let Some(ref notes) = request.notes {
                 reject_secret_or_control_multiline(notes, "notes")
                     .map_err(HubApiError::from_api_error)?;
@@ -2113,16 +1840,13 @@ pub fn execute_hub_write(
             if let Some(ref sha) = request.commit_sha {
                 reject_secret_or_control(sha, "commit_sha").map_err(HubApiError::from_api_error)?;
             }
-            let tid = resolve_task_id(&store, &task_id, &forbidden)?;
-            let task = store
-                .get_task(&tid)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-
+            let task = resolve_task(&store, &task_id, &forbidden)?;
+            let tid = task.task_id.clone();
             let (effective_commit, pushed_verified, event_id) = match request.decision {
                 HubApplyDecisionV2::Approved => {
                     let active_cid = apply::resolve_review_claim(&task, None)
                         .map_err(|r| map_refusal_to_hub_error(r, &forbidden))?;
-                    let (evidence_commit, _) = evidence_meta_for_claim(&store, &tid, &active_cid);
+                    let (evidence_commit, _) = task_evidence_meta(&store, &tid, Some(&active_cid));
                     if let Some(req_sha) = request
                         .commit_sha
                         .as_deref()
@@ -2190,16 +1914,14 @@ pub fn execute_hub_write(
                 HubApplyDecisionV2::Rejected => {
                     let active_cid = apply::resolve_review_claim(&task, None)
                         .map_err(|r| map_refusal_to_hub_error(r, &forbidden))?;
-                    let (evidence_commit, _) = evidence_meta_for_claim(&store, &tid, &active_cid);
+                    let (evidence_commit, _) = task_evidence_meta(&store, &tid, Some(&active_cid));
                     let rationale = request
                         .notes
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| {
-                            HubApiError::new(
-                                StatusCode::BAD_REQUEST,
-                                HubErrorCodeV2::InvalidRequest,
+                            HubApiError::invalid_request(
                                 "Rejecting a task requires non-empty notes.",
                             )
                         })?
@@ -2223,7 +1945,7 @@ pub fn execute_hub_write(
                     )
                 }
                 HubApplyDecisionV2::Reopened => {
-                    let (latest_sha, _) = latest_task_evidence_meta(&store, &tid);
+                    let (latest_sha, _) = task_evidence_meta(&store, &tid, None);
                     let reason = request
                         .notes
                         .as_deref()
@@ -2233,7 +1955,7 @@ pub fn execute_hub_write(
                     if task.status == TaskStatus::Blocked {
                         store
                             .reopen_blocked_task(&tid, reason, actor, now)
-                            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+                            .map_err(store_error)?;
                     } else if task.status == TaskStatus::Rejected {
                         store
                             .transition_task(
@@ -2243,13 +1965,13 @@ pub fn execute_hub_write(
                                 actor.clone(),
                                 now,
                             )
-                            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+                            .map_err(store_error)?;
                         store
                             .transition_task(&tid, TaskStatus::Reviewed, None, actor.clone(), now)
-                            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+                            .map_err(store_error)?;
                         store
                             .transition_task(&tid, TaskStatus::Ready, None, actor, now)
-                            .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+                            .map_err(store_error)?;
                     } else {
                         return Err(HubApiError::with_forbidden_paths(
                             StatusCode::CONFLICT,
@@ -2269,9 +1991,7 @@ pub fn execute_hub_write(
                 }
             };
 
-            let updated = store
-                .get_task(&tid)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+            let updated = store.get_task(&tid).map_err(store_error)?;
             Ok(HubWriteOutcome::Apply(HubApplyResponseV2 {
                 api_version: API_V2_VERSION.to_owned(),
                 ok: true,
@@ -2287,27 +2007,15 @@ pub fn execute_hub_write(
         }
 
         HubWriteOp::Release { task_id, request } => {
-            let actor = parse_actor(&request.actor)?;
-            let (host_id, _) = parse_host_attribution(&request.host)?;
+            let (actor, host_id, _) = parse_identity(&request.actor, &request.host)?;
             if let Some(ref reason) = request.reason {
                 reject_secret_or_control_multiline(reason, "reason")
                     .map_err(HubApiError::from_api_error)?;
             }
-            let tid = resolve_task_id(&store, &task_id, &forbidden)?;
-            let task = store
-                .get_task(&tid)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-            let Some(active_cid) = task.active_claim_id.clone() else {
-                return Err(HubApiError::with_forbidden_paths(
-                    StatusCode::CONFLICT,
-                    HubErrorCodeV2::StateConflict,
-                    format!("Task `{tid}` has no active claim to release."),
-                    &forbidden,
-                ));
-            };
-            let claim = store
-                .get_claim(&active_cid)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+            let (task, claim) = claimed_task(&store, &task_id, &forbidden, |tid| {
+                format!("Task `{tid}` has no active claim to release.")
+            })?;
+            let tid = task.task_id;
 
             if !request.force {
                 verify_active_claim_custody(
@@ -2341,52 +2049,38 @@ pub fn execute_hub_write(
                 .to_owned();
             let ev = if request.force {
                 store
-                    .force_release_claim(&active_cid, reason, actor, now)
-                    .map_err(|err| map_hub_store_error(&err, &forbidden))?
+                    .force_release_claim(&claim.claim_id, reason, actor, now)
+                    .map_err(store_error)?
             } else {
                 store
-                    .release_claim(&active_cid, reason, actor, now)
-                    .map_err(|err| map_hub_store_error(&err, &forbidden))?
+                    .release_claim(&claim.claim_id, reason, actor, now)
+                    .map_err(store_error)?
             };
-            let updated = store
-                .get_task(&tid)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+            let updated = store.get_task(&tid).map_err(store_error)?;
             Ok(HubWriteOutcome::Release(HubReleaseResponseV2 {
                 api_version: API_V2_VERSION.to_owned(),
                 ok: true,
                 project_key: project_key.clone(),
                 state_version: current_state_version(&store),
                 task_id: tid.as_str().to_owned(),
-                claim_id: active_cid.as_str().to_owned(),
+                claim_id: claim.claim_id.to_string(),
                 status: updated.status,
                 event_id: ev.id.as_str().to_owned(),
             }))
         }
 
         HubWriteOp::AskQuestion { task_id, request } => {
-            let actor = parse_actor(&request.actor)?;
-            let (host_id, _) = parse_host_attribution(&request.host)?;
+            let (actor, host_id, _) = parse_identity(&request.actor, &request.host)?;
             reject_secret_or_control_multiline(&request.question, "question")
                 .map_err(HubApiError::from_api_error)?;
             if let Some(ref assumption) = request.assumption {
                 reject_secret_or_control_multiline(assumption, "assumption")
                     .map_err(HubApiError::from_api_error)?;
             }
-            let tid = resolve_task_id(&store, &task_id, &forbidden)?;
-            let task = store
-                .get_task(&tid)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-            let Some(active_cid) = task.active_claim_id.clone() else {
-                return Err(HubApiError::with_forbidden_paths(
-                    StatusCode::CONFLICT,
-                    HubErrorCodeV2::StateConflict,
-                    format!("Task `{tid}` has no active claim."),
-                    &forbidden,
-                ));
-            };
-            let claim = store
-                .get_claim(&active_cid)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+            let (task, claim) = claimed_task(&store, &task_id, &forbidden, |tid| {
+                format!("Task `{tid}` has no active claim.")
+            })?;
+            let tid = task.task_id;
             verify_active_claim_custody(
                 &claim,
                 &actor,
@@ -2410,7 +2104,7 @@ pub fn execute_hub_write(
                     actor,
                     now,
                 })
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+                .map_err(store_error)?;
             let asked = match outcome {
                 AskTaskQuestionOutcome::Asked(res) => res,
                 AskTaskQuestionOutcome::NoActiveClaim => {
@@ -2430,18 +2124,12 @@ pub fn execute_hub_write(
                     ));
                 }
             };
-            let questions = store
-                .list_task_questions(Some(&tid))
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+            let questions = store.list_task_questions(Some(&tid)).map_err(store_error)?;
             let qview = questions
                 .into_iter()
                 .find(|q| q.question_id == asked.question_id)
                 .ok_or_else(|| {
-                    HubApiError::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        HubErrorCodeV2::StoreError,
-                        "Recorded question missing from projection.",
-                    )
+                    HubApiError::store_error("Recorded question missing from projection.")
                 })?;
             Ok(HubWriteOutcome::AskQuestion(HubAskQuestionResponseV2 {
                 api_version: API_V2_VERSION.to_owned(),
@@ -2457,8 +2145,7 @@ pub fn execute_hub_write(
             question_id,
             request,
         } => {
-            let actor = parse_actor(&request.actor)?;
-            let _ = parse_host_attribution(&request.host)?;
+            let (actor, _, _) = parse_identity(&request.actor, &request.host)?;
             reject_secret_or_control(&question_id, "question_id")
                 .map_err(HubApiError::from_api_error)?;
             reject_secret_or_control_multiline(&request.answer, "answer")
@@ -2494,25 +2181,17 @@ pub fn execute_hub_write(
         }
 
         HubWriteOp::PrdParse { prd_id, request } => {
-            let actor = parse_actor(&request.actor)?;
-            let _ = parse_host_attribution(&request.host)?;
+            let (actor, _, _) = parse_identity(&request.actor, &request.host)?;
             if request.markdown.len() > MAX_PRD_BYTES {
-                return Err(HubApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    HubErrorCodeV2::InvalidRequest,
+                return Err(HubApiError::invalid_request(
                     "PRD markdown exceeds maximum allowed byte size.",
                 ));
             }
             reject_secret_or_control_multiline(&request.markdown, "markdown")
                 .map_err(HubApiError::from_api_error)?;
             let pid = normalize_prd_id(&prd_id).map_err(HubApiError::from_api_error)?;
-            let parsed = parse_prd(&request.markdown).map_err(|err| {
-                HubApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    HubErrorCodeV2::InvalidRequest,
-                    format!("PRD parse error: {err}"),
-                )
-            })?;
+            let parsed = parse_prd(&request.markdown)
+                .map_err(|err| HubApiError::invalid_request(format!("PRD parse error: {err}")))?;
             let existing = store.get_prd(&pid).ok();
             let write_base = match (existing, request.expected_revision) {
                 (Some(prd), Some(exp)) if prd.revision != exp => {
@@ -2549,7 +2228,7 @@ pub fn execute_hub_write(
                     actor,
                     now,
                 )
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+                .map_err(store_error)?;
             let task_count = store
                 .list_tasks_for_prd(&pid)
                 .map(|t| u64::try_from(t.len()).unwrap_or(u64::MAX))
@@ -2565,16 +2244,13 @@ pub fn execute_hub_write(
         }
 
         HubWriteOp::PrdApprove { prd_id, request } => {
-            let actor = parse_actor(&request.actor)?;
-            let _ = parse_host_attribution(&request.host)?;
+            let (actor, _, _) = parse_identity(&request.actor, &request.host)?;
             if let Some(ref notes) = request.notes {
                 reject_secret_or_control_multiline(notes, "notes")
                     .map_err(HubApiError::from_api_error)?;
             }
             let pid = normalize_prd_id(&prd_id).map_err(HubApiError::from_api_error)?;
-            let prd = store
-                .get_prd(&pid)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+            let prd = store.get_prd(&pid).map_err(store_error)?;
             if let Some(exp) = request.expected_revision
                 && prd.revision != exp
             {
@@ -2616,10 +2292,8 @@ pub fn execute_hub_write(
                     actor,
                     now,
                 )
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-            let updated = store
-                .get_prd(&pid)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+                .map_err(store_error)?;
+            let updated = store.get_prd(&pid).map_err(store_error)?;
             let task_count = store
                 .list_tasks_for_prd(&pid)
                 .map(|t| u64::try_from(t.len()).unwrap_or(u64::MAX))
@@ -2636,8 +2310,7 @@ pub fn execute_hub_write(
         }
 
         HubWriteOp::PrdClose { prd_id, request } => {
-            let actor = parse_actor(&request.actor)?;
-            let _ = parse_host_attribution(&request.host)?;
+            let (actor, _, _) = parse_identity(&request.actor, &request.host)?;
             reject_secret_or_control_multiline(&request.reason, "reason")
                 .map_err(HubApiError::from_api_error)?;
             let pid = normalize_prd_id(&prd_id).map_err(HubApiError::from_api_error)?;
@@ -2653,10 +2326,8 @@ pub fn execute_hub_write(
             };
             let ev = store
                 .transition_prd(&pid, target_status, Some(notes), None, actor, now)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-            let updated = store
-                .get_prd(&pid)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+                .map_err(store_error)?;
+            let updated = store.get_prd(&pid).map_err(store_error)?;
             let task_count = store
                 .list_tasks_for_prd(&pid)
                 .map(|t| u64::try_from(t.len()).unwrap_or(u64::MAX))
@@ -2673,19 +2344,14 @@ pub fn execute_hub_write(
         }
 
         HubWriteOp::Plan { prd_id, request } => {
-            let actor = parse_actor(&request.actor)?;
-            let _ = parse_host_attribution(&request.host)?;
+            let (actor, _, _) = parse_identity(&request.actor, &request.host)?;
             if request.prune_force {
-                return Err(HubApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    HubErrorCodeV2::InvalidRequest,
+                return Err(HubApiError::invalid_request(
                     "prune_force is not supported by the Hub planner; omit prune_force or set it to false.",
                 ));
             }
             let pid = normalize_prd_id(&prd_id).map_err(HubApiError::from_api_error)?;
-            let prd = store
-                .get_prd(&pid)
-                .map_err(|err| map_hub_store_error(&err, &forbidden))?;
+            let prd = store.get_prd(&pid).map_err(store_error)?;
             if let Some(exp) = request.expected_prd_revision
                 && prd.revision != exp
             {
