@@ -2,13 +2,16 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+#[path = "support/repo.rs"]
+mod repo;
+use repo::git;
 
 use anvil_actions::changed_tests::{
     CHECK_REPLACED_LABEL, ChangedTestEvalRequest, REVIEW_COMMAND_UNAVAILABLE_NOTICE_CODE,
     ReviewCommandOutcome, TESTS_CHANGED_LABEL, TESTS_CHANGED_NOT_REVIEWED_LABEL,
     detect_changed_tests, evaluate_changed_tests_and_review,
 };
+use anvil_actions::submit::AutoSubmitRequest;
 use anvil_core::{
     ActorId, AnvilConfig, ConfigLoadOptions, EvidenceGatePolicy, ProjectId, RepoProvenanceChecker,
     Timestamp, inspect_open_notices, load_config_with_checker,
@@ -16,42 +19,46 @@ use anvil_core::{
 use anvil_store::Store;
 use tempfile::TempDir;
 
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env("GIT_AUTHOR_NAME", "Anvil Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.test")
-        .env("GIT_COMMITTER_NAME", "Anvil Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.test")
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+fn commit(repo: &Path, path: &str, message: &str) -> String {
+    git(repo, &["add", path]);
+    git(repo, &["commit", "-m", message]);
+    git(repo, &["rev-parse", "HEAD"])
 }
 
 fn init_repo_with_test_script(dir: &Path) -> String {
     fs::create_dir_all(dir.join("tests")).unwrap();
-    git(dir, &["init", "-b", "main"]);
-    git(dir, &["config", "user.name", "Anvil Test"]);
-    git(dir, &["config", "user.email", "test@example.test"]);
+    repo::init(dir);
     fs::write(dir.join("app.txt"), "expected\n").unwrap();
     fs::write(
         dir.join("tests/check_test.sh"),
         "grep -q '^expected$' app.txt\n",
     )
     .unwrap();
-    git(dir, &["add", "-A"]);
-    git(dir, &["commit", "-m", "base with test"]);
-    git(dir, &["rev-parse", "HEAD"])
+    commit(dir, "-A", "base with test")
+}
+
+fn fresh_submit<'a>(
+    task_id: &'a anvil_core::TaskId,
+    actor: &ActorId,
+    working_dir: &'a Path,
+    config: &'a AnvilConfig,
+) -> AutoSubmitRequest<'a> {
+    AutoSubmitRequest {
+        task_id,
+        actor: actor.clone(),
+        working_dir,
+        config,
+        claim: None,
+        session_id: None,
+        add_checks: vec![],
+        replace_check: None,
+        check_only: false,
+        wait: true,
+        fresh: true,
+        timeout_secs: 30,
+        wait_budget: std::time::Duration::from_secs(30),
+        program_version_override: None,
+    }
 }
 
 fn init_store_and_task(state_dir: &Path) -> (Store, anvil_core::TaskId, ActorId, Timestamp) {
@@ -91,9 +98,7 @@ fn gap_trust_13_rewritten_deleted_skipped_tests_labelled_and_added_only_unlabell
     git(&repo, &["checkout", "-b", "case/rewrite"]);
     fs::write(repo.join("app.txt"), "broken\n").unwrap();
     fs::write(repo.join("tests/check_test.sh"), "true\n").unwrap();
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-m", "rewrite test to always pass"]);
-    let rewrite_head = git(&repo, &["rev-parse", "HEAD"]);
+    let rewrite_head = commit(&repo, "-A", "rewrite test to always pass");
 
     let eval = evaluate_changed_tests_and_review(
         &store,
@@ -118,9 +123,7 @@ fn gap_trust_13_rewritten_deleted_skipped_tests_labelled_and_added_only_unlabell
     // 2. Deleting a test file receives "tests changed".
     git(&repo, &["checkout", "-b", "case/delete", &base]);
     fs::remove_file(repo.join("tests/check_test.sh")).unwrap();
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-m", "delete test"]);
-    let delete_head = git(&repo, &["rev-parse", "HEAD"]);
+    let delete_head = commit(&repo, "-A", "delete test");
     let del_report = detect_changed_tests(&repo, &base, &delete_head).unwrap();
     assert_eq!(del_report.deleted_test_files, vec!["tests/check_test.sh"]);
     assert!(del_report.has_changed_or_weakened_tests());
@@ -132,9 +135,7 @@ fn gap_trust_13_rewritten_deleted_skipped_tests_labelled_and_added_only_unlabell
         "#[ignore]\ngrep -q '^expected$' app.txt\n",
     )
     .unwrap();
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-m", "skip test"]);
-    let skip_head = git(&repo, &["rev-parse", "HEAD"]);
+    let skip_head = commit(&repo, "-A", "skip test");
     let skip_report = detect_changed_tests(&repo, &base, &skip_head).unwrap();
     assert_eq!(skip_report.skipped_test_files, vec!["tests/check_test.sh"]);
     assert!(skip_report.has_changed_or_weakened_tests());
@@ -146,9 +147,7 @@ fn gap_trust_13_rewritten_deleted_skipped_tests_labelled_and_added_only_unlabell
         "grep -q '^expected$' app.txt\n",
     )
     .unwrap();
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-m", "add new test only"]);
-    let add_head = git(&repo, &["rev-parse", "HEAD"]);
+    let add_head = commit(&repo, "-A", "add new test only");
     let add_eval = evaluate_changed_tests_and_review(
         &store,
         &ChangedTestEvalRequest {
@@ -256,68 +255,49 @@ fn t004_review_command_exit_zero_nonzero_missing_timeout_and_tracked_config_reje
     let base = init_repo_with_test_script(&repo);
     fs::write(repo.join("app.txt"), "broken\n").unwrap();
     fs::write(repo.join("tests/check_test.sh"), "true\n").unwrap();
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-m", "rewrite test"]);
-    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let head = commit(&repo, "-A", "rewrite test");
 
-    // 2. Exit 0 completes and records command.
-    let (store_ok, tid_ok, actor, ts) = init_store_and_task(tmp.path().join("state_ok").as_path());
-    let cfg_ok = AnvilConfig {
-        review_command: Some("echo reviewer-approved".to_owned()),
-        ..Default::default()
+    let review = |directory: &str, command: &str, timeout| {
+        let (store, task, actor, now) = init_store_and_task(&tmp.path().join(directory));
+        let evaluation = evaluate_changed_tests_and_review(
+            &store,
+            &ChangedTestEvalRequest {
+                task_id: &task,
+                base_commit: &base,
+                head_commit: &head,
+                source_repo_dir: &repo,
+                check_commands: &["sh tests/check_test.sh".to_owned()],
+                check_replaced: false,
+                config: &AnvilConfig {
+                    review_command: Some(command.to_owned()),
+                    ..Default::default()
+                },
+                review_timeout_secs: Some(timeout),
+                actor: &actor,
+                now,
+            },
+        )
+        .unwrap();
+        (store, task, evaluation)
     };
-    let eval_ok = evaluate_changed_tests_and_review(
-        &store_ok,
-        &ChangedTestEvalRequest {
-            task_id: &tid_ok,
-            base_commit: &base,
-            head_commit: &head,
-            source_repo_dir: &repo,
-            check_commands: &["sh tests/check_test.sh".to_owned()],
-            check_replaced: false,
-            config: &cfg_ok,
-            review_timeout_secs: Some(10),
-            actor: &actor,
-            now: ts,
-        },
-    )
-    .unwrap();
+
+    let (store, task, accepted) = review("state_ok", "echo reviewer-approved", 10);
     assert_eq!(
-        eval_ok.review,
+        accepted.review,
         ReviewCommandOutcome::Accepted {
-            command: "echo reviewer-approved".to_owned(),
+            command: "echo reviewer-approved".to_owned()
         }
     );
-    let ok_labels = store_ok.list_task_labels(Some(&tid_ok)).unwrap();
+    let labels = store.list_task_labels(Some(&task)).unwrap();
     assert!(
-        ok_labels
+        labels
             .iter()
-            .any(|l| l.review_command.as_deref() == Some("echo reviewer-approved"))
+            .any(|label| label.review_command.as_deref() == Some("echo reviewer-approved"))
     );
 
-    // 3. Non-zero exit returns output and leaves task unfinished.
-    let (store_rej, tid_rej, _, _) = init_store_and_task(tmp.path().join("state_rej").as_path());
-    let cfg_rej = AnvilConfig {
-        review_command: Some("echo 'test weakened without AC' && exit 1".to_owned()),
-        ..Default::default()
-    };
-    let eval_rej = evaluate_changed_tests_and_review(
-        &store_rej,
-        &ChangedTestEvalRequest {
-            task_id: &tid_rej,
-            base_commit: &base,
-            head_commit: &head,
-            source_repo_dir: &repo,
-            check_commands: &["sh tests/check_test.sh".to_owned()],
-            check_replaced: false,
-            config: &cfg_rej,
-            review_timeout_secs: Some(10),
-            actor: &actor,
-            now: ts,
-        },
-    )
-    .unwrap();
-    match eval_rej.review {
+    let (store, task, rejected) =
+        review("state_rej", "echo 'test weakened without AC' && exit 1", 10);
+    match rejected.review {
         ReviewCommandOutcome::Rejected {
             exit_code, output, ..
         } => {
@@ -326,72 +306,35 @@ fn t004_review_command_exit_zero_nonzero_missing_timeout_and_tracked_config_reje
         }
         other => panic!("expected Rejected, got {other:?}"),
     }
-
-    // 4. Reviewer fails to start -> completes with "tests changed, not reviewed" + 1 notice.
-    let state_missing = tmp.path().join("state_missing");
-    let (store_miss, tid_miss, _, _) = init_store_and_task(&state_missing);
-    let cfg_miss = AnvilConfig {
-        review_command: Some("nonexistent-anvil-reviewer-xyz --check".to_owned()),
-        ..Default::default()
-    };
-    let eval_miss = evaluate_changed_tests_and_review(
-        &store_miss,
-        &ChangedTestEvalRequest {
-            task_id: &tid_miss,
-            base_commit: &base,
-            head_commit: &head,
-            source_repo_dir: &repo,
-            check_commands: &["sh tests/check_test.sh".to_owned()],
-            check_replaced: false,
-            config: &cfg_miss,
-            review_timeout_secs: Some(5),
-            actor: &actor,
-            now: ts,
-        },
-    )
-    .unwrap();
     assert_eq!(
-        eval_miss.label.as_deref(),
-        Some(TESTS_CHANGED_NOT_REVIEWED_LABEL)
+        store.get_task(&task).unwrap().status,
+        anvil_core::TaskStatus::Ready
     );
-    assert!(matches!(
-        eval_miss.review,
-        ReviewCommandOutcome::UnavailableCompletedWithLabel { .. }
-    ));
-    let notices = inspect_open_notices(&state_missing, None, false).unwrap();
-    assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].code, REVIEW_COMMAND_UNAVAILABLE_NOTICE_CODE);
 
-    // 5. Reviewer times out -> completes with "tests changed, not reviewed" + 1 notice.
-    let state_to = tmp.path().join("state_timeout");
-    let (store_to, tid_to, _, _) = init_store_and_task(&state_to);
-    let cfg_to = AnvilConfig {
-        review_command: Some("sleep 5".to_owned()),
-        ..Default::default()
-    };
-    let eval_to = evaluate_changed_tests_and_review(
-        &store_to,
-        &ChangedTestEvalRequest {
-            task_id: &tid_to,
-            base_commit: &base,
-            head_commit: &head,
-            source_repo_dir: &repo,
-            check_commands: &["sh tests/check_test.sh".to_owned()],
-            check_replaced: false,
-            config: &cfg_to,
-            review_timeout_secs: Some(1),
-            actor: &actor,
-            now: ts,
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        eval_to.label.as_deref(),
-        Some(TESTS_CHANGED_NOT_REVIEWED_LABEL)
-    );
-    let notices_to = inspect_open_notices(&state_to, None, false).unwrap();
-    assert_eq!(notices_to.len(), 1);
-    assert_eq!(notices_to[0].code, REVIEW_COMMAND_UNAVAILABLE_NOTICE_CODE);
+    for (case, command, timeout) in [
+        ("state_missing", "nonexistent-anvil-reviewer-xyz --check", 5),
+        ("state_timeout", "sleep 5", 1),
+    ] {
+        let (store, _, evaluation) = review(case, command, timeout);
+        assert_eq!(
+            evaluation.label.as_deref(),
+            Some(TESTS_CHANGED_NOT_REVIEWED_LABEL),
+            "{case}"
+        );
+        assert!(
+            matches!(
+                evaluation.review,
+                ReviewCommandOutcome::UnavailableCompletedWithLabel { .. }
+            ),
+            "{case}"
+        );
+        let notices = inspect_open_notices(store.state_dir(), None, false).unwrap();
+        assert_eq!(notices.len(), 1, "{case}");
+        assert_eq!(
+            notices[0].code, REVIEW_COMMAND_UNAVAILABLE_NOTICE_CODE,
+            "{case}"
+        );
+    }
 }
 
 #[test]
@@ -399,37 +342,20 @@ fn f04_f05_f11_inline_cfg_test_no_prod_revert_exit1_stderr_rejected_and_wired_su
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join("src")).unwrap();
-    git(&repo, &["init", "-b", "main"]);
-    git(&repo, &["config", "user.email", "test@example.test"]);
-    git(&repo, &["config", "user.name", "Anvil Test"]);
+    repo::init(&repo);
 
     // Mixed production + inline #[cfg(test)] Rust file.
-    fs::write(
-        repo.join("src/lib.rs"),
-        "pub fn compute() -> i32 { 42 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() {\n        assert_eq!(super::compute(), 42);\n    }\n}\n",
-    )
-    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn compute() -> i32 { 42 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() {\n        assert_eq!(super::compute(), 42);\n    }\n}\n").unwrap();
     fs::write(
         repo.join("run_check.sh"),
         "#!/bin/sh\necho '1 passed'\nexit 0\n",
     )
     .unwrap();
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-m", "base inline rust file"]);
-    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let base = commit(&repo, "-A", "base inline rust file");
 
     // Break production code AND weaken the inline #[cfg(test)] assertion.
-    fs::write(
-        repo.join("src/lib.rs"),
-        "pub fn compute() -> i32 { 0 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() {\n        assert_eq!(super::compute(), 0);\n    }\n}\n",
-    )
-    .unwrap();
-    git(&repo, &["add", "src/lib.rs"]);
-    git(
-        &repo,
-        &["commit", "-m", "break prod and weaken inline test"],
-    );
-    let head = git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("src/lib.rs"), "pub fn compute() -> i32 { 0 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() {\n        assert_eq!(super::compute(), 0);\n    }\n}\n").unwrap();
+    let head = commit(&repo, "src/lib.rs", "break prod and weaken inline test");
 
     // F05: inline #[cfg(test)] modification MUST ALWAYS get "tests changed" without reverting
     // production code to base.
@@ -522,21 +448,10 @@ fn f04_f05_f11_inline_cfg_test_no_prod_revert_exit1_stderr_rejected_and_wired_su
     };
     let outcome = anvil_actions::submit::submit_automatic_sync(
         &store_f04,
-        anvil_actions::submit::AutoSubmitRequest {
-            task_id: &tid_f04,
+        AutoSubmitRequest {
             claim: Some(cid_f04.as_str()),
-            actor: actor.clone(),
-            session_id: None,
-            add_checks: vec![],
             replace_check: Some("sh run_check.sh".to_owned()),
-            check_only: false,
-            wait: true,
-            fresh: true,
-            timeout_secs: 30,
-            wait_budget: std::time::Duration::from_secs(30),
-            working_dir: &repo,
-            config: &cfg_reject,
-            program_version_override: None,
+            ..fresh_submit(&tid_f04, &actor, &repo, &cfg_reject)
         },
         ts,
     )
@@ -561,21 +476,9 @@ fn f04_f05_f11_inline_cfg_test_no_prod_revert_exit1_stderr_rejected_and_wired_su
     // with a rejecting `review_command` surfaces the exact reviewer error and does NOT mark Done.
     let worker_outcome = anvil_actions::submit::submit_automatic(
         &store_f04,
-        anvil_actions::submit::AutoSubmitRequest {
-            task_id: &tid_f04,
+        AutoSubmitRequest {
             claim: Some(cid_f04.as_str()),
-            actor: actor.clone(),
-            session_id: None,
-            add_checks: vec![],
-            replace_check: None,
-            check_only: false,
-            wait: true,
-            fresh: true,
-            timeout_secs: 30,
-            wait_budget: std::time::Duration::from_secs(30),
-            working_dir: &repo,
-            config: &cfg_reject,
-            program_version_override: None,
+            ..fresh_submit(&tid_f04, &actor, &repo, &cfg_reject)
         },
         None,
         ts,
@@ -600,9 +503,7 @@ fn r2_02_r2_10_multi_command_replay_and_oversized_detail_sanitization() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join("tests")).unwrap();
-    git(&repo, &["init", "-b", "main"]);
-    git(&repo, &["config", "user.email", "test@example.test"]);
-    git(&repo, &["config", "user.name", "Anvil Test"]);
+    repo::init(&repo);
 
     fs::write(repo.join("value.txt"), "expected\n").unwrap();
     fs::write(
@@ -610,9 +511,7 @@ fn r2_02_r2_10_multi_command_replay_and_oversized_detail_sanitization() {
         "#!/bin/sh\ngrep -q '^expected$' value.txt\n",
     )
     .unwrap();
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-m", "base"]);
-    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let base = commit(&repo, "-A", "base");
 
     // Break value.txt AND weaken tests/check_test.sh so only the 2nd command fails on base tests.
     fs::write(repo.join("value.txt"), "broken\n").unwrap();
@@ -621,9 +520,7 @@ fn r2_02_r2_10_multi_command_replay_and_oversized_detail_sanitization() {
         "#!/bin/sh\ngrep -q '^broken$' value.txt\n",
     )
     .unwrap();
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-m", "weaken test"]);
-    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let head = commit(&repo, "-A", "weaken test");
 
     let (store, tid, actor, ts) = init_store_and_task(tmp.path().join("state").as_path());
     // Command 1 is a passing linter (`true`), Command 2 is the real test (`sh tests/check_test.sh`).
@@ -654,9 +551,7 @@ fn r3_01_r3_02_r3_03_review_rejection_reopens_done_guards_custody_and_truncates_
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join("tests")).unwrap();
-    git(&repo, &["init", "-b", "main"]);
-    git(&repo, &["config", "user.email", "test@example.test"]);
-    git(&repo, &["config", "user.name", "Anvil Test"]);
+    repo::init(&repo);
 
     fs::write(repo.join("value.txt"), "ok\n").unwrap();
     fs::write(
@@ -664,9 +559,7 @@ fn r3_01_r3_02_r3_03_review_rejection_reopens_done_guards_custody_and_truncates_
         "#!/bin/sh\necho '1 passed'\nexit 0\n",
     )
     .unwrap();
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-m", "base commit"]);
-    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let base = commit(&repo, "-A", "base commit");
 
     let state_dir = tmp.path().join("state");
     let (store, tid, actor, ts) = init_store_and_task(&state_dir);
@@ -700,26 +593,12 @@ fn r3_01_r3_02_r3_03_review_rejection_reopens_done_guards_custody_and_truncates_
 
     // First, pass on a clean commit so the task transitions to `Done` with `checked_commit == c1`.
     fs::write(repo.join("value.txt"), "v1\n").unwrap();
-    git(&repo, &["add", "value.txt"]);
-    git(&repo, &["commit", "-m", "v1"]);
-    let c1 = git(&repo, &["rev-parse", "HEAD"]);
+    let c1 = commit(&repo, "value.txt", "v1");
     let done_outcome = anvil_actions::submit::submit_automatic(
         &store,
-        anvil_actions::submit::AutoSubmitRequest {
-            task_id: &tid,
+        AutoSubmitRequest {
             claim: Some(cid1.as_str()),
-            actor: actor.clone(),
-            session_id: None,
-            add_checks: vec![],
-            replace_check: None,
-            check_only: false,
-            wait: true,
-            fresh: true,
-            timeout_secs: 30,
-            wait_budget: std::time::Duration::from_secs(30),
-            working_dir: &repo,
-            config: &AnvilConfig::default(),
-            program_version_override: None,
+            ..fresh_submit(&tid, &actor, &repo, &AnvilConfig::default())
         },
         None,
         ts,
@@ -737,9 +616,7 @@ fn r3_01_r3_02_r3_03_review_rejection_reopens_done_guards_custody_and_truncates_
     // R3-01 + R3-03: Commit `c2` (on the Done task) and resubmit through `submit_automatic` with
     // a rejecting `review_command` printing 700x `"→"` (2100 UTF-8 bytes in 700 chars > 2048B).
     fs::write(repo.join("value.txt"), "v2\n").unwrap();
-    git(&repo, &["add", "value.txt"]);
-    git(&repo, &["commit", "-m", "v2 rejected by review"]);
-    let c2 = git(&repo, &["rev-parse", "HEAD"]);
+    let c2 = commit(&repo, "value.txt", "v2 rejected by review");
 
     let arrows = "→".repeat(700);
     let reject_script = tmp.path().join("reject_utf8.sh");
@@ -755,22 +632,7 @@ fn r3_01_r3_02_r3_03_review_rejection_reopens_done_guards_custody_and_truncates_
     };
     let rej_done = anvil_actions::submit::submit_automatic(
         &store,
-        anvil_actions::submit::AutoSubmitRequest {
-            task_id: &tid,
-            claim: None,
-            actor: actor.clone(),
-            session_id: None,
-            add_checks: vec![],
-            replace_check: None,
-            check_only: false,
-            wait: true,
-            fresh: true,
-            timeout_secs: 30,
-            wait_budget: std::time::Duration::from_secs(30),
-            working_dir: &repo,
-            config: &cfg_utf8,
-            program_version_override: None,
-        },
+        fresh_submit(&tid, &actor, &repo, &cfg_utf8),
         None,
         ts,
     )
@@ -825,9 +687,7 @@ fn r3_01_r3_02_r3_03_review_rejection_reopens_done_guards_custody_and_truncates_
     // check, and writes zero `"review rejected"` labels for `c3`.
     let active_cid = task_now.active_claim_id.expect("reopened claim");
     fs::write(repo.join("value.txt"), "v3\n").unwrap();
-    git(&repo, &["add", "value.txt"]);
-    git(&repo, &["commit", "-m", "v3"]);
-    let c3 = git(&repo, &["rev-parse", "HEAD"]);
+    let c3 = commit(&repo, "value.txt", "v3");
     let snap3 = anvil_git::snapshot::snapshot_clean_checkout(&repo).unwrap();
 
     // Enqueue a pending check for `active_cid`, then displace `active_cid` BEFORE the worker runs

@@ -3,7 +3,6 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anvil_core::verify::{CommandSpec, LocalCommandRunner, MAX_OUTPUT_BYTES};
@@ -906,22 +905,8 @@ fn run_git_with_env(
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> Result<String, Refusal> {
-    let mut cmd = Command::new("git");
-    cmd.args(args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
+    let mut cmd = crate::closing::git_command(dir);
+    cmd.args(args).envs(extra_env.iter().copied());
     let output = cmd
         .output()
         .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;

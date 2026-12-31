@@ -2,7 +2,11 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+#[path = "support/repo.rs"]
+mod repo;
+#[path = "support/task.rs"]
+mod task;
+use repo::git;
 
 use anvil_actions::apply::apply_reject;
 use anvil_actions::claims::{
@@ -10,41 +14,15 @@ use anvil_actions::claims::{
     next_with_landing_policy, resolve_dependency_start_plan, verify_branch_contains_prerequisite,
 };
 use anvil_core::{
-    ActorId, CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimGitContext, ClaimId,
-    EvidenceGatePolicy, PrdId, ProjectId, TaskId, TaskStatus, Timestamp, VerificationContract,
-    inspect_open_notices,
+    ActorId, CheckCompletedData, CheckOutcomeKind, ClaimGitContext, ClaimId, EvidenceGatePolicy,
+    PrdId, ProjectId, TaskId, TaskStatus, Timestamp, VerificationContract, inspect_open_notices,
 };
 use anvil_git::snapshot_clean_checkout;
 use anvil_store::{ClaimIdentity, ClaimTaskInput, CreateTaskInput, Store};
 use tempfile::TempDir;
 
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env("GIT_AUTHOR_NAME", "Anvil Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.test")
-        .env("GIT_COMMITTER_NAME", "Anvil Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.test")
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
-}
-
 fn init_repo(dir: &Path) -> String {
-    fs::create_dir_all(dir).unwrap();
-    git(dir, &["init", "-b", "main"]);
-    git(dir, &["config", "user.name", "Anvil Test"]);
-    git(dir, &["config", "user.email", "test@example.test"]);
+    repo::init(dir);
     fs::write(dir.join("base.txt"), "base\n").unwrap();
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-m", "initial"]);
@@ -175,39 +153,22 @@ fn mark_done_on_commit(
             &prep,
         )
         .unwrap();
-    let reuse_inputs = CheckReuseInputs {
-        tree: tree.to_owned(),
-        command: "cargo test".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "cargo 1.98".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: Default::default(),
-    };
-    let reuse_key = reuse_inputs.reuse_key().unwrap();
+    let reuse_inputs = task::inputs(tree, "cargo test", "cargo 1.98");
     store
         .commit_automatic_submit_pass(
             tid,
             Some(&cid),
             vec![CheckCompletedData {
-                result_id: format!("chkres-{cid_str}"),
-                check_id: None,
-                task_id: tid.clone(),
-                claim_id: Some(cid.clone()),
-                commit_sha: Some(commit.to_owned()),
-                reuse_inputs,
-                reuse_key,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
-                test_count: Some(1),
                 output_extract: "1 passed".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
                 duration_ms: 5,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..task::check_result(
+                    format!("chkres-{cid_str}"),
+                    tid,
+                    Some(&cid),
+                    commit,
+                    reuse_inputs,
+                    CheckOutcomeKind::Passed,
+                )
             }],
             actor.clone(),
             ts,
@@ -252,7 +213,7 @@ fn t012_dependent_claim_starts_at_unlanded_prereq_and_refuses_external_worktree_
         plan,
         DependencyStartPlan::FromUnlandedPrerequisite {
             prereq_task_id: t1.clone(),
-            checked_commit: t1_snap.commit.clone(),
+            checked_commit: t1_snap.commit.clone()
         }
     );
 
@@ -323,7 +284,7 @@ fn t012_two_unlanded_prerequisites_withheld_from_next_and_reported() {
     assert_eq!(
         plan,
         DependencyStartPlan::WithheldMultipleUnlanded {
-            unlanded_prerequisites: vec![t1, t2],
+            unlanded_prerequisites: vec![t1, t2]
         }
     );
     assert!(
@@ -501,39 +462,21 @@ fn f02_cleanup_skips_non_managed_and_unmerged_head_worktrees() {
             &prep,
         )
         .unwrap();
-    let reuse_inputs = CheckReuseInputs {
-        tree: s_ext.tree.clone(),
-        command: "cargo test".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "cargo 1.98".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: Default::default(),
-    };
-    let reuse_key = reuse_inputs.reuse_key().unwrap();
+    let reuse_inputs = task::inputs(s_ext.tree.clone(), "cargo test", "cargo 1.98");
     store
         .commit_automatic_submit_pass(
             &t_ext,
             Some(&cid_ext),
             vec![CheckCompletedData {
-                result_id: "chkres-ext-01".to_owned(),
-                check_id: None,
-                task_id: t_ext.clone(),
-                claim_id: Some(cid_ext.clone()),
-                commit_sha: Some(s_ext.commit),
-                reuse_inputs,
-                reuse_key,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
-                test_count: Some(1),
-                output_extract: "ok".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
                 duration_ms: 5,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..task::check_result(
+                    "chkres-ext-01",
+                    &t_ext,
+                    Some(&cid_ext),
+                    s_ext.commit,
+                    reuse_inputs,
+                    CheckOutcomeKind::Passed,
+                )
             }],
             actor.clone(),
             ts,
@@ -826,37 +769,29 @@ Build packets from approved PRD text.
         })
         .unwrap();
 
+    let claimed = build_approved_work_packet(&store, &task_id, PacketVariant::Full).unwrap();
+    let active = claimed.json.active_claim.unwrap();
+    assert_eq!(active.claim_id, claim_id);
+    assert_eq!(active.claimed_by, actor);
+
     let reuse_inputs = CheckReuseInputs {
-        tree: "2".repeat(40),
-        command: "echo packet-check".to_owned(),
-        working_dir_rel: ".".to_owned(),
         os: "linux".to_owned(),
-        setup_commands: Vec::new(),
-        program_version: "test-1.0".to_owned(),
-        check_env: std::collections::BTreeMap::new(),
+        ..task::inputs("2".repeat(40), "echo packet-check", "test-1.0")
     };
-    let reuse_key = reuse_inputs.reuse_key().unwrap();
     store
         .record_check_completed(
             CheckCompletedData {
-                result_id: "CHK-fail-1".to_owned(),
-                check_id: None,
-                task_id: task_id.clone(),
-                claim_id: Some(claim_id.clone()),
-                commit_sha: Some("1".repeat(40)),
-                reuse_key,
-                reuse_inputs,
-                outcome: CheckOutcomeKind::CheckFailed,
-                exit_code: Some(1),
-                attempt_count: 1,
-                test_count: Some(1),
                 output_extract: "assertion failed: expected 2, got 1".to_owned(),
                 next_step: Some("Fix failing test".to_owned()),
-                reused_from_result_id: None,
                 duration_ms: 12,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..task::check_result(
+                    "CHK-fail-1",
+                    &task_id,
+                    Some(&claim_id),
+                    "1".repeat(40),
+                    reuse_inputs,
+                    CheckOutcomeKind::CheckFailed,
+                )
             },
             actor.clone(),
             ts.checked_add_secs(2).unwrap(),
@@ -928,36 +863,23 @@ Build packets from approved PRD text.
         })
         .unwrap();
     let silent_reuse = CheckReuseInputs {
-        tree: "9".repeat(40),
-        command: "false".to_owned(),
-        working_dir_rel: ".".to_owned(),
         os: "linux".to_owned(),
-        setup_commands: Vec::new(),
-        program_version: "test-1.0".to_owned(),
-        check_env: std::collections::BTreeMap::new(),
+        ..task::inputs("9".repeat(40), "false", "test-1.0")
     };
-    let silent_key = silent_reuse.reuse_key().unwrap();
     store
         .record_check_completed(
             CheckCompletedData {
-                result_id: "CHK-silent-1".to_owned(),
-                check_id: None,
-                task_id: task_id.clone(),
-                claim_id: Some(silent_claim_id.clone()),
-                commit_sha: Some("8".repeat(40)),
-                reuse_key: silent_key,
-                reuse_inputs: silent_reuse,
-                outcome: CheckOutcomeKind::CheckFailed,
-                exit_code: Some(1),
-                attempt_count: 1,
                 test_count: None,
                 output_extract: String::new(),
-                next_step: None,
-                reused_from_result_id: None,
                 duration_ms: 4,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..task::check_result(
+                    "CHK-silent-1",
+                    &task_id,
+                    Some(&silent_claim_id),
+                    "8".repeat(40),
+                    silent_reuse,
+                    CheckOutcomeKind::CheckFailed,
+                )
             },
             actor.clone(),
             silent_ts.checked_add_secs(2).unwrap(),
@@ -1020,6 +942,22 @@ Build packets from approved PRD text.
     let packet = build_approved_work_packet(&store, &task_id, PacketVariant::Lightweight)
         .expect("packet must build strictly from stored approved revision");
     assert_eq!(packet.json.requirements.len(), 2);
+    let mut reader = anvil_store::ReadOnlyStore::open(store.state_dir()).unwrap();
+    assert_eq!(
+        anvil_actions::claims::build_approved_work_packet_readonly(
+            &mut reader,
+            &task_id,
+            PacketVariant::Lightweight
+        )
+        .unwrap(),
+        packet
+    );
+    assert_eq!(
+        anvil_actions::claims::build_work_packet(&store, &task_id, PacketVariant::Lightweight)
+            .unwrap(),
+        packet
+    );
+    drop(reader);
     assert!(
         packet
             .markdown

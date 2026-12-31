@@ -492,16 +492,16 @@ pub fn inspect_task_landing(
     main_ref: &str,
     task_id: &TaskId,
 ) -> Result<TaskLandingReport, Refusal> {
-    let task = store.get_task(task_id)?;
-    if task.status != TaskStatus::Done {
-        return Ok(TaskLandingReport {
-            task_id: task_id.clone(),
-            landed: false,
-            manual: false,
-            matched_commit: None,
-            label: None,
-            reason: None,
-        });
+    let unlanded = TaskLandingReport {
+        task_id: task_id.clone(),
+        landed: false,
+        manual: false,
+        matched_commit: None,
+        label: None,
+        reason: None,
+    };
+    if store.get_task(task_id)?.status != TaskStatus::Done {
+        return Ok(unlanded);
     }
 
     if let Some(recorded) = store.list_task_landings(Some(task_id))?.into_iter().next() {
@@ -520,95 +520,51 @@ pub fn inspect_task_landing(
     let Some(checked_commit) =
         crate::checks::latest_passing_commit(store.list_check_results(Some(task_id))?)
     else {
-        return Ok(TaskLandingReport {
-            task_id: task_id.clone(),
-            landed: false,
-            manual: false,
-            matched_commit: None,
-            label: None,
-            reason: None,
-        });
+        return Ok(unlanded);
     };
 
     let latest_claim = store.latest_git_claim_for_task(task_id)?;
-    let claim_start = latest_claim
-        .as_ref()
+    let detected = detect_claim_landing(repo_dir, main_ref, &checked_commit, latest_claim.as_ref())
+        .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
+    let (matched_commit, label) = match detected {
+        anvil_git::LandingStatus::Landed {
+            matched_main_commit,
+        } => (matched_main_commit, None),
+        anvil_git::LandingStatus::LandedWithUncheckedCommits {
+            matched_main_commit,
+            label,
+        } => (matched_main_commit, Some(label)),
+        anvil_git::LandingStatus::NotLanded => return Ok(unlanded),
+    };
+    Ok(TaskLandingReport {
+        landed: true,
+        matched_commit: Some(matched_commit),
+        label,
+        ..unlanded
+    })
+}
+
+/// Use the same claim range for landing inspection and read-only task selection.
+pub(crate) fn detect_claim_landing(
+    repo_dir: &Path,
+    main_ref: &str,
+    checked_commit: &str,
+    claim: Option<&anvil_store::ClaimView>,
+) -> Result<anvil_git::LandingStatus, anvil_git::GitError> {
+    let claim_start = claim
         .and_then(|c| c.git_context.as_ref())
         .map(|g| g.start_sha.as_str());
-    let branch_head = latest_claim
-        .as_ref()
+    let branch_head = claim
         .and_then(|c| c.branch.as_deref())
-        .and_then(|branch| resolve_local_branch_oid(repo_dir, branch));
-
-    let detected = anvil_git::detect_task_landing(
+        .and_then(|branch| crate::closing::resolve_ref_oid(repo_dir, branch.trim()));
+    anvil_git::detect_task_landing(
         repo_dir,
         &anvil_git::LandingCheckRequest {
             main_ref,
-            checked_commit: &checked_commit,
+            checked_commit,
             claim_start_commit: claim_start,
             branch_head_commit: branch_head.as_deref(),
             max_main_commits: anvil_git::DEFAULT_MAX_LANDING_SCAN_COMMITS,
         },
     )
-    .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
-
-    Ok(match detected {
-        anvil_git::LandingStatus::Landed {
-            matched_main_commit,
-        } => TaskLandingReport {
-            task_id: task_id.clone(),
-            landed: true,
-            manual: false,
-            matched_commit: Some(matched_main_commit),
-            label: None,
-            reason: None,
-        },
-        anvil_git::LandingStatus::LandedWithUncheckedCommits {
-            matched_main_commit,
-            label,
-        } => TaskLandingReport {
-            task_id: task_id.clone(),
-            landed: true,
-            manual: false,
-            matched_commit: Some(matched_main_commit),
-            label: Some(label),
-            reason: None,
-        },
-        anvil_git::LandingStatus::NotLanded => TaskLandingReport {
-            task_id: task_id.clone(),
-            landed: false,
-            manual: false,
-            matched_commit: None,
-            label: None,
-            reason: None,
-        },
-    })
-}
-
-fn resolve_local_branch_oid(repo_dir: &Path, branch: &str) -> Option<String> {
-    let trimmed = branch.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') {
-        return None;
-    }
-    let out = std::process::Command::new("git")
-        .args(["rev-parse", "--verify", "--end-of-options", trimmed])
-        .current_dir(repo_dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    ((oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then_some(oid)
 }
