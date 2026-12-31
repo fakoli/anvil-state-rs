@@ -8758,6 +8758,42 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
     assert_eq!(close_resp.prd.status, PrdStatus::Archived);
 }
 
+fn accept_without_completing(h: &TestHarness, store: &Store, claim: ClaimTaskInput) {
+    use anvil_actions::apply;
+    let now = claim.now;
+    submit_for_review(
+        store,
+        claim.clone(),
+        "Ready for handoff",
+        command_proof("PRF-HANDOFF", SERVER_CHECK, 10, now),
+    );
+    let mut check = check_record(
+        claim.task_id.clone(),
+        "CHK-HANDOFF",
+        "b".repeat(40),
+        SERVER_CHECK,
+        "unknown",
+    );
+    check.claim_id = Some(claim.claim_id.clone());
+    check.commit_sha = Some("a".repeat(40));
+    store
+        .record_check_completed(check, ActorId::new("agent:verifier").unwrap(), now)
+        .unwrap();
+    let parsed = parse_prd(SAMPLE_PRD_MD).unwrap();
+    let review = apply::Review {
+        task_id: claim.task_id,
+        claim_id: claim.claim_id,
+        reviewer: &h.actor,
+        decision: anvil_core::AcceptanceDecision::Approved,
+        rationale: Some("Awaiting handoff".into()),
+        no_complete: true,
+        checkout_root: &h.repo_root,
+        parsed_prd: Some(&parsed),
+    };
+    let outcome = apply::apply(store, review, now, |_, _| Ok(())).unwrap();
+    assert_eq!(outcome.status, TaskStatus::Accepted);
+}
+
 #[tokio::test]
 async fn hub_next_predicts_claims_for_expired_file_folder_and_group_reservations() {
     use anvil_protocol::v2::{HubClaimResponseV2, HubErrorCodeV2, HubNextResponseV2};
@@ -8765,19 +8801,25 @@ async fn hub_next_predicts_claims_for_expired_file_folder_and_group_reservations
 
     let owned_file = "crates/anvil-server/src/lib.rs";
     let sibling = "crates/anvil-server/src/other.rs";
-    let group = Some("server-core");
-    for (case, file, group, expired, blocked) in [
-        ("expired file", owned_file, None, true, false),
-        ("live file", owned_file, None, false, true),
+    enum Reservation {
+        Live,
+        Expired,
+        Accepted,
+    }
+    use Reservation::*;
+    for (case, file, group, reservation, blocked) in [
+        ("expired file", owned_file, None, Expired, false),
+        ("accepted past expiry", owned_file, None, Accepted, true),
+        ("live file", owned_file, None, Live, true),
+        ("parent folder", "crates/anvil-server/src", None, Live, true),
+        ("sibling file", sibling, None, Live, false),
         (
-            "parent folder",
-            "crates/anvil-server/src",
-            None,
-            false,
+            "shared group",
+            "docs/other.md",
+            Some("server-core"),
+            Live,
             true,
         ),
-        ("sibling file", sibling, None, false, false),
-        ("shared group", "docs/other.md", group, false, true),
     ] {
         let h = TestHarness::new();
         let store = Store::open(&h.state_dir).unwrap();
@@ -8796,19 +8838,22 @@ async fn hub_next_predicts_claims_for_expired_file_folder_and_group_reservations
 
         let owner = TaskId::new("T001").unwrap();
         ready_drafted_task(&store, &owner, &h.actor, now);
-        let claimed_at = if expired {
-            now.checked_add_secs(-7200).unwrap()
-        } else {
-            now
+        let claimed_at = match reservation {
+            Live => now,
+            Expired => now.checked_add_secs(-7200).unwrap(),
+            Accepted => now.checked_add_secs(-18000).unwrap(),
         };
-        store
-            .claim_task(local_claim(
-                owner,
-                anvil_core::ClaimId::new("CLM-owner").unwrap(),
-                h.actor.clone(),
-                claimed_at,
-            ))
-            .unwrap();
+        let claim = local_claim(
+            owner,
+            anvil_core::ClaimId::new("CLM-owner").unwrap(),
+            ActorId::new("agent:builder").unwrap(),
+            claimed_at,
+        );
+        if matches!(reservation, Accepted) {
+            accept_without_completing(&h, &store, claim);
+        } else {
+            store.claim_task(claim).unwrap();
+        }
 
         let server = build_hub_server(&h, true);
         let router = server.router();
