@@ -4309,6 +4309,19 @@ fn row_to_check_result(row: &Row<'_>) -> Result<CheckResultView, StoreError> {
     })
 }
 
+const PENDING_CHECK_SELECT: &str =
+    "SELECT check_id, task_id, claim_id, commit_sha, tree_sha, commands_json,
+                status, worker_attempts, worker_pid, fresh, queued_at, updated_at, last_event_seq
+         FROM pending_checks";
+
+pub(crate) fn pending_check(
+    conn: &Connection,
+    check_id: &str,
+) -> Result<Option<PendingCheckView>, StoreError> {
+    let sql = format!("{PENDING_CHECK_SELECT} WHERE check_id = ?1");
+    optional_row(conn, &sql, [check_id], row_to_pending_check)
+}
+
 pub(crate) fn list_pending_checks(
     conn: &Connection,
     task_id: Option<&TaskId>,
@@ -4318,9 +4331,7 @@ pub(crate) fn list_pending_checks(
     }
     filtered_rows(
         conn,
-        "SELECT check_id, task_id, claim_id, commit_sha, tree_sha, commands_json,
-                status, worker_attempts, worker_pid, fresh, queued_at, updated_at, last_event_seq
-         FROM pending_checks",
+        PENDING_CHECK_SELECT,
         &[("task_id", task_id.map(TaskId::as_str))],
         "last_event_seq ASC, check_id ASC",
         row_to_pending_check,
