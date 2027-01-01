@@ -988,7 +988,8 @@ class _CarryList:
             self.paragraph = False
             return False
         block = (
-            text.startswith(("#", "<!--")) or THEMATIC_BREAK_RE.fullmatch(line)
+            re.match(r"#{1,6}(?: |$)|<!--", text) or THEMATIC_BREAK_RE.fullmatch(line)
+            or (self.paragraph and not self.indent and re.fullmatch(r" {0,3}(?:=+|-+) *", line))
             or FENCE_RE.match(text) or RAW_BLOCK_RE.match(line)
         )
         if self.indent and indent >= self.indent:
@@ -1003,7 +1004,6 @@ class _CarryList:
             empty = marker.end() == len(line)
             # Only nonempty bullets or an ordered item numbered one can interrupt prose.
             if self.paragraph and not self.indent and (empty or int(marker[2] or 1) != 1):
-                self.paragraph = text.strip() != "-"  # Setext underline
                 return False
             padding = len(marker[3])
             self.indent = len(marker[1]) + (padding if not empty and 1 <= padding <= 4 else 1)

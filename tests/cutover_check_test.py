@@ -678,6 +678,20 @@ lazy continuation
    ### T001: Literal under a numbered item
    **Dependencies:** T001
 
+- More examples
+#hashtag
+  ### T001: Literal under a continued paragraph
+
+Example heading
+===
+2. Second item
+   ### T001: Literal after a Setext heading
+
+More examples
+--
+2. Second item
+   ### T001: Still a numbered list
+
 Keep the explanation before the next task.
 """
         middle = task_block("T004: Middle", "medium", "Ready.", " T001, T002").replace(
