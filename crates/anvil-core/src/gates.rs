@@ -584,7 +584,7 @@ fn has_filter_input<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) 
     while let Some(arg) = args.next() {
         match (program, arg) {
             ("head" | "tail", "-n" | "--lines" | "-c" | "--bytes") => {
-                if !args.next().is_some_and(|n| n.parse::<usize>().is_ok()) {
+                if args.next().is_none_or(|n| n.parse::<usize>().is_err()) {
                     return false;
                 }
             }

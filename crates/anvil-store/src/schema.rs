@@ -1167,8 +1167,8 @@ fn verify_required_tables_from_set(
         .iter()
         .copied()
         .filter(|table| {
-            !found.contains(*table)
-                && !(allow_additive_missing && ADDITIVE_V2_TABLES.contains(table))
+            !(found.contains(*table)
+                || (allow_additive_missing && ADDITIVE_V2_TABLES.contains(table)))
         })
         .collect();
     if !missing.is_empty() {
