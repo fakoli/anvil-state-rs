@@ -3,6 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "stdio.rs"]
+pub mod stdio;
+pub use stdio::StdioMcpProcess;
+
 #[path = "command.rs"]
 pub mod command;
 pub use command::CliCommand;
@@ -39,6 +43,25 @@ impl Project {
 
     pub fn cli(&self) -> Command {
         cli(&self.repo, &self.home, &self.state)
+    }
+
+    pub fn snapshot(&self, name: &str) -> PathBuf {
+        let output = self.root.join(name);
+        self.cli()
+            .json(&["snapshot", "create", "--out", output.to_str().unwrap()]);
+        output
+    }
+
+    pub fn restore(&self, snapshot: &Path, name: &str) -> PathBuf {
+        let state = self.root.join(name);
+        self.cli().json(&[
+            "snapshot",
+            "restore",
+            snapshot.to_str().unwrap(),
+            "--target-state-dir",
+            state.to_str().unwrap(),
+        ]);
+        state
     }
 
     pub fn pytest_attempts(&self, file: &str) -> Vec<String> {
@@ -193,4 +216,45 @@ echo 1 passed in 0.01s
 "#
     ));
     stub(bin, "pytest", &script);
+}
+
+pub fn mcp(repo: &Path, home: &Path, state: &Path) -> StdioMcpProcess {
+    StdioMcpProcess::connect(
+        cli(repo, home, state).arg("mcp"),
+        "2024-11-05",
+        "closing-journey-test",
+        "1.0",
+    )
+}
+
+pub fn wait_until(
+    label: &str,
+    timeout_secs: u64,
+    mut pending: impl FnMut() -> Option<&'static str>,
+) {
+    let started = std::time::Instant::now();
+    while let Some(reason) = pending() {
+        assert!(
+            started.elapsed().as_secs() < timeout_secs,
+            "timed out after {timeout_secs}s waiting for {label} ({reason})"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(35));
+    }
+}
+
+pub fn wait_for_idle(state_dir: &Path, phase: &str) {
+    let selected = state_dir.join("check-runner/closing-selected.json");
+    // One review can launch dozens of Git commands and repeat several checks.
+    wait_until(phase, 60, || {
+        if selected.exists() {
+            return Some("selection pending");
+        }
+        anvil_actions::closing::inspect_closing_waiter(
+            state_dir,
+            anvil_actions::checks::default_is_pid_alive,
+        )
+        .unwrap()
+        .running
+        .then_some("worker still running")
+    });
 }
