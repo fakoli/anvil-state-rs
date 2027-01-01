@@ -172,6 +172,45 @@ fn gap_trust_13_rewritten_deleted_skipped_tests_labelled_and_added_only_unlabell
 }
 
 #[test]
+fn removed_inline_tests_and_diff_content_are_distinct_from_production_edits() {
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path();
+    init_repo_with_test_script(repo);
+    let inline = "fn value() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn works() {}\n}\n";
+    for name in ["removed.rs", "prod.rs", "skip.rs"] {
+        fs::write(repo.join(name), inline).unwrap();
+    }
+    fs::write(
+        repo.join("description.rs"),
+        "// #[cfg(test)] appears in examples\nconst EXAMPLE: &str = \"#[cfg(test)]\";\n",
+    )
+    .unwrap();
+    fs::write(repo.join("tests/options.txt"), "--quiet\n").unwrap();
+    fs::write(repo.join("tests/[v].txt"), "expected\n").unwrap();
+    fs::write(repo.join("tests/v.txt"), "keep\n").unwrap();
+    let base = commit(repo, "-A", "mixed sources and test fixtures");
+    fs::remove_file(repo.join("removed.rs")).unwrap();
+    fs::remove_file(repo.join("description.rs")).unwrap();
+    fs::write(repo.join("prod.rs"), inline.replace("value", "other")).unwrap();
+    fs::write(
+        repo.join("skip.rs"),
+        inline.replace("#[test]", "#[ignore]\n    #[test]"),
+    )
+    .unwrap();
+    fs::write(repo.join("tests/options.txt"), "").unwrap();
+    fs::write(repo.join("tests/[v].txt"), "different\n").unwrap();
+    let head = commit(repo, "-A", "change tests and unrelated production code");
+    let report = detect_changed_tests(repo, &base, &head).unwrap();
+    assert_eq!(report.deleted_test_files, ["removed.rs"], "{report:?}");
+    assert_eq!(report.skipped_test_files, ["skip.rs"]);
+    assert_eq!(
+        report.modified_test_files,
+        ["tests/[v].txt", "tests/options.txt"]
+    );
+    assert!(report.added_only_test_files.is_empty());
+}
+
+#[test]
 fn t004_replace_check_records_check_replaced_label_and_both_commands() {
     let tmp = TempDir::new().unwrap();
     let (store, tid, actor, ts) = init_store_and_task(tmp.path().join("state").as_path());
