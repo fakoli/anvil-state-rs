@@ -8649,6 +8649,35 @@ async fn hub_gets_read_legacy_state_without_upgrading_it() {
 }
 
 #[tokio::test]
+async fn hub_rechecks_the_schema_on_an_already_pooled_database() {
+    use anvil_protocol::v2::{HubErrorCodeV2, HubErrorEnvelopeV2};
+    use anvil_store::{SCHEMA_VERSION, STATE_DB_FILENAME};
+
+    let h = TestHarness::new();
+    let router = build_hub_server(&h, false).router();
+    let uri = "/api/v2/hub/projects/demo-proj/status";
+    let db = rusqlite::Connection::open(h.state_dir.join(STATE_DB_FILENAME)).unwrap();
+    let initial: Value = hub_get(&router, uri).await;
+    for version in [SCHEMA_VERSION + 1, SCHEMA_VERSION - 1] {
+        // A different writer changes the version without replacing the file.
+        db.pragma_update(None, "user_version", version).unwrap();
+        let request = hub_get_req(uri, Some(HUB_TEST_API_KEY));
+        let refusal: HubErrorEnvelopeV2 =
+            expect_json(&router, request, StatusCode::INTERNAL_SERVER_ERROR).await;
+        assert_eq!(refusal.error.code, HubErrorCodeV2::StoreError);
+        let unchanged: u32 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(unchanged, version);
+
+        db.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .unwrap();
+        let restored: Value = hub_get(&router, uri).await;
+        assert_eq!(restored["state_version"], initial["state_version"]);
+    }
+}
+
+#[tokio::test]
 async fn hub_status_refuses_incomplete_repositories_without_repairing_them() {
     use anvil_protocol::v2::{HubErrorCodeV2, HubErrorEnvelopeV2};
     for missing in ["state.db", "events.jsonl"] {

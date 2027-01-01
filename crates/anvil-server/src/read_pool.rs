@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anvil_store::{STATE_DB_FILENAME, open_readonly_connection};
+use anvil_store::{STATE_DB_FILENAME, open_readonly_connection, schema::verify_schema_version};
 use rusqlite::Connection;
 use tokio::sync::Semaphore;
 
@@ -191,7 +191,7 @@ impl ReadOnlyPool {
                 guard.pop()
             };
 
-            let pooled = match maybe_cached {
+            let mut pooled = match maybe_cached {
                 Some(p) if p.identity == live_id => p,
                 _ => {
                     let conn = open_readonly_connection(&slot.db_path).map_err(|e| {
@@ -204,11 +204,15 @@ impl ReadOnlyPool {
                 }
             };
 
-            pooled.conn.execute_batch("BEGIN;").map_err(|e| {
+            let snapshot = pooled.conn.transaction().map_err(|e| {
                 ApiError::bad_gateway("repository_unavailable", e.to_string(), &forbidden)
             })?;
-            let result = f(&pooled.conn);
-            let rollback_ok = pooled.conn.execute_batch("ROLLBACK;").is_ok();
+            // An in-place upgrade can change the schema without changing the file identity.
+            verify_schema_version(&snapshot).map_err(|e| {
+                ApiError::bad_gateway("repository_unavailable", e.to_string(), &forbidden)
+            })?;
+            let result = f(&snapshot);
+            let rollback_ok = snapshot.rollback().is_ok();
 
             if rollback_ok && current_file_identity(&slot.db_path) == Some(pooled.identity) {
                 let mut guard = slot
