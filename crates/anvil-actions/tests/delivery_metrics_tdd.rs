@@ -520,8 +520,8 @@ fn end_to_end_delivery_metrics_from_store_computes_throughput_waits_findings_and
     assert_eq!(native.occupancy.worker_time_ms, 3_560_000);
     assert_eq!(native.waits.owner.total_wait_ms, Some(20_000));
 
-    let report =
-        compute_delivery_metrics(&state_dir, &request.with_observations_path(&obs_path)).unwrap();
+    let request = request.with_observations_path(&obs_path);
+    let report = compute_delivery_metrics(&state_dir, &request).unwrap();
 
     // First claim at +10s, last confirmed reconciliation at +3610s -> exact 1 hour, 2 accepted tasks -> 2.0/hr!
     assert_eq!(report.elapsed_window.status, ElapsedWindowStatus::Complete);
@@ -567,6 +567,29 @@ fn end_to_end_delivery_metrics_from_store_computes_throughput_waits_findings_and
     );
     assert_eq!(report.tokens.uncached_input_tokens, Some(25));
     assert_eq!(report.tokens.output_tokens, Some(10));
+
+    // Missing dates and missing rounds must not displace a known observation.
+    let dated = obs.last().unwrap();
+    for missing in [
+        &["queued_at", "started_at", "finished_at"][..],
+        &["review_round"],
+    ] {
+        let mut other = dated.clone();
+        other["observation_id"] = json!("obs-rev-incomplete");
+        other["run_id"] = json!("rev-0");
+        other["review_stage"] = json!("unconfirmed");
+        for &field in missing {
+            other.as_object_mut().unwrap().remove(field);
+        }
+        for (first, second) in [(dated, &other), (&other, dated)] {
+            fs::write(&obs_path, format!("{first}\n{second}\n")).unwrap();
+            let repeated = compute_delivery_metrics(&state_dir, &request).unwrap();
+            assert_eq!(
+                repeated.first_reported_finding_stages,
+                report.first_reported_finding_stages
+            );
+        }
+    }
 }
 
 #[test]
