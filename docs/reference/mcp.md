@@ -83,7 +83,7 @@ Always call `show_prd` first to capture `revision` and `source_sha256`, then pas
 
 ## Central Hub mode forwarding
 
-The CLI and MCP process share [client credentials](configuration.md#hub-client-settings). Standalone projects need no key. An unavailable or unauthorized Hub stops the request without creating local project state.
+Set `ANVIL_RS_SERVER` or configure `server` in the operator config. The CLI and MCP share [client credentials](configuration.md#hub-client-settings). Standalone projects need no key. On `hub_unreachable` or `hub_auth_failed`, the client stops without creating fallback state.
 
 - Run checks and submit from the claiming host. The Hub records the claim and evidence for review.
 - Unsupported Hub-mode modifiers (`get_task` with `timeline: true`, `get_packet` with `renew`, `apply` with `claim`/`no_complete`/`landed`, and non-completion `submit` categories or check-contract overrides) fail closed with explicit unsupported-mode errors.

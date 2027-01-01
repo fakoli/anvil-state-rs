@@ -52,6 +52,8 @@ api_key_file: ~/.anvil-rs/hub.key
 
 For a keyless same-machine Hub, use `http://127.0.0.1:8780` and omit `api_key_file`. Plain HTTP requires the literal loopback address. Keep the [operator settings](reference/configuration.md#hub-client-settings) outside the repository.
 
+The CLI and MCP clients accept `--server`, `--api-key-file` and `--host-id`. These flags override `ANVIL_RS_SERVER`, `ANVIL_RS_API_KEY_FILE` and `ANVIL_RS_HOST_ID`.
+
 Anvil matches clones by normalized Git `origin`. If they have no common origin, set the same `hub_project: shared-app` in the project's `.anvil-rs/config.yaml` on each host, including the Hub.
 
 Check the connection from the client checkout.
