@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
+use std::marker::PhantomData;
 use std::path::Path;
 
 use anvil_core::{
@@ -20,7 +21,8 @@ use anvil_core::{
     contains_disallowed_secret_input, is_bidi_control, redact_text, validate_git_sha,
     validate_safe_timeline_ref_id,
 };
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
 /// Current harness observation JSONL schema version (`R005`).
@@ -141,9 +143,31 @@ pub enum ChangeReason {
     Other,
 }
 
+/// Serde accepts positional arrays for structs. The observation format requires named
+/// fields, including in nested records. Pass the map through so duplicate keys still fail.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
+    }
+}
+
 /// Bounded concurrency slot capacity reading (`R005`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "RawSlotCapacity")]
+#[serde(try_from = "Object<RawSlotCapacity>")]
 pub struct SlotCapacity {
     /// Active occupied slots at observation time (`<= max_slots`).
     pub used_slots: u32,
@@ -158,10 +182,10 @@ struct RawSlotCapacity {
     max_slots: u32,
 }
 
-impl TryFrom<RawSlotCapacity> for SlotCapacity {
+impl TryFrom<Object<RawSlotCapacity>> for SlotCapacity {
     type Error = String;
 
-    fn try_from(raw: RawSlotCapacity) -> Result<Self, Self::Error> {
+    fn try_from(Object(raw): Object<RawSlotCapacity>) -> Result<Self, Self::Error> {
         if raw.max_slots == 0 {
             return Err("slot_capacity.max_slots must be >= 1".to_owned());
         }
@@ -180,7 +204,7 @@ impl TryFrom<RawSlotCapacity> for SlotCapacity {
 
 /// Optional token delta distinguishing inclusive input, cached input, and output tokens (`R005`, `R006`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "RawTokenDelta")]
+#[serde(try_from = "Object<RawTokenDelta>")]
 pub struct TokenDelta {
     /// Total input tokens (inclusive of `cached_input_tokens`).
     pub input_tokens: u64,
@@ -198,10 +222,10 @@ struct RawTokenDelta {
     output_tokens: u64,
 }
 
-impl TryFrom<RawTokenDelta> for TokenDelta {
+impl TryFrom<Object<RawTokenDelta>> for TokenDelta {
     type Error = String;
 
-    fn try_from(raw: RawTokenDelta) -> Result<Self, Self::Error> {
+    fn try_from(Object(raw): Object<RawTokenDelta>) -> Result<Self, Self::Error> {
         if raw.cached_input_tokens > raw.input_tokens {
             return Err(format!(
                 "token_delta.cached_input_tokens ({}) cannot exceed inclusive input_tokens ({})",
@@ -235,7 +259,7 @@ impl TokenDelta {
 
 /// Task-attempt association attached to a harness observation (`R005`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "RawObservationTaskAttempt")]
+#[serde(try_from = "Object<RawObservationTaskAttempt>")]
 pub struct ObservationTaskAttempt {
     /// Associated canonical task identifier.
     pub task_id: TaskId,
@@ -254,21 +278,16 @@ pub struct ObservationTaskAttempt {
 #[serde(deny_unknown_fields)]
 struct RawObservationTaskAttempt {
     task_id: TaskId,
-    #[serde(default)]
     prd_id: Option<PrdId>,
-    #[serde(default)]
     claim_id: Option<ClaimId>,
-    #[serde(default)]
     generation: Option<u64>,
 }
 
-impl TryFrom<RawObservationTaskAttempt> for ObservationTaskAttempt {
+impl TryFrom<Object<RawObservationTaskAttempt>> for ObservationTaskAttempt {
     type Error = String;
 
-    fn try_from(raw: RawObservationTaskAttempt) -> Result<Self, Self::Error> {
-        if let Some(gen_num) = raw.generation
-            && gen_num == 0
-        {
+    fn try_from(Object(raw): Object<RawObservationTaskAttempt>) -> Result<Self, Self::Error> {
+        if raw.generation == Some(0) {
             return Err("task_attempts.generation must be >= 1".to_owned());
         }
         Ok(Self {
@@ -282,7 +301,7 @@ impl TryFrom<RawObservationTaskAttempt> for ObservationTaskAttempt {
 
 /// One validated, strictly allowlisted external harness observation record (`R005`, `R006`, `R007`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawHarnessObservation")]
+#[serde(try_from = "Object<RawHarnessObservation>")]
 pub struct HarnessObservation {
     /// Schema version (must equal [`OBSERVATION_SCHEMA_VERSION`]).
     pub schema_version: u32,
@@ -381,46 +400,28 @@ struct RawHarnessObservation {
     source: String,
     run_id: String,
     task_attempts: Vec<ObservationTaskAttempt>,
-    #[serde(default)]
     head_sha: Option<String>,
-    #[serde(default)]
     queued_at: Option<Timestamp>,
-    #[serde(default)]
     started_at: Option<Timestamp>,
-    #[serde(default)]
     finished_at: Option<Timestamp>,
     outcome: ObservationOutcome,
-    #[serde(default)]
     agent_role: Option<String>,
-    #[serde(default)]
     harness: Option<String>,
-    #[serde(default)]
     slot_capacity: Option<SlotCapacity>,
-    #[serde(default)]
     wait_reason: Option<ResourceWaitReason>,
-    #[serde(default)]
     review_stage: Option<String>,
-    #[serde(default)]
     review_round: Option<u32>,
-    #[serde(default)]
     ci_attempt: Option<u32>,
-    #[serde(default)]
     change_reason: Option<ChangeReason>,
     #[serde(default)]
     finding_ids: Vec<String>,
-    #[serde(default)]
     recovery_ref: Option<String>,
-    #[serde(default)]
     case_id: Option<String>,
-    #[serde(default)]
     artifact_id: Option<String>,
-    #[serde(default)]
     pr_number: Option<u64>,
-    #[serde(default)]
     closing_disposition_ref: Option<String>,
     #[serde(default)]
     followup_ids: Vec<String>,
-    #[serde(default)]
     token_delta: Option<TokenDelta>,
 }
 
@@ -492,10 +493,10 @@ pub fn validate_safe_observation_id(raw: &str, field: &'static str) -> Result<()
     Ok(())
 }
 
-impl TryFrom<RawHarnessObservation> for HarnessObservation {
+impl TryFrom<Object<RawHarnessObservation>> for HarnessObservation {
     type Error = String;
 
-    fn try_from(raw: RawHarnessObservation) -> Result<Self, Self::Error> {
+    fn try_from(Object(raw): Object<RawHarnessObservation>) -> Result<Self, Self::Error> {
         if raw.schema_version != OBSERVATION_SCHEMA_VERSION {
             return Err(format!(
                 "unsupported observation schema_version {} (expected {})",
@@ -520,57 +521,42 @@ impl TryFrom<RawHarnessObservation> for HarnessObservation {
                 other => redact_validation_reason(&other.to_string()),
             })?;
         }
-        if let Some(ref role) = raw.agent_role {
-            validate_safe_observation_id(role, "agent_role")?;
+        for (name, value) in [
+            ("agent_role", &raw.agent_role),
+            ("harness", &raw.harness),
+            ("review_stage", &raw.review_stage),
+            ("recovery_ref", &raw.recovery_ref),
+            ("case_id", &raw.case_id),
+            ("artifact_id", &raw.artifact_id),
+            ("closing_disposition_ref", &raw.closing_disposition_ref),
+        ] {
+            if let Some(id) = value {
+                validate_safe_observation_id(id, name)?;
+            }
         }
-        if let Some(ref harness) = raw.harness {
-            validate_safe_observation_id(harness, "harness")?;
+        for (name, count) in [
+            ("review_round", raw.review_round.map(u64::from)),
+            ("ci_attempt", raw.ci_attempt.map(u64::from)),
+            ("pr_number", raw.pr_number),
+        ] {
+            if count == Some(0) {
+                return Err(format!("{name} must be >= 1"));
+            }
         }
-        if let Some(ref stage) = raw.review_stage {
-            validate_safe_observation_id(stage, "review_stage")?;
-        }
-        if let Some(round) = raw.review_round
-            && round == 0
-        {
-            return Err("review_round must be >= 1".to_owned());
-        }
-        if let Some(attempt) = raw.ci_attempt
-            && attempt == 0
-        {
-            return Err("ci_attempt must be >= 1".to_owned());
-        }
-        if raw.finding_ids.len() > MAX_FINDING_IDS_PER_RECORD {
-            return Err(format!(
-                "finding_ids exceeds maximum of {MAX_FINDING_IDS_PER_RECORD} per record"
-            ));
-        }
-        for fid in &raw.finding_ids {
-            validate_safe_observation_id(fid, "finding_ids")?;
-        }
-        if let Some(ref recovery) = raw.recovery_ref {
-            validate_safe_observation_id(recovery, "recovery_ref")?;
-        }
-        if let Some(ref case_id) = raw.case_id {
-            validate_safe_observation_id(case_id, "case_id")?;
-        }
-        if let Some(ref artifact_id) = raw.artifact_id {
-            validate_safe_observation_id(artifact_id, "artifact_id")?;
-        }
-        if let Some(pr) = raw.pr_number
-            && pr == 0
-        {
-            return Err("pr_number must be >= 1".to_owned());
-        }
-        if let Some(ref disp) = raw.closing_disposition_ref {
-            validate_safe_observation_id(disp, "closing_disposition_ref")?;
-        }
-        if raw.followup_ids.len() > MAX_FOLLOWUP_IDS_PER_RECORD {
-            return Err(format!(
-                "followup_ids exceeds maximum of {MAX_FOLLOWUP_IDS_PER_RECORD} per record"
-            ));
-        }
-        for fid in &raw.followup_ids {
-            validate_safe_observation_id(fid, "followup_ids")?;
+        for (name, ids, limit) in [
+            ("finding_ids", &raw.finding_ids, MAX_FINDING_IDS_PER_RECORD),
+            (
+                "followup_ids",
+                &raw.followup_ids,
+                MAX_FOLLOWUP_IDS_PER_RECORD,
+            ),
+        ] {
+            if ids.len() > limit {
+                return Err(format!("{name} exceeds maximum of {limit} per record"));
+            }
+            for id in ids {
+                validate_safe_observation_id(id, name)?;
+            }
         }
 
         Ok(Self {
@@ -1131,40 +1117,34 @@ fn inspect_timings(
         });
     }
 
-    let mut queue_wait_ms = None;
-    if let (Some(q), Some(s)) = (obs.queued_at, obs.started_at) {
-        if let Some(ms) = diff_ms_non_negative(q, s) {
-            queue_wait_ms = Some(ms);
-        } else {
+    let mut elapsed = |start: Option<Timestamp>, end, detail: &str| {
+        let (start, end) = start.zip(end)?;
+        let duration = diff_ms_non_negative(start, end);
+        if duration.is_none() {
             diagnostics.push(ObservationDiagnostic::ClockInconsistency {
                 observation_id: obs.observation_id.clone(),
-                detail: "started_at precedes queued_at".to_owned(),
+                detail: detail.to_owned(),
             });
         }
+        duration
+    };
+    let queue_wait_ms = elapsed(
+        obs.queued_at,
+        obs.started_at,
+        "started_at precedes queued_at",
+    );
+    let execution_ms = elapsed(
+        obs.started_at,
+        obs.finished_at,
+        "finished_at precedes started_at",
+    );
+    if obs.started_at.is_none() {
+        elapsed(
+            obs.queued_at,
+            obs.finished_at,
+            "finished_at precedes queued_at",
+        );
     }
-
-    let mut execution_ms = None;
-    if let (Some(s), Some(f)) = (obs.started_at, obs.finished_at) {
-        if let Some(ms) = diff_ms_non_negative(s, f) {
-            execution_ms = Some(ms);
-        } else {
-            diagnostics.push(ObservationDiagnostic::ClockInconsistency {
-                observation_id: obs.observation_id.clone(),
-                detail: "finished_at precedes started_at".to_owned(),
-            });
-        }
-    }
-
-    if let (Some(q), Some(f)) = (obs.queued_at, obs.finished_at)
-        && obs.started_at.is_none()
-        && diff_ms_non_negative(q, f).is_none()
-    {
-        diagnostics.push(ObservationDiagnostic::ClockInconsistency {
-            observation_id: obs.observation_id.clone(),
-            detail: "finished_at precedes queued_at".to_owned(),
-        });
-    }
-
     (queue_wait_ms, execution_ms)
 }
 
