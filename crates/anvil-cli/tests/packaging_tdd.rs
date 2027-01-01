@@ -3257,481 +3257,145 @@ fn t004_delivery_design_language_docs_links_anchors_and_source_refs_resolve_offl
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum AttrTok {
-    Ident(String),
-    Str(String),
-    LParen,
-    RParen,
-    Comma,
-    Eq,
-    ColonColon,
-    Other,
-}
+const ERROR_LINTS: [&str; 2] = ["let_underscore_must_use", "map_err_ignore"];
 
-/// Skip a Rust raw string (`r#*"..."#*`, `br#*"..."#*`, `cr#*"..."#*`) starting at `i`.
-/// Returns `Some((next_idx, inner_text))` if `source[i..]` begins a raw string literal.
-fn scan_raw_string(source: &str, i: usize, line: &mut usize) -> Option<(usize, String)> {
-    let bytes = source.as_bytes();
-    let n = bytes.len();
-    let mut j = i;
-    if j < n && (bytes[j] == b'b' || bytes[j] == b'c') {
-        j += 1;
+fn has_reason(text: &str) -> bool {
+    // Quotes inside raw strings belong to the reason, even next to a delimiter.
+    if let Some(raw) = text.strip_prefix('r') {
+        let quoted = raw.trim_matches('#');
+        return quoted
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .is_some_and(|s| !s.trim().is_empty());
     }
-    if j >= n || bytes[j] != b'r' {
-        return None;
-    }
-    j += 1;
-    let mut hashes = 0usize;
-    while j < n && bytes[j] == b'#' {
-        hashes += 1;
-        j += 1;
-    }
-    if j >= n || bytes[j] != b'"' {
-        return None;
-    }
-    j += 1;
-    let content_start = j;
-    while j < n {
-        if bytes[j] == b'\n' {
-            *line += 1;
-        }
-        if bytes[j] == b'"'
-            && j + hashes < n
-            && bytes[j + 1..=j + hashes].iter().all(|c| *c == b'#')
-        {
-            let inner = source[content_start..j].to_owned();
-            return Some((j + 1 + hashes, inner));
-        }
-        j += 1;
-    }
-    Some((n, source[content_start..n].to_owned()))
-}
-
-/// Skip a Rust normal string (`"..."`, `b"..."`, `c"..."`) starting at the opening `"`.
-fn scan_normal_string(source: &str, quote_idx: usize, line: &mut usize) -> (usize, String) {
-    let bytes = source.as_bytes();
-    let n = bytes.len();
-    let mut j = quote_idx + 1;
-    let mut out = String::new();
-    while j < n {
-        if bytes[j] == b'\\' {
-            if j + 1 < n {
-                if bytes[j + 1] == b'\n' {
-                    *line += 1;
-                }
-                out.push('\\');
-                out.push(bytes[j + 1] as char);
-                j += 2;
-            } else {
-                j += 1;
-            }
-        } else if bytes[j] == b'"' {
-            return (j + 1, out);
-        } else {
-            if bytes[j] == b'\n' {
-                *line += 1;
-            }
-            let ch = source[j..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            j += ch.len_utf8();
-        }
-    }
-    (n, out)
-}
-
-/// Skip a Rust char (`'...'`) or byte (`b'...'`) literal if present at `i`,
-/// distinguishing char literals from lifetimes like `'a`.
-fn skip_char_or_byte_literal(source: &str, i: usize, line: &mut usize) -> Option<usize> {
-    let bytes = source.as_bytes();
-    let n = bytes.len();
-    let quote_pos = if bytes[i] == b'\'' {
-        i
-    } else if bytes[i] == b'b' && i + 1 < n && bytes[i + 1] == b'\'' {
-        i + 1
-    } else {
-        return None;
+    let Some(body) = text.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return false;
     };
-    let after_open = quote_pos + 1;
-    if after_open >= n {
-        return None;
-    }
-    if bytes[after_open] == b'\\' {
-        let mut j = after_open + 1;
-        if j < n {
-            if bytes[j] == b'\n' {
-                *line += 1;
-            }
-            j += 1;
-        }
-        while j < n && bytes[j] != b'\'' && bytes[j] != b'\n' {
-            j += 1;
-        }
-        if j < n && bytes[j] == b'\'' {
-            return Some(j + 1);
-        }
-        return None;
-    }
-    let ch = source[after_open..].chars().next()?;
-    let close_pos = after_open + ch.len_utf8();
-    if close_pos < n && bytes[close_pos] == b'\'' {
-        if ch == '\n' {
-            *line += 1;
-        }
-        return Some(close_pos + 1);
-    }
-    None
+    let mut meaningful = false;
+    rustc_lexer::unescape::unescape_str(body, &mut |_, ch| {
+        meaningful |= ch.is_ok_and(|c| !c.is_whitespace());
+    });
+    meaningful
 }
 
-/// Skip a Rust `//` line comment or nested `/* ... */` block comment starting at `i`.
-fn skip_comment(bytes: &[u8], i: usize, line: &mut usize) -> Option<usize> {
-    let n = bytes.len();
-    if i + 1 >= n || bytes[i] != b'/' {
-        return None;
-    }
-    if bytes[i + 1] == b'/' {
-        let mut j = i + 2;
-        while j < n && bytes[j] != b'\n' {
-            j += 1;
-        }
-        return Some(j);
-    }
-    if bytes[i + 1] == b'*' {
-        let mut depth = 1usize;
-        let mut j = i + 2;
-        while j < n && depth > 0 {
-            if bytes[j] == b'\n' {
-                *line += 1;
-                j += 1;
-            } else if bytes[j] == b'/' && j + 1 < n && bytes[j + 1] == b'*' {
-                depth += 1;
-                j += 2;
-            } else if bytes[j] == b'*' && j + 1 < n && bytes[j + 1] == b'/' {
-                depth -= 1;
-                j += 2;
-            } else {
-                j += 1;
-            }
-        }
-        return Some(j);
-    }
-    None
-}
-
-/// Tokenize the inside of a `#[...]` / `#![...]` attribute (with comments stripped and
-/// raw/normal strings and char/byte literals properly lexed).
-fn tokenize_attr_body(body: &str) -> Vec<AttrTok> {
-    let bytes = body.as_bytes();
-    let n = bytes.len();
-    let mut i = 0usize;
-    let mut dummy_line = 1usize;
-    let mut toks = Vec::new();
-    while i < n {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if let Some(next) = skip_comment(bytes, i, &mut dummy_line) {
-            i = next;
-            continue;
-        }
-        if let Some((next, inner)) = scan_raw_string(body, i, &mut dummy_line) {
-            toks.push(AttrTok::Str(inner));
-            i = next;
-            continue;
-        }
-        if let Some(next) = skip_char_or_byte_literal(body, i, &mut dummy_line) {
-            toks.push(AttrTok::Other);
-            i = next;
-            continue;
-        }
-        if (b == b'b' || b == b'c') && i + 1 < n && bytes[i + 1] == b'"' {
-            let (next, inner) = scan_normal_string(body, i + 1, &mut dummy_line);
-            toks.push(AttrTok::Str(inner));
-            i = next;
-            continue;
-        }
-        if b == b'"' {
-            let (next, inner) = scan_normal_string(body, i, &mut dummy_line);
-            toks.push(AttrTok::Str(inner));
-            i = next;
-            continue;
-        }
-        match b {
-            b'(' => {
-                toks.push(AttrTok::LParen);
-                i += 1;
-            }
-            b')' => {
-                toks.push(AttrTok::RParen);
-                i += 1;
-            }
-            b',' => {
-                toks.push(AttrTok::Comma);
-                i += 1;
-            }
-            b'=' => {
-                toks.push(AttrTok::Eq);
-                i += 1;
-            }
-            b':' if i + 1 < n && bytes[i + 1] == b':' => {
-                toks.push(AttrTok::ColonColon);
-                i += 2;
-            }
-            _ if b.is_ascii_alphabetic() || b == b'_' => {
-                let start = i;
-                i += 1;
-                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                toks.push(AttrTok::Ident(body[start..i].to_owned()));
-            }
-            _ => {
-                toks.push(AttrTok::Other);
-                i += 1;
-            }
-        }
-    }
-    toks
-}
-
-/// Find the matching `RParen` index for an `LParen` at `open_idx`.
-fn find_matching_rparen(toks: &[AttrTok], open_idx: usize) -> usize {
-    let mut depth = 1usize;
-    let mut k = open_idx + 1;
-    while k < toks.len() && depth > 0 {
-        match toks[k] {
-            AttrTok::LParen => depth += 1,
-            AttrTok::RParen => depth -= 1,
-            _ => {}
-        }
-        k += 1;
-    }
-    k.saturating_sub(1)
-}
-
-/// Inspect a tokenized attribute meta item (handling `allow(...)`, `expect(...)`,
-/// qualified paths like `core::prelude::v1::allow(...)`, and `cfg_attr(<pred>, ...)`).
-fn check_meta_item(
-    toks: &[AttrTok],
-    is_inner: bool,
-    label: &str,
-    start_line: usize,
-    violations: &mut Vec<String>,
-) {
-    const TARGETS: &[&str] = &["let_underscore_must_use", "map_err_ignore"];
-    if toks.is_empty() {
-        return;
-    }
-    let mut idx = 0usize;
-    let mut last_ident: Option<&str> = None;
-    if matches!(toks.get(idx), Some(AttrTok::ColonColon)) {
-        idx += 1;
-    }
-    while let Some(AttrTok::Ident(name)) = toks.get(idx) {
-        last_ident = Some(name.as_str());
-        idx += 1;
-        if matches!(toks.get(idx), Some(AttrTok::ColonColon)) {
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-    let Some(head) = last_ident else {
+fn check_meta_item(item: &[&str], inner: bool, location: &str, violations: &mut Vec<String>) {
+    let Some(open) = item.iter().position(|token| *token == "(") else {
         return;
     };
-    if !matches!(toks.get(idx), Some(AttrTok::LParen)) {
+    let [.., name] = &item[..open] else { return };
+    let Some(body) = item[open + 1..].strip_suffix(&[")"]) else {
         return;
-    }
-    let close = find_matching_rparen(toks, idx);
-    let inner = if close > idx {
-        &toks[idx + 1..close]
-    } else {
-        &[]
     };
-
-    if head == "cfg_attr" {
-        let mut depth = 0usize;
-        let mut arg_start = 0usize;
-        let mut arg_index = 0usize;
-        for pos in 0..=inner.len() {
-            let at_end = pos == inner.len();
-            if !at_end {
-                match inner[pos] {
-                    AttrTok::LParen => {
-                        depth += 1;
-                        continue;
-                    }
-                    AttrTok::RParen => {
-                        depth = depth.saturating_sub(1);
-                        continue;
-                    }
-                    AttrTok::Comma if depth == 0 => {}
-                    _ => continue,
-                }
-            }
-            if arg_index >= 1 {
-                check_meta_item(
-                    &inner[arg_start..pos],
-                    is_inner,
-                    label,
-                    start_line,
-                    violations,
-                );
-            }
-            arg_start = pos + 1;
-            arg_index += 1;
+    // Only commas at the outer level separate cfg predicates and attributes.
+    let mut depth = 0;
+    let args = body.split(|token| match *token {
+        "(" | "[" | "{" => {
+            depth += 1;
+            false
         }
-        return;
-    }
-
-    if head != "allow" && head != "expect" {
-        return;
-    }
-
-    let mut mentions_target = false;
-    let mut has_reason = false;
-    let mut depth = 0usize;
-    let mut arg_start = 0usize;
-    for pos in 0..=inner.len() {
-        let at_end = pos == inner.len();
-        if !at_end {
-            match inner[pos] {
-                AttrTok::LParen => {
-                    depth += 1;
-                    continue;
-                }
-                AttrTok::RParen => {
-                    depth = depth.saturating_sub(1);
-                    continue;
-                }
-                AttrTok::Comma if depth == 0 => {}
-                _ => continue,
+        ")" | "]" | "}" => {
+            depth -= 1;
+            false
+        }
+        _ => *token == "," && depth == 0,
+    });
+    match *name {
+        "cfg_attr" => {
+            for nested in args.skip(1) {
+                check_meta_item(nested, inner, location, violations);
             }
         }
-        let arg = &inner[arg_start..pos];
-        if arg.len() == 3
-            && matches!(&arg[0], AttrTok::Ident(k) if k == "reason")
-            && matches!(arg[1], AttrTok::Eq)
-            && matches!(&arg[2], AttrTok::Str(s) if !s.trim().is_empty())
-        {
-            has_reason = true;
-        } else if arg
-            .iter()
-            .any(|t| matches!(t, AttrTok::Ident(id) if TARGETS.contains(&id.as_str())))
-        {
-            mentions_target = true;
+        "allow" | "expect" => {
+            let mut reason = false;
+            let mut targeted = false;
+            for argument in args {
+                if let ["reason", "=", value] = argument {
+                    reason |= has_reason(value);
+                } else {
+                    targeted |= argument.iter().any(|lint| ERROR_LINTS.contains(lint));
+                }
+            }
+            if targeted && inner {
+                violations.push(format!(
+                    "{location}: blanket inner attribute forbidden for error lints"
+                ));
+            } else if targeted && !reason {
+                violations.push(format!(
+                    "{location}: missing non-empty reason = \"...\" on error-lint allow"
+                ));
+            }
         }
-        arg_start = pos + 1;
-    }
-
-    if mentions_target {
-        if is_inner {
-            violations.push(format!(
-                "{label}:{start_line}: blanket inner attribute forbidden for error lints"
-            ));
-        } else if !has_reason {
-            violations.push(format!(
-                "{label}:{start_line}: missing non-empty reason = \"...\" on error-lint allow"
-            ));
-        }
+        _ => {}
     }
 }
 
-/// Comment-, char/byte-literal-, and raw-string-aware Rust attribute scanner enforcing R014:
-/// every `allow`/`expect` (including qualified paths and `cfg_attr(..., allow(...))`)
-/// mentioning `let_underscore_must_use` or `map_err_ignore` must be an outer (local) attribute
-/// with a non-empty `reason = "..."`.
 fn audit_error_lint_allows(source: &str, label: &str) -> Vec<String> {
-    let bytes = source.as_bytes();
-    let n = bytes.len();
-    let mut i = 0usize;
-    let mut line = 1usize;
-    let mut violations = Vec::new();
+    use rustc_lexer::TokenKind::{BlockComment, LineComment, Whitespace};
 
-    while i < n {
-        let b = bytes[i];
-        if b == b'\n' {
-            line += 1;
-            i += 1;
-            continue;
-        }
-        if let Some(next) = skip_comment(bytes, i, &mut line) {
-            i = next;
-            continue;
-        }
-        if let Some((next, _)) = scan_raw_string(source, i, &mut line) {
-            i = next;
-            continue;
-        }
-        if let Some(next) = skip_char_or_byte_literal(source, i, &mut line) {
-            i = next;
-            continue;
-        }
-        if (b == b'b' || b == b'c') && i + 1 < n && bytes[i + 1] == b'"' {
-            let (next, _) = scan_normal_string(source, i + 1, &mut line);
-            i = next;
-            continue;
-        }
-        if b == b'"' {
-            let (next, _) = scan_normal_string(source, i, &mut line);
-            i = next;
-            continue;
-        }
-        if b == b'#' {
-            let start_line = line;
-            let mut j = i + 1;
-            let is_inner = j < n && bytes[j] == b'!';
-            if is_inner {
-                j += 1;
-            }
-            if j < n && bytes[j] == b'[' {
-                let mut depth = 1usize;
-                j += 1;
-                let body_start = j;
-                while j < n && depth > 0 {
-                    if bytes[j] == b'\n' {
-                        line += 1;
-                        j += 1;
-                    } else if let Some(next) = skip_comment(bytes, j, &mut line) {
-                        j = next;
-                    } else if let Some((next, _)) = scan_raw_string(source, j, &mut line) {
-                        j = next;
-                    } else if let Some(next) = skip_char_or_byte_literal(source, j, &mut line) {
-                        j = next;
-                    } else if (bytes[j] == b'b' || bytes[j] == b'c')
-                        && j + 1 < n
-                        && bytes[j + 1] == b'"'
-                    {
-                        let (next, _) = scan_normal_string(source, j + 1, &mut line);
-                        j = next;
-                    } else if bytes[j] == b'"' {
-                        let (next, _) = scan_normal_string(source, j, &mut line);
-                        j = next;
-                    } else if bytes[j] == b'[' {
-                        depth += 1;
-                        j += 1;
-                    } else if bytes[j] == b']' {
-                        depth -= 1;
-                        j += 1;
-                    } else {
-                        j += 1;
-                    }
-                }
-                let body_end = if depth == 0 { j.saturating_sub(1) } else { j };
-                if body_end >= body_start {
-                    let toks = tokenize_attr_body(&source[body_start..body_end]);
-                    check_meta_item(&toks, is_inner, label, start_line, &mut violations);
-                }
-                i = j;
-                continue;
-            }
-        }
-        i += 1;
+    let mut violations = Vec::new();
+    if !ERROR_LINTS.iter().any(|name| source.contains(name)) {
+        return violations;
     }
 
+    // Keep attributes in macros and disabled cfg branches. Skip comments and
+    // treat literals as single tokens, including raw C strings (legacy lexer).
+    let mut rest = source;
+    let mut tokens = std::iter::from_fn(|| {
+        while !rest.is_empty() {
+            let raw_c = rest
+                .strip_prefix("cr")
+                .is_some_and(|s| s.trim_start_matches('#').starts_with('"'));
+            let token = rustc_lexer::first_token(&rest[usize::from(raw_c)..]);
+            let (word, tail) = rest.split_at(token.len + usize::from(raw_c));
+            rest = tail;
+            if !matches!(token.kind, BlockComment { .. } | LineComment | Whitespace) {
+                return Some((source.len() - rest.len() - word.len(), word));
+            }
+        }
+        None
+    })
+    .peekable();
+    while let Some((offset, _)) = tokens.find(|(_, word)| *word == "#") {
+        let inner = tokens.next_if(|(_, word)| *word == "!").is_some();
+        if tokens.next_if(|(_, word)| *word == "[").is_none() {
+            continue;
+        }
+        let mut depth = 1;
+        let item: Vec<_> = tokens
+            .by_ref()
+            .map(|(_, word)| word)
+            .take_while(|word| {
+                match *word {
+                    "[" => depth += 1,
+                    "]" => depth -= 1,
+                    _ => {}
+                }
+                depth != 0
+            })
+            .collect();
+        if item.iter().any(|word| ERROR_LINTS.contains(word)) {
+            let line = 1 + source[..offset].bytes().filter(|c| *c == b'\n').count();
+            check_meta_item(&item, inner, &format!("{label}:{line}"), &mut violations);
+        }
+    }
     violations
+}
+
+#[test]
+fn error_lint_check_visits_macro_bodies_and_nested_conditions() {
+    let source = r##"
+        const EXAMPLE: &str = r#"#[allow(clippy::map_err_ignore)]"#;
+        const C_EXAMPLE: &CStr = cr#"" #[allow(clippy::map_err_ignore)]"#;
+        macro_rules! handler {
+            () => {
+                #[cfg_attr(any(test, unix), cfg_attr(test, expect(clippy::map_err_ignore, reason = "  ")))]
+                fn ignored() {}
+            }
+        }
+    "##;
+    let violations = audit_error_lint_allows(source, "macro");
+    assert_eq!(violations.len(), 1);
+    assert!(violations[0].starts_with("macro:6: missing non-empty reason"));
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -3806,16 +3470,30 @@ fn t006_workspace_error_lints_enforced_in_ci_and_reject_disposable_fixtures() {
     collect_rs_files(&root.join("crates"), &mut rs_files);
     rs_files.sort();
     assert!(!rs_files.is_empty(), "expected Rust sources under crates/");
-    let mut repo_violations = Vec::new();
-    for file in &rs_files {
-        let rel = file
-            .strip_prefix(&root)
-            .unwrap_or(file)
-            .display()
-            .to_string();
-        let content = fs::read_to_string(file).expect("read .rs file");
-        repo_violations.extend(audit_error_lint_allows(&content, &rel));
-    }
+    let audit = |files: &[PathBuf]| {
+        let mut violations = Vec::new();
+        for file in files {
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap_or(file)
+                .display()
+                .to_string();
+            let content = fs::read_to_string(file).expect("read .rs file");
+            violations.extend(audit_error_lint_allows(&content, &rel));
+        }
+        violations
+    };
+    // Keep diagnostics in file order and bound the work even on large machines.
+    let repo_violations: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = rs_files
+            .chunks(rs_files.len().div_ceil(4))
+            .map(|files| scope.spawn(move || audit(files)))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    });
     assert!(
         repo_violations.is_empty(),
         "R014 allow-reason policy violations found in workspace:\n{}",
