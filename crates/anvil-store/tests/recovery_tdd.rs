@@ -1,13 +1,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod support;
+
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use support::{
+    actor, approved_prd, check_commands, claim_input, seconds_after, task_input, test_store, ts,
+};
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, ClaimId, ClaimStatus, Event, EventPayload, EvidenceGatePolicy,
-    PrdCreatedData, PrdId, PrdStatus, ProjectId, TaskId, TaskStatus, Timestamp,
-    VerificationContract, canonical_json_bytes, inspect_open_notices, sha256_hex,
+    ClaimId, ClaimStatus, Event, EventPayload, EvidenceGatePolicy, PrdCreatedData, PrdId,
+    ProjectId, TaskId, TaskStatus, canonical_json_bytes, inspect_open_notices, sha256_hex,
 };
 use anvil_store::{
     ClaimIdentity, ClaimTaskInput, CreateTaskInput, EventLogCorruptionKind, Store, StoreError,
@@ -15,102 +19,46 @@ use anvil_store::{
 use rusqlite::Connection;
 use tempfile::TempDir;
 
-fn ts(s: &str) -> Timestamp {
-    Timestamp::parse_rfc3339_z(s).unwrap()
-}
-
-fn actor(s: &str) -> ActorId {
-    ActorId::new(s).unwrap()
-}
-
 fn seed_store_with_active_claim(dir: &Path) -> (Store, PrdId, TaskId, ClaimId) {
     let t0 = ts("2026-12-14T00:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
     let lead = actor("human:lead");
     let worker = actor("agent:worker");
-    let store = Store::init(
-        dir,
-        ProjectId::new("proj-recovery").unwrap(),
-        "Recovery Project",
-        lead.clone(),
-        t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    let store = test_store(dir, "proj-recovery", "Recovery Project", lead.clone(), t0);
     let prd_id = PrdId::new("PRD-rec").unwrap();
-    store
-        .create_prd(
-            prd_id.clone(),
-            "Recovery PRD",
-            sha256_hex(b"rec-prd"),
-            lead.clone(),
-            t0.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    let auth = ApprovalAuthority::human_confirmed(lead.clone());
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&auth),
-            lead.clone(),
-            t0.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
+    approved_prd(
+        &store,
+        &prd_id,
+        "Recovery PRD",
+        sha256_hex(b"rec-prd"),
+        lead.clone(),
+        [at(1), at(2), at(3)],
+    );
     let task_id = TaskId::new("T001").unwrap();
     store
         .create_task(
             CreateTaskInput {
-                task_id: task_id.clone(),
-                prd_id: prd_id.clone(),
-                title: "Active claim task".to_owned(),
-                acceptance_criteria: vec!["Preserve claim".to_owned()],
                 conflict_files: vec!["src/lib.rs".to_owned()],
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract {
-                    required_commands: vec!["cargo test".to_owned()],
-                    ..VerificationContract::default()
-                },
+                verification_contract: check_commands(&["cargo test"]),
+                ..task_input(&task_id, &prd_id, "Active claim task", "Preserve claim")
             },
             lead.clone(),
-            t0.checked_add_secs(4).unwrap(),
+            at(4),
         )
         .unwrap();
     for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
         store
-            .transition_task(
-                &task_id,
-                status,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(5).unwrap(),
-            )
+            .transition_task(&task_id, status, None, lead.clone(), at(5))
             .unwrap();
     }
     let claim_id = ClaimId::new("CLM-rec-1").unwrap();
     store
         .claim_task(ClaimTaskInput {
-            task_id: task_id.clone(),
-            claim_id: claim_id.clone(),
-            holder: worker,
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 1800,
             identity: ClaimIdentity {
                 session_tag: Some("sess-rec".to_owned()),
                 ..ClaimIdentity::default()
             },
-            now: t0.checked_add_secs(6).unwrap(),
+            ..claim_input(&task_id, &claim_id, &worker, (600, 1800), at(6))
         })
         .unwrap();
     (store, prd_id, task_id, claim_id)
@@ -400,19 +348,17 @@ fn t003_fifty_repetitions_of_tail_truncation_and_write_failure_recover_cleanly()
     let dir = TempDir::new().unwrap();
     let t0 = ts("2026-12-14T01:00:00Z");
     let lead = actor("human:lead");
-    let store = Store::init(
+    let store = test_store(
         dir.path(),
-        ProjectId::new("proj-50x").unwrap(),
+        "proj-50x",
         "Fifty Repetitions",
         lead.clone(),
         t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
 
     let mut confirmed_prds = Vec::new();
     for i in 0u64..50 {
-        let now = t0.checked_add_secs((i + 1) as i64).unwrap();
+        let now = seconds_after(t0, (i + 1) as i64);
         // Inject a truncated half-written final line before the write.
         {
             let mut f = fs::OpenOptions::new()
@@ -493,9 +439,7 @@ fn gap_state_2_oversize_truncated_tail_fails_closed_and_dangling_symlink_quarant
     }
     let oversize_log = fs::read(store.events_log_path()).unwrap();
 
-    let err = store
-        .recover_if_needed(t0.checked_add_secs(10).unwrap())
-        .unwrap_err();
+    let err = store.recover_if_needed(seconds_after(t0, 10)).unwrap_err();
     assert!(
         matches!(
             err,
@@ -533,7 +477,7 @@ fn gap_state_2_oversize_truncated_tail_fails_closed_and_dangling_symlink_quarant
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let recover_ts = t0.checked_add_secs(20).unwrap();
+        let recover_ts = seconds_after(t0, 20);
         let ts_tag: String = recover_ts
             .to_string()
             .chars()
@@ -579,6 +523,7 @@ fn gap_state_2_oversize_truncated_tail_fails_closed_and_dangling_symlink_quarant
 #[test]
 fn f002_f003_f006_hot_path_utf8_tail_quarantine_duplicate_genesis_and_leading_newline_genesis() {
     let t0 = ts("2026-12-14T00:10:00Z");
+    let at = |offset| seconds_after(t0, offset);
     let lead = actor("human:lead");
 
     // 1. F002: Newline-terminated invalid-UTF-8 final line quarantines cleanly on a hot-path
@@ -603,7 +548,7 @@ fn f002_f003_f006_hot_path_utf8_tail_quarantine_duplicate_genesis_and_leading_ne
                 "After UTF-8 Tail",
                 sha256_hex(b"after-utf8-tail"),
                 lead.clone(),
-                t0.checked_add_secs(10).unwrap(),
+                at(10),
             )
             .unwrap();
         assert_eq!(ev.seq, 9);
@@ -620,20 +565,12 @@ fn f002_f003_f006_hot_path_utf8_tail_quarantine_duplicate_genesis_and_leading_ne
     // 2. F003: Duplicate `ProjectInitialized` at `seq > 1` fails closed in `recover_if_needed`.
     {
         let dir = TempDir::new().unwrap();
-        let store = Store::init(
-            dir.path(),
-            ProjectId::new("dup-genesis").unwrap(),
-            "Dup Genesis",
-            lead.clone(),
-            t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        let store = test_store(dir.path(), "dup-genesis", "Dup Genesis", lead.clone(), t0);
         let head = store.verify_head_parity().unwrap();
         let dup_genesis = Event::new(
             2,
             head.1,
-            t0.checked_add_secs(1).unwrap(),
+            at(1),
             lead.clone(),
             EventPayload::ProjectInitialized(anvil_core::ProjectInitializedData {
                 project_id: ProjectId::new("dup-genesis").unwrap(),
@@ -652,9 +589,7 @@ fn f002_f003_f006_hot_path_utf8_tail_quarantine_duplicate_genesis_and_leading_ne
             f.write_all(b"\n").unwrap();
             f.sync_all().unwrap();
         }
-        let err = store
-            .recover_if_needed(t0.checked_add_secs(5).unwrap())
-            .unwrap_err();
+        let err = store.recover_if_needed(at(5)).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -671,20 +606,16 @@ fn f002_f003_f006_hot_path_utf8_tail_quarantine_duplicate_genesis_and_leading_ne
     //    emptying the event log or creating a quarantine file.
     {
         let dir = TempDir::new().unwrap();
-        let store = Store::init(
+        let store = test_store(
             dir.path(),
-            ProjectId::new("leading-nl-genesis").unwrap(),
+            "leading-nl-genesis",
             "Leading NL Genesis",
             lead,
             t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
+        );
         let raw_bad = b"\n{\"seq\":1,\"truncated_genesis\":true";
         fs::write(store.events_log_path(), raw_bad).unwrap();
-        let err = store
-            .recover_if_needed(t0.checked_add_secs(5).unwrap())
-            .unwrap_err();
+        let err = store.recover_if_needed(at(5)).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -742,9 +673,7 @@ fn f002_f003_f006_hot_path_utf8_tail_quarantine_duplicate_genesis_and_leading_ne
         }
         let log_before = fs::read(store.events_log_path()).unwrap();
 
-        let err = store
-            .recover_if_needed(t0.checked_add_secs(20).unwrap())
-            .unwrap_err();
+        let err = store.recover_if_needed(at(20)).unwrap_err();
         assert!(
             matches!(
                 err,

@@ -1,18 +1,23 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod support;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant};
+use support::{
+    actor, approved_prd, check_commands, claim_input, ready_task, seconds_after, task_input,
+    test_store, ts,
+};
 
 use anvil_core::{
-    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, CheckCompletedData,
-    CheckOutcomeKind, CheckReuseInputs, ClaimId, ClaimStatus, CommandProof, EvidenceBundle,
-    EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, ProofId, TaskId, TaskStatus, Timestamp,
-    VerificationContract, WorktreeKind, sha256_hex,
+    AcceptanceDecision, AcceptanceProof, ApprovalAuthority, CheckCompletedData, CheckOutcomeKind,
+    CheckReuseInputs, ClaimId, ClaimStatus, CommandProof, EvidenceBundle, PrdId, ProjectId,
+    ProofId, TaskId, TaskStatus, Timestamp, VerificationContract, WorktreeKind, sha256_hex,
 };
 use anvil_store::{
     AUDIT_LOG_FILENAME, AttestProgressInput, AuditKind, AuditRecord, ClaimIdentity, ClaimTaskInput,
@@ -22,14 +27,6 @@ use anvil_store::{
 };
 use serde::{Deserialize, Serialize};
 
-fn ts(iso: &str) -> Timestamp {
-    Timestamp::parse_rfc3339_z(iso).unwrap()
-}
-
-fn actor(s: &str) -> ActorId {
-    ActorId::new(s).unwrap()
-}
-
 fn init_store_with_approved_prds(
     state_dir: &Path,
     project_id: &str,
@@ -37,48 +34,22 @@ fn init_store_with_approved_prds(
     t0: Timestamp,
 ) -> Store {
     let lead = actor("human:lead");
-    let lead_auth = ApprovalAuthority::human_confirmed(lead.clone());
-    let store = Store::init(
-        state_dir,
-        ProjectId::new(project_id).unwrap(),
-        project_id,
-        lead.clone(),
-        t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    let store = test_store(state_dir, project_id, project_id, lead.clone(), t0);
     for (idx, raw_prd) in prds.iter().enumerate() {
         let offset = i64::try_from(idx * 3 + 1).unwrap();
         let prd_id = PrdId::new(*raw_prd).unwrap();
-        store
-            .create_prd(
-                prd_id.clone(),
-                format!("PRD {raw_prd}"),
-                sha256_hex(raw_prd.as_bytes()),
-                lead.clone(),
-                t0.checked_add_secs(offset).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Reviewed,
-                None,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(offset + 1).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Approved,
-                None,
-                Some(&lead_auth),
-                lead.clone(),
-                t0.checked_add_secs(offset + 2).unwrap(),
-            )
-            .unwrap();
+        approved_prd(
+            &store,
+            &prd_id,
+            format!("PRD {raw_prd}"),
+            sha256_hex(raw_prd.as_bytes()),
+            lead.clone(),
+            [
+                seconds_after(t0, offset),
+                seconds_after(t0, offset + 1),
+                seconds_after(t0, offset + 2),
+            ],
+        );
     }
     store
 }
@@ -87,8 +58,8 @@ fn create_ready_task(
     store: &Store,
     task_id: &str,
     prd_id: &str,
-    conflict_files: Vec<String>,
-    conflict_groups: Vec<String>,
+    conflict_files: &[&str],
+    conflict_groups: &[&str],
     at: Timestamp,
 ) -> TaskId {
     let lead = actor("human:lead");
@@ -101,8 +72,14 @@ fn create_ready_task(
                 prd_id: pid,
                 title: format!("Task {task_id}"),
                 acceptance_criteria: vec![format!("{task_id} verifies cleanly")],
-                conflict_files,
-                conflict_groups,
+                conflict_files: conflict_files
+                    .iter()
+                    .map(|path| (*path).to_owned())
+                    .collect(),
+                conflict_groups: conflict_groups
+                    .iter()
+                    .map(|group| (*group).to_owned())
+                    .collect(),
                 depends_on: Vec::new(),
                 verification_contract: VerificationContract {
                     required_commands: vec!["printf 'ok'".to_owned()],
@@ -116,24 +93,13 @@ fn create_ready_task(
             at,
         )
         .unwrap();
-    store
-        .transition_task(
-            &tid,
-            TaskStatus::Reviewed,
-            None,
-            lead.clone(),
-            at.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_task(
-            &tid,
-            TaskStatus::Ready,
-            None,
-            lead,
-            at.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
+    ready_task(
+        store,
+        &tid,
+        lead,
+        seconds_after(at, 1),
+        seconds_after(at, 2),
+    );
     tid
 }
 
@@ -190,23 +156,21 @@ fn gap_trust_12_nonholder_cannot_release_an_active_claim_or_its_locks() {
         &store,
         "T001",
         "PRD-1",
-        vec!["src/shared.rs".to_owned()],
-        vec!["CG-SHARED".to_owned()],
-        start.checked_add_secs(4).unwrap(),
+        &["src/shared.rs"],
+        &["CG-SHARED"],
+        seconds_after(start, 4),
     );
     let claim_id = ClaimId::new("CLM-1").unwrap();
     let holder = actor("agent:worker");
     store
         .claim_task_with_branch(
-            ClaimTaskInput {
-                task_id: task_id.clone(),
-                claim_id: claim_id.clone(),
-                holder: holder.clone(),
-                identity: ClaimIdentity::default(),
-                lease_ttl_secs: 300,
-                max_claim_age_secs: 1200,
-                now: start.checked_add_secs(7).unwrap(),
-            },
+            claim_input(
+                &task_id,
+                &claim_id,
+                &holder,
+                (300, 1200),
+                seconds_after(start, 7),
+            ),
             Some("feature/first".to_owned()),
         )
         .unwrap();
@@ -217,7 +181,7 @@ fn gap_trust_12_nonholder_cannot_release_an_active_claim_or_its_locks() {
             &claim_id,
             "handoff",
             actor("agent:other"),
-            start.checked_add_secs(8).unwrap(),
+            seconds_after(start, 8),
         )
         .unwrap_err();
     assert!(matches!(
@@ -228,12 +192,7 @@ fn gap_trust_12_nonholder_cannot_release_an_active_claim_or_its_locks() {
     assert_eq!(store.canonical_snapshot().unwrap(), before);
 
     store
-        .release_claim(
-            &claim_id,
-            "handoff",
-            holder,
-            start.checked_add_secs(9).unwrap(),
-        )
+        .release_claim(&claim_id, "handoff", holder, seconds_after(start, 9))
         .unwrap();
     assert_eq!(store.get_task(&task_id).unwrap().status, TaskStatus::Ready);
     assert!(store.list_conflict_locks().unwrap().is_empty());
@@ -249,12 +208,13 @@ fn concurrency_eight_writers_240_iterations_zero_double_claim_same_task_file_and
 
     let dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
-    let store = Arc::new(init_store_with_approved_prds(
+    let at = |offset| seconds_after(t0, offset);
+    let store = init_store_with_approved_prds(
         dir.path(),
         "t007-mt-contention",
         &["PRD-001", "PRD-002"],
         t0,
-    ));
+    );
 
     let prd1 = PrdId::new("PRD-001").unwrap();
     let prd2 = PrdId::new("PRD-002").unwrap();
@@ -264,9 +224,9 @@ fn concurrency_eight_writers_240_iterations_zero_double_claim_same_task_file_and
         &store,
         "T001",
         "PRD-001",
-        vec!["crates/anvil-store/src/same.rs".to_owned()],
-        vec!["CG-SAME".to_owned()],
-        t0.checked_add_secs(20).unwrap(),
+        &["crates/anvil-store/src/same.rs"],
+        &["CG-SAME"],
+        at(20),
     );
 
     // Category 2: Cross-PRD overlapping file contention (with distinct path spelling)
@@ -274,17 +234,17 @@ fn concurrency_eight_writers_240_iterations_zero_double_claim_same_task_file_and
         &store,
         "T002",
         "PRD-001",
-        vec!["crates/anvil-store/src/shared.rs".to_owned()],
-        Vec::new(),
-        t0.checked_add_secs(30).unwrap(),
+        &["crates/anvil-store/src/shared.rs"],
+        &[],
+        at(30),
     );
     let t_file_b = create_ready_task(
         &store,
         "T003",
         "PRD-002",
-        vec!["./crates/anvil-store//src/shared.rs".to_owned()],
-        Vec::new(),
-        t0.checked_add_secs(40).unwrap(),
+        &["./crates/anvil-store//src/shared.rs"],
+        &[],
+        at(40),
     );
 
     // Category 3: Cross-PRD conflict-group contention (disjoint files, shared group)
@@ -292,325 +252,132 @@ fn concurrency_eight_writers_240_iterations_zero_double_claim_same_task_file_and
         &store,
         "T004",
         "PRD-001",
-        vec!["crates/anvil-store/src/grp_a.rs".to_owned()],
-        vec!["CG-WAL-SCHEMA".to_owned()],
-        t0.checked_add_secs(50).unwrap(),
+        &["crates/anvil-store/src/grp_a.rs"],
+        &["CG-WAL-SCHEMA"],
+        at(50),
     );
     let t_grp_b = create_ready_task(
         &store,
         "T005",
         "PRD-002",
-        vec!["crates/anvil-store/src/grp_b.rs".to_owned()],
-        vec!["  CG-WAL-SCHEMA  ".to_owned()],
-        t0.checked_add_secs(60).unwrap(),
+        &["crates/anvil-store/src/grp_b.rs"],
+        &["  CG-WAL-SCHEMA  "],
+        at(60),
     );
 
-    let mut clock_offset = 100i64;
-    let mut double_claims = 0usize;
-
-    // ------------------------------------------------------------------------
-    // 1. 80 iterations of 8-writer SAME-TASK contention
-    // ------------------------------------------------------------------------
-    for iter in 0..ITERS_PER_CATEGORY {
-        let now = t0.checked_add_secs(clock_offset).unwrap();
-        clock_offset += 2;
-        let barrier = Arc::new(Barrier::new(WRITERS));
-        let winners: Arc<Mutex<Vec<(usize, ClaimId)>>> = Arc::new(Mutex::new(Vec::new()));
-        let losers: Arc<Mutex<Vec<(usize, StoreError)>>> = Arc::new(Mutex::new(Vec::new()));
-
-        let mut handles = Vec::with_capacity(WRITERS);
-        for w in 0..WRITERS {
-            let s = Arc::clone(&store);
-            let b = Arc::clone(&barrier);
-            let win = Arc::clone(&winners);
-            let lose = Arc::clone(&losers);
-            let tid = t_same.clone();
-            handles.push(thread::spawn(move || {
-                let cid = ClaimId::new(format!("CLM-S-{iter:03}-W{w}")).unwrap();
-                b.wait();
-                let res = s.claim_task(ClaimTaskInput {
-                    task_id: tid,
-                    claim_id: cid.clone(),
-                    holder: actor(&format!("agent:worker-{w}")),
-                    identity: worker_identity(w),
-                    lease_ttl_secs: 300,
-                    max_claim_age_secs: 1200,
-                    now,
-                });
-                match res {
-                    Ok(_) => win.lock().unwrap().push((w, cid)),
-                    Err(err) => lose.lock().unwrap().push((w, err)),
+    // Even and odd writers race for the same task or for opposite sides of
+    // the cross-PRD conflict. Every round has its own eight-party barrier.
+    let mut clock_offset = 100;
+    for (prefix, kind, left, right) in [
+        ("S", ConflictKind::SameTask, &t_same, &t_same),
+        ("F", ConflictKind::FileOverlap, &t_file_a, &t_file_b),
+        ("G", ConflictKind::ConflictGroup, &t_grp_a, &t_grp_b),
+    ] {
+        let mut generations = [0u64; 2];
+        for iteration in 0..ITERS_PER_CATEGORY {
+            let now = at(clock_offset);
+            clock_offset += 2;
+            let barrier = Barrier::new(WRITERS);
+            let mut winners = Vec::new();
+            let mut losers = Vec::new();
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(WRITERS);
+                for worker in 0..WRITERS {
+                    let task = if worker.is_multiple_of(2) {
+                        left
+                    } else {
+                        right
+                    };
+                    let store = &store;
+                    let barrier = &barrier;
+                    handles.push(scope.spawn(move || {
+                        let id =
+                            ClaimId::new(format!("CLM-{prefix}-{iteration:03}-W{worker}")).unwrap();
+                        barrier.wait();
+                        let by = actor(&format!("agent:worker-{worker}"));
+                        let result = store.claim_task(ClaimTaskInput {
+                            identity: worker_identity(worker),
+                            ..claim_input(task, &id, &by, (300, 1200), now)
+                        });
+                        (worker, task, result.map(|_| id))
+                    }));
                 }
-            }));
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
+                for handle in handles {
+                    let (worker, task, result) = handle.join().unwrap();
+                    match result {
+                        Ok(id) => winners.push((worker, task, id)),
+                        Err(error) => losers.push((task, error)),
+                    }
+                }
+            });
 
-        let win_list = winners.lock().unwrap();
-        let lose_list = losers.lock().unwrap();
-        if win_list.len() != 1 {
-            double_claims += 1;
-        }
-        assert_eq!(
-            win_list.len(),
-            1,
-            "same-task iter {iter}: expected 1 winner"
-        );
-        assert_eq!(lose_list.len(), WRITERS - 1);
-
-        let (winner_idx, ref winner_claim_id) = win_list[0];
-        let expected_gen = u64::try_from(iter + 1).unwrap();
-        let winner_view = store.get_claim(winner_claim_id).unwrap();
-        assert_eq!(winner_view.generation, expected_gen);
-
-        for (_w, err) in lose_list.iter() {
-            let holder = err
-                .conflict_holder()
-                .expect("every losing same-task contention must carry holder diagnostics");
-            assert_holder_matches_winner(
-                holder,
-                ConflictKind::SameTask,
-                winner_claim_id,
-                &t_same,
-                &prd1,
-                expected_gen,
-                winner_idx,
-            );
-            assert_eq!(holder.resource, t_same.as_str());
             assert_eq!(
-                holder.reserved_paths,
-                vec!["crates/anvil-store/src/same.rs"]
+                winners.len(),
+                1,
+                "{kind} round {iteration} must have one winner"
             );
-            assert_eq!(holder.reserved_conflict_groups, vec!["CG-SAME"]);
-        }
+            assert_eq!(losers.len(), WRITERS - 1);
+            let (worker, task, ref claim) = winners[0];
+            let side = usize::from(task != left);
+            let prd = if task == left { &prd1 } else { &prd2 };
+            generations[side] += 1;
+            let generation = generations[side];
+            assert_eq!(store.get_claim(claim).unwrap().generation, generation);
 
-        store
-            .release_claim(
-                winner_claim_id,
-                "iter complete",
-                actor(&format!("agent:worker-{winner_idx}")),
-                now.checked_add_secs(1).unwrap(),
-            )
-            .unwrap();
-    }
-
-    // ------------------------------------------------------------------------
-    // 2. 80 iterations of 8-writer CROSS-PRD OVERLAPPING-FILE contention
-    // ------------------------------------------------------------------------
-    let mut gen_file_a = 0u64;
-    let mut gen_file_b = 0u64;
-    for iter in 0..ITERS_PER_CATEGORY {
-        let now = t0.checked_add_secs(clock_offset).unwrap();
-        clock_offset += 2;
-        let barrier = Arc::new(Barrier::new(WRITERS));
-        let winners: Arc<Mutex<Vec<(usize, TaskId, ClaimId)>>> = Arc::new(Mutex::new(Vec::new()));
-        let losers: Arc<Mutex<Vec<(usize, TaskId, StoreError)>>> = Arc::new(Mutex::new(Vec::new()));
-
-        let mut handles = Vec::with_capacity(WRITERS);
-        for w in 0..WRITERS {
-            let s = Arc::clone(&store);
-            let b = Arc::clone(&barrier);
-            let win = Arc::clone(&winners);
-            let lose = Arc::clone(&losers);
-            let tid = if w.is_multiple_of(2) {
-                t_file_a.clone()
-            } else {
-                t_file_b.clone()
-            };
-            handles.push(thread::spawn(move || {
-                let cid = ClaimId::new(format!("CLM-F-{iter:03}-W{w}")).unwrap();
-                b.wait();
-                let res = s.claim_task(ClaimTaskInput {
-                    task_id: tid.clone(),
-                    claim_id: cid.clone(),
-                    holder: actor(&format!("agent:worker-{w}")),
-                    identity: worker_identity(w),
-                    lease_ttl_secs: 300,
-                    max_claim_age_secs: 1200,
-                    now,
-                });
-                match res {
-                    Ok(_) => win.lock().unwrap().push((w, tid, cid)),
-                    Err(err) => lose.lock().unwrap().push((w, tid, err)),
+            let mut cross_prd = 0;
+            for (attempted, error) in losers {
+                let holder = error
+                    .conflict_holder()
+                    .expect("every refusal identifies its winner");
+                let expected = if attempted == task {
+                    ConflictKind::SameTask
+                } else {
+                    cross_prd += 1;
+                    match kind {
+                        ConflictKind::FileOverlap => {
+                            assert!(matches!(error, StoreError::FileConflict { .. }))
+                        }
+                        ConflictKind::ConflictGroup => {
+                            assert!(matches!(error, StoreError::ClaimConflict { .. }));
+                            assert_eq!(holder.resource, "CG-WAL-SCHEMA");
+                        }
+                        ConflictKind::SameTask => panic!("unexpected cross-PRD refusal"),
+                    }
+                    kind
+                };
+                assert_holder_matches_winner(
+                    holder, expected, claim, task, prd, generation, worker,
+                );
+                match kind {
+                    ConflictKind::SameTask => {
+                        assert_eq!(holder.resource, task.as_str());
+                        assert_eq!(holder.reserved_paths, ["crates/anvil-store/src/same.rs"]);
+                        assert_eq!(holder.reserved_conflict_groups, ["CG-SAME"]);
+                    }
+                    ConflictKind::FileOverlap => {
+                        assert_eq!(holder.reserved_paths, ["crates/anvil-store/src/shared.rs"])
+                    }
+                    ConflictKind::ConflictGroup => {
+                        assert_eq!(holder.reserved_conflict_groups, ["CG-WAL-SCHEMA"])
+                    }
                 }
-            }));
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
-
-        let win_list = winners.lock().unwrap();
-        let lose_list = losers.lock().unwrap();
-        if win_list.len() != 1 {
-            double_claims += 1;
+            }
+            assert_eq!(cross_prd, if left == right { 0 } else { WRITERS / 2 });
+            store
+                .release_claim(
+                    claim,
+                    "iter complete",
+                    actor(&format!("agent:worker-{worker}")),
+                    seconds_after(now, 1),
+                )
+                .unwrap();
         }
         assert_eq!(
-            win_list.len(),
-            1,
-            "file-overlap iter {iter}: expected 1 winner"
+            generations.iter().sum::<u64>(),
+            u64::try_from(ITERS_PER_CATEGORY).unwrap()
         );
-        assert_eq!(lose_list.len(), WRITERS - 1);
-
-        let (winner_idx, ref winner_tid, ref winner_cid) = win_list[0];
-        let (winner_prd, expected_gen) = if winner_tid == &t_file_a {
-            gen_file_a += 1;
-            (&prd1, gen_file_a)
-        } else {
-            gen_file_b += 1;
-            (&prd2, gen_file_b)
-        };
-
-        let mut saw_cross_prd_file_overlap = 0usize;
-        for (_w, attempted_tid, err) in lose_list.iter() {
-            let holder = err
-                .conflict_holder()
-                .expect("every losing file-overlap contention must carry holder diagnostics");
-            let expected_kind = if attempted_tid == winner_tid {
-                ConflictKind::SameTask
-            } else {
-                saw_cross_prd_file_overlap += 1;
-                assert!(matches!(err, StoreError::FileConflict { .. }));
-                ConflictKind::FileOverlap
-            };
-            assert_holder_matches_winner(
-                holder,
-                expected_kind,
-                winner_cid,
-                winner_tid,
-                winner_prd,
-                expected_gen,
-                winner_idx,
-            );
-            assert_eq!(
-                holder.reserved_paths,
-                vec!["crates/anvil-store/src/shared.rs"]
-            );
-        }
-        assert_eq!(saw_cross_prd_file_overlap, WRITERS / 2);
-
-        store
-            .release_claim(
-                winner_cid,
-                "iter complete",
-                actor(&format!("agent:worker-{winner_idx}")),
-                now.checked_add_secs(1).unwrap(),
-            )
-            .unwrap();
     }
-
-    // ------------------------------------------------------------------------
-    // 3. 80 iterations of 8-writer CROSS-PRD CONFLICT-GROUP contention
-    // ------------------------------------------------------------------------
-    let mut gen_grp_a = 0u64;
-    let mut gen_grp_b = 0u64;
-    for iter in 0..ITERS_PER_CATEGORY {
-        let now = t0.checked_add_secs(clock_offset).unwrap();
-        clock_offset += 2;
-        let barrier = Arc::new(Barrier::new(WRITERS));
-        let winners: Arc<Mutex<Vec<(usize, TaskId, ClaimId)>>> = Arc::new(Mutex::new(Vec::new()));
-        let losers: Arc<Mutex<Vec<(usize, TaskId, StoreError)>>> = Arc::new(Mutex::new(Vec::new()));
-
-        let mut handles = Vec::with_capacity(WRITERS);
-        for w in 0..WRITERS {
-            let s = Arc::clone(&store);
-            let b = Arc::clone(&barrier);
-            let win = Arc::clone(&winners);
-            let lose = Arc::clone(&losers);
-            let tid = if w.is_multiple_of(2) {
-                t_grp_a.clone()
-            } else {
-                t_grp_b.clone()
-            };
-            handles.push(thread::spawn(move || {
-                let cid = ClaimId::new(format!("CLM-G-{iter:03}-W{w}")).unwrap();
-                b.wait();
-                let res = s.claim_task(ClaimTaskInput {
-                    task_id: tid.clone(),
-                    claim_id: cid.clone(),
-                    holder: actor(&format!("agent:worker-{w}")),
-                    identity: worker_identity(w),
-                    lease_ttl_secs: 300,
-                    max_claim_age_secs: 1200,
-                    now,
-                });
-                match res {
-                    Ok(_) => win.lock().unwrap().push((w, tid, cid)),
-                    Err(err) => lose.lock().unwrap().push((w, tid, err)),
-                }
-            }));
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
-
-        let win_list = winners.lock().unwrap();
-        let lose_list = losers.lock().unwrap();
-        if win_list.len() != 1 {
-            double_claims += 1;
-        }
-        assert_eq!(
-            win_list.len(),
-            1,
-            "conflict-group iter {iter}: expected 1 winner"
-        );
-        assert_eq!(lose_list.len(), WRITERS - 1);
-
-        let (winner_idx, ref winner_tid, ref winner_cid) = win_list[0];
-        let (winner_prd, expected_gen) = if winner_tid == &t_grp_a {
-            gen_grp_a += 1;
-            (&prd1, gen_grp_a)
-        } else {
-            gen_grp_b += 1;
-            (&prd2, gen_grp_b)
-        };
-
-        let mut saw_cross_prd_group = 0usize;
-        for (_w, attempted_tid, err) in lose_list.iter() {
-            let holder = err
-                .conflict_holder()
-                .expect("every losing conflict-group contention must carry holder diagnostics");
-            let expected_kind = if attempted_tid == winner_tid {
-                ConflictKind::SameTask
-            } else {
-                saw_cross_prd_group += 1;
-                assert!(matches!(err, StoreError::ClaimConflict { .. }));
-                assert_eq!(holder.resource, "CG-WAL-SCHEMA");
-                ConflictKind::ConflictGroup
-            };
-            assert_holder_matches_winner(
-                holder,
-                expected_kind,
-                winner_cid,
-                winner_tid,
-                winner_prd,
-                expected_gen,
-                winner_idx,
-            );
-            assert_eq!(holder.reserved_conflict_groups, vec!["CG-WAL-SCHEMA"]);
-        }
-        assert_eq!(saw_cross_prd_group, WRITERS / 2);
-
-        store
-            .release_claim(
-                winner_cid,
-                "iter complete",
-                actor(&format!("agent:worker-{winner_idx}")),
-                now.checked_add_secs(1).unwrap(),
-            )
-            .unwrap();
-    }
-
-    assert_eq!(double_claims, 0);
     assert!(store.list_conflict_locks().unwrap().is_empty());
-    assert_eq!(
-        gen_file_a + gen_file_b,
-        u64::try_from(ITERS_PER_CATEGORY).unwrap()
-    );
-    assert_eq!(
-        gen_grp_a + gen_grp_b,
-        u64::try_from(ITERS_PER_CATEGORY).unwrap()
-    );
 
     // Zero-skip-list replay equivalence after 240 contention rounds (480 claim+release events!)
     let before = store.canonical_snapshot().unwrap();
@@ -684,18 +451,17 @@ fn concurrency_multi_process_worker_helper() {
             }
         };
         let claim_id_str = format!("CLM-MP-R{round:02}-W{worker_idx}");
-        let now = base_time
-            .checked_add_secs(i64::try_from(round * 10 + 100).unwrap())
-            .unwrap();
+        let now = seconds_after(base_time, i64::try_from(round * 10 + 100).unwrap());
 
         let res = store.claim_task(ClaimTaskInput {
-            task_id: TaskId::new(task_id_str).unwrap(),
-            claim_id: ClaimId::new(&claim_id_str).unwrap(),
-            holder: actor(&format!("agent:worker-{worker_idx}")),
             identity: worker_identity(worker_idx),
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 1200,
-            now,
+            ..claim_input(
+                &TaskId::new(task_id_str).unwrap(),
+                &ClaimId::new(&claim_id_str).unwrap(),
+                &actor(&format!("agent:worker-{worker_idx}")),
+                (300, 1200),
+                now,
+            )
         });
 
         let outcome = match res {
@@ -732,6 +498,7 @@ fn concurrency_multi_process_eight_writers_zero_double_claim_and_structured_conf
     let state_dir = tempfile::tempdir().unwrap();
     let coord_dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T12:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
 
     let store = init_store_with_approved_prds(
         state_dir.path(),
@@ -746,41 +513,41 @@ fn concurrency_multi_process_eight_writers_zero_double_claim_and_structured_conf
         &store,
         "T001",
         "PRD-001",
-        vec!["src/mp_same.rs".to_owned()],
-        vec!["CG-MP-SAME".to_owned()],
-        t0.checked_add_secs(20).unwrap(),
+        &["src/mp_same.rs"],
+        &["CG-MP-SAME"],
+        at(20),
     );
     let t_file_a = create_ready_task(
         &store,
         "T002",
         "PRD-001",
-        vec!["src/mp_shared.rs".to_owned()],
-        Vec::new(),
-        t0.checked_add_secs(30).unwrap(),
+        &["src/mp_shared.rs"],
+        &[],
+        at(30),
     );
     let t_file_b = create_ready_task(
         &store,
         "T003",
         "PRD-002",
-        vec!["./src//mp_shared.rs".to_owned()],
-        Vec::new(),
-        t0.checked_add_secs(40).unwrap(),
+        &["./src//mp_shared.rs"],
+        &[],
+        at(40),
     );
     let t_grp_a = create_ready_task(
         &store,
         "T004",
         "PRD-001",
-        vec!["src/mp_ga.rs".to_owned()],
-        vec!["CG-MP-LOCK".to_owned()],
-        t0.checked_add_secs(50).unwrap(),
+        &["src/mp_ga.rs"],
+        &["CG-MP-LOCK"],
+        at(50),
     );
     let t_grp_b = create_ready_task(
         &store,
         "T005",
         "PRD-002",
-        vec!["src/mp_gb.rs".to_owned()],
-        vec!["CG-MP-LOCK".to_owned()],
-        t0.checked_add_secs(60).unwrap(),
+        &["src/mp_gb.rs"],
+        &["CG-MP-LOCK"],
+        at(60),
     );
 
     let exe = env::current_exe().unwrap();
@@ -871,9 +638,7 @@ fn concurrency_multi_process_eight_writers_zero_double_claim_and_structured_conf
             );
         }
 
-        let release_time = t0
-            .checked_add_secs(i64::try_from(round * 10 + 105).unwrap())
-            .unwrap();
+        let release_time = at(i64::try_from(round * 10 + 105).unwrap());
         store
             .release_claim(
                 &winner_cid,
@@ -908,6 +673,7 @@ fn concurrency_multi_process_eight_writers_zero_double_claim_and_structured_conf
 fn concurrency_shared_checkout_distinct_prds_identity_metadata_and_validation() {
     let dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
     let store = init_store_with_approved_prds(
         dir.path(),
         "shared-checkout-prds",
@@ -920,37 +686,37 @@ fn concurrency_shared_checkout_distinct_prds_identity_metadata_and_validation() 
         &store,
         "T101",
         "PRD-ALPHA",
-        vec!["crates/alpha/src/lib.rs".to_owned()],
-        vec!["CG-ALPHA".to_owned()],
-        t0.checked_add_secs(20).unwrap(),
+        &["crates/alpha/src/lib.rs"],
+        &["CG-ALPHA"],
+        at(20),
     );
     let t_beta = create_ready_task(
         &store,
         "T201",
         "PRD-BETA",
-        vec!["crates/beta/src/lib.rs".to_owned()],
-        vec!["CG-BETA".to_owned()],
-        t0.checked_add_secs(25).unwrap(),
+        &["crates/beta/src/lib.rs"],
+        &["CG-BETA"],
+        at(25),
     );
     let t_gamma = create_ready_task(
         &store,
         "T301",
         "PRD-GAMMA",
-        vec!["crates/gamma/src/lib.rs".to_owned()],
-        vec!["CG-GAMMA".to_owned()],
-        t0.checked_add_secs(30).unwrap(),
+        &["crates/gamma/src/lib.rs"],
+        &["CG-GAMMA"],
+        at(30),
     );
     // Task in PRD-BETA that overlaps PRD-ALPHA's conflict group (with disjoint files)
     let t_beta_overlap_grp = create_ready_task(
         &store,
         "T202",
         "PRD-BETA",
-        vec!["crates/beta/src/other.rs".to_owned()],
-        vec!["CG-ALPHA".to_owned()],
-        t0.checked_add_secs(35).unwrap(),
+        &["crates/beta/src/other.rs"],
+        &["CG-ALPHA"],
+        at(35),
     );
 
-    let claim_time = t0.checked_add_secs(100).unwrap();
+    let claim_time = at(100);
     let sessions = [
         (
             &t_alpha,
@@ -990,13 +756,14 @@ fn concurrency_shared_checkout_distinct_prds_identity_metadata_and_validation() 
     for (tid, cid, who, id) in &sessions {
         store
             .claim_task(ClaimTaskInput {
-                task_id: (*tid).clone(),
-                claim_id: ClaimId::new(*cid).unwrap(),
-                holder: actor(who),
                 identity: id.clone(),
-                lease_ttl_secs: 600,
-                max_claim_age_secs: 2400,
-                now: claim_time,
+                ..claim_input(
+                    tid,
+                    &ClaimId::new(*cid).unwrap(),
+                    &actor(who),
+                    (600, 2400),
+                    claim_time,
+                )
             })
             .unwrap();
     }
@@ -1023,18 +790,19 @@ fn concurrency_shared_checkout_distinct_prds_identity_metadata_and_validation() 
     // Cross-PRD conflict-group collision surfaces full structured holder metadata and JSON round-trip
     let err = store
         .claim_task(ClaimTaskInput {
-            task_id: t_beta_overlap_grp,
-            claim_id: ClaimId::new("CLM-BLOCKED").unwrap(),
-            holder: actor("agent:other"),
             identity: ClaimIdentity {
                 harness_name: Some("pi".to_owned()),
                 session_id: Some("sess-other".to_owned()),
                 session_tag: Some("beta-2".to_owned()),
                 worktree_kind: Some(WorktreeKind::Primary),
             },
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 1200,
-            now: claim_time.checked_add_secs(42).unwrap(),
+            ..claim_input(
+                &t_beta_overlap_grp,
+                &ClaimId::new("CLM-BLOCKED").unwrap(),
+                &actor("agent:other"),
+                (300, 1200),
+                seconds_after(claim_time, 42),
+            )
         })
         .unwrap_err();
 
@@ -1079,9 +847,9 @@ fn concurrency_shared_checkout_distinct_prds_identity_metadata_and_validation() 
         &store,
         "T302",
         "PRD-GAMMA",
-        vec!["crates/gamma/src/val.rs".to_owned()],
-        Vec::new(),
-        claim_time.checked_add_secs(50).unwrap(),
+        &["crates/gamma/src/val.rs"],
+        &[],
+        seconds_after(claim_time, 50),
     );
     let bad_identities = [
         ClaimIdentity {
@@ -1111,13 +879,14 @@ fn concurrency_shared_checkout_distinct_prds_identity_metadata_and_validation() 
     ];
     for (idx, bad_id) in bad_identities.into_iter().enumerate() {
         let res = store.claim_task(ClaimTaskInput {
-            task_id: t_validation.clone(),
-            claim_id: ClaimId::new(format!("CLM-BADID-{idx}")).unwrap(),
-            holder: actor("agent:w"),
             identity: bad_id,
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 1200,
-            now: claim_time.checked_add_secs(60).unwrap(),
+            ..claim_input(
+                &t_validation,
+                &ClaimId::new(format!("CLM-BADID-{idx}")).unwrap(),
+                &actor("agent:w"),
+                (300, 1200),
+                seconds_after(claim_time, 60),
+            )
         });
         assert!(
             matches!(res, Err(StoreError::InvalidClaimMetadata(_))),
@@ -1137,20 +906,17 @@ fn concurrency_shared_checkout_distinct_prds_identity_metadata_and_validation() 
     ] {
         let res = store.create_task(
             CreateTaskInput {
-                task_id: TaskId::new("T999").unwrap(),
-                prd_id: PrdId::new("PRD-GAMMA").unwrap(),
-                title: "Bad group".to_owned(),
-                acceptance_criteria: vec!["ok".to_owned()],
-                conflict_files: Vec::new(),
                 conflict_groups: vec![bad_group.to_owned()],
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract {
-                    required_commands: vec!["true".to_owned()],
-                    ..VerificationContract::default()
-                },
+                verification_contract: check_commands(&["true"]),
+                ..task_input(
+                    &TaskId::new("T999").unwrap(),
+                    &PrdId::new("PRD-GAMMA").unwrap(),
+                    "Bad group",
+                    "ok",
+                )
             },
             actor("human:lead"),
-            claim_time.checked_add_secs(65).unwrap(),
+            seconds_after(claim_time, 65),
         );
         assert!(
             matches!(res, Err(StoreError::InvalidClaimMetadata(_))),
@@ -1177,13 +943,13 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
         &store,
         "T001",
         "PRD-001",
-        vec!["src/core.rs".to_owned()],
-        vec!["CG-CORE".to_owned()],
-        t0.checked_add_secs(10).unwrap(),
+        &["src/core.rs"],
+        &["CG-CORE"],
+        seconds_after(t0, 10),
     );
     let worker = actor("agent:worker-1");
     let sid = "sess-renew-1";
-    let claim_time = t0.checked_add_secs(100).unwrap();
+    let claim_time = seconds_after(t0, 100);
 
     // 1. Hard 4x max-age ceiling enforced at claim time (`R010`)
     assert_eq!(MAX_CLAIM_AGE_MULTIPLIER, 4);
@@ -1207,18 +973,13 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
     let claim_id = ClaimId::new("CLM-RENEW-1").unwrap();
     store
         .claim_task(ClaimTaskInput {
-            task_id: task_id.clone(),
-            claim_id: claim_id.clone(),
-            holder: worker.clone(),
             identity: ClaimIdentity {
                 harness_name: Some("codex".to_owned()),
                 session_id: Some(sid.to_owned()),
                 session_tag: Some("renew-test".to_owned()),
                 worktree_kind: Some(WorktreeKind::AnvilManaged),
             },
-            lease_ttl_secs: 100,
-            max_claim_age_secs: 400,
-            now: claim_time,
+            ..claim_input(&task_id, &claim_id, &worker, (100, 400), claim_time)
         })
         .unwrap();
 
@@ -1234,7 +995,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
             expected_generation: Some(1),
             session_id: Some(sid.to_owned()),
             lease_ttl_secs: 100,
-            now: claim_time.checked_add_secs(20).unwrap(),
+            now: seconds_after(claim_time, 20),
         })
         .unwrap();
     assert!(noop1.is_noop());
@@ -1248,7 +1009,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
 
     // 3. Free-text progress note (`files_touched: vec![]`) updates heartbeat & moves to InProgress,
     //    but NEVER authorizes lease renewal!
-    let note_time = claim_time.checked_add_secs(30).unwrap();
+    let note_time = seconds_after(claim_time, 30);
     store
         .record_progress(RecordProgressInput {
             claim_id: claim_id.clone(),
@@ -1281,7 +1042,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
             expected_generation: Some(1),
             session_id: Some(sid.to_owned()),
             lease_ttl_secs: 100,
-            now: claim_time.checked_add_secs(40).unwrap(),
+            now: seconds_after(claim_time, 40),
         })
         .unwrap();
     assert!(
@@ -1322,7 +1083,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
             phase: "green".to_owned(),
             summary: "Edited core module".to_owned(),
             files_touched: vec!["src/core.rs".to_owned()],
-            now: claim_time.checked_add_secs(50).unwrap(),
+            now: seconds_after(claim_time, 50),
         })
         .unwrap();
     let renewed1 = store
@@ -1332,7 +1093,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
             expected_generation: Some(1),
             session_id: Some(sid.to_owned()),
             lease_ttl_secs: 100,
-            now: claim_time.checked_add_secs(80).unwrap(),
+            now: seconds_after(claim_time, 80),
         })
         .unwrap();
     assert!(renewed1.is_renewed());
@@ -1351,7 +1112,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
             expected_generation: Some(1),
             session_id: Some(sid.to_owned()),
             lease_ttl_secs: 100,
-            now: claim_time.checked_add_secs(90).unwrap(),
+            now: seconds_after(claim_time, 90),
         })
         .unwrap();
     assert!(noop3.is_noop());
@@ -1366,7 +1127,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
         session_id: Some(sid.to_owned()),
         context_sha256: sha256_hex(b"ctx-bad-gen"),
         summary: "Wrong generation".to_owned(),
-        now: claim_time.checked_add_secs(100).unwrap(),
+        now: seconds_after(claim_time, 100),
     });
     assert!(matches!(
         bad_gen_att,
@@ -1386,7 +1147,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
         session_id: Some("sess-impostor".to_owned()),
         context_sha256: sha256_hex(b"ctx-wrong-sid"),
         summary: "Wrong session".to_owned(),
-        now: claim_time.checked_add_secs(101).unwrap(),
+        now: seconds_after(claim_time, 101),
     });
     assert!(matches!(
         wrong_sid_att,
@@ -1401,7 +1162,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
         session_id: None,
         context_sha256: sha256_hex(b"ctx-missing-sid"),
         summary: "Missing session".to_owned(),
-        now: claim_time.checked_add_secs(102).unwrap(),
+        now: seconds_after(claim_time, 102),
     });
     assert!(matches!(
         missing_sid_att,
@@ -1433,7 +1194,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
             session_id: Some(sid.to_owned()),
             context_sha256: bad_sha,
             summary: bad_sum,
-            now: claim_time.checked_add_secs(103).unwrap(),
+            now: seconds_after(claim_time, 103),
         });
         assert!(matches!(bad, Err(StoreError::InvalidAttestation(_))));
     }
@@ -1448,7 +1209,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
             session_id: Some(sid.to_owned()),
             context_sha256: sha256_hex(b"external-tool-proof-v1"),
             summary: "External hardware test bench completed pass 1".to_owned(),
-            now: claim_time.checked_add_secs(150).unwrap(),
+            now: seconds_after(claim_time, 150),
         })
         .unwrap();
 
@@ -1459,7 +1220,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
         expected_generation: Some(1),
         session_id: Some(sid.to_owned()),
         lease_ttl_secs: 100,
-        now: claim_time.checked_add_secs(180).unwrap(),
+        now: seconds_after(claim_time, 180),
     });
     assert!(matches!(expired_err, Err(StoreError::ClaimExpired { .. })));
 
@@ -1471,7 +1232,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
             expected_generation: Some(1),
             session_id: Some(sid.to_owned()),
             lease_ttl_secs: 100,
-            now: claim_time.checked_add_secs(170).unwrap(),
+            now: seconds_after(claim_time, 170),
         })
         .unwrap();
     assert!(renewed2.is_renewed());
@@ -1502,7 +1263,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
             session_id: Some(sid.to_owned()),
             context_sha256: sha256_hex(b"external-tool-proof-v2"),
             summary: "Long build stage 2".to_owned(),
-            now: claim_time.checked_add_secs(250).unwrap(),
+            now: seconds_after(claim_time, 250),
         })
         .unwrap();
     let renewed3 = store
@@ -1512,7 +1273,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
             expected_generation: Some(1),
             session_id: Some(sid.to_owned()),
             lease_ttl_secs: 200, // 260 + 200 = 460 > 400 -> capped at 400!
-            now: claim_time.checked_add_secs(260).unwrap(),
+            now: seconds_after(claim_time, 260),
         })
         .unwrap();
     assert!(renewed3.is_renewed());
@@ -1533,7 +1294,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
             session_id: Some(sid.to_owned()),
             context_sha256: sha256_hex(b"external-tool-proof-v3"),
             summary: "Stage 3 after ceiling".to_owned(),
-            now: claim_time.checked_add_secs(300).unwrap(),
+            now: seconds_after(claim_time, 300),
         })
         .unwrap();
     let max_age_err = store.renew_claim(RenewClaimInput {
@@ -1542,7 +1303,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
         expected_generation: Some(1),
         session_id: Some(sid.to_owned()),
         lease_ttl_secs: 100,
-        now: claim_time.checked_add_secs(310).unwrap(),
+        now: seconds_after(claim_time, 310),
     });
     assert!(matches!(
         max_age_err,
@@ -1564,6 +1325,7 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
     let state_dir = tempfile::tempdir().unwrap();
     let _work_dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
     let project_id = ProjectId::new("reap-and-discriminators").unwrap();
     let store = init_store_with_approved_prds(
         state_dir.path(),
@@ -1576,51 +1338,46 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
         &store,
         "T001",
         "PRD-001",
-        vec!["src/alpha.rs".to_owned()],
-        vec!["CG-REAP".to_owned()],
-        t0.checked_add_secs(20).unwrap(),
+        &["src/alpha.rs"],
+        &["CG-REAP"],
+        at(20),
     );
     let t2 = create_ready_task(
         &store,
         "T002",
         "PRD-002",
-        vec!["src/beta.rs".to_owned()],
-        vec!["CG-REAP".to_owned()],
-        t0.checked_add_secs(30).unwrap(),
+        &["src/beta.rs"],
+        &["CG-REAP"],
+        at(30),
     );
     let t_acc = create_ready_task(
         &store,
         "T003",
         "PRD-001",
-        vec!["src/accepted.rs".to_owned()],
-        vec!["CG-ACCEPTED".to_owned()],
-        t0.checked_add_secs(40).unwrap(),
+        &["src/accepted.rs"],
+        &["CG-ACCEPTED"],
+        at(40),
     );
     let t_acc_blocked = create_ready_task(
         &store,
         "T004",
         "PRD-002",
-        vec!["src/accepted_peer.rs".to_owned()],
-        vec!["CG-ACCEPTED".to_owned()],
-        t0.checked_add_secs(50).unwrap(),
+        &["src/accepted_peer.rs"],
+        &["CG-ACCEPTED"],
+        at(50),
     );
 
-    let claim_time = t0.checked_add_secs(100).unwrap();
+    let claim_time = at(100);
     let clm1 = ClaimId::new("CLM-GEN1").unwrap();
     store
         .claim_task(ClaimTaskInput {
-            task_id: t1.clone(),
-            claim_id: clm1.clone(),
-            holder: actor("agent:w1"),
             identity: ClaimIdentity {
                 harness_name: Some("claude-code".to_owned()),
                 session_id: Some("sess-gen1".to_owned()),
                 session_tag: Some("gen1".to_owned()),
                 worktree_kind: Some(WorktreeKind::Primary),
             },
-            lease_ttl_secs: 60,
-            max_claim_age_secs: 240,
-            now: claim_time,
+            ..claim_input(&t1, &clm1, &actor("agent:w1"), (60, 240), claim_time)
         })
         .unwrap();
 
@@ -1674,7 +1431,7 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
 
     // 2. Read-only `inspect_claim_conflicts` reports heartbeat_age_secs & stale_reapable accurately
     let live_conflicts = store
-        .inspect_claim_conflicts(&t2, claim_time.checked_add_secs(25).unwrap())
+        .inspect_claim_conflicts(&t2, seconds_after(claim_time, 25))
         .unwrap();
     assert_eq!(live_conflicts.len(), 1);
     assert_eq!(live_conflicts[0].conflict_kind, ConflictKind::ConflictGroup);
@@ -1683,7 +1440,7 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
     assert!(!live_conflicts[0].stale_reapable);
 
     let stale_conflicts = store
-        .inspect_claim_conflicts(&t2, claim_time.checked_add_secs(75).unwrap())
+        .inspect_claim_conflicts(&t2, seconds_after(claim_time, 75))
         .unwrap();
     assert_eq!(stale_conflicts.len(), 1);
     assert_eq!(stale_conflicts[0].heartbeat_age_secs, 75);
@@ -1691,22 +1448,17 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
 
     // 3. Automatic stale reaping at `claim_task` coordination entry point frees CG-REAP for T002
     //    and allows T001 to be re-claimed with monotonic generation = 2!
-    let auto_reap_time = claim_time.checked_add_secs(80).unwrap();
+    let auto_reap_time = seconds_after(claim_time, 80);
     let clm_t2 = ClaimId::new("CLM-T2").unwrap();
     store
         .claim_task(ClaimTaskInput {
-            task_id: t2.clone(),
-            claim_id: clm_t2.clone(),
-            holder: actor("agent:w2"),
             identity: ClaimIdentity {
                 harness_name: Some("codex".to_owned()),
                 session_id: Some("sess-w2".to_owned()),
                 session_tag: Some("prd2".to_owned()),
                 worktree_kind: Some(WorktreeKind::LinkedHarness),
             },
-            lease_ttl_secs: 120,
-            max_claim_age_secs: 480,
-            now: auto_reap_time,
+            ..claim_input(&t2, &clm_t2, &actor("agent:w2"), (120, 480), auto_reap_time)
         })
         .unwrap();
     assert_eq!(store.get_claim(&clm1).unwrap().status, ClaimStatus::Expired);
@@ -1718,46 +1470,42 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
             &clm_t2,
             "done",
             actor("agent:w2"),
-            auto_reap_time.checked_add_secs(5).unwrap(),
+            seconds_after(auto_reap_time, 5),
         )
         .unwrap();
     let clm1_gen2 = ClaimId::new("CLM-GEN2").unwrap();
     store
         .claim_task(ClaimTaskInput {
-            task_id: t1,
-            claim_id: clm1_gen2.clone(),
-            holder: actor("agent:w3"),
             identity: ClaimIdentity {
                 harness_name: Some("agy".to_owned()),
                 session_id: Some("sess-gen2".to_owned()),
                 session_tag: Some("gen2".to_owned()),
                 worktree_kind: Some(WorktreeKind::AnvilManaged),
             },
-            lease_ttl_secs: 120,
-            max_claim_age_secs: 480,
-            now: auto_reap_time.checked_add_secs(10).unwrap(),
+            ..claim_input(
+                &t1,
+                &clm1_gen2,
+                &actor("agent:w3"),
+                (120, 480),
+                seconds_after(auto_reap_time, 10),
+            )
         })
         .unwrap();
     assert_eq!(store.get_claim(&clm1_gen2).unwrap().generation, 2);
 
     // 4. Expired claim on an `Accepted` task is NEVER auto-reaped and reports stale_reapable = false
-    let acc_t = auto_reap_time.checked_add_secs(20).unwrap();
+    let acc_t = seconds_after(auto_reap_time, 20);
     let clm_acc = ClaimId::new("CLM-ACC").unwrap();
     let worker_acc = actor("agent:acc-worker");
     store
         .claim_task(ClaimTaskInput {
-            task_id: t_acc.clone(),
-            claim_id: clm_acc.clone(),
-            holder: worker_acc.clone(),
             identity: ClaimIdentity {
                 harness_name: Some("claude-code".to_owned()),
                 session_id: Some("sess-acc".to_owned()),
                 session_tag: Some("accepted-guard".to_owned()),
                 worktree_kind: Some(WorktreeKind::AnvilManaged),
             },
-            lease_ttl_secs: 60,
-            max_claim_age_secs: 240,
-            now: acc_t,
+            ..claim_input(&t_acc, &clm_acc, &worker_acc, (60, 240), acc_t)
         })
         .unwrap();
     store
@@ -1770,7 +1518,7 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
             phase: "impl".to_owned(),
             summary: "Implemented".to_owned(),
             files_touched: vec!["src/accepted.rs".to_owned()],
-            now: acc_t.checked_add_secs(5).unwrap(),
+            now: seconds_after(acc_t, 5),
         })
         .unwrap();
     let ev = EvidenceBundle {
@@ -1793,7 +1541,7 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
             &clm_acc,
             ev.clone(),
             worker_acc,
-            acc_t.checked_add_secs(10).unwrap(),
+            seconds_after(acc_t, 10),
         )
         .unwrap();
 
@@ -1830,7 +1578,7 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
                 arch: None,
             },
             actor("agent:checker"),
-            acc_t.checked_add_secs(12).unwrap(),
+            seconds_after(acc_t, 12),
         )
         .unwrap();
     let reviewer_actor = actor("human:reviewer");
@@ -1843,7 +1591,7 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
         claim_id: clm_acc.clone(),
         decision: AcceptanceDecision::Approved,
         reviewer_id: reviewer_actor.clone(),
-        accepted_at: acc_t.checked_add_secs(15).unwrap(),
+        accepted_at: seconds_after(acc_t, 15),
         evidence_digest: ev.digest().unwrap(),
         verified_proof_id: None,
         rationale: Some("Accepted".to_owned()),
@@ -1857,13 +1605,13 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
             acceptance,
             Some(&reviewer_auth),
             reviewer_actor,
-            acc_t.checked_add_secs(15).unwrap(),
+            seconds_after(acc_t, 15),
         )
         .unwrap();
     assert_eq!(store.get_task(&t_acc).unwrap().status, TaskStatus::Accepted);
 
     // Long after lease & max_age expire (+500s), Accepted task's claim MUST NOT be auto-reaped!
-    let way_later = acc_t.checked_add_secs(500).unwrap();
+    let way_later = seconds_after(acc_t, 500);
     let reader = anvil_store::ReadOnlyStore::open_consistent_read(state_dir.path()).unwrap();
     assert!(
         reader
@@ -1884,15 +1632,13 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
     assert_eq!(availability.blocker.unwrap().claim_id, clm_acc);
     drop(reader);
     let blocked_err = store
-        .claim_task(ClaimTaskInput {
-            task_id: t_acc_blocked.clone(),
-            claim_id: ClaimId::new("CLM-ACC-BLOCKED").unwrap(),
-            holder: actor("agent:w4"),
-            identity: ClaimIdentity::default(),
-            lease_ttl_secs: 60,
-            max_claim_age_secs: 240,
-            now: way_later,
-        })
+        .claim_task(claim_input(
+            &t_acc_blocked,
+            &ClaimId::new("CLM-ACC-BLOCKED").unwrap(),
+            &actor("agent:w4"),
+            (60, 240),
+            way_later,
+        ))
         .unwrap_err();
     let acc_holder = blocked_err.conflict_holder().unwrap();
     assert_eq!(acc_holder.claim_id, clm_acc);
@@ -1914,256 +1660,142 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
 
 #[test]
 fn concurrency_replay_rejects_smuggled_conflict_group_path_and_zero_generation() {
+    use EventLogCorruptionKind::ProjectionInvariant;
+    use anvil_core::{
+        ClaimReleasedData, Event, EventPayload, PrdCreatedData, TaskClaimedData, TaskCreatedData,
+        TaskStatusChangedData,
+    };
+    use support::replay::{assert_corrupt_events, genesis};
+
     let t0 = ts("2026-12-08T10:00:00Z");
-
-    let build_prefix_events = || -> Vec<anvil_core::Event> {
-        let mut events = Vec::new();
-        let e1 = anvil_core::Event::new(
-            1,
-            None,
-            t0,
-            actor("human:lead"),
-            anvil_core::EventPayload::ProjectInitialized(anvil_core::ProjectInitializedData {
-                project_id: ProjectId::new("replay-guards").unwrap(),
-                name: "Replay Guards".to_owned(),
-                policy: EvidenceGatePolicy::default(),
-            }),
+    let at = |offset| seconds_after(t0, offset);
+    let prd_id = PrdId::new("PRD-001").unwrap();
+    let task_id = TaskId::new("T001").unwrap();
+    let next = |previous: &Event, by, payload| {
+        Event::new(
+            previous.seq + 1,
+            Some(previous.id.clone()),
+            at(i64::try_from(previous.seq).unwrap()),
+            by,
+            payload,
         )
-        .unwrap();
-        let e2 = anvil_core::Event::new(
-            2,
-            Some(e1.id.clone()),
-            t0.checked_add_secs(1).unwrap(),
-            actor("human:lead"),
-            anvil_core::EventPayload::PrdCreated(anvil_core::PrdCreatedData {
-                prd_id: PrdId::new("PRD-001").unwrap(),
-                title: "PRD".to_owned(),
-                content_sha256: sha256_hex(b"prd"),
-            }),
-        )
-        .unwrap();
-        let e3 = anvil_core::Event::new(
-            3,
-            Some(e2.id.clone()),
-            t0.checked_add_secs(2).unwrap(),
-            actor("human:lead"),
-            anvil_core::EventPayload::TaskCreated(anvil_core::TaskCreatedData {
-                origin: None,
-                task_id: TaskId::new("T001").unwrap(),
-                prd_id: PrdId::new("PRD-001").unwrap(),
-                title: "Task".to_owned(),
-                description: String::new(),
-                priority: None,
-                acceptance_criteria: vec!["ok".to_owned()],
-                conflict_files: Vec::new(),
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract::default(),
-                approved_prd_revision: None,
-                task_type: None,
-            }),
-        )
-        .unwrap();
-        let e4 = anvil_core::Event::new(
-            4,
-            Some(e3.id.clone()),
-            t0.checked_add_secs(3).unwrap(),
-            actor("human:lead"),
-            anvil_core::EventPayload::TaskStatusChanged(anvil_core::TaskStatusChangedData {
-                task_id: TaskId::new("T001").unwrap(),
-                from: TaskStatus::Drafted,
-                to: TaskStatus::Ready,
-                reason: None,
-                closure_resolution: None,
-            }),
-        )
-        .unwrap();
-        events.extend([e1, e2, e3, e4]);
-        events
+        .unwrap()
+    };
+    let init = genesis("replay-guards", "Replay Guards", t0);
+    let prd = next(
+        &init,
+        actor("human:lead"),
+        EventPayload::PrdCreated(PrdCreatedData {
+            prd_id: prd_id.clone(),
+            title: "PRD".to_owned(),
+            content_sha256: sha256_hex(b"prd"),
+        }),
+    );
+    let task = next(
+        &prd,
+        actor("human:lead"),
+        EventPayload::TaskCreated(TaskCreatedData {
+            origin: None,
+            task_id: task_id.clone(),
+            prd_id: prd_id.clone(),
+            title: "Task".to_owned(),
+            description: String::new(),
+            priority: None,
+            acceptance_criteria: vec!["ok".to_owned()],
+            conflict_files: Vec::new(),
+            conflict_groups: Vec::new(),
+            depends_on: Vec::new(),
+            verification_contract: VerificationContract::default(),
+            approved_prd_revision: None,
+            task_type: None,
+        }),
+    );
+    let ready = next(
+        &task,
+        actor("human:lead"),
+        EventPayload::TaskStatusChanged(TaskStatusChangedData {
+            task_id: task_id.clone(),
+            from: TaskStatus::Drafted,
+            to: TaskStatus::Ready,
+            reason: None,
+            closure_resolution: None,
+        }),
+    );
+    let mut events = vec![init, prd, task, ready];
+    let claim = TaskClaimedData {
+        claim_id: ClaimId::new("CLM-DUPGEN-1").unwrap(),
+        task_id: task_id.clone(),
+        prd_id,
+        holder: actor("agent:w1"),
+        generation: 1,
+        harness_name: None,
+        session_id: None,
+        session_tag: None,
+        worktree_kind: None,
+        branch: None,
+        git_context: None,
+        host_id: None,
+        os: None,
+        arch: None,
+        lease_expires_at: at(100),
+        max_expires_at: at(200),
+        conflict_files: Vec::new(),
+        conflict_groups: Vec::new(),
     };
 
-    let write_log = |dir: &Path, events: &[anvil_core::Event]| {
-        let mut buf = Vec::new();
-        for ev in events {
-            buf.extend_from_slice(&anvil_core::canonical_json_bytes(ev).unwrap());
-            buf.push(b'\n');
-        }
-        fs::write(dir.join(EVENTS_LOG_FILENAME), buf).unwrap();
+    for invalid in [
+        TaskClaimedData {
+            claim_id: ClaimId::new("CLM-0").unwrap(),
+            holder: actor("agent:w"),
+            generation: 0,
+            ..claim.clone()
+        },
+        TaskClaimedData {
+            claim_id: ClaimId::new("CLM-SMUGGLE").unwrap(),
+            holder: actor("agent:w"),
+            conflict_files: vec!["/conflict-group/CG-FORGED".to_owned()],
+            ..claim.clone()
+        },
+    ] {
+        let mut malformed = events.clone();
+        malformed.push(next(
+            &events[3],
+            invalid.holder.clone(),
+            EventPayload::TaskClaimed(invalid),
+        ));
+        assert_corrupt_events(&malformed, 5, ProjectionInvariant);
+    }
+
+    // Even a released claim reserves its generation for that task.
+    let first = next(
+        &events[3],
+        claim.holder.clone(),
+        EventPayload::TaskClaimed(claim.clone()),
+    );
+    let release = next(
+        &first,
+        claim.holder.clone(),
+        EventPayload::ClaimReleased(ClaimReleasedData {
+            forced: false,
+            claim_id: claim.claim_id.clone(),
+            task_id,
+            reason: "done".to_owned(),
+        }),
+    );
+    let duplicate = TaskClaimedData {
+        claim_id: ClaimId::new("CLM-DUPGEN-2").unwrap(),
+        holder: actor("agent:w2"),
+        lease_expires_at: at(150),
+        max_expires_at: at(300),
+        ..claim
     };
-
-    // 1. generation = 0 in TaskClaimed fails replay with ProjectionInvariant
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let mut events = build_prefix_events();
-        let parent = events.last().unwrap().id.clone();
-        events.push(
-            anvil_core::Event::new(
-                5,
-                Some(parent),
-                t0.checked_add_secs(4).unwrap(),
-                actor("agent:w"),
-                anvil_core::EventPayload::TaskClaimed(anvil_core::TaskClaimedData {
-                    claim_id: ClaimId::new("CLM-0").unwrap(),
-                    task_id: TaskId::new("T001").unwrap(),
-                    prd_id: PrdId::new("PRD-001").unwrap(),
-                    holder: actor("agent:w"),
-                    generation: 0,
-                    harness_name: None,
-                    session_id: None,
-                    session_tag: None,
-                    worktree_kind: None,
-                    branch: None,
-                    git_context: None,
-                    host_id: None,
-                    os: None,
-                    arch: None,
-                    lease_expires_at: t0.checked_add_secs(100).unwrap(),
-                    max_expires_at: t0.checked_add_secs(200).unwrap(),
-                    conflict_files: Vec::new(),
-                    conflict_groups: Vec::new(),
-                }),
-            )
-            .unwrap(),
-        );
-        write_log(dir.path(), &events);
-        assert!(matches!(
-            Store::replay_from_empty(dir.path()),
-            Err(StoreError::CorruptEventLog {
-                line: 5,
-                kind: EventLogCorruptionKind::ProjectionInvariant,
-                ..
-            })
-        ));
-    }
-
-    // 2. Leading '/' smuggled inside TaskClaimed.conflict_files fails replay with ProjectionInvariant
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let mut events = build_prefix_events();
-        let parent = events.last().unwrap().id.clone();
-        events.push(
-            anvil_core::Event::new(
-                5,
-                Some(parent),
-                t0.checked_add_secs(4).unwrap(),
-                actor("agent:w"),
-                anvil_core::EventPayload::TaskClaimed(anvil_core::TaskClaimedData {
-                    claim_id: ClaimId::new("CLM-SMUGGLE").unwrap(),
-                    task_id: TaskId::new("T001").unwrap(),
-                    prd_id: PrdId::new("PRD-001").unwrap(),
-                    holder: actor("agent:w"),
-                    generation: 1,
-                    harness_name: None,
-                    session_id: None,
-                    session_tag: None,
-                    worktree_kind: None,
-                    branch: None,
-                    git_context: None,
-                    host_id: None,
-                    os: None,
-                    arch: None,
-                    lease_expires_at: t0.checked_add_secs(100).unwrap(),
-                    max_expires_at: t0.checked_add_secs(200).unwrap(),
-                    conflict_files: vec!["/conflict-group/CG-FORGED".to_owned()],
-                    conflict_groups: Vec::new(),
-                }),
-            )
-            .unwrap(),
-        );
-        write_log(dir.path(), &events);
-        assert!(matches!(
-            Store::replay_from_empty(dir.path()),
-            Err(StoreError::CorruptEventLog {
-                line: 5,
-                kind: EventLogCorruptionKind::ProjectionInvariant,
-                ..
-            })
-        ));
-    }
-
-    // 3. Duplicate (task_id, generation) across sequential claims fails replay via UNIQUE(task_id, generation)
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let mut events = build_prefix_events();
-        let p4 = events.last().unwrap().id.clone();
-        let e5 = anvil_core::Event::new(
-            5,
-            Some(p4),
-            t0.checked_add_secs(4).unwrap(),
-            actor("agent:w1"),
-            anvil_core::EventPayload::TaskClaimed(anvil_core::TaskClaimedData {
-                claim_id: ClaimId::new("CLM-DUPGEN-1").unwrap(),
-                task_id: TaskId::new("T001").unwrap(),
-                prd_id: PrdId::new("PRD-001").unwrap(),
-                holder: actor("agent:w1"),
-                generation: 1,
-                harness_name: None,
-                session_id: None,
-                session_tag: None,
-                worktree_kind: None,
-                branch: None,
-                git_context: None,
-                host_id: None,
-                os: None,
-                arch: None,
-                lease_expires_at: t0.checked_add_secs(100).unwrap(),
-                max_expires_at: t0.checked_add_secs(200).unwrap(),
-                conflict_files: Vec::new(),
-                conflict_groups: Vec::new(),
-            }),
-        )
-        .unwrap();
-        let e6 = anvil_core::Event::new(
-            6,
-            Some(e5.id.clone()),
-            t0.checked_add_secs(5).unwrap(),
-            actor("agent:w1"),
-            anvil_core::EventPayload::ClaimReleased(anvil_core::ClaimReleasedData {
-                forced: false,
-                claim_id: ClaimId::new("CLM-DUPGEN-1").unwrap(),
-                task_id: TaskId::new("T001").unwrap(),
-                reason: "done".to_owned(),
-            }),
-        )
-        .unwrap();
-        let e7 = anvil_core::Event::new(
-            7,
-            Some(e6.id.clone()),
-            t0.checked_add_secs(6).unwrap(),
-            actor("agent:w2"),
-            anvil_core::EventPayload::TaskClaimed(anvil_core::TaskClaimedData {
-                claim_id: ClaimId::new("CLM-DUPGEN-2").unwrap(),
-                task_id: TaskId::new("T001").unwrap(),
-                prd_id: PrdId::new("PRD-001").unwrap(),
-                holder: actor("agent:w2"),
-                generation: 1, // duplicate generation on T001!
-                harness_name: None,
-                session_id: None,
-                session_tag: None,
-                worktree_kind: None,
-                branch: None,
-                git_context: None,
-                host_id: None,
-                os: None,
-                arch: None,
-                lease_expires_at: t0.checked_add_secs(150).unwrap(),
-                max_expires_at: t0.checked_add_secs(300).unwrap(),
-                conflict_files: Vec::new(),
-                conflict_groups: Vec::new(),
-            }),
-        )
-        .unwrap();
-        events.extend([e5, e6, e7]);
-        write_log(dir.path(), &events);
-        assert!(matches!(
-            Store::replay_from_empty(dir.path()),
-            Err(StoreError::CorruptEventLog {
-                line: 7,
-                kind: EventLogCorruptionKind::ProjectionInvariant,
-                ..
-            })
-        ));
-    }
+    let second = next(
+        &release,
+        duplicate.holder.clone(),
+        EventPayload::TaskClaimed(duplicate),
+    );
+    events.extend([first, release, second]);
+    assert_corrupt_events(&events, 7, ProjectionInvariant);
 }
 
 #[test]
@@ -2171,20 +1803,21 @@ fn claim_preparation_preserves_custody_and_coordinates_across_replay() {
     let dir = tempfile::tempdir().unwrap();
     let start = ts("2026-12-08T10:00:00Z");
     let store = init_store_with_approved_prds(dir.path(), "git-claims", &["PRD-1"], start);
-    let at = |seconds| start.checked_add_secs(seconds).unwrap();
-    let first = create_ready_task(&store, "T001", "PRD-1", vec![], vec![], at(4));
-    let second = create_ready_task(&store, "T002", "PRD-1", vec![], vec![], at(5));
+    let at = |seconds| seconds_after(start, seconds);
+    let first = create_ready_task(&store, "T001", "PRD-1", &[], &[], at(4));
+    let second = create_ready_task(&store, "T002", "PRD-1", &[], &[], at(5));
     let input = |task: &TaskId, id: &str, seconds| ClaimTaskInput {
-        task_id: task.clone(),
-        claim_id: ClaimId::new(id).unwrap(),
-        holder: actor("agent:worker"),
         identity: ClaimIdentity {
             worktree_kind: Some(WorktreeKind::AnvilManaged),
             ..Default::default()
         },
-        lease_ttl_secs: 300,
-        max_claim_age_secs: 1200,
-        now: at(seconds),
+        ..claim_input(
+            task,
+            &ClaimId::new(id).unwrap(),
+            &actor("agent:worker"),
+            (300, 1200),
+            at(seconds),
+        )
     };
     let branch = Some("agent/t001-first".to_owned());
     let coordinates = anvil_core::ClaimGitContext {
@@ -2316,19 +1949,19 @@ fn t003_concurrent_kill_worker_helper() {
     for step in 0..tasks_per_worker {
         let task_num = 100 + worker_idx * 10 + step;
         let task_id = TaskId::new(format!("T{task_num:04}")).unwrap();
-        let now = base_time
-            .checked_add_secs(i64::try_from(worker_idx * 10 + step + 10).unwrap())
-            .unwrap();
+        let now = seconds_after(
+            base_time,
+            i64::try_from(worker_idx * 10 + step + 10).unwrap(),
+        );
         if let Ok(ev) = store.create_task(
             CreateTaskInput {
-                task_id: task_id.clone(),
-                prd_id: prd_id.clone(),
-                title: format!("Worker {worker_idx} task {step}"),
-                acceptance_criteria: vec!["monotonic".to_owned()],
                 conflict_files: vec![format!("src/w{worker_idx}_s{step}.rs")],
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract::default(),
+                ..task_input(
+                    &task_id,
+                    &prd_id,
+                    format!("Worker {worker_idx} task {step}"),
+                    "monotonic",
+                )
             },
             actor(&format!("agent:w{worker_idx}")),
             now,
@@ -2439,9 +2072,7 @@ fn t003_twenty_four_concurrent_writers_with_half_killed_preserve_monotonic_log_a
     assert_eq!(survived_count, 12);
 
     // Run lock-protected recovery (no-op if clean; quarantines truncated tail if SIGKILL struck mid-write).
-    let repaired = store
-        .recover_if_needed(t0.checked_add_secs(500).unwrap())
-        .unwrap();
+    let repaired = store.recover_if_needed(seconds_after(t0, 500)).unwrap();
 
     // Collect every confirmed event from all 24 workers (12 survivors * 4 + any pre-kill confirmations).
     let mut confirmed: Vec<(u64, String, String)> = Vec::new();

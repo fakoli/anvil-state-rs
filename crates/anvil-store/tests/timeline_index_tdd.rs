@@ -3,67 +3,50 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::fs;
+use support::{
+    actor, approved_prd, check_commands, claim_input, ready_task, seconds_after, task_input,
+    test_store,
+};
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, ClaimGitContext, ClaimId, CommandProof, DiffProof, EvidenceBundle,
-    EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, ProofId, TaskId, TaskStatus, TimelineItemKind,
-    Timestamp, VerificationContract, sha256_hex,
+    ClaimGitContext, ClaimId, CommandProof, DiffProof, EvidenceBundle, PrdId, ProofId, TaskId,
+    TimelineItemKind, Timestamp, sha256_hex,
 };
 use anvil_store::{
-    ClaimIdentity, ClaimTaskInput, CreateTaskInput, EVENTS_LOG_FILENAME, RecordProgressInput,
-    Store, open_readonly_connection,
+    CreateTaskInput, EVENTS_LOG_FILENAME, RecordProgressInput, Store, open_readonly_connection,
 };
 use rusqlite::params;
 use tempfile::TempDir;
-
-fn actor(s: &str) -> ActorId {
-    ActorId::new(s).unwrap()
-}
 
 fn seed_two_prds_with_shared_local_t001(
     dir: &std::path::Path,
 ) -> (Store, PrdId, PrdId, TaskId, TaskId, Timestamp) {
     let t0 = Timestamp::parse_rfc3339_z("2026-12-20T10:00:00Z").unwrap();
     let lead = actor("human:lead");
-    let store = Store::init(
+    let store = test_store(
         dir,
-        ProjectId::new("timeline-idx-proj").unwrap(),
+        "timeline-idx-proj",
         "Timeline Index Project",
         lead.clone(),
         t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
 
     let prd_alpha = PrdId::new("PRD-alpha").unwrap();
     let prd_beta = PrdId::new("PRD-beta").unwrap();
-    let auth = ApprovalAuthority::human_confirmed(lead.clone());
 
     for (idx, prd_id) in [&prd_alpha, &prd_beta].iter().enumerate() {
-        let ts = t0.checked_add_secs((idx as i64) * 10 + 1).unwrap();
-        store
-            .create_prd(
-                (*prd_id).clone(),
-                format!("PRD {prd_id}"),
-                sha256_hex(prd_id.as_str().as_bytes()),
-                lead.clone(),
-                ts,
-            )
-            .unwrap();
-        store
-            .transition_prd(prd_id, PrdStatus::Reviewed, None, None, lead.clone(), ts)
-            .unwrap();
-        store
-            .transition_prd(
-                prd_id,
-                PrdStatus::Approved,
-                None,
-                Some(&auth),
-                lead.clone(),
-                ts,
-            )
-            .unwrap();
+        let ts = seconds_after(t0, (idx as i64) * 10 + 1);
+        approved_prd(
+            &store,
+            prd_id,
+            format!("PRD {prd_id}"),
+            sha256_hex(prd_id.as_str().as_bytes()),
+            lead.clone(),
+            [ts; 3],
+        );
     }
 
     let task_alpha = TaskId::new("alpha:T001").unwrap();
@@ -72,32 +55,19 @@ fn seed_two_prds_with_shared_local_t001(
         .iter()
         .enumerate()
     {
-        let ts = t0.checked_add_secs((idx as i64) * 10 + 25).unwrap();
+        let ts = seconds_after(t0, (idx as i64) * 10 + 25);
         store
             .create_task(
                 CreateTaskInput {
-                    task_id: (*task_id).clone(),
-                    prd_id: (*prd_id).clone(),
-                    title: format!("Task {task_id}"),
-                    acceptance_criteria: vec!["Works".to_owned()],
                     conflict_files: vec![format!("src/{idx}.rs")],
-                    conflict_groups: Vec::new(),
-                    depends_on: Vec::new(),
-                    verification_contract: VerificationContract {
-                        required_commands: vec!["cargo test".to_owned()],
-                        ..VerificationContract::default()
-                    },
+                    verification_contract: check_commands(&["cargo test"]),
+                    ..task_input(task_id, prd_id, format!("Task {task_id}"), "Works")
                 },
                 lead.clone(),
                 ts,
             )
             .unwrap();
-        store
-            .transition_task(task_id, TaskStatus::Reviewed, None, lead.clone(), ts)
-            .unwrap();
-        store
-            .transition_task(task_id, TaskStatus::Ready, None, lead.clone(), ts)
-            .unwrap();
+        ready_task(&store, task_id, lead.clone(), ts, ts);
     }
 
     (store, prd_alpha, prd_beta, task_alpha, task_beta, t0)
@@ -114,15 +84,13 @@ fn indexed_lookup_separates_claim_generations_and_excludes_second_prd_sharing_lo
     // Claim 1 (generation 1) on alpha:T001 without git_context (missing legacy base/start SHAs).
     let clm1 = ClaimId::new("CLM-alpha-g1").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            task_id: task_alpha.clone(),
-            claim_id: clm1.clone(),
-            holder: worker1.clone(),
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 1200,
-            identity: ClaimIdentity::default(),
-            now: t0.checked_add_secs(60).unwrap(),
-        })
+        .claim_task(claim_input(
+            &task_alpha,
+            &clm1,
+            &worker1,
+            (300, 1200),
+            seconds_after(t0, 60),
+        ))
         .unwrap();
     store
         .record_progress(RecordProgressInput {
@@ -134,7 +102,7 @@ fn indexed_lookup_separates_claim_generations_and_excludes_second_prd_sharing_lo
             phase: "red_tests".to_owned(),
             summary: "Wrote failing test".to_owned(),
             files_touched: vec!["src/0.rs".to_owned()],
-            now: t0.checked_add_secs(65).unwrap(),
+            now: seconds_after(t0, 65),
         })
         .unwrap();
     store
@@ -142,22 +110,20 @@ fn indexed_lookup_separates_claim_generations_and_excludes_second_prd_sharing_lo
             &clm1,
             "handoff to worker-2",
             worker1.clone(),
-            t0.checked_add_secs(70).unwrap(),
+            seconds_after(t0, 70),
         )
         .unwrap();
 
     // Unrelated claim on beta:T001 (same local ID T001, different PRD).
     let clm_beta = ClaimId::new("CLM-beta-g1").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            task_id: task_beta.clone(),
-            claim_id: clm_beta,
-            holder: worker2.clone(),
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 1200,
-            identity: ClaimIdentity::default(),
-            now: t0.checked_add_secs(75).unwrap(),
-        })
+        .claim_task(claim_input(
+            &task_beta,
+            &clm_beta,
+            &worker2,
+            (300, 1200),
+            seconds_after(t0, 75),
+        ))
         .unwrap();
 
     // Claim 2 (generation 2) on alpha:T001 with explicit git_context and evidence submission.
@@ -167,15 +133,13 @@ fn indexed_lookup_separates_claim_generations_and_excludes_second_prd_sharing_lo
     let prep = store.lock_claim_preparation(&task_alpha).unwrap();
     store
         .claim_prepared_task(
-            ClaimTaskInput {
-                task_id: task_alpha.clone(),
-                claim_id: clm2.clone(),
-                holder: worker2.clone(),
-                lease_ttl_secs: 300,
-                max_claim_age_secs: 1200,
-                identity: ClaimIdentity::default(),
-                now: t0.checked_add_secs(80).unwrap(),
-            },
+            claim_input(
+                &task_alpha,
+                &clm2,
+                &worker2,
+                (300, 1200),
+                seconds_after(t0, 80),
+            ),
             Some("agent/alpha-t001".to_owned()),
             Some(ClaimGitContext {
                 repository_id: "a".repeat(64),
@@ -217,7 +181,7 @@ fn indexed_lookup_separates_claim_generations_and_excludes_second_prd_sharing_lo
             &clm2,
             bundle,
             worker2.clone(),
-            t0.checked_add_secs(90).unwrap(),
+            seconds_after(t0, 90),
         )
         .unwrap();
 
@@ -301,15 +265,13 @@ fn rebuilding_projection_from_valid_history_produces_identical_refs_and_preserve
     let worker = actor("agent:worker-rebuild");
     let clm = ClaimId::new("CLM-rebuild-1").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            task_id: task_alpha.clone(),
-            claim_id: clm,
-            holder: worker,
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 1200,
-            identity: ClaimIdentity::default(),
-            now: t0.checked_add_secs(50).unwrap(),
-        })
+        .claim_task(claim_input(
+            &task_alpha,
+            &clm,
+            &worker,
+            (300, 1200),
+            seconds_after(t0, 50),
+        ))
         .unwrap();
 
     let before_snap = store.canonical_snapshot().unwrap();
@@ -353,47 +315,36 @@ fn list_timeline_refs_enforces_every_partial_filter_combination() {
     // Claim alpha gen 1, release, then claim alpha gen 2; claim beta gen 1.
     let clm_a1 = ClaimId::new("CLM-flt-a1").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            task_id: task_alpha.clone(),
-            claim_id: clm_a1.clone(),
-            holder: worker.clone(),
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 1200,
-            identity: ClaimIdentity::default(),
-            now: t0.checked_add_secs(50).unwrap(),
-        })
+        .claim_task(claim_input(
+            &task_alpha,
+            &clm_a1,
+            &worker,
+            (300, 1200),
+            seconds_after(t0, 50),
+        ))
         .unwrap();
     store
-        .release_claim(
-            &clm_a1,
-            "rotate",
-            worker.clone(),
-            t0.checked_add_secs(55).unwrap(),
-        )
+        .release_claim(&clm_a1, "rotate", worker.clone(), seconds_after(t0, 55))
         .unwrap();
     let clm_a2 = ClaimId::new("CLM-flt-a2").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            task_id: task_alpha.clone(),
-            claim_id: clm_a2,
-            holder: worker.clone(),
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 1200,
-            identity: ClaimIdentity::default(),
-            now: t0.checked_add_secs(60).unwrap(),
-        })
+        .claim_task(claim_input(
+            &task_alpha,
+            &clm_a2,
+            &worker,
+            (300, 1200),
+            seconds_after(t0, 60),
+        ))
         .unwrap();
     let clm_b1 = ClaimId::new("CLM-flt-b1").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            task_id: task_beta.clone(),
-            claim_id: clm_b1,
-            holder: worker,
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 1200,
-            identity: ClaimIdentity::default(),
-            now: t0.checked_add_secs(65).unwrap(),
-        })
+        .claim_task(claim_input(
+            &task_beta,
+            &clm_b1,
+            &worker,
+            (300, 1200),
+            seconds_after(t0, 65),
+        ))
         .unwrap();
 
     // (Some(prd), None, None) -> only PRD-alpha rows.

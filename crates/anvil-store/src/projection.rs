@@ -10,10 +10,10 @@ use anvil_core::{
     ClaimStatus, ClosingAttemptOutcome, ClosingFindingStatus, ClosingFindingTestPhase,
     ClosingOwnerDecisionKind, ClosingRequirementResult, ClosingResultIdentity, ClosingReviewStatus,
     ClosureResolution, DOMAIN_STATE_SNAPSHOT, Event, EventId, EventPayload, EvidenceGatePolicy,
-    PendingCheckStatus, PrdApprovalLineage, PrdId, PrdStatus, ProjectId, ProofId, TaskId,
-    TaskPriority, TaskStatus, TaskTransitionContext, TimelineEvidenceKind, TimelineItemKind,
-    Timestamp, VerificationContract, VerifiedProof, WorktreeKind, canonical_json_bytes,
-    domain_separated_sha256, validate_git_sha, validate_safe_timeline_ref_id,
+    EvidenceSubmittedData, PendingCheckStatus, PrdApprovalLineage, PrdId, PrdStatus, ProjectId,
+    ProofId, TaskId, TaskPriority, TaskStatus, TaskTransitionContext, TimelineEvidenceKind,
+    TimelineItemKind, Timestamp, VerificationContract, VerifiedProof, WorktreeKind,
+    canonical_json_bytes, domain_separated_sha256, validate_git_sha, validate_safe_timeline_ref_id,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
@@ -41,100 +41,58 @@ pub fn small_list_owner(conn: &Connection) -> Result<Option<PrdId>, StoreError> 
     Ok(owner.map(PrdId::new).transpose()?)
 }
 
+// Read-only views of historical projections cannot migrate missing columns.
+// Only the literal identifiers and defaults below are used as SQL expressions.
+fn column_or(
+    columns: &BTreeSet<String>,
+    column: &'static str,
+    default: &'static str,
+) -> &'static str {
+    let name = column.rsplit_once('.').map_or(column, |(_, name)| name);
+    if columns.contains(name) {
+        column
+    } else {
+        default
+    }
+}
+
 fn prd_select_columns(conn: &Connection) -> Result<String, StoreError> {
     let cols = schema::table_column_names(conn, "prds")?;
-    let approved_md_expr = if cols.contains("approved_markdown") {
-        "approved_markdown"
-    } else {
-        "NULL"
-    };
-    let prereqs_expr = if cols.contains("prerequisites_json") {
-        "prerequisites_json"
-    } else {
-        "NULL"
-    };
+    let markdown = column_or(&cols, "approved_markdown", "NULL");
+    let prerequisites = column_or(&cols, "prerequisites_json", "NULL");
     Ok(format!(
         "prd_id, title, status, content_sha256, revision, material_sha256, \
          approved_revision, approved_content_sha256, approved_material_sha256, \
-         content_event_id, approved_content_event_id, {approved_md_expr}, {prereqs_expr}, \
+         content_event_id, approved_content_event_id, {markdown}, {prerequisites}, \
          created_at, updated_at"
     ))
 }
 
 fn task_select_columns(conn: &Connection) -> Result<String, StoreError> {
     let cols = schema::table_column_names(conn, "tasks")?;
-    let desc_expr = if cols.contains("description") {
-        "description"
-    } else {
-        "''"
-    };
-    let prio_expr = if cols.contains("priority") {
-        "priority"
-    } else {
-        "'medium'"
-    };
-    let rev_expr = if cols.contains("revision") {
-        "revision"
-    } else {
-        "1"
-    };
-    let closure_expr = if cols.contains("closure_resolution") {
-        "closure_resolution"
-    } else {
-        "NULL"
-    };
-    let approved_prd_rev_expr = if cols.contains("approved_prd_revision") {
-        "approved_prd_revision"
-    } else {
-        "NULL"
-    };
-    let resubmit_rev_expr = if cols.contains("resubmission_required_revision") {
-        "resubmission_required_revision"
-    } else {
-        "NULL"
-    };
-    let closing_review_expr = if cols.contains("closing_review") {
-        "closing_review"
-    } else {
-        "0"
-    };
-    let task_type_expr = if cols.contains("task_type") {
-        "task_type"
-    } else {
-        "'feature'"
-    };
+    let description = column_or(&cols, "description", "''");
+    let priority = column_or(&cols, "priority", "'medium'");
+    let revision = column_or(&cols, "revision", "1");
+    let closure = column_or(&cols, "closure_resolution", "NULL");
+    let approved = column_or(&cols, "approved_prd_revision", "NULL");
+    let resubmit = column_or(&cols, "resubmission_required_revision", "NULL");
+    let closing = column_or(&cols, "closing_review", "0");
+    let task_type = column_or(&cols, "task_type", "'feature'");
     Ok(format!(
-        "task_id, prd_id, title, {desc_expr}, {prio_expr}, {rev_expr}, status, \
+        "task_id, prd_id, title, {description}, {priority}, {revision}, status, \
          acceptance_criteria_json, verification_contract_json, depends_on_json, \
          conflict_files_json, conflict_groups_json, active_claim_id, block_reason, \
-         {closure_expr}, created_at, updated_at, prd_id IN ({SMALL_OWNER_QUERY}), \
-         {approved_prd_rev_expr}, {resubmit_rev_expr}, {closing_review_expr}, {task_type_expr}"
+         {closure}, created_at, updated_at, prd_id IN ({SMALL_OWNER_QUERY}), \
+         {approved}, {resubmit}, {closing}, {task_type}"
     ))
 }
 
-// Historical v2 projections may be read without first opening them for migration.
 fn claim_select_columns(cols: &BTreeSet<String>) -> String {
-    let branch = if cols.contains("branch") {
-        "c.branch"
-    } else {
-        "NULL"
-    };
-    let context = if cols.contains("git_context_json") {
-        "c.git_context_json"
-    } else {
-        "NULL"
-    };
-    let host_id = if cols.contains("host_id") {
-        "c.host_id"
-    } else {
-        "NULL"
-    };
-    let os = if cols.contains("os") { "c.os" } else { "NULL" };
-    let arch = if cols.contains("arch") {
-        "c.arch"
-    } else {
-        "NULL"
-    };
+    let branch = column_or(cols, "c.branch", "NULL");
+    let context = column_or(cols, "c.git_context_json", "NULL");
+    let host_id = column_or(cols, "c.host_id", "NULL");
+    let os = column_or(cols, "c.os", "NULL");
+    let arch = column_or(cols, "c.arch", "NULL");
     format!(
         "c.claim_id, c.task_id, c.prd_id, c.holder, c.status, c.generation, \
          c.harness_name, c.session_id, c.session_tag, c.worktree_kind, {branch}, \
@@ -144,60 +102,32 @@ fn claim_select_columns(cols: &BTreeSet<String>) -> String {
     )
 }
 
+fn host_columns(cols: &BTreeSet<String>) -> String {
+    let host_id = column_or(cols, "host_id", "NULL");
+    let os = column_or(cols, "os", "NULL");
+    let arch = column_or(cols, "arch", "NULL");
+    format!("{host_id}, {os}, {arch}")
+}
+
 fn evidence_attempt_select_columns(cols: &BTreeSet<String>) -> String {
-    let host_id = if cols.contains("host_id") {
-        "host_id"
-    } else {
-        "NULL"
-    };
-    let os = if cols.contains("os") { "os" } else { "NULL" };
-    let arch = if cols.contains("arch") {
-        "arch"
-    } else {
-        "NULL"
-    };
+    let host = host_columns(cols);
     format!(
         "seq, attempt_id, task_id, claim_id, command, exit_code, passed, \
-         duration_ms, stdout_sha256, stderr_sha256, working_dir_rel, recorded_at, \
-         {host_id}, {os}, {arch}"
+         duration_ms, stdout_sha256, stderr_sha256, working_dir_rel, recorded_at, {host}"
     )
 }
 
 fn task_evidence_select_columns(cols: &BTreeSet<String>) -> String {
-    let host_id = if cols.contains("host_id") {
-        "host_id"
-    } else {
-        "NULL"
-    };
-    let os = if cols.contains("os") { "os" } else { "NULL" };
-    let arch = if cols.contains("arch") {
-        "arch"
-    } else {
-        "NULL"
-    };
-    format!(
-        "seq, task_id, claim_id, kind, proof_id, payload_json, recorded_at, \
-         {host_id}, {os}, {arch}"
-    )
+    let host = host_columns(cols);
+    format!("seq, task_id, claim_id, kind, proof_id, payload_json, recorded_at, {host}")
 }
 
 fn check_results_select_columns(cols: &BTreeSet<String>) -> String {
-    let host_id = if cols.contains("host_id") {
-        "host_id"
-    } else {
-        "NULL"
-    };
-    let os = if cols.contains("os") { "os" } else { "NULL" };
-    let arch = if cols.contains("arch") {
-        "arch"
-    } else {
-        "NULL"
-    };
+    let host = host_columns(cols);
     format!(
         "result_id, check_id, task_id, claim_id, commit_sha, tree_sha, command, \
          reuse_key, reuse_inputs_json, outcome, exit_code, attempt_count, test_count, \
-         output_extract, next_step, reused_from_result_id, duration_ms, recorded_at, event_seq, \
-         {host_id}, {os}, {arch}"
+         output_extract, next_step, reused_from_result_id, duration_ms, recorded_at, event_seq, {host}"
     )
 }
 
@@ -1674,53 +1604,21 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
         }
         EventPayload::EvidenceSubmitted(data) => {
             validate_event_host_platform(data.os.as_deref(), data.arch.as_deref(), event.seq)?;
-            let host_id = data.host_id.as_ref().map(anvil_core::HostId::as_str);
-            let os = data.os.as_deref();
-            let arch = data.arch.as_deref();
+            let source = EvidenceSource {
+                seq: seq_i64,
+                recorded_at: &ts_str,
+                task_id: &data.task_id,
+                claim_id: &data.claim_id,
+                submission: Some(data),
+            };
             for proof in &data.evidence.command_proofs {
-                insert_evidence_with_host(
-                    tx,
-                    seq_i64,
-                    &data.task_id,
-                    &data.claim_id,
-                    "command",
-                    &proof.id,
-                    proof,
-                    &ts_str,
-                    host_id,
-                    os,
-                    arch,
-                )?;
+                source.insert(tx, "command", &proof.id, proof)?;
             }
             for proof in &data.evidence.diff_proofs {
-                insert_evidence_with_host(
-                    tx,
-                    seq_i64,
-                    &data.task_id,
-                    &data.claim_id,
-                    "diff",
-                    &proof.id,
-                    proof,
-                    &ts_str,
-                    host_id,
-                    os,
-                    arch,
-                )?;
+                source.insert(tx, "diff", &proof.id, proof)?;
             }
             for proof in &data.evidence.assertion_proofs {
-                insert_evidence_with_host(
-                    tx,
-                    seq_i64,
-                    &data.task_id,
-                    &data.claim_id,
-                    "assertion",
-                    &proof.id,
-                    proof,
-                    &ts_str,
-                    host_id,
-                    os,
-                    arch,
-                )?;
+                source.insert(tx, "assertion", &proof.id, proof)?;
             }
             let rows = tx.execute(
                 "UPDATE tasks SET status = ?1, resubmission_required_revision = NULL, updated_at = ?2
@@ -1753,15 +1651,18 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     ),
                 });
             }
-            insert_evidence(
+            EvidenceSource {
+                seq: seq_i64,
+                recorded_at: &ts_str,
+                task_id: &data.task_id,
+                claim_id: &data.claim_id,
+                submission: None,
+            }
+            .insert(
                 tx,
-                seq_i64,
-                &data.task_id,
-                &data.claim_id,
                 "verified",
                 &data.verified_proof.id,
                 &data.verified_proof,
-                &ts_str,
             )?;
         }
         EventPayload::TaskReviewed(data) => {
@@ -1778,15 +1679,18 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     ),
                 });
             }
-            insert_evidence(
+            EvidenceSource {
+                seq: seq_i64,
+                recorded_at: &ts_str,
+                task_id: &data.task_id,
+                claim_id: &data.claim_id,
+                submission: None,
+            }
+            .insert(
                 tx,
-                seq_i64,
-                &data.task_id,
-                &data.claim_id,
                 "acceptance",
                 &data.acceptance_proof.id,
                 &data.acceptance_proof,
-                &ts_str,
             )?;
             if data.target_status == TaskStatus::Rejected {
                 let claim_rows = tx.execute(
@@ -2529,21 +2433,43 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
     Ok(())
 }
 
-struct TimelineRefInsert<'a> {
-    sub_index: u32,
-    prd_id: &'a str,
-    task_id: &'a str,
-    claim_id: Option<&'a str>,
-    generation: Option<i64>,
-    approved_prd_revision: Option<i64>,
+// Payload-specific references. PRD and claim metadata always come from the
+// projection, after applying this event to the transaction.
+struct TimelineRef<'a> {
+    task_id: &'a TaskId,
     item_kind: TimelineItemKind,
+    sub_index: u32,
+    claim_id: Option<&'a str>,
     base_sha: Option<&'a str>,
     candidate_sha: Option<&'a str>,
-    evidence_kind: Option<TimelineEvidenceKind>,
-    evidence_id: Option<&'a str>,
+    evidence: Option<(TimelineEvidenceKind, &'a str)>,
     outcome: Option<&'a str>,
     reused_from_id: Option<&'a str>,
     related_task_id: Option<&'a str>,
+}
+
+impl<'a> TimelineRef<'a> {
+    fn task(task_id: &'a TaskId, item_kind: TimelineItemKind) -> Self {
+        Self {
+            task_id,
+            item_kind,
+            sub_index: 0,
+            claim_id: None,
+            base_sha: None,
+            candidate_sha: None,
+            evidence: None,
+            outcome: None,
+            reused_from_id: None,
+            related_task_id: None,
+        }
+    }
+
+    fn claim(task_id: &'a TaskId, claim_id: &'a ClaimId, item_kind: TimelineItemKind) -> Self {
+        Self {
+            claim_id: Some(claim_id.as_str()),
+            ..Self::task(task_id, item_kind)
+        }
+    }
 }
 
 fn safe_git_sha_opt(raw: Option<&str>) -> Option<&str> {
@@ -2567,26 +2493,26 @@ fn lookup_task_prd_and_revision(
     .map_err(StoreError::from)
 }
 
-fn lookup_claim_generation(
-    tx: &Transaction<'_>,
-    claim_id: &ClaimId,
-) -> Result<Option<i64>, StoreError> {
-    tx.query_row(
-        "SELECT generation FROM claims WHERE claim_id = ?1",
-        params![claim_id.as_str()],
-        |row| row.get::<_, i64>(0),
-    )
-    .optional()
-    .map_err(StoreError::from)
-}
-
 fn insert_timeline_ref(
     tx: &Transaction<'_>,
     event: &Event,
     seq_i64: i64,
     ts_str: &str,
-    row: TimelineRefInsert<'_>,
+    row: TimelineRef<'_>,
+    prd_id: &str,
+    approved_prd_revision: Option<i64>,
 ) -> Result<(), StoreError> {
+    let generation = match row.claim_id {
+        Some(claim_id) => tx
+            .query_row(
+                "SELECT generation FROM claims WHERE claim_id = ?1",
+                [claim_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    let (evidence_kind, evidence_id) = row.evidence.unzip();
     tx.execute(
         "INSERT INTO timeline_refs (
             seq, sub_index, event_id, prd_id, task_id, claim_id, generation,
@@ -2603,18 +2529,18 @@ fn insert_timeline_ref(
             seq_i64,
             i64::from(row.sub_index),
             event.id.as_str(),
-            row.prd_id,
-            row.task_id,
+            prd_id,
+            row.task_id.as_str(),
             row.claim_id,
-            row.generation,
-            row.approved_prd_revision,
+            generation,
+            approved_prd_revision,
             row.item_kind.as_str(),
             event.actor.as_str(),
             ts_str,
             safe_git_sha_opt(row.base_sha),
             safe_git_sha_opt(row.candidate_sha),
-            row.evidence_kind.map(TimelineEvidenceKind::as_str),
-            safe_ref_id_opt(row.evidence_id),
+            evidence_kind.map(TimelineEvidenceKind::as_str),
+            safe_ref_id_opt(evidence_id),
             safe_ref_id_opt(row.outcome),
             safe_ref_id_opt(row.reused_from_id),
             row.related_task_id,
@@ -2629,743 +2555,232 @@ fn project_timeline_refs_in_tx(
     seq_i64: i64,
     ts_str: &str,
 ) -> Result<(), StoreError> {
+    use TimelineEvidenceKind as Evidence;
+    use TimelineItemKind as Item;
+
     if !table_exists(tx, "timeline_refs")? {
         return Ok(());
     }
     let seq_ref_id = format!("seq:{}", event.seq);
-    match &event.payload {
+    let task_status;
+    let mut row = match &event.payload {
         EventPayload::ProjectInitialized(_)
         | EventPayload::PrdCreated(_)
         | EventPayload::PrdParsed(_)
         | EventPayload::PrdRevised(_)
         | EventPayload::PrdStatusChanged(_)
         | EventPayload::ClosingReviewAttemptRecorded(_)
-        | EventPayload::ClosingFindingTestRecorded(_) => {}
-        EventPayload::TaskCreated(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: None,
-                        generation: None,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::TaskCreated,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: None,
-                        evidence_id: None,
-                        outcome: None,
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
-            }
-        }
-        EventPayload::TaskRevised(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: None,
-                        generation: None,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::TaskRevised,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: None,
-                        evidence_id: None,
-                        outcome: None,
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
-            }
-        }
+        | EventPayload::ClosingFindingTestRecorded(_) => return Ok(()),
+        EventPayload::TaskCreated(data) => TimelineRef::task(&data.task_id, Item::TaskCreated),
+        EventPayload::TaskRevised(data) => TimelineRef::task(&data.task_id, Item::TaskRevised),
         EventPayload::TaskStatusChanged(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                let item_kind = match data.to {
-                    TaskStatus::Ready => TimelineItemKind::Ready,
-                    TaskStatus::NeedsReview => TimelineItemKind::OwnerWait,
-                    TaskStatus::Accepted => TimelineItemKind::Accepted,
-                    TaskStatus::Done => TimelineItemKind::Completed,
-                    TaskStatus::Rejected => TimelineItemKind::Refused,
-                    TaskStatus::Closed | TaskStatus::Withdrawn => TimelineItemKind::Closed,
-                    _ => TimelineItemKind::StatusChanged,
-                };
-                let outcome = data.to.to_string();
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: None,
-                        generation: None,
-                        approved_prd_revision: approved_rev,
-                        item_kind,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: None,
-                        evidence_id: None,
-                        outcome: Some(&outcome),
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
+            let kind = match data.to {
+                TaskStatus::Ready => Item::Ready,
+                TaskStatus::NeedsReview => Item::OwnerWait,
+                TaskStatus::Accepted => Item::Accepted,
+                TaskStatus::Done => Item::Completed,
+                TaskStatus::Rejected => Item::Refused,
+                TaskStatus::Closed | TaskStatus::Withdrawn => Item::Closed,
+                _ => Item::StatusChanged,
+            };
+            task_status = data.to.to_string();
+            TimelineRef {
+                outcome: Some(&task_status),
+                ..TimelineRef::task(&data.task_id, kind)
             }
         }
-        EventPayload::TaskClaimed(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                let generation = lookup_claim_generation(tx, &data.claim_id)?;
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: Some(data.claim_id.as_str()),
-                        generation,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::Claimed,
-                        base_sha: data.git_context.as_ref().map(|g| g.base_sha.as_str()),
-                        candidate_sha: data.git_context.as_ref().map(|g| g.start_sha.as_str()),
-                        evidence_kind: None,
-                        evidence_id: None,
-                        outcome: None,
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
-            }
-        }
-        EventPayload::ClaimProgressRecorded(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                let generation = lookup_claim_generation(tx, &data.claim_id)?;
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: Some(data.claim_id.as_str()),
-                        generation,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::Progress,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: None,
-                        evidence_id: None,
-                        outcome: Some(data.phase.as_str()),
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
-            }
-        }
-        EventPayload::ProgressAttested(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                let generation = lookup_claim_generation(tx, &data.claim_id)?;
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: Some(data.claim_id.as_str()),
-                        generation,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::Progress,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: None,
-                        evidence_id: None,
-                        outcome: Some("attested"),
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
-            }
-        }
+        EventPayload::TaskClaimed(data) => TimelineRef {
+            base_sha: data.git_context.as_ref().map(|g| g.base_sha.as_str()),
+            candidate_sha: data.git_context.as_ref().map(|g| g.start_sha.as_str()),
+            ..TimelineRef::claim(&data.task_id, &data.claim_id, Item::Claimed)
+        },
+        EventPayload::ClaimProgressRecorded(data) => TimelineRef {
+            outcome: Some(data.phase.as_str()),
+            ..TimelineRef::claim(&data.task_id, &data.claim_id, Item::Progress)
+        },
+        EventPayload::ProgressAttested(data) => TimelineRef {
+            outcome: Some("attested"),
+            ..TimelineRef::claim(&data.task_id, &data.claim_id, Item::Progress)
+        },
         EventPayload::ClaimRenewed(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                let generation = lookup_claim_generation(tx, &data.claim_id)?;
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: Some(data.claim_id.as_str()),
-                        generation,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::Renewed,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: None,
-                        evidence_id: None,
-                        outcome: None,
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
-            }
+            TimelineRef::claim(&data.task_id, &data.claim_id, Item::Renewed)
         }
-        EventPayload::ClaimReleased(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                let generation = lookup_claim_generation(tx, &data.claim_id)?;
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: Some(data.claim_id.as_str()),
-                        generation,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::Released,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: None,
-                        evidence_id: None,
-                        outcome: Some(if data.forced { "forced" } else { "voluntary" }),
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
-            }
-        }
-        EventPayload::ClaimReaped(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                let generation = lookup_claim_generation(tx, &data.claim_id)?;
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: Some(data.claim_id.as_str()),
-                        generation,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::Reaped,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: None,
-                        evidence_id: None,
-                        outcome: Some("expired"),
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
-            }
-        }
-        EventPayload::EvidenceAttemptRecorded(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                let generation = lookup_claim_generation(tx, &data.claim_id)?;
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: Some(data.claim_id.as_str()),
-                        generation,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::CheckCompleted,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: Some(TimelineEvidenceKind::EvidenceAttempt),
-                        evidence_id: Some(data.attempt_id.as_str()),
-                        outcome: Some(if data.passed { "passed" } else { "failed" }),
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
-            }
-        }
+        EventPayload::ClaimReleased(data) => TimelineRef {
+            outcome: Some(if data.forced { "forced" } else { "voluntary" }),
+            ..TimelineRef::claim(&data.task_id, &data.claim_id, Item::Released)
+        },
+        EventPayload::ClaimReaped(data) => TimelineRef {
+            outcome: Some("expired"),
+            ..TimelineRef::claim(&data.task_id, &data.claim_id, Item::Reaped)
+        },
+        EventPayload::EvidenceAttemptRecorded(data) => TimelineRef {
+            evidence: Some((Evidence::EvidenceAttempt, data.attempt_id.as_str())),
+            outcome: Some(if data.passed { "passed" } else { "failed" }),
+            ..TimelineRef::claim(&data.task_id, &data.claim_id, Item::CheckCompleted)
+        },
         EventPayload::EvidenceSubmitted(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                let generation = lookup_claim_generation(tx, &data.claim_id)?;
-                let first_proof = data
-                    .evidence
-                    .command_proofs
-                    .first()
-                    .map(|p| p.id.as_str())
-                    .or_else(|| data.evidence.diff_proofs.first().map(|p| p.id.as_str()))
-                    .or_else(|| {
-                        data.evidence
-                            .assertion_proofs
-                            .first()
-                            .map(|p| p.id.as_str())
-                    })
-                    .unwrap_or(seq_ref_id.as_str());
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: Some(data.claim_id.as_str()),
-                        generation,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::OwnerWait,
-                        base_sha: None,
-                        candidate_sha: data.commit_sha.as_deref(),
-                        evidence_kind: Some(TimelineEvidenceKind::Proof),
-                        evidence_id: Some(first_proof),
-                        outcome: Some("submitted"),
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
+            let first_proof = data
+                .evidence
+                .command_proofs
+                .first()
+                .map(|p| p.id.as_str())
+                .or_else(|| data.evidence.diff_proofs.first().map(|p| p.id.as_str()))
+                .or_else(|| {
+                    data.evidence
+                        .assertion_proofs
+                        .first()
+                        .map(|p| p.id.as_str())
+                })
+                .unwrap_or(seq_ref_id.as_str());
+            TimelineRef {
+                candidate_sha: data.commit_sha.as_deref(),
+                evidence: Some((Evidence::Proof, first_proof)),
+                outcome: Some("submitted"),
+                ..TimelineRef::claim(&data.task_id, &data.claim_id, Item::OwnerWait)
             }
         }
-        EventPayload::VerificationRecorded(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                let generation = lookup_claim_generation(tx, &data.claim_id)?;
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: Some(data.claim_id.as_str()),
-                        generation,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::CheckCompleted,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: Some(TimelineEvidenceKind::Proof),
-                        evidence_id: Some(data.verified_proof.id.as_str()),
-                        outcome: Some(if data.verified_proof.all_passed {
-                            "passed"
-                        } else {
-                            "failed"
-                        }),
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
-            }
-        }
+        EventPayload::VerificationRecorded(data) => TimelineRef {
+            evidence: Some((Evidence::Proof, data.verified_proof.id.as_str())),
+            outcome: Some(if data.verified_proof.all_passed {
+                "passed"
+            } else {
+                "failed"
+            }),
+            ..TimelineRef::claim(&data.task_id, &data.claim_id, Item::CheckCompleted)
+        },
         EventPayload::TaskReviewed(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                let generation = lookup_claim_generation(tx, &data.claim_id)?;
-                let (item_kind, outcome) = match data.acceptance_proof.decision {
-                    AcceptanceDecision::Approved => (TimelineItemKind::Accepted, "accepted"),
-                    AcceptanceDecision::Rejected => (TimelineItemKind::Refused, "rejected"),
-                };
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: Some(data.claim_id.as_str()),
-                        generation,
-                        approved_prd_revision: approved_rev,
-                        item_kind,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: Some(TimelineEvidenceKind::AcceptanceProof),
-                        evidence_id: Some(data.acceptance_proof.id.as_str()),
-                        outcome: Some(outcome),
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
+            let (kind, outcome) = match data.acceptance_proof.decision {
+                AcceptanceDecision::Approved => (Item::Accepted, "accepted"),
+                AcceptanceDecision::Rejected => (Item::Refused, "rejected"),
+            };
+            TimelineRef {
+                evidence: Some((Evidence::AcceptanceProof, data.acceptance_proof.id.as_str())),
+                outcome: Some(outcome),
+                ..TimelineRef::claim(&data.task_id, &data.claim_id, kind)
             }
         }
-        EventPayload::TaskCompleted(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                let generation = lookup_claim_generation(tx, &data.claim_id)?;
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: Some(data.claim_id.as_str()),
-                        generation,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::Completed,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: Some(TimelineEvidenceKind::AcceptanceProof),
-                        evidence_id: Some(data.acceptance_proof_id.as_str()),
-                        outcome: Some("done"),
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
-            }
-        }
-        EventPayload::CheckQueued(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                let generation = match data.claim_id.as_ref() {
-                    Some(cid) => lookup_claim_generation(tx, cid)?,
-                    None => None,
-                };
-                let status = data.status.as_str();
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: data.claim_id.as_ref().map(ClaimId::as_str),
-                        generation,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::Checking,
-                        base_sha: None,
-                        candidate_sha: Some(data.commit_sha.as_str()),
-                        evidence_kind: Some(TimelineEvidenceKind::PendingCheck),
-                        evidence_id: Some(data.check_id.as_str()),
-                        outcome: Some(status),
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
-            }
-        }
+        EventPayload::TaskCompleted(data) => TimelineRef {
+            evidence: Some((Evidence::AcceptanceProof, data.acceptance_proof_id.as_str())),
+            outcome: Some("done"),
+            ..TimelineRef::claim(&data.task_id, &data.claim_id, Item::Completed)
+        },
+        EventPayload::CheckQueued(data) => TimelineRef {
+            claim_id: data.claim_id.as_ref().map(ClaimId::as_str),
+            candidate_sha: Some(data.commit_sha.as_str()),
+            evidence: Some((Evidence::PendingCheck, data.check_id.as_str())),
+            outcome: Some(data.status.as_str()),
+            ..TimelineRef::task(&data.task_id, Item::Checking)
+        },
         EventPayload::CheckCompleted(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                let generation = match data.claim_id.as_ref() {
-                    Some(cid) => lookup_claim_generation(tx, cid)?,
-                    None => None,
-                };
-                let kind = if data.reused_from_result_id.is_some() {
-                    TimelineEvidenceKind::ReusedCheckResult
-                } else {
-                    TimelineEvidenceKind::CheckResult
-                };
-                let outcome = data.outcome.as_str();
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: data.claim_id.as_ref().map(ClaimId::as_str),
-                        generation,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::CheckCompleted,
-                        base_sha: None,
-                        candidate_sha: data.commit_sha.as_deref(),
-                        evidence_kind: Some(kind),
-                        evidence_id: Some(data.result_id.as_str()),
-                        outcome: Some(outcome),
-                        reused_from_id: data.reused_from_result_id.as_deref(),
-                        related_task_id: None,
-                    },
-                )?;
+            let kind = if data.reused_from_result_id.is_some() {
+                Evidence::ReusedCheckResult
+            } else {
+                Evidence::CheckResult
+            };
+            TimelineRef {
+                claim_id: data.claim_id.as_ref().map(ClaimId::as_str),
+                candidate_sha: data.commit_sha.as_deref(),
+                evidence: Some((kind, data.result_id.as_str())),
+                outcome: Some(data.outcome.as_str()),
+                reused_from_id: data.reused_from_result_id.as_deref(),
+                ..TimelineRef::task(&data.task_id, Item::CheckCompleted)
             }
         }
-        EventPayload::TaskCheckAdded(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: None,
-                        generation: None,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::TaskRevised,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: None,
-                        evidence_id: None,
-                        outcome: Some("check_added"),
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
-            }
-        }
-        EventPayload::TaskLabelRecorded(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: None,
-                        generation: None,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::StatusChanged,
-                        base_sha: None,
-                        candidate_sha: data.commit_sha.as_deref(),
-                        evidence_kind: Some(TimelineEvidenceKind::TaskLabel),
-                        evidence_id: Some(&seq_ref_id),
-                        outcome: None,
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
-            }
-        }
-        EventPayload::TaskLandedRecorded(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: None,
-                        generation: None,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::Landed,
-                        base_sha: None,
-                        candidate_sha: data.commit_sha.as_deref(),
-                        evidence_kind: Some(TimelineEvidenceKind::TaskLanding),
-                        evidence_id: Some(&seq_ref_id),
-                        outcome: Some(if data.manual { "manual" } else { "verified" }),
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
-            }
-        }
-        EventPayload::TaskQuestionAsked(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                let generation = match data.claim_id.as_ref() {
-                    Some(cid) => lookup_claim_generation(tx, cid)?,
-                    None => None,
-                };
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: data.claim_id.as_ref().map(ClaimId::as_str),
-                        generation,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::OwnerWait,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: Some(TimelineEvidenceKind::TaskQuestion),
-                        evidence_id: Some(data.question_id.as_str()),
-                        outcome: Some(if data.blocked_task {
-                            "blocking"
-                        } else {
-                            "non_blocking"
-                        }),
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
-            }
-        }
-        EventPayload::TaskQuestionAnswered(data) => {
-            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
-                let claim_id: Option<String> = tx
-                    .query_row(
-                        "SELECT claim_id FROM task_questions WHERE question_id = ?1",
-                        params![data.question_id.as_str()],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .flatten();
-                let generation = match claim_id.as_deref() {
-                    Some(raw) => tx
-                        .query_row(
-                            "SELECT generation FROM claims WHERE claim_id = ?1",
-                            params![raw],
-                            |r| r.get::<_, i64>(0),
-                        )
-                        .optional()?,
-                    None => None,
-                };
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: data.task_id.as_str(),
-                        claim_id: claim_id.as_deref(),
-                        generation,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::OwnerResponded,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: Some(TimelineEvidenceKind::TaskQuestion),
-                        evidence_id: Some(data.question_id.as_str()),
-                        outcome: Some(if data.disagrees {
-                            "disagrees"
-                        } else {
-                            "answered"
-                        }),
-                        reused_from_id: None,
-                        related_task_id: data.follow_up_task_id.as_ref().map(TaskId::as_str),
-                    },
-                )?;
-            }
-        }
+        EventPayload::TaskCheckAdded(data) => TimelineRef {
+            outcome: Some("check_added"),
+            ..TimelineRef::task(&data.task_id, Item::TaskRevised)
+        },
+        EventPayload::TaskLabelRecorded(data) => TimelineRef {
+            candidate_sha: data.commit_sha.as_deref(),
+            evidence: Some((Evidence::TaskLabel, &seq_ref_id)),
+            ..TimelineRef::task(&data.task_id, Item::StatusChanged)
+        },
+        EventPayload::TaskLandedRecorded(data) => TimelineRef {
+            candidate_sha: data.commit_sha.as_deref(),
+            evidence: Some((Evidence::TaskLanding, &seq_ref_id)),
+            outcome: Some(if data.manual { "manual" } else { "verified" }),
+            ..TimelineRef::task(&data.task_id, Item::Landed)
+        },
+        EventPayload::TaskQuestionAsked(data) => TimelineRef {
+            claim_id: data.claim_id.as_ref().map(ClaimId::as_str),
+            evidence: Some((Evidence::TaskQuestion, data.question_id.as_str())),
+            outcome: Some(if data.blocked_task {
+                "blocking"
+            } else {
+                "non_blocking"
+            }),
+            ..TimelineRef::task(&data.task_id, Item::OwnerWait)
+        },
+        EventPayload::TaskQuestionAnswered(data) => TimelineRef {
+            evidence: Some((Evidence::TaskQuestion, data.question_id.as_str())),
+            outcome: Some(if data.disagrees {
+                "disagrees"
+            } else {
+                "answered"
+            }),
+            related_task_id: data.follow_up_task_id.as_ref().map(TaskId::as_str),
+            ..TimelineRef::task(&data.task_id, Item::OwnerResponded)
+        },
         EventPayload::ClosingReviewRecorded(data) => {
-            let status = data.status.as_str();
-            let rev_i64 = i64::try_from(data.approved_revision).ok();
-            let mut sub_index: u32 = 0;
+            // Each projected task gets a consecutive sub-index. The review
+            // pins its approved revision even if a task's revision has moved.
+            let revision = i64::try_from(data.approved_revision).ok();
+            let mut sub_index = 0;
             for (task_id, commit_sha) in &data.task_commits {
-                if let Some((prd_id, _)) = lookup_task_prd_and_revision(tx, task_id)? {
-                    insert_timeline_ref(
-                        tx,
-                        event,
-                        seq_i64,
-                        ts_str,
-                        TimelineRefInsert {
-                            sub_index,
-                            prd_id: &prd_id,
-                            task_id: task_id.as_str(),
-                            claim_id: None,
-                            generation: None,
-                            approved_prd_revision: rev_i64,
-                            item_kind: TimelineItemKind::ClosingReview,
-                            base_sha: None,
-                            candidate_sha: Some(commit_sha.as_str()),
-                            evidence_kind: Some(TimelineEvidenceKind::ClosingReview),
-                            evidence_id: Some(data.review_id.as_str()),
-                            outcome: Some(status),
-                            reused_from_id: None,
-                            related_task_id: None,
-                        },
-                    )?;
-                    sub_index = sub_index.saturating_add(1);
-                }
+                let Some((prd_id, _)) = lookup_task_prd_and_revision(tx, task_id)? else {
+                    continue;
+                };
+                let row = TimelineRef {
+                    sub_index,
+                    candidate_sha: Some(commit_sha.as_str()),
+                    evidence: Some((Evidence::ClosingReview, data.review_id.as_str())),
+                    outcome: Some(data.status.as_str()),
+                    ..TimelineRef::task(task_id, Item::ClosingReview)
+                };
+                insert_timeline_ref(tx, event, seq_i64, ts_str, row, &prd_id, revision)?;
+                sub_index = sub_index.saturating_add(1);
             }
+            return Ok(());
         }
         EventPayload::ClosingFindingRecorded(data) => {
-            if let Some(ref linked) = data.linked_task_id
-                && let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, linked)?
-            {
-                let status = data.status.as_str();
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: linked.as_str(),
-                        claim_id: None,
-                        generation: None,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::ClosingFinding,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: Some(TimelineEvidenceKind::ClosingFinding),
-                        evidence_id: Some(data.finding_id.as_str()),
-                        outcome: Some(status),
-                        reused_from_id: None,
-                        related_task_id: None,
-                    },
-                )?;
+            let Some(linked) = &data.linked_task_id else {
+                return Ok(());
+            };
+            TimelineRef {
+                evidence: Some((Evidence::ClosingFinding, data.finding_id.as_str())),
+                outcome: Some(data.status.as_str()),
+                ..TimelineRef::task(linked, Item::ClosingFinding)
             }
         }
         EventPayload::ClosingOwnerDecisionRecorded(data) => {
-            if let Some(ref created) = data.created_task_id
-                && let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, created)?
-            {
-                let decision = data.decision.as_str();
-                insert_timeline_ref(
-                    tx,
-                    event,
-                    seq_i64,
-                    ts_str,
-                    TimelineRefInsert {
-                        sub_index: 0,
-                        prd_id: &prd_id,
-                        task_id: created.as_str(),
-                        claim_id: None,
-                        generation: None,
-                        approved_prd_revision: approved_rev,
-                        item_kind: TimelineItemKind::OwnerResponded,
-                        base_sha: None,
-                        candidate_sha: None,
-                        evidence_kind: Some(TimelineEvidenceKind::ClosingOwnerDecision),
-                        evidence_id: Some(data.finding_id.as_str()),
-                        outcome: Some(decision),
-                        reused_from_id: None,
-                        related_task_id: Some(created.as_str()),
-                    },
-                )?;
+            let Some(created) = &data.created_task_id else {
+                return Ok(());
+            };
+            TimelineRef {
+                evidence: Some((Evidence::ClosingOwnerDecision, data.finding_id.as_str())),
+                outcome: Some(data.decision.as_str()),
+                related_task_id: Some(created.as_str()),
+                ..TimelineRef::task(created, Item::OwnerResponded)
             }
         }
+    };
+    let Some((prd_id, revision)) = lookup_task_prd_and_revision(tx, row.task_id)? else {
+        return Ok(());
+    };
+    // An answer refers to the claim on its question, even after release.
+    let answer_claim: Option<String>;
+    if let EventPayload::TaskQuestionAnswered(data) = &event.payload {
+        answer_claim = tx
+            .query_row(
+                "SELECT claim_id FROM task_questions WHERE question_id = ?1",
+                [data.question_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        row.claim_id = answer_claim.as_deref();
     }
-    Ok(())
+    insert_timeline_ref(tx, event, seq_i64, ts_str, row, &prd_id, revision)
 }
 
 // Reaping returns the task to ready, but resuming the same lease must not
@@ -3427,64 +2842,42 @@ fn expect_one_row(rows: usize, seq: u64, context: &str) -> Result<(), StoreError
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn insert_evidence<T: serde::Serialize>(
-    tx: &Transaction<'_>,
+/// All proofs from a submission share its origin. Verification and acceptance
+/// are separate events and must not inherit the worker's host attribution.
+struct EvidenceSource<'a> {
     seq: i64,
-    task_id: &TaskId,
-    claim_id: &ClaimId,
-    kind: &str,
-    proof_id: &ProofId,
-    payload: &T,
-    recorded_at: &str,
-) -> Result<(), StoreError> {
-    insert_evidence_with_host(
-        tx,
-        seq,
-        task_id,
-        claim_id,
-        kind,
-        proof_id,
-        payload,
-        recorded_at,
-        None,
-        None,
-        None,
-    )
+    recorded_at: &'a str,
+    task_id: &'a TaskId,
+    claim_id: &'a ClaimId,
+    submission: Option<&'a EvidenceSubmittedData>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn insert_evidence_with_host<T: serde::Serialize>(
-    tx: &Transaction<'_>,
-    seq: i64,
-    task_id: &TaskId,
-    claim_id: &ClaimId,
-    kind: &str,
-    proof_id: &ProofId,
-    payload: &T,
-    recorded_at: &str,
-    host_id: Option<&str>,
-    os: Option<&str>,
-    arch: Option<&str>,
-) -> Result<(), StoreError> {
-    let payload_json = canonical_json_string(payload)?;
-    tx.execute(
-        "INSERT INTO task_evidence (seq, task_id, claim_id, kind, proof_id, payload_json, recorded_at, host_id, os, arch)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            seq,
-            task_id.as_str(),
-            claim_id.as_str(),
-            kind,
-            proof_id.as_str(),
-            &payload_json,
-            recorded_at,
-            host_id,
-            os,
-            arch,
-        ],
-    )?;
-    Ok(())
+impl EvidenceSource<'_> {
+    fn insert(
+        &self,
+        tx: &Transaction<'_>,
+        kind: &str,
+        proof_id: &ProofId,
+        proof: &impl serde::Serialize,
+    ) -> Result<(), StoreError> {
+        tx.execute(
+            "INSERT INTO task_evidence (seq, task_id, claim_id, kind, proof_id, payload_json, recorded_at, host_id, os, arch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                self.seq,
+                self.task_id.as_str(),
+                self.claim_id.as_str(),
+                kind,
+                proof_id.as_str(),
+                canonical_json_string(proof)?,
+                self.recorded_at,
+                self.submission.and_then(|data| data.host_id.as_ref()).map(anvil_core::HostId::as_str),
+                self.submission.and_then(|data| data.os.as_deref()),
+                self.submission.and_then(|data| data.arch.as_deref()),
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 fn upsert_meta(tx: &Transaction<'_>, key: &str, value: &str) -> Result<(), StoreError> {
@@ -3650,78 +3043,103 @@ fn query_count(conn: &Connection, sql: &str, label: &str) -> Result<usize, Store
     decode_non_negative_usize(count, label)
 }
 
-struct RawPrdRow {
-    prd_id: String,
-    title: String,
-    status: String,
-    content_sha256: String,
-    revision: i64,
-    material_sha256: Option<String>,
-    approved_revision: Option<i64>,
-    approved_content_sha256: Option<String>,
-    approved_material_sha256: Option<String>,
-    content_event_id: Option<String>,
-    approved_content_event_id: Option<String>,
-    approved_markdown: Option<String>,
-    prerequisites_json: Option<String>,
-    created_at: String,
-    updated_at: String,
+fn collect_rows<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    parse: fn(&Row<'_>) -> Result<T, StoreError>,
+) -> Result<Vec<T>, StoreError> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query(params)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(parse(row)?);
+    }
+    Ok(out)
 }
 
-fn read_raw_prd_row(r: &Row<'_>) -> rusqlite::Result<RawPrdRow> {
-    Ok(RawPrdRow {
-        prd_id: r.get(0)?,
-        title: r.get(1)?,
-        status: r.get(2)?,
-        content_sha256: r.get(3)?,
-        revision: r.get(4)?,
-        material_sha256: r.get(5)?,
-        approved_revision: r.get(6)?,
-        approved_content_sha256: r.get(7)?,
-        approved_material_sha256: r.get(8)?,
-        content_event_id: r.get(9)?,
-        approved_content_event_id: r.get(10)?,
-        approved_markdown: r.get(11)?,
-        prerequisites_json: r.get(12)?,
-        created_at: r.get(13)?,
-        updated_at: r.get(14)?,
-    })
+fn optional_row<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    parse: fn(&Row<'_>) -> Result<T, StoreError>,
+) -> Result<Option<T>, StoreError> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query(params)?;
+    rows.next()?.map(parse).transpose()
 }
 
-fn decode_prd_row(row: RawPrdRow) -> Result<PrdView, StoreError> {
-    let revision = decode_non_negative_u64(row.revision, "prds.revision")?;
-    let approved_revision = match row.approved_revision {
-        Some(v) => Some(decode_non_negative_u64(v, "prds.approved_revision")?),
-        None => None,
-    };
-    let content_event_id = match row.content_event_id {
-        Some(id) => Some(EventId::new(id)?),
-        None => None,
-    };
-    let approved_content_event_id = match row.approved_content_event_id {
-        Some(id) => Some(EventId::new(id)?),
-        None => None,
-    };
-    let prerequisites: Vec<PrdId> = match row.prerequisites_json {
+// Omit absent predicates so SQLite can use the same indexes for filtered
+// queries as it would for a hand-written WHERE clause. Values are always bound.
+fn filtered_rows<T>(
+    conn: &Connection,
+    select: &str,
+    filters: &[(&'static str, Option<&str>)],
+    order: &'static str,
+    parse: fn(&Row<'_>) -> Result<T, StoreError>,
+) -> Result<Vec<T>, StoreError> {
+    let mut sql = select.to_owned();
+    let mut values = Vec::new();
+    for &(column, value) in filters {
+        if let Some(value) = value {
+            sql.push_str(if values.is_empty() {
+                " WHERE "
+            } else {
+                " AND "
+            });
+            sql.push_str(column);
+            sql.push_str(" = ?");
+            values.push(value);
+        }
+    }
+    sql.push_str(" ORDER BY ");
+    sql.push_str(order);
+    collect_rows(conn, &sql, rusqlite::params_from_iter(values), parse)
+}
+
+fn parse_prd_row(r: &Row<'_>) -> Result<PrdView, StoreError> {
+    let prd_id: String = r.get(0)?;
+    let title: String = r.get(1)?;
+    let status: String = r.get(2)?;
+    let content_sha256: String = r.get(3)?;
+    let revision: i64 = r.get(4)?;
+    let material_sha256: Option<String> = r.get(5)?;
+    let approved_revision: Option<i64> = r.get(6)?;
+    let approved_content_sha256: Option<String> = r.get(7)?;
+    let approved_material_sha256: Option<String> = r.get(8)?;
+    let content_event_id: Option<String> = r.get(9)?;
+    let approved_content_event_id: Option<String> = r.get(10)?;
+    let approved_markdown: Option<String> = r.get(11)?;
+    let prerequisites_json: Option<String> = r.get(12)?;
+    let created_at: String = r.get(13)?;
+    let updated_at: String = r.get(14)?;
+
+    let revision = decode_non_negative_u64(revision, "prds.revision")?;
+    let approved_revision = approved_revision
+        .map(|v| decode_non_negative_u64(v, "prds.approved_revision"))
+        .transpose()?;
+    let content_event_id = content_event_id.map(EventId::new).transpose()?;
+    let approved_content_event_id = approved_content_event_id.map(EventId::new).transpose()?;
+    let prerequisites: Vec<PrdId> = match prerequisites_json {
         Some(raw) => serde_json::from_str(&raw)?,
         None => Vec::new(),
     };
     Ok(PrdView {
-        prd_id: PrdId::new(row.prd_id)?,
-        title: row.title,
-        status: parse_prd_status(&row.status)?,
-        content_sha256: row.content_sha256,
+        prd_id: PrdId::new(prd_id)?,
+        title,
+        status: parse_prd_status(&status)?,
+        content_sha256,
         revision,
-        material_sha256: row.material_sha256,
+        material_sha256,
         approved_revision,
-        approved_content_sha256: row.approved_content_sha256,
-        approved_material_sha256: row.approved_material_sha256,
+        approved_content_sha256,
+        approved_material_sha256,
         content_event_id,
         approved_content_event_id,
-        approved_markdown: row.approved_markdown,
+        approved_markdown,
         prerequisites,
-        created_at: Timestamp::parse_rfc3339_z(&row.created_at)?,
-        updated_at: Timestamp::parse_rfc3339_z(&row.updated_at)?,
+        created_at: Timestamp::parse_rfc3339_z(&created_at)?,
+        updated_at: Timestamp::parse_rfc3339_z(&updated_at)?,
     })
 }
 
@@ -3740,14 +3158,12 @@ pub(crate) fn load_prd(conn: &Connection, prd_id: &PrdId) -> Result<PrdView, Sto
 pub(crate) fn load_task_owner(conn: &Connection, prd_id: &PrdId) -> Result<PrdView, StoreError> {
     let cols = prd_select_columns(conn)?;
     let sql = format!("SELECT {cols} FROM prds WHERE prd_id = ?1");
-    let row = conn
-        .query_row(&sql, params![prd_id.as_str()], read_raw_prd_row)
-        .optional()?
-        .ok_or_else(|| StoreError::NotFound {
+    optional_row(conn, &sql, [prd_id.as_str()], parse_prd_row)?.ok_or_else(|| {
+        StoreError::NotFound {
             kind: "PRD",
             id: prd_id.to_string(),
-        })?;
-    decode_prd_row(row)
+        }
+    })
 }
 
 pub(crate) fn list_prds(conn: &Connection) -> Result<Vec<PrdView>, StoreError> {
@@ -3755,13 +3171,7 @@ pub(crate) fn list_prds(conn: &Connection) -> Result<Vec<PrdView>, StoreError> {
     let sql = format!(
         "SELECT {cols} FROM prds WHERE prd_id NOT IN ({SMALL_OWNER_QUERY}) ORDER BY prd_id ASC"
     );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], read_raw_prd_row)?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(decode_prd_row(row?)?);
-    }
-    Ok(out)
+    collect_rows(conn, &sql, [], parse_prd_row)
 }
 
 fn encode_prd_prerequisites(
@@ -4016,102 +3426,31 @@ pub(crate) fn list_prd_requirements(
     prd_id: Option<&PrdId>,
     active_only: bool,
 ) -> Result<Vec<PrdRequirementView>, StoreError> {
-    let mut out = Vec::new();
-    match (prd_id, active_only) {
-        (Some(pid), true) => {
-            let mut stmt = conn.prepare(
-                "SELECT prd_id, requirement_id, revision, text, status,
-                        superseded_at_revision, content_event_id, recorded_at
-                 FROM prd_requirements
-                 WHERE prd_id = ?1 AND status = 'active'
-                 ORDER BY requirement_id ASC, revision ASC",
-            )?;
-            let rows = stmt.query_map(params![pid.as_str()], read_raw_prd_requirement_row)?;
-            for row in rows {
-                out.push(decode_prd_requirement_row(row?)?);
-            }
-        }
-        (Some(pid), false) => {
-            let mut stmt = conn.prepare(
-                "SELECT prd_id, requirement_id, revision, text, status,
-                        superseded_at_revision, content_event_id, recorded_at
-                 FROM prd_requirements
-                 WHERE prd_id = ?1
-                 ORDER BY requirement_id ASC, revision ASC",
-            )?;
-            let rows = stmt.query_map(params![pid.as_str()], read_raw_prd_requirement_row)?;
-            for row in rows {
-                out.push(decode_prd_requirement_row(row?)?);
-            }
-        }
-        (None, true) => {
-            let mut stmt = conn.prepare(
-                "SELECT prd_id, requirement_id, revision, text, status,
-                        superseded_at_revision, content_event_id, recorded_at
-                 FROM prd_requirements
-                 WHERE status = 'active'
-                 ORDER BY prd_id ASC, requirement_id ASC, revision ASC",
-            )?;
-            let rows = stmt.query_map([], read_raw_prd_requirement_row)?;
-            for row in rows {
-                out.push(decode_prd_requirement_row(row?)?);
-            }
-        }
-        (None, false) => {
-            let mut stmt = conn.prepare(
-                "SELECT prd_id, requirement_id, revision, text, status,
-                        superseded_at_revision, content_event_id, recorded_at
-                 FROM prd_requirements
-                 ORDER BY prd_id ASC, requirement_id ASC, revision ASC",
-            )?;
-            let rows = stmt.query_map([], read_raw_prd_requirement_row)?;
-            for row in rows {
-                out.push(decode_prd_requirement_row(row?)?);
-            }
-        }
-    }
-    Ok(out)
+    filtered_rows(
+        conn,
+        "SELECT prd_id, requirement_id, revision, text, status,
+                superseded_at_revision, content_event_id, recorded_at
+         FROM prd_requirements",
+        &[
+            ("prd_id", prd_id.map(PrdId::as_str)),
+            ("status", active_only.then_some("active")),
+        ],
+        "prd_id ASC, requirement_id ASC, revision ASC",
+        parse_prd_requirement_row,
+    )
 }
 
-#[allow(clippy::type_complexity)]
-fn read_raw_prd_requirement_row(
-    r: &Row<'_>,
-) -> rusqlite::Result<(
-    String,
-    String,
-    i64,
-    String,
-    String,
-    Option<i64>,
-    String,
-    String,
-)> {
-    Ok((
-        r.get(0)?,
-        r.get(1)?,
-        r.get(2)?,
-        r.get(3)?,
-        r.get(4)?,
-        r.get(5)?,
-        r.get(6)?,
-        r.get(7)?,
-    ))
-}
+fn parse_prd_requirement_row(row: &Row<'_>) -> Result<PrdRequirementView, StoreError> {
+    let prd_id: String = row.get(0)?;
+    let requirement_id = row.get(1)?;
+    let revision = row.get(2)?;
+    let text = row.get(3)?;
+    let status: String = row.get(4)?;
+    let superseded: Option<i64> = row.get(5)?;
+    let content_event_id: String = row.get(6)?;
+    let recorded_at: String = row.get(7)?;
 
-#[allow(clippy::type_complexity)]
-fn decode_prd_requirement_row(
-    row: (
-        String,
-        String,
-        i64,
-        String,
-        String,
-        Option<i64>,
-        String,
-        String,
-    ),
-) -> Result<PrdRequirementView, StoreError> {
-    let status = match row.4.as_str() {
+    let status = match status.as_str() {
         "active" => PrdRequirementStatus::Active,
         "superseded" => PrdRequirementStatus::Superseded,
         other => {
@@ -4120,74 +3459,18 @@ fn decode_prd_requirement_row(
             )));
         }
     };
-    let superseded_at_revision = match row.5 {
-        Some(v) => Some(decode_non_negative_u64(
-            v,
-            "prd_requirements.superseded_at_revision",
-        )?),
-        None => None,
-    };
+    let superseded_at_revision = superseded
+        .map(|v| decode_non_negative_u64(v, "prd_requirements.superseded_at_revision"))
+        .transpose()?;
     Ok(PrdRequirementView {
-        prd_id: PrdId::new(row.0)?,
-        requirement_id: row.1,
-        revision: decode_non_negative_u64(row.2, "prd_requirements.revision")?,
-        text: row.3,
+        prd_id: PrdId::new(prd_id)?,
+        requirement_id,
+        revision: decode_non_negative_u64(revision, "prd_requirements.revision")?,
+        text,
         status,
         superseded_at_revision,
-        content_event_id: EventId::new(row.6)?,
-        recorded_at: Timestamp::parse_rfc3339_z(&row.7)?,
-    })
-}
-
-struct RawTaskRow {
-    unplanned: bool,
-    closing_review: bool,
-    task_id: String,
-    prd_id: String,
-    title: String,
-    description: String,
-    priority: String,
-    task_type: String,
-    revision: i64,
-    status: String,
-    acceptance_criteria_json: String,
-    verification_contract_json: String,
-    depends_on_json: String,
-    conflict_files_json: String,
-    conflict_groups_json: String,
-    active_claim_id: Option<String>,
-    block_reason: Option<String>,
-    closure_resolution: Option<String>,
-    approved_prd_revision: Option<i64>,
-    resubmission_required_revision: Option<i64>,
-    created_at: String,
-    updated_at: String,
-}
-
-fn read_raw_task_row(r: &Row<'_>) -> rusqlite::Result<RawTaskRow> {
-    Ok(RawTaskRow {
-        unplanned: r.get(17)?,
-        closing_review: r.get::<_, i64>(20)? != 0,
-        task_id: r.get(0)?,
-        prd_id: r.get(1)?,
-        title: r.get(2)?,
-        description: r.get(3)?,
-        priority: r.get(4)?,
-        revision: r.get(5)?,
-        status: r.get(6)?,
-        acceptance_criteria_json: r.get(7)?,
-        verification_contract_json: r.get(8)?,
-        depends_on_json: r.get(9)?,
-        conflict_files_json: r.get(10)?,
-        conflict_groups_json: r.get(11)?,
-        active_claim_id: r.get(12)?,
-        block_reason: r.get(13)?,
-        closure_resolution: r.get(14)?,
-        approved_prd_revision: r.get(18)?,
-        resubmission_required_revision: r.get(19)?,
-        task_type: r.get(21)?,
-        created_at: r.get(15)?,
-        updated_at: r.get(16)?,
+        content_event_id: EventId::new(content_event_id)?,
+        recorded_at: Timestamp::parse_rfc3339_z(&recorded_at)?,
     })
 }
 
@@ -4197,162 +3480,131 @@ pub(crate) fn list_tasks_for_prd(
 ) -> Result<Vec<TaskView>, StoreError> {
     let cols = task_select_columns(conn)?;
     let sql = format!("SELECT {cols} FROM tasks WHERE prd_id = ?1 ORDER BY task_id ASC");
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![prd_id.as_str()], read_raw_task_row)?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(decode_task_row(row?)?);
-    }
-    Ok(out)
+    collect_rows(conn, &sql, [prd_id.as_str()], parse_task_row)
 }
 pub(crate) fn load_task(conn: &Connection, task_id: &TaskId) -> Result<TaskView, StoreError> {
     let cols = task_select_columns(conn)?;
     let sql = format!("SELECT {cols} FROM tasks WHERE task_id = ?1");
-    let row = conn
-        .query_row(&sql, params![task_id.as_str()], read_raw_task_row)
-        .optional()?
-        .ok_or_else(|| StoreError::NotFound {
+    optional_row(conn, &sql, [task_id.as_str()], parse_task_row)?.ok_or_else(|| {
+        StoreError::NotFound {
             kind: "Task",
             id: task_id.to_string(),
-        })?;
-    decode_task_row(row)
+        }
+    })
 }
 
 pub(crate) fn list_tasks(conn: &Connection) -> Result<Vec<TaskView>, StoreError> {
     let cols = task_select_columns(conn)?;
     let sql = format!("SELECT {cols} FROM tasks ORDER BY task_id ASC");
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], read_raw_task_row)?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(decode_task_row(row?)?);
-    }
-    Ok(out)
+    collect_rows(conn, &sql, [], parse_task_row)
 }
 
-fn decode_task_row(row: RawTaskRow) -> Result<TaskView, StoreError> {
-    let priority = TaskPriority::parse_str(&row.priority).ok_or_else(|| {
+fn parse_task_row(r: &Row<'_>) -> Result<TaskView, StoreError> {
+    let unplanned: bool = r.get(17)?;
+    let closing_review: bool = r.get::<_, i64>(20)? != 0;
+    let task_id: String = r.get(0)?;
+    let prd_id: String = r.get(1)?;
+    let title: String = r.get(2)?;
+    let description: String = r.get(3)?;
+    let priority: String = r.get(4)?;
+    let revision: i64 = r.get(5)?;
+    let status: String = r.get(6)?;
+    let acceptance_criteria_json: String = r.get(7)?;
+    let verification_contract_json: String = r.get(8)?;
+    let depends_on_json: String = r.get(9)?;
+    let conflict_files_json: String = r.get(10)?;
+    let conflict_groups_json: String = r.get(11)?;
+    let active_claim_id: Option<String> = r.get(12)?;
+    let block_reason: Option<String> = r.get(13)?;
+    let closure_resolution: Option<String> = r.get(14)?;
+    let approved_prd_revision: Option<i64> = r.get(18)?;
+    let resubmission_required_revision: Option<i64> = r.get(19)?;
+    let task_type: String = r.get(21)?;
+    let created_at: String = r.get(15)?;
+    let updated_at: String = r.get(16)?;
+
+    let priority = TaskPriority::parse_str(&priority).ok_or_else(|| {
         StoreError::InvalidSchema(format!(
-            "unknown task priority in SQLite projection: {:?}",
-            row.priority
+            "unknown task priority in SQLite projection: {priority:?}"
         ))
     })?;
-    let revision = decode_non_negative_u64(row.revision, "tasks.revision")?;
+    let revision = decode_non_negative_u64(revision, "tasks.revision")?;
     if revision == 0 {
         return Err(StoreError::InvalidSchema(
             "tasks.revision must be >= 1".to_owned(),
         ));
     }
-    let acceptance_criteria: Vec<String> = serde_json::from_str(&row.acceptance_criteria_json)?;
+    let acceptance_criteria: Vec<String> = serde_json::from_str(&acceptance_criteria_json)?;
     let verification_contract: VerificationContract =
-        serde_json::from_str(&row.verification_contract_json)?;
-    let depends_on: Vec<TaskId> = serde_json::from_str(&row.depends_on_json)?;
-    let conflict_files: Vec<String> = serde_json::from_str(&row.conflict_files_json)?;
-    let conflict_groups: Vec<String> = serde_json::from_str(&row.conflict_groups_json)?;
-    let active_claim_id = match row.active_claim_id {
-        Some(c) => Some(ClaimId::new(c)?),
-        None => None,
-    };
-    let closure_resolution = match row.closure_resolution {
-        Some(raw) => Some(serde_json::from_str::<ClosureResolution>(&raw)?),
-        None => None,
-    };
-    let task_type = anvil_core::TaskType::parse(&row.task_type).ok_or_else(|| {
-        StoreError::InvalidSchema(format!(
-            "tasks.task_type has invalid value `{}`",
-            row.task_type
-        ))
+        serde_json::from_str(&verification_contract_json)?;
+    let depends_on: Vec<TaskId> = serde_json::from_str(&depends_on_json)?;
+    let conflict_files: Vec<String> = serde_json::from_str(&conflict_files_json)?;
+    let conflict_groups: Vec<String> = serde_json::from_str(&conflict_groups_json)?;
+    let active_claim_id = active_claim_id.map(ClaimId::new).transpose()?;
+    let closure_resolution = closure_resolution
+        .as_deref()
+        .map(serde_json::from_str::<ClosureResolution>)
+        .transpose()?;
+    let task_type = anvil_core::TaskType::parse(&task_type).ok_or_else(|| {
+        StoreError::InvalidSchema(format!("tasks.task_type has invalid value `{task_type}`"))
     })?;
     Ok(TaskView {
-        unplanned: row.unplanned,
-        closing_review: row.closing_review,
-        task_id: TaskId::new(row.task_id)?,
-        prd_id: PrdId::new(row.prd_id)?,
-        title: row.title,
-        description: row.description,
+        unplanned,
+        closing_review,
+        task_id: TaskId::new(task_id)?,
+        prd_id: PrdId::new(prd_id)?,
+        title,
+        description,
         priority,
         task_type,
         revision,
-        status: parse_task_status(&row.status)?,
+        status: parse_task_status(&status)?,
         acceptance_criteria,
         verification_contract,
         depends_on,
         conflict_files,
         conflict_groups,
         active_claim_id,
-        block_reason: row.block_reason,
+        block_reason,
         closure_resolution,
-        approved_prd_revision: row
-            .approved_prd_revision
+        approved_prd_revision: approved_prd_revision
             .map(|v| decode_non_negative_u64(v, "tasks.approved_prd_revision"))
             .transpose()?,
-        resubmission_required_revision: row
-            .resubmission_required_revision
+        resubmission_required_revision: resubmission_required_revision
             .map(|v| decode_non_negative_u64(v, "tasks.resubmission_required_revision"))
             .transpose()?,
-        created_at: Timestamp::parse_rfc3339_z(&row.created_at)?,
-        updated_at: Timestamp::parse_rfc3339_z(&row.updated_at)?,
+        created_at: Timestamp::parse_rfc3339_z(&created_at)?,
+        updated_at: Timestamp::parse_rfc3339_z(&updated_at)?,
     })
 }
 
-struct RawClaimRow {
-    claim_id: String,
-    task_id: String,
-    prd_id: String,
-    holder: String,
-    status: String,
-    generation: i64,
-    harness_name: Option<String>,
-    session_id: Option<String>,
-    session_tag: Option<String>,
-    worktree_kind: Option<String>,
-    branch: Option<String>,
-    claimed_at: String,
-    lease_expires_at: String,
-    max_expires_at: String,
-    last_progress_seq: i64,
-    last_renewed_progress_seq: i64,
-    renewed_count: i64,
-    conflict_files_json: String,
-    conflict_groups_json: String,
-    updated_at: String,
-    git_context_json: Option<String>,
-    host_id: Option<String>,
-    os: Option<String>,
-    arch: Option<String>,
-}
+fn parse_claim_row(r: &Row<'_>) -> Result<ClaimView, StoreError> {
+    let claim_id: String = r.get(0)?;
+    let task_id: String = r.get(1)?;
+    let prd_id: String = r.get(2)?;
+    let holder: String = r.get(3)?;
+    let status: String = r.get(4)?;
+    let generation: i64 = r.get(5)?;
+    let harness_name: Option<String> = r.get(6)?;
+    let session_id: Option<String> = r.get(7)?;
+    let session_tag: Option<String> = r.get(8)?;
+    let worktree_kind: Option<String> = r.get(9)?;
+    let branch: Option<String> = r.get(10)?;
+    let claimed_at: String = r.get(11)?;
+    let lease_expires_at: String = r.get(12)?;
+    let max_expires_at: String = r.get(13)?;
+    let last_progress_seq: i64 = r.get(14)?;
+    let last_renewed_progress_seq: i64 = r.get(15)?;
+    let renewed_count: i64 = r.get(16)?;
+    let conflict_files_json: String = r.get(17)?;
+    let conflict_groups_json: String = r.get(18)?;
+    let updated_at: String = r.get(19)?;
+    let git_context_json: Option<String> = r.get(20)?;
+    let host_id: Option<String> = r.get(21)?;
+    let os: Option<String> = r.get(22)?;
+    let arch: Option<String> = r.get(23)?;
 
-fn read_raw_claim_row(r: &Row<'_>) -> rusqlite::Result<RawClaimRow> {
-    Ok(RawClaimRow {
-        claim_id: r.get(0)?,
-        task_id: r.get(1)?,
-        prd_id: r.get(2)?,
-        holder: r.get(3)?,
-        status: r.get(4)?,
-        generation: r.get(5)?,
-        harness_name: r.get(6)?,
-        session_id: r.get(7)?,
-        session_tag: r.get(8)?,
-        worktree_kind: r.get(9)?,
-        branch: r.get(10)?,
-        claimed_at: r.get(11)?,
-        lease_expires_at: r.get(12)?,
-        max_expires_at: r.get(13)?,
-        last_progress_seq: r.get(14)?,
-        last_renewed_progress_seq: r.get(15)?,
-        renewed_count: r.get(16)?,
-        conflict_files_json: r.get(17)?,
-        conflict_groups_json: r.get(18)?,
-        updated_at: r.get(19)?,
-        git_context_json: r.get(20)?,
-        host_id: r.get(21)?,
-        os: r.get(22)?,
-        arch: r.get(23)?,
-    })
-}
-
-fn decode_claim_row(row: RawClaimRow) -> Result<ClaimView, StoreError> {
-    let worktree_kind = match row.worktree_kind {
+    let worktree_kind = match worktree_kind {
         Some(raw) => Some(WorktreeKind::parse_str(&raw).ok_or_else(|| {
             StoreError::InvalidSchema(format!(
                 "unknown worktree_kind in SQLite projection: {raw:?}"
@@ -4361,54 +3613,48 @@ fn decode_claim_row(row: RawClaimRow) -> Result<ClaimView, StoreError> {
         None => None,
     };
     Ok(ClaimView {
-        claim_id: ClaimId::new(row.claim_id)?,
-        task_id: TaskId::new(row.task_id)?,
-        prd_id: PrdId::new(row.prd_id)?,
-        holder: ActorId::new(row.holder)?,
-        status: parse_claim_status(&row.status)?,
-        generation: decode_non_negative_u64(row.generation, "claims.generation")?,
-        harness_name: row.harness_name,
-        session_id: row.session_id,
-        session_tag: row.session_tag,
+        claim_id: ClaimId::new(claim_id)?,
+        task_id: TaskId::new(task_id)?,
+        prd_id: PrdId::new(prd_id)?,
+        holder: ActorId::new(holder)?,
+        status: parse_claim_status(&status)?,
+        generation: decode_non_negative_u64(generation, "claims.generation")?,
+        harness_name,
+        session_id,
+        session_tag,
         worktree_kind,
-        branch: row.branch,
-        git_context: row
-            .git_context_json
+        branch,
+        git_context: git_context_json
             .as_deref()
             .map(serde_json::from_str)
             .transpose()?,
-        host_id: row.host_id.map(anvil_core::HostId::new).transpose()?,
-        os: row.os,
-        arch: row.arch,
-        claimed_at: Timestamp::parse_rfc3339_z(&row.claimed_at)?,
-        lease_expires_at: Timestamp::parse_rfc3339_z(&row.lease_expires_at)?,
-        max_expires_at: Timestamp::parse_rfc3339_z(&row.max_expires_at)?,
-        last_progress_seq: decode_non_negative_u64(
-            row.last_progress_seq,
-            "claims.last_progress_seq",
-        )?,
+        host_id: host_id.map(anvil_core::HostId::new).transpose()?,
+        os,
+        arch,
+        claimed_at: Timestamp::parse_rfc3339_z(&claimed_at)?,
+        lease_expires_at: Timestamp::parse_rfc3339_z(&lease_expires_at)?,
+        max_expires_at: Timestamp::parse_rfc3339_z(&max_expires_at)?,
+        last_progress_seq: decode_non_negative_u64(last_progress_seq, "claims.last_progress_seq")?,
         last_renewed_progress_seq: decode_non_negative_u64(
-            row.last_renewed_progress_seq,
+            last_renewed_progress_seq,
             "claims.last_renewed_progress_seq",
         )?,
-        renewed_count: decode_non_negative_u64(row.renewed_count, "claims.renewed_count")?,
-        conflict_files: serde_json::from_str(&row.conflict_files_json)?,
-        conflict_groups: serde_json::from_str(&row.conflict_groups_json)?,
-        updated_at: Timestamp::parse_rfc3339_z(&row.updated_at)?,
+        renewed_count: decode_non_negative_u64(renewed_count, "claims.renewed_count")?,
+        conflict_files: serde_json::from_str(&conflict_files_json)?,
+        conflict_groups: serde_json::from_str(&conflict_groups_json)?,
+        updated_at: Timestamp::parse_rfc3339_z(&updated_at)?,
     })
 }
 
 pub(crate) fn load_claim(conn: &Connection, claim_id: &ClaimId) -> Result<ClaimView, StoreError> {
     let cols = claim_select_columns(&schema::table_column_names(conn, "claims")?);
     let sql = format!("SELECT {cols} FROM claims c WHERE claim_id = ?1");
-    let row = conn
-        .query_row(&sql, params![claim_id.as_str()], read_raw_claim_row)
-        .optional()?
-        .ok_or_else(|| StoreError::NotFound {
+    optional_row(conn, &sql, [claim_id.as_str()], parse_claim_row)?.ok_or_else(|| {
+        StoreError::NotFound {
             kind: "Claim",
             id: claim_id.to_string(),
-        })?;
-    decode_claim_row(row)
+        }
+    })
 }
 
 pub(crate) fn latest_claim_for_task(
@@ -4430,10 +3676,7 @@ pub(crate) fn latest_claim_for_task(
     let sql = format!(
         "SELECT {cols} FROM claims c WHERE task_id = ?1{checkout_filter} ORDER BY generation DESC LIMIT 1"
     );
-    conn.query_row(&sql, params![task_id.as_str()], read_raw_claim_row)
-        .optional()?
-        .map(decode_claim_row)
-        .transpose()
+    optional_row(conn, &sql, [task_id.as_str()], parse_claim_row)
 }
 
 /// Compare a planned or recorded checkout against a live Git reservation.
@@ -4498,71 +3741,55 @@ pub(crate) fn check_checkout_available(
 pub(crate) fn list_claims(conn: &Connection) -> Result<Vec<ClaimView>, StoreError> {
     let cols = claim_select_columns(&schema::table_column_names(conn, "claims")?);
     let sql = format!("SELECT {cols} FROM claims c ORDER BY claim_id ASC");
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], read_raw_claim_row)?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(decode_claim_row(row?)?);
-    }
-    Ok(out)
+    collect_rows(conn, &sql, [], parse_claim_row)
 }
 
 pub(crate) fn list_conflict_locks(conn: &Connection) -> Result<Vec<ConflictLockView>, StoreError> {
-    let mut stmt = conn.prepare(
+    collect_rows(
+        conn,
         "SELECT file_path, claim_id, task_id, prd_id
          FROM conflict_locks ORDER BY file_path ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (file_path, claim_id, task_id, prd_id) = row?;
-        out.push(ConflictLockView {
-            file_path,
-            claim_id: ClaimId::new(claim_id)?,
-            task_id: TaskId::new(task_id)?,
-            prd_id: PrdId::new(prd_id)?,
-        });
-    }
-    Ok(out)
+        [],
+        |row| {
+            let file_path: String = row.get(0)?;
+            let claim_id: String = row.get(1)?;
+            let task_id: String = row.get(2)?;
+            let prd_id: String = row.get(3)?;
+            Ok(ConflictLockView {
+                file_path,
+                claim_id: ClaimId::new(claim_id)?,
+                task_id: TaskId::new(task_id)?,
+                prd_id: PrdId::new(prd_id)?,
+            })
+        },
+    )
 }
 
 pub(crate) fn list_progress_entries(conn: &Connection) -> Result<Vec<ProgressView>, StoreError> {
-    let mut stmt = conn.prepare(
+    collect_rows(
+        conn,
         "SELECT seq, claim_id, task_id, phase, summary, files_touched_json, recorded_at
          FROM progress_entries ORDER BY seq ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, String>(6)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (seq, claim_id, task_id, phase, summary, files_json, recorded_at) = row?;
-        out.push(ProgressView {
-            seq: decode_non_negative_u64(seq, "progress_entries.seq")?,
-            claim_id: ClaimId::new(claim_id)?,
-            task_id: TaskId::new(task_id)?,
-            phase,
-            summary,
-            files_touched: serde_json::from_str(&files_json)?,
-            recorded_at: Timestamp::parse_rfc3339_z(&recorded_at)?,
-        });
-    }
-    Ok(out)
+        [],
+        |row| {
+            let seq: i64 = row.get(0)?;
+            let claim_id: String = row.get(1)?;
+            let task_id: String = row.get(2)?;
+            let phase: String = row.get(3)?;
+            let summary: String = row.get(4)?;
+            let files_json: String = row.get(5)?;
+            let recorded_at: String = row.get(6)?;
+            Ok(ProgressView {
+                seq: decode_non_negative_u64(seq, "progress_entries.seq")?,
+                claim_id: ClaimId::new(claim_id)?,
+                task_id: TaskId::new(task_id)?,
+                phase,
+                summary,
+                files_touched: serde_json::from_str(&files_json)?,
+                recorded_at: Timestamp::parse_rfc3339_z(&recorded_at)?,
+            })
+        },
+    )
 }
 
 pub(crate) fn list_evidence_records(
@@ -4570,26 +3797,18 @@ pub(crate) fn list_evidence_records(
 ) -> Result<Vec<EvidenceRecordView>, StoreError> {
     let cols = task_evidence_select_columns(&schema::table_column_names(conn, "task_evidence")?);
     let sql = format!("SELECT {cols} FROM task_evidence ORDER BY seq ASC, kind ASC, proof_id ASC");
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, String>(6)?,
-            r.get::<_, Option<String>>(7)?,
-            r.get::<_, Option<String>>(8)?,
-            r.get::<_, Option<String>>(9)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (seq, task_id, claim_id, kind, proof_id, payload_json, recorded_at, host_id, os, arch) =
-            row?;
-        out.push(EvidenceRecordView {
+    collect_rows(conn, &sql, [], |row| {
+        let seq: i64 = row.get(0)?;
+        let task_id: String = row.get(1)?;
+        let claim_id: String = row.get(2)?;
+        let kind: String = row.get(3)?;
+        let proof_id: String = row.get(4)?;
+        let payload_json: String = row.get(5)?;
+        let recorded_at: String = row.get(6)?;
+        let host_id: Option<String> = row.get(7)?;
+        let os: Option<String> = row.get(8)?;
+        let arch: Option<String> = row.get(9)?;
+        Ok(EvidenceRecordView {
             seq: decode_non_negative_u64(seq, "task_evidence.seq")?,
             task_id: TaskId::new(task_id)?,
             claim_id: ClaimId::new(claim_id)?,
@@ -4600,9 +3819,8 @@ pub(crate) fn list_evidence_records(
             os,
             arch,
             recorded_at: Timestamp::parse_rfc3339_z(&recorded_at)?,
-        });
-    }
-    Ok(out)
+        })
+    })
 }
 
 pub(crate) fn list_evidence_attempts(
@@ -4612,94 +3830,36 @@ pub(crate) fn list_evidence_attempts(
 ) -> Result<Vec<EvidenceAttemptView>, StoreError> {
     let cols =
         evidence_attempt_select_columns(&schema::table_column_names(conn, "evidence_attempts")?);
-    let mut out = Vec::new();
-    match (task_id, claim_id) {
-        (Some(tid), Some(cid)) => {
-            let sql = format!(
-                "SELECT {cols} FROM evidence_attempts WHERE task_id = ?1 AND claim_id = ?2 ORDER BY seq ASC"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(
-                params![tid.as_str(), cid.as_str()],
-                read_raw_evidence_attempt_row,
-            )?;
-            for row in rows {
-                out.push(decode_evidence_attempt_row(row?)?);
-            }
-        }
-        (Some(tid), None) => {
-            let sql =
-                format!("SELECT {cols} FROM evidence_attempts WHERE task_id = ?1 ORDER BY seq ASC");
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![tid.as_str()], read_raw_evidence_attempt_row)?;
-            for row in rows {
-                out.push(decode_evidence_attempt_row(row?)?);
-            }
-        }
-        (None, Some(cid)) => {
-            let sql = format!(
-                "SELECT {cols} FROM evidence_attempts WHERE claim_id = ?1 ORDER BY seq ASC"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![cid.as_str()], read_raw_evidence_attempt_row)?;
-            for row in rows {
-                out.push(decode_evidence_attempt_row(row?)?);
-            }
-        }
-        (None, None) => {
-            let sql = format!("SELECT {cols} FROM evidence_attempts ORDER BY seq ASC");
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map([], read_raw_evidence_attempt_row)?;
-            for row in rows {
-                out.push(decode_evidence_attempt_row(row?)?);
-            }
-        }
-    }
-    Ok(out)
+    filtered_rows(
+        conn,
+        &format!("SELECT {cols} FROM evidence_attempts"),
+        &[
+            ("task_id", task_id.map(TaskId::as_str)),
+            ("claim_id", claim_id.map(ClaimId::as_str)),
+        ],
+        "seq ASC",
+        parse_evidence_attempt_row,
+    )
 }
 
-struct RawEvidenceAttemptRow {
-    seq: i64,
-    attempt_id: String,
-    task_id: String,
-    claim_id: String,
-    command: String,
-    exit_code: i32,
-    passed: i64,
-    duration_ms: i64,
-    stdout_sha256: String,
-    stderr_sha256: String,
-    working_dir_rel: Option<String>,
-    recorded_at: String,
-    host_id: Option<String>,
-    os: Option<String>,
-    arch: Option<String>,
-}
+fn parse_evidence_attempt_row(r: &Row<'_>) -> Result<EvidenceAttemptView, StoreError> {
+    let seq: i64 = r.get(0)?;
+    let attempt_id: String = r.get(1)?;
+    let task_id: String = r.get(2)?;
+    let claim_id: String = r.get(3)?;
+    let command: String = r.get(4)?;
+    let exit_code: i32 = r.get(5)?;
+    let passed: i64 = r.get(6)?;
+    let duration_ms: i64 = r.get(7)?;
+    let stdout_sha256: String = r.get(8)?;
+    let stderr_sha256: String = r.get(9)?;
+    let working_dir_rel: Option<String> = r.get(10)?;
+    let recorded_at: String = r.get(11)?;
+    let host_id: Option<String> = r.get(12)?;
+    let os: Option<String> = r.get(13)?;
+    let arch: Option<String> = r.get(14)?;
 
-fn read_raw_evidence_attempt_row(r: &Row<'_>) -> rusqlite::Result<RawEvidenceAttemptRow> {
-    Ok(RawEvidenceAttemptRow {
-        seq: r.get(0)?,
-        attempt_id: r.get(1)?,
-        task_id: r.get(2)?,
-        claim_id: r.get(3)?,
-        command: r.get(4)?,
-        exit_code: r.get(5)?,
-        passed: r.get(6)?,
-        duration_ms: r.get(7)?,
-        stdout_sha256: r.get(8)?,
-        stderr_sha256: r.get(9)?,
-        working_dir_rel: r.get(10)?,
-        recorded_at: r.get(11)?,
-        host_id: r.get(12)?,
-        os: r.get(13)?,
-        arch: r.get(14)?,
-    })
-}
-
-fn decode_evidence_attempt_row(
-    row: RawEvidenceAttemptRow,
-) -> Result<EvidenceAttemptView, StoreError> {
-    let passed = match row.passed {
+    let passed = match passed {
         0 => false,
         1 => true,
         other => {
@@ -4709,58 +3869,50 @@ fn decode_evidence_attempt_row(
         }
     };
     Ok(EvidenceAttemptView {
-        seq: decode_non_negative_u64(row.seq, "evidence_attempts.seq")?,
-        attempt_id: ProofId::new(row.attempt_id)?,
-        task_id: TaskId::new(row.task_id)?,
-        claim_id: ClaimId::new(row.claim_id)?,
-        command: row.command,
-        exit_code: row.exit_code,
+        seq: decode_non_negative_u64(seq, "evidence_attempts.seq")?,
+        attempt_id: ProofId::new(attempt_id)?,
+        task_id: TaskId::new(task_id)?,
+        claim_id: ClaimId::new(claim_id)?,
+        command,
+        exit_code,
         passed,
-        duration_ms: decode_non_negative_u64(row.duration_ms, "evidence_attempts.duration_ms")?,
-        stdout_sha256: row.stdout_sha256,
-        stderr_sha256: row.stderr_sha256,
-        working_dir_rel: row.working_dir_rel,
-        host_id: row.host_id.map(anvil_core::HostId::new).transpose()?,
-        os: row.os,
-        arch: row.arch,
-        recorded_at: Timestamp::parse_rfc3339_z(&row.recorded_at)?,
+        duration_ms: decode_non_negative_u64(duration_ms, "evidence_attempts.duration_ms")?,
+        stdout_sha256,
+        stderr_sha256,
+        working_dir_rel,
+        host_id: host_id.map(anvil_core::HostId::new).transpose()?,
+        os,
+        arch,
+        recorded_at: Timestamp::parse_rfc3339_z(&recorded_at)?,
     })
 }
 
 pub(crate) fn list_events_index(conn: &Connection) -> Result<Vec<EventIndexView>, StoreError> {
-    let mut stmt = conn.prepare(
+    collect_rows(
+        conn,
         "SELECT seq, event_id, parent_id, timestamp, actor, action, payload_json
          FROM events_index ORDER BY seq ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, String>(6)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (seq, event_id, parent_id, timestamp, actor, action, payload_json) = row?;
-        let parent_id = match parent_id {
-            Some(p) => Some(EventId::new(p)?),
-            None => None,
-        };
-        out.push(EventIndexView {
-            seq: decode_non_negative_u64(seq, "events_index.seq")?,
-            event_id: EventId::new(event_id)?,
-            parent_id,
-            timestamp: Timestamp::parse_rfc3339_z(&timestamp)?,
-            actor: ActorId::new(actor)?,
-            action,
-            payload_json,
-        });
-    }
-    Ok(out)
+        [],
+        |row| {
+            let seq: i64 = row.get(0)?;
+            let event_id: String = row.get(1)?;
+            let parent_id: Option<String> = row.get(2)?;
+            let timestamp: String = row.get(3)?;
+            let actor: String = row.get(4)?;
+            let action: String = row.get(5)?;
+            let payload_json: String = row.get(6)?;
+            let parent_id = parent_id.map(EventId::new).transpose()?;
+            Ok(EventIndexView {
+                seq: decode_non_negative_u64(seq, "events_index.seq")?,
+                event_id: EventId::new(event_id)?,
+                parent_id,
+                timestamp: Timestamp::parse_rfc3339_z(&timestamp)?,
+                actor: ActorId::new(actor)?,
+                action,
+                payload_json,
+            })
+        },
+    )
 }
 
 pub(crate) fn load_task_transition_context(
@@ -4989,13 +4141,11 @@ fn filter_active_claims(
          ORDER BY c.claim_id ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], |row| {
-        Ok((read_raw_claim_row(row)?, row.get::<_, bool>("reapable")?))
-    })?;
+    let mut rows = stmt.query([])?;
     let mut out = Vec::new();
-    for row in rows {
-        let (raw, reapable) = row?;
-        let claim = decode_claim_row(raw)?;
+    while let Some(row) = rows.next()? {
+        let claim = parse_claim_row(row)?;
+        let reapable: bool = row.get("reapable")?;
         let expired = claim.lease_expires_at <= now || claim.max_expires_at <= now;
         if (reapable && expired) == stale {
             out.push(claim);
@@ -5111,6 +4261,19 @@ fn row_to_check_result(row: &Row<'_>) -> Result<CheckResultView, StoreError> {
     })
 }
 
+const PENDING_CHECK_SELECT: &str =
+    "SELECT check_id, task_id, claim_id, commit_sha, tree_sha, commands_json,
+                status, worker_attempts, worker_pid, fresh, queued_at, updated_at, last_event_seq
+         FROM pending_checks";
+
+pub(crate) fn pending_check(
+    conn: &Connection,
+    check_id: &str,
+) -> Result<Option<PendingCheckView>, StoreError> {
+    let sql = format!("{PENDING_CHECK_SELECT} WHERE check_id = ?1");
+    optional_row(conn, &sql, [check_id], row_to_pending_check)
+}
+
 pub(crate) fn list_pending_checks(
     conn: &Connection,
     task_id: Option<&TaskId>,
@@ -5118,32 +4281,13 @@ pub(crate) fn list_pending_checks(
     if !table_exists(conn, "pending_checks")? {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
-    if let Some(tid) = task_id {
-        let mut stmt = conn.prepare(
-            "SELECT check_id, task_id, claim_id, commit_sha, tree_sha, commands_json,
-                    status, worker_attempts, worker_pid, fresh, queued_at, updated_at, last_event_seq
-             FROM pending_checks
-             WHERE task_id = ?1
-             ORDER BY last_event_seq ASC, check_id ASC",
-        )?;
-        let mut rows = stmt.query(params![tid.as_str()])?;
-        while let Some(row) = rows.next()? {
-            out.push(row_to_pending_check(row)?);
-        }
-    } else {
-        let mut stmt = conn.prepare(
-            "SELECT check_id, task_id, claim_id, commit_sha, tree_sha, commands_json,
-                    status, worker_attempts, worker_pid, fresh, queued_at, updated_at, last_event_seq
-             FROM pending_checks
-             ORDER BY last_event_seq ASC, check_id ASC",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            out.push(row_to_pending_check(row)?);
-        }
-    }
-    Ok(out)
+    filtered_rows(
+        conn,
+        PENDING_CHECK_SELECT,
+        &[("task_id", task_id.map(TaskId::as_str))],
+        "last_event_seq ASC, check_id ASC",
+        row_to_pending_check,
+    )
 }
 
 pub(crate) fn list_check_results(
@@ -5155,32 +4299,13 @@ pub(crate) fn list_check_results(
     }
     let cols = crate::schema::table_column_names(conn, "check_results")?;
     let select_cols = check_results_select_columns(&cols);
-    let mut out = Vec::new();
-    if let Some(tid) = task_id {
-        let sql = format!(
-            "SELECT {select_cols}
-             FROM check_results
-             WHERE task_id = ?1
-             ORDER BY event_seq ASC, result_id ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query(params![tid.as_str()])?;
-        while let Some(row) = rows.next()? {
-            out.push(row_to_check_result(row)?);
-        }
-    } else {
-        let sql = format!(
-            "SELECT {select_cols}
-             FROM check_results
-             ORDER BY event_seq ASC, result_id ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            out.push(row_to_check_result(row)?);
-        }
-    }
-    Ok(out)
+    filtered_rows(
+        conn,
+        &format!("SELECT {select_cols} FROM check_results"),
+        &[("task_id", task_id.map(TaskId::as_str))],
+        "event_seq ASC, result_id ASC",
+        row_to_check_result,
+    )
 }
 
 pub(crate) fn find_reusable_pass(
@@ -5361,7 +4486,6 @@ pub(crate) fn list_task_labels(
     if !table_exists(conn, "task_labels")? {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
     let parse_row = |row: &rusqlite::Row<'_>| -> Result<TaskLabelView, StoreError> {
         let seq_i: i64 = row.get(0)?;
         let raw_tid: String = row.get(1)?;
@@ -5386,33 +4510,16 @@ pub(crate) fn list_task_labels(
             recorded_at: Timestamp::parse_rfc3339_z(&raw_ts)?,
         })
     };
-    if let Some(tid) = task_id {
-        let mut stmt = conn.prepare(
-            "SELECT seq, task_id, label, commit_sha, detail,
-                    replaced_check_old, replaced_check_new, review_command,
-                    recorded_by, recorded_at
-             FROM task_labels
-             WHERE task_id = ?1
-             ORDER BY seq ASC",
-        )?;
-        let mut rows = stmt.query(params![tid.as_str()])?;
-        while let Some(row) = rows.next()? {
-            out.push(parse_row(row)?);
-        }
-    } else {
-        let mut stmt = conn.prepare(
-            "SELECT seq, task_id, label, commit_sha, detail,
-                    replaced_check_old, replaced_check_new, review_command,
-                    recorded_by, recorded_at
-             FROM task_labels
-             ORDER BY seq ASC",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            out.push(parse_row(row)?);
-        }
-    }
-    Ok(out)
+    filtered_rows(
+        conn,
+        "SELECT seq, task_id, label, commit_sha, detail,
+                replaced_check_old, replaced_check_new, review_command,
+                recorded_by, recorded_at
+         FROM task_labels",
+        &[("task_id", task_id.map(TaskId::as_str))],
+        "seq ASC",
+        parse_row,
+    )
 }
 
 /// List recorded task landings (optionally filtered to `task_id`), ordered by `task_id ASC`.
@@ -5423,7 +4530,6 @@ pub(crate) fn list_task_landings(
     if !table_exists(conn, "task_landings")? {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
     let parse_row = |row: &rusqlite::Row<'_>| -> Result<TaskLandingView, StoreError> {
         let raw_tid: String = row.get(0)?;
         let commit_sha: Option<String> = row.get(1)?;
@@ -5481,15 +4587,12 @@ pub(crate) fn list_task_landings(
          {task_filter}{current_landing}
          ORDER BY task_id ASC"
     );
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = match task_id {
-        Some(id) => stmt.query(params![id.as_str()])?,
-        None => stmt.query([])?,
-    };
-    while let Some(row) = rows.next()? {
-        out.push(parse_row(row)?);
-    }
-    Ok(out)
+    collect_rows(
+        conn,
+        &sql,
+        rusqlite::params_from_iter(task_id.map(TaskId::as_str)),
+        parse_row,
+    )
 }
 
 const TASK_QUESTION_COLS: &str = "question_id, task_id, claim_id, asked_by, asked_at, question, assumption, blocked_task, branch, answer, answered_by, answered_at, disagrees, follow_up_task_id, event_seq";
@@ -5543,8 +4646,7 @@ pub(crate) fn get_task_question(
         return Ok(None);
     }
     let sql = format!("SELECT {TASK_QUESTION_COLS} FROM task_questions WHERE question_id = ?1");
-    let mut rows = collect_rows(conn, &sql, params![question_id], parse_task_question_row)?;
-    Ok(rows.pop())
+    optional_row(conn, &sql, params![question_id], parse_task_question_row)
 }
 
 /// List recorded task questions (optionally filtered to `task_id`), ordered by `(event_seq, question_id)`.
@@ -5555,20 +4657,13 @@ pub(crate) fn list_task_questions(
     if !table_exists(conn, "task_questions")? {
         return Ok(Vec::new());
     }
-    if let Some(tid) = task_id {
-        let sql = format!(
-            "SELECT {TASK_QUESTION_COLS} FROM task_questions
-             WHERE task_id = ?1
-             ORDER BY event_seq ASC, question_id ASC"
-        );
-        collect_rows(conn, &sql, params![tid.as_str()], parse_task_question_row)
-    } else {
-        let sql = format!(
-            "SELECT {TASK_QUESTION_COLS} FROM task_questions
-             ORDER BY event_seq ASC, question_id ASC"
-        );
-        collect_rows(conn, &sql, [], parse_task_question_row)
-    }
+    filtered_rows(
+        conn,
+        &format!("SELECT {TASK_QUESTION_COLS} FROM task_questions"),
+        &[("task_id", task_id.map(TaskId::as_str))],
+        "event_seq ASC, question_id ASC",
+        parse_task_question_row,
+    )
 }
 
 /// List unanswered task questions ordered by `(event_seq, question_id)`.
@@ -5914,21 +5009,6 @@ fn supersede_closing_reviews_for_task(
     Ok(())
 }
 
-fn collect_rows<T>(
-    conn: &Connection,
-    sql: &str,
-    params: impl rusqlite::Params,
-    parse: fn(&Row<'_>) -> Result<T, StoreError>,
-) -> Result<Vec<T>, StoreError> {
-    let mut stmt = conn.prepare(sql)?;
-    let mut rows = stmt.query(params)?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        out.push(parse(row)?);
-    }
-    Ok(out)
-}
-
 const CLOSING_REVIEW_COLS: &str = "review_id, prd_id, approved_revision, result_key, task_commits_json, integrated_commit, status, manual, reason, requirement_results_json, superseded_by_event_seq, created_at, updated_at, event_seq";
 const CLOSING_ATTEMPT_COLS: &str = "seq, review_id, prd_id, attempt_number, reviewer_spec, outcome, duration_ms, detail, recorded_by, recorded_at";
 const CLOSING_FINDING_COLS: &str = "finding_id, review_id, prd_id, title, user_impact, test_command, requirement_id, high_impact, test_commit_ref, status, status_reason, linked_task_id, disputed_reason, recorded_by, created_at, updated_at, event_seq";
@@ -6004,8 +5084,7 @@ pub(crate) fn get_closing_review_by_id(
         return Ok(None);
     }
     let sql = format!("SELECT {CLOSING_REVIEW_COLS} FROM closing_reviews WHERE review_id = ?1");
-    let mut rows = collect_rows(conn, &sql, params![review_id], parse_closing_review_row)?;
-    Ok(rows.pop())
+    optional_row(conn, &sql, params![review_id], parse_closing_review_row)
 }
 
 /// Look up the active (non-superseded) closing review for `(prd_id, result_key)`.
@@ -6023,13 +5102,12 @@ pub(crate) fn find_active_closing_review_by_result(
          ORDER BY event_seq DESC, review_id DESC
          LIMIT 1"
     );
-    let mut rows = collect_rows(
+    optional_row(
         conn,
         &sql,
         params![prd_id.as_str(), result_key],
         parse_closing_review_row,
-    )?;
-    Ok(rows.pop())
+    )
 }
 
 /// Verify whether a closing finding exists for `(review_id, finding_id, prd_id)`.
@@ -6062,20 +5140,13 @@ pub(crate) fn list_closing_reviews(
     if !table_exists(conn, "closing_reviews")? {
         return Ok(Vec::new());
     }
-    if let Some(pid) = prd_id {
-        let sql = format!(
-            "SELECT {CLOSING_REVIEW_COLS} FROM closing_reviews
-             WHERE prd_id = ?1
-             ORDER BY event_seq ASC, review_id ASC"
-        );
-        collect_rows(conn, &sql, params![pid.as_str()], parse_closing_review_row)
-    } else {
-        let sql = format!(
-            "SELECT {CLOSING_REVIEW_COLS} FROM closing_reviews
-             ORDER BY event_seq ASC, review_id ASC"
-        );
-        collect_rows(conn, &sql, [], parse_closing_review_row)
-    }
+    filtered_rows(
+        conn,
+        &format!("SELECT {CLOSING_REVIEW_COLS} FROM closing_reviews"),
+        &[("prd_id", prd_id.map(PrdId::as_str))],
+        "event_seq ASC, review_id ASC",
+        parse_closing_review_row,
+    )
 }
 
 /// Return the latest non-superseded closing review for `prd_id`, if any.
@@ -6092,13 +5163,12 @@ pub(crate) fn current_closing_review(
          ORDER BY event_seq DESC, review_id DESC
          LIMIT 1"
     );
-    let mut rows = collect_rows(
+    optional_row(
         conn,
         &sql,
         params![prd_id.as_str()],
         parse_closing_review_row,
-    )?;
-    Ok(rows.pop())
+    )
 }
 
 fn parse_closing_attempt_row(row: &Row<'_>) -> Result<ClosingReviewAttemptView, StoreError> {
@@ -6150,20 +5220,13 @@ pub(crate) fn list_closing_review_attempts(
     if !table_exists(conn, "closing_review_attempts")? {
         return Ok(Vec::new());
     }
-    if let Some(rid) = review_id {
-        let sql = format!(
-            "SELECT {CLOSING_ATTEMPT_COLS} FROM closing_review_attempts
-             WHERE review_id = ?1
-             ORDER BY seq ASC"
-        );
-        collect_rows(conn, &sql, params![rid], parse_closing_attempt_row)
-    } else {
-        let sql = format!(
-            "SELECT {CLOSING_ATTEMPT_COLS} FROM closing_review_attempts
-             ORDER BY seq ASC"
-        );
-        collect_rows(conn, &sql, [], parse_closing_attempt_row)
-    }
+    filtered_rows(
+        conn,
+        &format!("SELECT {CLOSING_ATTEMPT_COLS} FROM closing_review_attempts"),
+        &[("review_id", review_id)],
+        "seq ASC",
+        parse_closing_attempt_row,
+    )
 }
 
 fn parse_closing_finding_row(row: &Row<'_>) -> Result<ClosingFindingView, StoreError> {
@@ -6219,20 +5282,13 @@ pub(crate) fn list_closing_findings(
     if !table_exists(conn, "closing_findings")? {
         return Ok(Vec::new());
     }
-    if let Some(rid) = review_id {
-        let sql = format!(
-            "SELECT {CLOSING_FINDING_COLS} FROM closing_findings
-             WHERE review_id = ?1
-             ORDER BY event_seq ASC, finding_id ASC"
-        );
-        collect_rows(conn, &sql, params![rid], parse_closing_finding_row)
-    } else {
-        let sql = format!(
-            "SELECT {CLOSING_FINDING_COLS} FROM closing_findings
-             ORDER BY event_seq ASC, finding_id ASC"
-        );
-        collect_rows(conn, &sql, [], parse_closing_finding_row)
-    }
+    filtered_rows(
+        conn,
+        &format!("SELECT {CLOSING_FINDING_COLS} FROM closing_findings"),
+        &[("review_id", review_id)],
+        "event_seq ASC, finding_id ASC",
+        parse_closing_finding_row,
+    )
 }
 
 /// List linked closing findings for the affected tasks in event order.
@@ -6327,44 +5383,13 @@ pub(crate) fn list_closing_finding_tests(
     if !table_exists(conn, "closing_finding_tests")? {
         return Ok(Vec::new());
     }
-    match (review_id, finding_id) {
-        (Some(rid), Some(fid)) => {
-            let sql = format!(
-                "SELECT {CLOSING_FINDING_TEST_COLS} FROM closing_finding_tests
-                 WHERE review_id = ?1 AND finding_id = ?2
-                 ORDER BY seq ASC"
-            );
-            collect_rows(
-                conn,
-                &sql,
-                params![rid, fid],
-                parse_closing_finding_test_row,
-            )
-        }
-        (Some(rid), None) => {
-            let sql = format!(
-                "SELECT {CLOSING_FINDING_TEST_COLS} FROM closing_finding_tests
-                 WHERE review_id = ?1
-                 ORDER BY seq ASC"
-            );
-            collect_rows(conn, &sql, params![rid], parse_closing_finding_test_row)
-        }
-        (None, Some(fid)) => {
-            let sql = format!(
-                "SELECT {CLOSING_FINDING_TEST_COLS} FROM closing_finding_tests
-                 WHERE finding_id = ?1
-                 ORDER BY seq ASC"
-            );
-            collect_rows(conn, &sql, params![fid], parse_closing_finding_test_row)
-        }
-        (None, None) => {
-            let sql = format!(
-                "SELECT {CLOSING_FINDING_TEST_COLS} FROM closing_finding_tests
-                 ORDER BY seq ASC"
-            );
-            collect_rows(conn, &sql, [], parse_closing_finding_test_row)
-        }
-    }
+    filtered_rows(
+        conn,
+        &format!("SELECT {CLOSING_FINDING_TEST_COLS} FROM closing_finding_tests"),
+        &[("review_id", review_id), ("finding_id", finding_id)],
+        "seq ASC",
+        parse_closing_finding_test_row,
+    )
 }
 
 fn parse_closing_owner_decision_row(row: &Row<'_>) -> Result<ClosingOwnerDecisionView, StoreError> {
@@ -6406,18 +5431,11 @@ pub(crate) fn list_closing_owner_decisions(
     if !table_exists(conn, "closing_owner_decisions")? {
         return Ok(Vec::new());
     }
-    if let Some(rid) = review_id {
-        let sql = format!(
-            "SELECT {CLOSING_OWNER_DECISION_COLS} FROM closing_owner_decisions
-             WHERE review_id = ?1
-             ORDER BY seq ASC"
-        );
-        collect_rows(conn, &sql, params![rid], parse_closing_owner_decision_row)
-    } else {
-        let sql = format!(
-            "SELECT {CLOSING_OWNER_DECISION_COLS} FROM closing_owner_decisions
-             ORDER BY seq ASC"
-        );
-        collect_rows(conn, &sql, [], parse_closing_owner_decision_row)
-    }
+    filtered_rows(
+        conn,
+        &format!("SELECT {CLOSING_OWNER_DECISION_COLS} FROM closing_owner_decisions"),
+        &[("review_id", review_id)],
+        "seq ASC",
+        parse_closing_owner_decision_row,
+    )
 }
