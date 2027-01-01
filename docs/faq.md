@@ -4,11 +4,11 @@
 
 ### Where does Anvil State store my project's ledger?
 
-By default (`--layout home`), Anvil stores state outside your repository under `~/.anvil-rs/workspaces/<repo-key>/.anvil-rs/`. Every linked Git worktree shares that single ledger without dirtying `git status`. Run `anvil-rs status` to print the exact resolved directory, or pass `--layout local` during `anvil-rs init` for disposable sandboxes. See [Where State Lives](state-location.md).
+A [Central Hub](hub-mode.md) keeps the shared ledger on the server. A standalone project normally shares `~/.anvil-rs/workspaces/<repo-key>/.anvil-rs/` across worktrees. Run `anvil-rs status --json` to confirm your project. See [Where State Lives](state-location.md).
 
 ### Does `anvil-rs` make network calls or call an LLM API?
 
-No. The `anvil-cli` binary is CI-gated to exclude HTTP clients, OAuth stacks, and LLM SDKs. All state transitions, PRD parsing, worktree isolation, and automatic clean-copy checks run locally and deterministically.
+Standalone state tracking needs no server or model. A configured Hub client sends project requests to the Hub. Git may fetch the remote default branch during a claim. Checks, harnesses and an explicitly configured [closing reviewer](reference/configuration.md) may use external services.
 
 ## Coordination & proof
 
@@ -18,7 +18,7 @@ Every task declares its target files (`--file` on `anvil-rs add` or `**Likely fi
 
 ### How is automatic proof different from CI?
 
-Automatic proof (`anvil-rs submit --wait`) checks out the exact committed Git tree into an isolated clean copy on your machine and executes the task's planned checks itself before marking the task `done`. It catches unverified self-reports and dirty-tree passes immediately, while remote CI still verifies cross-OS matrices and repository branch protections. See [Automatic Proof](proof.md).
+In standalone mode, [automatic proof](proof.md) verifies the committed tree locally. A [Hub submission](hub-mode.md#work-from-a-client) runs checks in the claiming client's checkout and sends evidence for review. CI separately verifies the repository's required platforms and checks.
 
 ### Can an agent ask a question without stalling the whole queue?
 
@@ -36,4 +36,4 @@ Fail-closed defaults protect local state from accidental browser or network muta
 
 ### How do I back up and restore a workspace?
 
-Run `anvil-rs snapshot create` to take a warm SQLite online backup plus point-in-time `events.jsonl` and manifest without blocking writers. Restore into a fresh state directory with `anvil-rs snapshot restore <snapshot-path> --target-state-dir <fresh-state-dir>`.
+Run `anvil-rs snapshot create` on the machine holding the ledger, without a client `server` setting, to take a warm SQLite online backup plus point-in-time `events.jsonl` and manifest without blocking writers. Restore into a fresh state directory with `anvil-rs snapshot restore <snapshot-path> --target-state-dir <fresh-state-dir>`.

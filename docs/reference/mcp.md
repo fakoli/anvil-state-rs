@@ -4,11 +4,13 @@
 
 ## Quick Start
 
-Register the server automatically with `anvil-rs install <target> --write`, or launch it directly over stdio:
+Preview [agent setup](../installation.md#connect-a-coding-agent-harness) with `anvil-rs install codex --json`. Or have the agent launch the local stdio process from the project root.
 
 ```sh
-anvil-rs mcp --cwd /path/to/repo --harness codex
+anvil-rs mcp --cwd . --harness codex
 ```
+
+[Hub clients](../hub-mode.md#connect-a-client) use the same command. Only the local process contacts the Hub.
 
 Set `ANVIL_MCP_READ_ONLY=1` to enforce read-only mode (all mutating tools and `get_packet` lease renewals fail closed with `ReadOnlyClient`).
 
@@ -81,12 +83,9 @@ Always call `show_prd` first to capture `revision` and `source_sha256`, then pas
 
 ## Central Hub mode forwarding
 
-With no server configured, `anvil-rs mcp` runs locally without credentials. Set `--server`, `ANVIL_RS_SERVER` or `server` in the operator's `$ANVIL_RS_HOME/config.yaml` to forward all 12 tools to a Hub. Agents still connect over local stdio.
+The CLI and MCP process share [client credentials](configuration.md#hub-client-settings). Standalone projects need no key. An unavailable or unauthorized Hub stops the request without creating local project state.
 
-The CLI and MCP share key settings. Use an owner-only `api_key_file` for an HTTPS Hub. Only `http://127.0.0.1:<port>` accepts a client without a key, and a protected server still requires one. A read-only Hub refuses writes. Clients never retry a rejected key anonymously.
-
-- Local Git worktree isolation and `submit` verification commands still execute locally on the satellite machine while claims, conflict locks, and proof receipts commit to the Hub.
-- Unreachable or unauthorized Hub calls fail closed with typed errors (`hub_unreachable`, `hub_auth_failed`, `lease_expired`, `host_custody_mismatch`) and never create fallback local `.anvil-rs/` state.
+- Run checks and submit from the claiming host. The Hub records the claim and evidence for review.
 - Unsupported Hub-mode modifiers (`get_task` with `timeline: true`, `get_packet` with `renew`, `apply` with `claim`/`no_complete`/`landed`, and non-completion `submit` categories or check-contract overrides) fail closed with explicit unsupported-mode errors.
 
 See [Central Hub Mode](../hub-mode.md) for full operator configuration and troubleshooting.

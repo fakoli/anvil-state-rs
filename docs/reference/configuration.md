@@ -1,16 +1,12 @@
 # Configuration & Environment Reference
 
-Anvil State resolves configuration in strict precedence order: **CLI flags > project config > global config (`$ANVIL_RS_HOME/config.yaml`) > built-in defaults**. Unknown YAML keys fail closed (`deny_unknown_fields`).
+For ordinary settings, command flags override project configuration, then global configuration, then defaults. Anvil rejects unknown YAML keys. [Hub connection settings](#hub-client-settings) have separate rules.
 
 ## Quick Start
 
-Inspect effective configuration and workspace health at any time:
+Check local workspace health with `anvil-rs doctor --json`. For a configured Hub, use `anvil-rs status --json` to check the connection and project identity.
 
-```sh
-anvil-rs doctor --json
-```
-
-Minimal `$ANVIL_RS_HOME/config.yaml`:
+For example, in `$ANVIL_RS_HOME/config.yaml` (default `~/.anvil-rs/config.yaml`) you can set the following defaults.
 
 ```yaml
 state_layout: home
@@ -29,8 +25,8 @@ capture_evidence: true
 | `project_name` | `string` | Human-readable project display name. |
 | `state_layout` | `home \| local` | Default `home` (`~/.anvil-rs/workspaces/<key>/.anvil-rs/`); `local` stores state in `<repo>/.anvil-rs/`. |
 | `hub_project` | `string` | Optional explicit canonical Central Hub project key overriding Git remote URL derivation. |
-| `host_id` | `string` | Optional stable operator host identifier (`^[a-z0-9][a-z0-9._-]{0,63}$`) attributed to claims, checks, and evidence. In Hub mode, `host_id` is read only from operator-scoped config (`$ANVIL_RS_HOME/config.yaml`), `--host-id`, or `ANVIL_RS_HOST_ID` (never repo-tracked `.anvil-rs/config.yaml`). |
-| `require_pushed_commit` | `boolean` | When `true` on a Hub project, requires the reviewed evidence commit SHA to exist on a Git remote before `apply --approve` (default `false`). |
+| `host_id` | `string` | Stable client identifier for claims and evidence. Set it in the operator config (`^[a-z0-9][a-z0-9._-]{0,63}$`). |
+| `require_pushed_commit` | `boolean` | When `true` on a Hub project, requires the reviewed evidence commit SHA to exist on a Git remote before `apply --decision approved` (default `false`). |
 | `default_lease_secs` | `integer` | Default claim lease duration in seconds (`14400` = 4 hours). |
 | `max_command_timeout_secs` | `integer` | Per-command wall-clock timeout in seconds during `submit` verification. |
 | `capture_evidence` | `boolean` | Controls whether hooks capture command verification evidence automatically. |
@@ -38,7 +34,7 @@ capture_evidence: true
 
 ### Operator-only local keys (refused in git-tracked config)
 
-To prevent untrusted repositories from executing arbitrary commands on an operator's machine, Anvil refuses these keys if they appear in any git-tracked config file:
+Anvil rejects these settings in tracked files. Use the operator configuration to control commands, reviews and status reporting.
 
 | Key | Type | Role |
 | --- | --- | --- |
@@ -47,9 +43,20 @@ To prevent untrusted repositories from executing arbitrary commands on an operat
 | `review_scope` | `labelled \| all` | Controls whether `review_command` runs on labelled tasks (`labelled`, default) or every completion (`all`). |
 | `closing_reviewer` | `string` | Set `"<program> <model> <effort>"` in the owner config. For example, use `"pi local/demo high"` with a configured local provider. Project settings cannot enable a reviewer. See [Closing review](https://github.com/fakoli/anvil-state-rs/blob/main/docs/closing-review.md) for permitted values and troubleshooting. |
 | `pr_status` | `boolean` | When `true`, posts commit status via the installed `gh` CLI (default `false`). |
-| `server` | `string` | Central Hub server origin (`https://hub.example.test` or loopback `http://127.0.0.1:<port>`); refused in repo-tracked config. |
-| `api_key_file` | `string` | Path to an owner-private (`0600`) Bearer API key file for Central Hub mode; refused in repo-tracked config. |
-| `api_key_env` | `string` | Custom environment variable name holding the Central Hub Bearer API key (default `ANVIL_RS_API_KEY`); refused in repo-tracked config. |
+
+## Hub client settings
+
+Keep `server`, `api_key_file` and `api_key_env` out of project configuration, even in ignored files. The CLI and local stdio MCP server use the same [operator config](../hub-mode.md#connect-a-client). Flags override `ANVIL_RS_SERVER` and `ANVIL_RS_HOST_ID`, which override `server` and `host_id`.
+
+For credentials, the first configured source wins.
+
+1. `--api-key-file`
+2. `ANVIL_RS_API_KEY_FILE`
+3. `ANVIL_RS_API_KEY`
+4. `api_key_file` in the operator config
+5. The environment variable named by `api_key_env` in that config
+
+Use an owner-only key file. An unreadable file or rejected key stops the request. Only a Hub on `http://127.0.0.1:<port>` can accept a client without a key.
 
 ## Environment variables
 

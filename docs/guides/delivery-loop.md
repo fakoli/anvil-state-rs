@@ -1,15 +1,15 @@
 # Daily Delivery Loop
 
-Use `anvil-rs` for both quick single-task changes (`anvil-rs add`) and multi-task PRD plans (`anvil-rs prd parse` and `anvil-rs plan`). Both paths share the same exclusive claim leases, isolated Git worktrees, and automatic clean-copy proof.
+Start in a [Hub client checkout](../hub-mode.md#connect-a-client) or an [initialized standalone project](../getting-started.md). Run `anvil-rs status --json` to verify the project before claiming work.
 
 <figure markdown="1">
 ![Four-step Anvil State loop diagram: Init and Plan, Claim and Isolate, Automatic Proof, and Review and Land](../img/how-it-works.webp)
-<figcaption>Every task moves through the same four-stage loop: plan with explicit checks, claim an isolated worktree, verify in a clean copy, and land.</figcaption>
+<figcaption>Plan explicit checks, claim a worktree, verify the change and land it.</figcaption>
 </figure>
 
 ## Fast path: small unplanned tasks
 
-For a focused fix or small feature that does not need a full PRD, create and claim the task in one command:
+Create and claim a focused fix in one command.
 
 ```sh
 anvil-rs add "Fix URL normalization" \
@@ -18,98 +18,51 @@ anvil-rs add "Fix URL normalization" \
   --claim
 ```
 
-Anvil creates an unplanned task (`small:T001`), opens a linked Git worktree on its own branch, and prints the worktree path. Make your change, commit it inside that worktree, and submit:
-
-```sh
-anvil-rs submit small:T001 --cwd <worktree-path> --wait
-```
-
-Omit `--claim` to leave the task in the ready queue for another agent.
+Read `anvil-rs packet small:T001` in the returned worktree, substituting the actual task ID. Make the change, test it and commit. Run `anvil-rs submit small:T001 --wait` in that worktree. Omit `--claim` at creation to queue the task for another agent.
 
 ## Planned path: PRD to ready tasks
 
-For multi-task features, start from a structured Markdown PRD:
+Run `anvil-rs prd template --output prd.md` and fill in the [PRD](../prd-template.md). For a new PRD, check the parsed requirements, acceptance criteria and verification commands before approval.
 
 ```sh
-anvil-rs prd template --output prd.md
-anvil-rs prd parse --file prd.md --prd feature-x
+anvil-rs prd parse --file prd.md --prd feature-x --expect-absent
 anvil-rs prd show --prd feature-x
 ```
 
-Review the parsed requirements, acceptance criteria, and verification checks, then approve the revision and generate ready tasks:
-
-```sh
-anvil-rs prd approve --prd feature-x
-anvil-rs plan --prd feature-x
-```
-
-See [PRD Authoring & Recovery](../prd-template.md) for the complete PRD format and revision rules.
+An authorized reviewer approves the current revision with `anvil-rs prd approve --prd feature-x`. Then run `anvil-rs plan --prd feature-x`.
 
 ## Claim, build, and verify
 
-Pick the next eligible task or claim a specific task ID:
+Preview work with `anvil-rs next --prd feature-x`, then use `anvil-rs claim feature-x:T001` with the selected task ID. In the returned checkout, read the packet before editing. Test and commit the change before submitting it.
 
 ```sh
-anvil-rs next --prd feature-x
-anvil-rs claim feature-x:T001
 anvil-rs packet feature-x:T001
+# Implement, test and commit the change here.
+anvil-rs submit feature-x:T001 --wait
 ```
 
-Read the returned work packet before editing. Inside the task's linked Git worktree, implement the change, run local checks, and commit cleanly.
+`--check-only` runs checks against the working directory, including uncommitted changes. It does not complete the task.
 
-### Dry-run checks vs. automatic proof
-
-| Command | Behavior |
+| Mode | What happens on submission |
 | --- | --- |
-| `anvil-rs submit <task> --cwd <wt> --check-only` | Runs checks on the current working folder (including uncommitted edits) with zero state mutation. |
-| `anvil-rs submit <task> --cwd <wt> --wait` | Checks out the exact committed Git tree into an isolated clean copy, runs all required checks, and marks the task `done` on pass. |
-| `anvil-rs submit <task> --cwd <wt> --wait --fresh` | Ignores cached reusable check passes and verifies from a brand-new clean copy. |
-| `anvil-rs submit <task> --cwd <wt> --wait --add-check "<cmd>"` | Appends an extra required check before running verification. |
-| `anvil-rs submit <task> --cwd <wt> --wait --replace-check "<cmd>"` | Replaces an unrunnable planned check and labels the completion `check replaced`. |
+| [Hub](../hub-mode.md#work-from-a-client) | The claiming client runs checks in its checkout. The Hub records evidence for independent review. Use `apply --decision approved` after review. |
+| [Standalone](../proof.md) | Anvil verifies the committed tree in a clean copy or reuses matching proof. Use `--fresh` to force a new run. A passing automatic check completes the task. |
+
+In standalone mode, `--add-check "<cmd>"` adds a required check and `--replace-check "<cmd>"` replaces an unrunnable one with a visible review label. The Hub refuses both options.
 
 ## Asking questions without stalling
 
-When an agent hits an ambiguous decision while holding a task:
+Ask with `anvil-rs ask feature-x:T001 "How should expired tokens be handled?"`. By default, Anvil releases the claim and blocks the task. Append `--assume "Return 401"` to record an assumption and keep working. The owner answers with `anvil-rs answer <question-id> "<answer>"` and adds `--different` if the assumption was wrong.
 
-- Ask and block until the owner answers:
+## Review and land
 
-  ```sh
-  anvil-rs ask feature-x:T001 "Should expired tokens return 401 or 403?"
-  ```
-
-- Record an explicit assumption and keep working without blocking:
-
-  ```sh
-  anvil-rs ask feature-x:T001 "Should expired tokens return 401 or 403?" --assume "Return 401"
-  ```
-
-The owner resolves any open question with `anvil-rs answer`:
+Follow the project's independent review, CI and merge rules. A completed task and a merged change are [separate milestones](../architecture.md#delivery-terms). After verifying the merge on the default branch, record it from the project that owns the ledger. For a shared project, run this on the Hub host without a client `server` setting. Set `merge_sha` to the verified merge commit.
 
 ```sh
-anvil-rs answer Q-1 "Return 401 with WWW-Authenticate header"
+anvil-rs apply feature-x:T001 --landed --commit "$merge_sha"
 ```
 
-Pass `--different` when the owner's answer differs from the agent's recorded assumption.
-
-## Landing, review decisions, and closing a PRD
-
-After a verified branch merges to `main`, record its landed state:
-
-```sh
-anvil-rs apply feature-x:T001 --landed --commit <merge-sha>
-```
-
-Common `anvil-rs apply` governance flags:
-
-| Flag | Purpose |
-| --- | --- |
-| `--decision approved\|rejected` | Record an independent review decision (with optional `--reviewer` and `--rationale`). |
-| `--landed [--commit <oid>]` | Mark a `done` task as landed on `main`. |
-| `--reopen` | Return a rejected or blocked task to `ready` with an audited rationale. |
-| `--reject` | Send a `done` task back to `ready` when a defect is found after completion. |
-| `--supersede` | Close tasks as superseded (`closed`) when replaced by a newer plan. |
-
-Once every planned task of an approved PRD has landed on `main`, inspect or record the closing review:
+Once every planned task has landed on `main`, inspect or record the closing review.
 
 ```sh
 anvil-rs prd close --prd feature-x
