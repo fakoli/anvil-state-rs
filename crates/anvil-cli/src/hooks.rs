@@ -562,7 +562,7 @@ fn load_stop_reminders(state_dir: &Path) -> Result<BTreeMap<String, String>, Str
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(libc_o_nofollow());
+    opts.custom_flags(libc::O_NOFOLLOW);
     let file = opts.open(&path).map_err(|err| err.to_string())?;
     let mut buf = Vec::new();
     file.take(MAX_STOP_REMINDERS_BYTES.saturating_add(1))
@@ -575,19 +575,6 @@ fn load_stop_reminders(state_dir: &Path) -> Result<BTreeMap<String, String>, Str
         return Ok(BTreeMap::new());
     }
     serde_json::from_slice(&buf).map_err(|err| err.to_string())
-}
-
-#[cfg(unix)]
-const fn libc_o_nofollow() -> i32 {
-    // O_NOFOLLOW is 0x20000 on Linux x86_64/aarch64 and 0x100 on macOS/BSD.
-    #[cfg(target_os = "macos")]
-    {
-        0x0100
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        0x0002_0000
-    }
 }
 
 fn list_active_claim_keys_readonly(state_dir: &Path) -> Result<BTreeSet<String>, CliError> {
@@ -612,7 +599,7 @@ fn acquire_stop_reminders_lock(state_dir: &Path) -> Result<fs::File, String> {
     #[cfg(unix)]
     {
         opts.mode(0o600);
-        opts.custom_flags(libc_o_nofollow());
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
     let file = opts.open(&lock_path).map_err(|err| err.to_string())?;
     if !file.metadata().map_err(|err| err.to_string())?.is_file() {
