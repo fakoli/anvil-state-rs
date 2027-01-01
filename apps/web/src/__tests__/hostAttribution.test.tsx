@@ -13,6 +13,7 @@ import { LeftPane } from "../components/LeftPane";
 import { ReviewCockpit } from "../components/ReviewCockpit";
 import { ReviewInbox } from "../components/ReviewInbox";
 import { TaskEditor } from "../components/TaskEditor";
+import { makeInbox } from "./fixtures";
 
 const FUTURE_LEASE = "2099-01-01T00:00:00Z";
 
@@ -198,8 +199,6 @@ describe("Host attribution badges and filters (v0.7-central-hub:T009)", () => {
         workflowEnabled={false}
         releasableTaskKeys={new Set(["default:T001"])}
         mergeCheckByTaskKey={{}}
-        mergeCheckLoadingByTaskKey={{}}
-        mergeCheckErrorByTaskKey={{}}
         onRefresh={vi.fn()}
         onOpenTask={vi.fn()}
         onRenewClaim={vi.fn()}
@@ -222,8 +221,7 @@ describe("Host attribution badges and filters (v0.7-central-hub:T009)", () => {
   });
 
   it("renders multi-project host badges and filters across projects in ReviewInbox while preserving read-only guard", () => {
-    const inbox: InboxResponseV2 = {
-      api_version: "2.0",
+    const inbox: InboxResponseV2 = makeInbox({
       observed_at: "2026-12-20T12:00:00Z",
       tasks: [
         {
@@ -282,18 +280,14 @@ describe("Host attribution badges and filters (v0.7-central-hub:T009)", () => {
           host_id: "laptop-beta",
         },
       ],
-      decisions: [],
-      repository_errors: [],
       summary: {
         repositories_total: 2,
         repositories_ok: 2,
-        repositories_failed: 0,
         needs_review_count: 1,
         blocked_count: 1,
-        decision_count: 0,
         question_count: 1,
       },
-    };
+    });
 
     render(
       <ReviewInbox

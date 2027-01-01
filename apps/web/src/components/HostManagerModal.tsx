@@ -1,3 +1,4 @@
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { validateBearerToken, validateHostLabel, validateHostUrl } from "../state/hosts";
@@ -40,8 +41,8 @@ export function HostManagerModal({
   const [clearExistingToken, setClearExistingToken] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useDialogFocus(open, onClose, closeButtonRef);
 
   const resetForm = () => {
     setEditingId(null);
@@ -53,58 +54,8 @@ export function HostManagerModal({
   };
 
   useEffect(() => {
-    if (!open) {
-      return;
-    }
-    resetForm();
-    const previousFocus =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    queueMicrotask(() => closeButtonRef.current?.focus());
-    return () => {
-      if (previousFocus && previousFocus.isConnected) {
-        previousFocus.focus();
-      }
-    };
+    if (open) resetForm();
   }, [open]);
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onClose();
-        return;
-      }
-      if (event.key === "Tab" && dialogRef.current) {
-        const focusable = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>(
-            'button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])',
-          ),
-        );
-        if (focusable.length === 0) {
-          event.preventDefault();
-          return;
-        }
-        const first = focusable[0]!;
-        const last = focusable[focusable.length - 1]!;
-        const active = document.activeElement as HTMLElement | null;
-        if (!active || active === dialogRef.current || !dialogRef.current.contains(active)) {
-          event.preventDefault();
-          (event.shiftKey ? last : first).focus();
-        } else if (event.shiftKey && active === first) {
-          event.preventDefault();
-          last.focus();
-        } else if (!event.shiftKey && active === last) {
-          event.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
 
   if (!open) {
     return null;

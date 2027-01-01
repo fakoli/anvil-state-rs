@@ -2,51 +2,13 @@ import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ApiV2ClientError } from "../api/client";
 import { SseFrameParser, useFrontierEvents } from "../api/useFrontierEvents";
-import type { FrontierEventSourceLike, ParsedSseMessage } from "../api/useFrontierEvents";
-
-class MockEventSource implements FrontierEventSourceLike {
-  onopen: ((event: Event) => void) | null = null;
-  onmessage: ((event: MessageEvent<string>) => void) | null = null;
-  onerror: ((event: Event) => void) | null = null;
-  closed = false;
-  private listeners = new Map<string, Set<EventListener>>();
-
-  constructor(readonly url: string) {}
-
-  addEventListener(type: string, listener: EventListener): void {
-    const bucket = this.listeners.get(type) ?? new Set<EventListener>();
-    bucket.add(listener);
-    this.listeners.set(type, bucket);
-  }
-
-  removeEventListener(type: string, listener: EventListener): void {
-    this.listeners.get(type)?.delete(listener);
-  }
-
-  emitOpen(): void {
-    this.onopen?.(new Event("open"));
-  }
-
-  emitFrontier(payload: unknown): void {
-    const event = new MessageEvent("frontier", { data: JSON.stringify(payload) });
-    for (const listener of this.listeners.get("frontier") ?? []) {
-      listener(event);
-    }
-  }
-
-  emitError(): void {
-    this.onerror?.(new Event("error"));
-  }
-
-  close(): void {
-    this.closed = true;
-  }
-}
+import { ControlledEventSource } from "./fixtures";
+import type { ParsedSseMessage } from "../api/useFrontierEvents";
 
 describe("useFrontierEvents", () => {
   it("subscribes to frontier SSE events, backs off on errors, and closes on unmount", () => {
     vi.useFakeTimers();
-    const sources: MockEventSource[] = [];
+    const sources: ControlledEventSource[] = [];
     const onFrontier = vi.fn();
 
     const { result, unmount } = renderHook(() =>
@@ -57,7 +19,7 @@ describe("useFrontierEvents", () => {
         baseBackoffMs: 500,
         maxBackoffMs: 4000,
         createEventSource: (url) => {
-          const src = new MockEventSource(url);
+          const src = new ControlledEventSource(url);
           sources.push(src);
           return src;
         },
@@ -93,7 +55,7 @@ describe("useFrontierEvents", () => {
     act(() => {
       sources[0]?.emitError();
     });
-    expect(sources[0]?.closed).toBe(true);
+    expect(sources[0]?.close).toHaveBeenCalled();
     expect(result.current.status).toBe("reconnecting");
     expect(result.current.reconnectAttempt).toBe(1);
 
@@ -109,7 +71,7 @@ describe("useFrontierEvents", () => {
     expect(result.current.reconnectAttempt).toBe(0);
 
     unmount();
-    expect(sources[1]?.closed).toBe(true);
+    expect(sources[1]?.close).toHaveBeenCalled();
     expect(sources[1]?.onopen).toBeNull();
     vi.useRealTimers();
   });

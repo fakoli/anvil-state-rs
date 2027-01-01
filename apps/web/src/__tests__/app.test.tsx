@@ -2,46 +2,20 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { AnvilApiClient } from "../api/client";
-import type { FrontierEventSourceLike } from "../api/useFrontierEvents";
+import {
+  ControlledEventSource,
+  REPO_ID,
+  jsonResponse,
+  makeCatalog,
+  makeInbox,
+  makeInspection,
+  makeRepository,
+  makeSnapshot,
+  makeTask,
+  pendingRequest,
+} from "./fixtures";
 
-const REPO_ID = "0123456789abcdef01234567";
 const REPO_B_ID = "fedcba9876543210fedcba98";
-
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
-
-class ControlledEventSource implements FrontierEventSourceLike {
-  onopen: ((event: Event) => void) | null = null;
-  onmessage: ((event: MessageEvent<string>) => void) | null = null;
-  onerror: ((event: Event) => void) | null = null;
-  private listeners = new Map<string, Set<EventListener>>();
-  readonly close = vi.fn();
-
-  addEventListener(type: string, listener: EventListener): void {
-    const bucket = this.listeners.get(type) ?? new Set<EventListener>();
-    bucket.add(listener);
-    this.listeners.set(type, bucket);
-  }
-
-  removeEventListener(type: string, listener: EventListener): void {
-    this.listeners.get(type)?.delete(listener);
-  }
-
-  emitOpen(): void {
-    this.onopen?.(new Event("open"));
-  }
-
-  emitFrontier(payload: unknown): void {
-    const event = new MessageEvent("frontier", { data: JSON.stringify(payload) });
-    for (const listener of this.listeners.get("frontier") ?? []) {
-      listener(event);
-    }
-  }
-}
 
 describe("App shell", () => {
   it("renders navigation rail, theme toggle, split pane keyboard/pointer resize, and live SSE updates without flicker", async () => {
@@ -50,75 +24,30 @@ describe("App shell", () => {
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
+        return jsonResponse(makeCatalog({
           machine: { id: "local-box", kind: "local", label: "dev-box" },
-          repositories: [
-            {
-              id: REPO_ID,
-              label: "anvil-core",
-              project_id: "anvil-ui-v2",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
-            },
-          ],
-          workflow: { enabled: true, actor: "operator", reason: null },
+          repositories: [makeRepository({ label: "anvil-core" })],
           csrf_token: "tok-123",
-        });
+        }));
       }
       if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
+        return jsonResponse(makeInbox({
           observed_at: observedAt,
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: inboxCount,
-            decision_count: 2,
-          },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
+          summary: { needs_review_count: inboxCount, decision_count: 2 },
+        }));
       }
       if (url.includes(`/api/v2/repositories/${REPO_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
+        return jsonResponse(makeSnapshot({
+          prds: [{ ref: { prd_id: "default" }, title: "Core PRD", status: "approved" }],
+          tasks: [
+            makeTask("T001", `Task at ${observedAt}`, { acceptance_criteria: ["Clean shell"] }),
+          ],
+        }, {
           observed_at: observedAt,
           machine: { id: "local-box", kind: "local", label: "dev-box" },
-          repository: {
-            id: REPO_ID,
-            label: "anvil-core",
-            project_id: "anvil-ui-v2",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Core PRD", status: "approved" }],
-              features: [],
-              tasks: [
-                {
-                  ref: { prd_id: "default", task_id: "T001" },
-                  unplanned: false,
-                  local_id: "T001",
-                  prd_ref: { prd_id: "default" },
-                  title: `Task at ${observedAt}`,
-                  status: "ready",
-                  priority: "high",
-                  dependency_refs: [],
-                  acceptance_criteria: ["Clean shell"],
-                },
-              ],
-            },
-          },
+          repository: makeRepository({ label: "anvil-core" }),
           task_revisions: { "default:T001": 1 },
-          task_editability: {},
-          workflow: { enabled: true, versions: {}, actions: {} },
-        });
+        }));
       }
       return jsonResponse({});
     });
@@ -209,35 +138,60 @@ describe("App shell", () => {
     expect(screen.getByText(/4 task\(s\) awaiting review/)).toBeTruthy();
   });
 
+  it.each(["frontier", "manual"])("reconciles the selected workspace after a %s catalog change", async (mode) => {
+    const original = makeRepository({ label: "Original" });
+    const replacement = makeRepository({ id: REPO_B_ID, label: "Replacement" });
+    let repositories = mode === "frontier" ? [] : [original];
+    const source = new ControlledEventSource();
+    const connect = vi.fn(() => source);
+    const client = new AnvilApiClient({
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/catalog")) return jsonResponse(makeCatalog({ repositories }));
+        if (url.endsWith("/inbox")) return jsonResponse(makeInbox());
+        if (url.endsWith("/snapshot")) {
+          const repository = url.includes(REPO_B_ID) ? replacement : original;
+          return jsonResponse(makeSnapshot({
+            prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
+            tasks: [makeTask("T001", `${repository.label} task`)],
+          }, { repository }));
+        }
+        return jsonResponse({});
+      },
+    });
+    render(<App client={client} createEventSource={connect} />);
+    await waitFor(() => expect(connect).toHaveBeenCalled());
+    if (mode === "manual") await screen.findByText("Original task");
+
+    repositories = [replacement];
+    if (mode === "frontier") {
+      act(() => source.emitFrontier({
+        api_version: "2.0",
+        observed_at: "2026-12-09T07:00:00Z",
+        repositories: [{ repository_id: REPO_B_ID, available: true, event_count: 1 }],
+      }));
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Refresh workbench" }));
+    }
+
+    expect(await screen.findByText("Replacement task")).toBeTruthy();
+    expect(screen.queryByText("Original task")).toBeNull();
+  });
+
   it("discards out-of-order responses on rapid repo switching and renders API errors cleanly", async () => {
-    let resolveSlowRepoA: ((res: Response) => void) | null = null;
+    const slowRepoA = pendingRequest<Response>();
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
+        return jsonResponse(makeCatalog({
           machine: { id: "local-box", kind: "local", label: "dev-box" },
           repositories: [
-            {
-              id: REPO_ID,
-              label: "repo-alpha",
-              project_id: "proj-alpha",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
-            },
-            {
-              id: REPO_B_ID,
-              label: "repo-beta",
-              project_id: "proj-beta",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
-            },
+            makeRepository({ label: "repo-alpha", project_id: "proj-alpha" }),
+            makeRepository({ id: REPO_B_ID, label: "repo-beta", project_id: "proj-beta" }),
           ],
           workflow: { enabled: false, actor: null, reason: "Read-only" },
           csrf_token: null,
-        });
+        }));
       }
       if (url.endsWith("/api/v2/inbox")) {
         return jsonResponse(
@@ -246,46 +200,21 @@ describe("App shell", () => {
         );
       }
       if (url.includes(`/api/v2/repositories/${REPO_ID}/snapshot`)) {
-        return new Promise<Response>((resolve) => {
-          resolveSlowRepoA = resolve;
-        });
+        return slowRepoA.promise;
       }
       if (url.includes(`/api/v2/repositories/${REPO_B_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
+        return jsonResponse(makeSnapshot({
+          prds: [{ ref: { prd_id: "default" }, title: "Beta PRD", status: "approved" }],
+          tasks: [
+            makeTask("TB1", "Beta task marker", { priority: "medium" }),
+          ],
+        }, {
           observed_at: "2026-12-07T15:01:00Z",
           machine: { id: "local-box", kind: "local", label: "dev-box" },
-          repository: {
-            id: REPO_B_ID,
-            label: "repo-beta",
-            project_id: "proj-beta",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Beta PRD", status: "approved" }],
-              features: [],
-              tasks: [
-                {
-                  ref: { prd_id: "default", task_id: "TB1" },
-                  unplanned: false,
-                  local_id: "TB1",
-                  prd_ref: { prd_id: "default" },
-                  title: "Beta task marker",
-                  status: "ready",
-                  priority: "medium",
-                  dependency_refs: [],
-                  acceptance_criteria: [],
-                },
-              ],
-            },
-          },
+          repository: makeRepository({ id: REPO_B_ID, label: "repo-beta", project_id: "proj-beta" }),
           task_revisions: { "default:TB1": 1 },
-          task_editability: {},
           workflow: { enabled: false, versions: {}, actions: {} },
-        });
+        }));
       }
       return jsonResponse({});
     });
@@ -300,9 +229,7 @@ describe("App shell", () => {
 
     // Switch quickly to repo-beta before slow repo-alpha resolves
     fireEvent.change(screen.getByLabelText("Select repository"), { target: { value: REPO_B_ID } });
-    await waitFor(() => {
-      expect(screen.getByText("Beta task marker")).toBeTruthy();
-    });
+    expect(await screen.findByText("Beta task marker")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Plan" })).toBeNull();
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     const palette = await screen.findByLabelText("Search commands, PRDs, and tasks");
@@ -321,42 +248,18 @@ describe("App shell", () => {
 
     // Stale slow response from repo-alpha arrives late and must be ignored
     await act(async () => {
-      resolveSlowRepoA?.(
-        jsonResponse({
-          api_version: "2.0",
+      slowRepoA.resolve(
+        jsonResponse(makeSnapshot({
+          prds: [{ ref: { prd_id: "default" }, title: "Alpha PRD", status: "draft" }],
+          tasks: [
+            makeTask("TA1", "Stale alpha marker", { priority: "medium" }),
+          ],
+        }, {
           observed_at: "2026-12-07T14:59:00Z",
           machine: { id: "local-box", kind: "local", label: "dev-box" },
-          repository: {
-            id: REPO_ID,
-            label: "repo-alpha",
-            project_id: "proj-alpha",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Alpha PRD", status: "draft" }],
-              features: [],
-              tasks: [
-                {
-                  ref: { prd_id: "default", task_id: "TA1" },
-                  unplanned: false,
-                  local_id: "TA1",
-                  prd_ref: { prd_id: "default" },
-                  title: "Stale alpha marker",
-                  status: "ready",
-                  priority: "medium",
-                  dependency_refs: [],
-                  acceptance_criteria: [],
-                },
-              ],
-            },
-          },
-          task_revisions: {},
-          task_editability: {},
+          repository: makeRepository({ label: "repo-alpha", project_id: "proj-alpha" }),
           workflow: { enabled: false, versions: {} },
-        }),
+        })),
       );
     });
     expect(screen.getByText("Beta task marker")).toBeTruthy();
@@ -364,125 +267,35 @@ describe("App shell", () => {
   });
 
   it("discards stale task inspections on rapid switches and clears failed target instead of leaving previous data", async () => {
-    let resolveSlowT1: ((res: Response) => void) | null = null;
+    const slowT1 = pendingRequest<Response>();
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repositories: [
-            {
-              id: REPO_ID,
-              label: "anvil",
-              project_id: "anvil-ui-v2",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
-            },
-          ],
-          workflow: { enabled: true, actor: "operator", reason: null },
-          csrf_token: "tok",
-        });
+        return jsonResponse(makeCatalog({ csrf_token: "tok" }));
       }
       if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            decision_count: 0,
-          },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
+        return jsonResponse(makeInbox());
       }
       if (url.includes(`/repositories/${REPO_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repository: {
-            id: REPO_ID,
-            label: "anvil",
-            project_id: "anvil-ui-v2",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
-              features: [],
-              tasks: [
-                {
-                  ref: { prd_id: "default", task_id: "T001" },
-                  unplanned: false,
-                  local_id: "T001",
-                  prd_ref: { prd_id: "default" },
-                  title: "First task",
-                  status: "ready",
-                  priority: "high",
-                  dependency_refs: [],
-                  acceptance_criteria: [],
-                },
-                {
-                  ref: { prd_id: "default", task_id: "T002" },
-                  unplanned: false,
-                  local_id: "T002",
-                  prd_ref: { prd_id: "default" },
-                  title: "Second task",
-                  status: "ready",
-                  priority: "medium",
-                  dependency_refs: [],
-                  acceptance_criteria: [],
-                },
-                {
-                  ref: { prd_id: "default", task_id: "T003" },
-                  unplanned: false,
-                  local_id: "T003",
-                  prd_ref: { prd_id: "default" },
-                  title: "Failing task",
-                  status: "ready",
-                  priority: "medium",
-                  dependency_refs: [],
-                  acceptance_criteria: [],
-                },
-              ],
-            },
-          },
+        return jsonResponse(makeSnapshot({
+          prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
+          tasks: [
+            makeTask("T001", "First task"),
+            makeTask("T002", "Second task", { priority: "medium" }),
+            makeTask("T003", "Failing task", { priority: "medium" }),
+          ],
+        }, {
           task_revisions: { "default:T001": 1, "default:T002": 1, "default:T003": 1 },
-          task_editability: {},
-          workflow: { enabled: true, versions: {}, actions: {} },
-        });
+        }));
       }
       if (url.includes(`/tasks/default/T001/inspection`)) {
-        return new Promise<Response>((resolve) => {
-          resolveSlowT1 = resolve;
-        });
+        return slowT1.promise;
       }
       if (url.includes(`/tasks/default/T002/inspection`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          prd_id: "default",
+        return jsonResponse(makeInspection({
           task_id: "T002",
-          stored_task_id: "T002",
-          revision: 1,
-          editable: true,
           task: { unplanned: false, id: "T002", title: "Second task", status: "ready", description: "Detail T002" },
-          actions: [],
-          execution: {},
-          evidence: null,
-          attempt_view: {},
-          evidence_preflight: {},
-          reviews: [],
-          git_diff: { available: false, files_changed_count: 0 },
-        });
+        }));
       }
       if (url.includes(`/tasks/default/T003/inspection`)) {
         return jsonResponse(
@@ -499,30 +312,14 @@ describe("App shell", () => {
     fireEvent.click(await screen.findByRole("button", { name: /T001/ }));
     fireEvent.click(screen.getByRole("button", { name: /T002/ }));
 
-    await waitFor(() => {
-      expect(screen.getByText("Detail T002")).toBeTruthy();
-    });
+    expect(await screen.findByText("Detail T002")).toBeTruthy();
 
     // Late response for T001 must not overwrite T002
     await act(async () => {
-      resolveSlowT1?.(
-        jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          prd_id: "default",
-          task_id: "T001",
-          stored_task_id: "T001",
-          revision: 1,
-          editable: true,
+      slowT1.resolve(
+        jsonResponse(makeInspection({
           task: { unplanned: false, id: "T001", title: "First task", status: "ready", description: "Stale T001" },
-          actions: [],
-          execution: {},
-          evidence: null,
-          attempt_view: {},
-          evidence_preflight: {},
-          reviews: [],
-          git_diff: { available: false, files_changed_count: 0 },
-        }),
+        })),
       );
     });
     expect(screen.getByText("Detail T002")).toBeTruthy();
@@ -537,68 +334,42 @@ describe("App shell", () => {
   });
 
   it("selects opened workspace and shows banner even when concurrent SSE catalogChanged arrives mid-open or mid-close", async () => {
-    const betaRepo = {
-      id: REPO_ID,
+    const betaRepo = makeRepository({
       label: "Beta Service",
       project_id: "beta-service",
-      expected_schema_version: 28,
-      native_writer: true,
-      writable: true,
       source: "config",
       removable: false,
-    };
-    const deltaRepo = {
+    });
+    const deltaRepo = makeRepository({
       id: REPO_B_ID,
       label: "Delta Openable",
       project_id: "delta-openable",
-      expected_schema_version: 28,
-      native_writer: true,
-      writable: true,
       source: "web_ui",
       removable: true,
-    };
+    });
 
     let phase: "initial" | "opening" | "closing" = "initial";
     let openCatalogCalls = 0;
     let closeCatalogCalls = 0;
-    let resolveDelayedOpenCatalog: ((res: Response) => void) | null = null;
-    let resolveDelayedCloseCatalog: ((res: Response) => void) | null = null;
+    const delayedOpenCatalog = pendingRequest<Response>();
+    const delayedCloseCatalog = pendingRequest<Response>();
 
-    const makeCatalogPayload = (repos: Array<typeof betaRepo>) => ({
-      api_version: "2.0",
+    const makeCatalogPayload = (repos: Array<typeof betaRepo>) => makeCatalog({
       machine: { id: "local-box", kind: "local", label: "dev-box" },
       repositories: repos,
-      workflow: { enabled: true, actor: "operator", reason: null },
       csrf_token: "tok-race",
     });
 
-    const makeSnapshotPayload = (repo: typeof betaRepo, taskId: string, taskTitle: string) => ({
-      api_version: "2.0",
+    const makeSnapshotPayload = (repo: typeof betaRepo, taskId: string, taskTitle: string) => makeSnapshot({
+      prds: [{ ref: { prd_id: "default" }, title: `${repo.label} PRD`, status: "approved" }],
+      tasks: [
+        makeTask(taskId, taskTitle, { acceptance_criteria: ["Clean race handling"] }),
+      ],
+    }, {
       observed_at: "2026-12-09T07:40:00Z",
       machine: { id: "local-box", kind: "local", label: "dev-box" },
       repository: repo,
-      snapshot: {
-        payload: {
-          prds: [{ ref: { prd_id: "default" }, title: `${repo.label} PRD`, status: "approved" }],
-          features: [],
-          tasks: [
-            {
-              ref: { prd_id: "default", task_id: taskId },
-              unplanned: false,
-              local_id: taskId,
-              prd_ref: { prd_id: "default" },
-              title: taskTitle,
-              status: "ready",
-              priority: "high",
-              dependency_refs: [],
-              acceptance_criteria: ["Clean race handling"],
-            },
-          ],
-        },
-      },
       task_revisions: { [`default:${taskId}`]: 1 },
-      task_editability: {},
-      workflow: { enabled: true, versions: {}, actions: {} },
     });
 
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
@@ -612,17 +383,13 @@ describe("App shell", () => {
         if (phase === "opening") {
           openCatalogCalls += 1;
           if (openCatalogCalls === 1) {
-            return new Promise<Response>((resolve) => {
-              resolveDelayedOpenCatalog = resolve;
-            });
+            return delayedOpenCatalog.promise;
           }
           return jsonResponse(makeCatalogPayload([betaRepo, deltaRepo]));
         }
         closeCatalogCalls += 1;
         if (closeCatalogCalls === 1) {
-          return new Promise<Response>((resolve) => {
-            resolveDelayedCloseCatalog = resolve;
-          });
+          return delayedCloseCatalog.promise;
         }
         return jsonResponse(makeCatalogPayload([betaRepo]));
       }
@@ -656,20 +423,13 @@ describe("App shell", () => {
       }
 
       if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
+        return jsonResponse(makeInbox({
           observed_at: "2026-12-09T07:40:00Z",
           summary: {
             repositories_total: phase === "opening" ? 2 : 1,
             repositories_ok: phase === "opening" ? 2 : 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            decision_count: 0,
           },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
+        }));
       }
 
       if (url.includes(`/api/v2/repositories/${REPO_ID}/snapshot`)) {
@@ -693,9 +453,7 @@ describe("App shell", () => {
       />,
     );
 
-    await waitFor(() => {
-      expect(screen.getByText("Implement health check handler")).toBeTruthy();
-    });
+    expect(await screen.findByText("Implement health check handler")).toBeTruthy();
 
     // Open Delta Openable via modal while handleRepositoryOpened's getCatalog() stays delayed.
     fireEvent.click(screen.getByRole("button", { name: "Open repository directory" }));
@@ -704,7 +462,7 @@ describe("App shell", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open Path" }));
 
     await waitFor(() => {
-      expect(resolveDelayedOpenCatalog).not.toBeNull();
+      expect(openCatalogCalls).toBe(1);
     });
 
     // Concurrent SSE catalogChanged arrives mid-open and its getCatalog() resolves FIRST.
@@ -730,7 +488,7 @@ describe("App shell", () => {
     // Delayed getCatalog() from handleRepositoryOpened now settles with a stale seq;
     // Delta Openable must remain selected and the Opened banner must still appear.
     await act(async () => {
-      resolveDelayedOpenCatalog?.(jsonResponse(makeCatalogPayload([betaRepo, deltaRepo])));
+      delayedOpenCatalog.resolve(jsonResponse(makeCatalogPayload([betaRepo, deltaRepo])));
     });
     await waitFor(() => {
       const selector = screen.getByLabelText("Select repository") as HTMLSelectElement;
@@ -742,7 +500,7 @@ describe("App shell", () => {
     // Now trigger Close while handleCloseRepository's getCatalog() is delayed and SSE beats it.
     fireEvent.click(screen.getByRole("button", { name: "Close Delta Openable" }));
     await waitFor(() => {
-      expect(resolveDelayedCloseCatalog).not.toBeNull();
+      expect(closeCatalogCalls).toBe(1);
     });
 
     act(() => {
@@ -756,7 +514,7 @@ describe("App shell", () => {
     });
 
     await act(async () => {
-      resolveDelayedCloseCatalog?.(jsonResponse(makeCatalogPayload([betaRepo])));
+      delayedCloseCatalog.resolve(jsonResponse(makeCatalogPayload([betaRepo])));
     });
 
     await waitFor(() => {

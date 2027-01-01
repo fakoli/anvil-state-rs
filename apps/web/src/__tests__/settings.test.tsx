@@ -3,28 +3,17 @@ import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { AnvilApiClient } from "../api/client";
 import type { GlobalSettingsResponseV2 } from "../api/schema.generated";
-import type { FrontierEventSourceLike } from "../api/useFrontierEvents";
 import { SettingsModal } from "../components/SettingsModal";
+import {
+  jsonResponse,
+  makeCatalog,
+  makeInbox,
+  makeRepository,
+  makeSnapshot,
+  passiveSource,
+} from "./fixtures";
 
 const REPO_ID = "111111111111111111111111";
-
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
-
-function passiveSource(): FrontierEventSourceLike {
-  return {
-    onopen: null,
-    onmessage: null,
-    onerror: null,
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-    close: vi.fn(),
-  };
-}
 
 function sampleSettings(): GlobalSettingsResponseV2 {
   return {
@@ -87,57 +76,22 @@ describe("SettingsModal and Global Settings integration", () => {
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
+        return jsonResponse(makeCatalog({
           machine: { id: "local", kind: "local", label: "Primary Node" },
-          workflow: { enabled: true, actor: "operator", source: "cli", versions: {}, actions: {} },
+          workflow: { enabled: true, actor: "operator" },
           csrf_token: "csrf-app-1",
-          repositories: [
-            {
-              id: REPO_ID,
-              label: "anvil",
-              project_id: "anvil",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
-            },
-          ],
-        });
+          repositories: [makeRepository({ id: REPO_ID, project_id: "anvil" })],
+        }));
       }
       if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T22:00:00Z",
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            decision_count: 0,
-          },
-        });
+        return jsonResponse(makeInbox({ observed_at: "2026-12-07T22:00:00Z" }));
       }
       if (url.endsWith(`/api/v2/repositories/${REPO_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
+        return jsonResponse(makeSnapshot({}, {
           observed_at: "2026-12-07T22:00:00Z",
           machine: { id: "local", kind: "local", label: "Primary Node" },
-          repository: {
-            id: REPO_ID,
-            label: "anvil",
-            project_id: "anvil",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: { payload: { prds: [], features: [], tasks: [] } },
-          task_revisions: {},
-          task_editability: {},
-          workflow: { enabled: true, versions: {}, actions: {} },
-        });
+          repository: makeRepository({ id: REPO_ID, project_id: "anvil" }),
+        }));
       }
       if (url.endsWith("/api/v2/settings")) {
         return jsonResponse(sampleSettings());
@@ -146,12 +100,16 @@ describe("SettingsModal and Global Settings integration", () => {
     });
 
     const client = new AnvilApiClient({ fetchImpl: fetchMock });
-    render(<App client={client} createEventSource={() => passiveSource()} />);
+    render(<App client={client} createEventSource={passiveSource} />);
 
     const openBtn = await screen.findByRole("button", { name: /Open global settings/i });
+    openBtn.focus();
     fireEvent.click(openBtn);
 
     await screen.findByRole("dialog", { name: /Global Settings/i });
     expect(await screen.findByText("3600 seconds")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(openBtn);
   });
 });
