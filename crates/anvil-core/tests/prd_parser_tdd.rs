@@ -680,6 +680,10 @@ fn prd_parser_ignores_example_dependencies_but_keeps_adjacent_task_fields() {
         "1. Prior work\n  ",
         "  - Prior work\n  ",
         "  1. Prior work\n  ",
+        "  1. Prior work\n \t",
+        "   - Prior work\n  \t",
+        "  1. Prior work\n\t",
+        "   - Prior work\n    ",
         "- Outer\n  1. Inner\n\n     **Dependencies:** T999\n",
         "<!-- real field follows -->",
     ] {

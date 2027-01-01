@@ -2419,7 +2419,7 @@ fn leading_indent(line: &str) -> usize {
     for b in line.bytes() {
         match b {
             b' ' => cols += 1,
-            b'\t' => cols += 4,
+            b'\t' => cols += 4 - cols % 4,
             _ => break,
         }
     }
