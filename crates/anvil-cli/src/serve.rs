@@ -35,14 +35,14 @@ use anvil_server::{
     WebAuthMode, is_strict_loopback_v4, load_api_key_from_env, load_api_key_from_file,
     parse_bind_addr, parse_loopback_bind_addr, validate_remote_host_id,
 };
-use anvil_store::Store;
+use anvil_store::{ReadOnlyStore, Store};
 use clap::{Args, Subcommand};
 use serde_json::json;
 
 use crate::commands::CommandOutput;
 use crate::doctor::{WalMountReport, WalMountSafety, inspect_state_wal_mount};
 use crate::workspace::{
-    CliError, GlobalOpts, bound_error_message, env_home_dir, is_bidi_control,
+    CliError, GlobalOpts, ResolvedWorkspace, bound_error_message, env_home_dir, is_bidi_control,
     is_initialized_state_dir, resolve_cli_rust_home_dir, resolve_workspace,
 };
 
@@ -1044,14 +1044,9 @@ fn resolve_explicit_write_actor(global: &GlobalOpts) -> Result<ActorId, CliError
     ))
 }
 
-/// Discover the optional current/target initialized workspace when it is not already
-/// persisted in `serve-catalog.json`, so `anvil-rs serve --host 127.0.0.1 --port 0` works
-/// zero-config inside any initialized repository without mutating the catalog file or
-/// overriding persisted `web_ui` / `auto_prd` provenance.
-fn collect_cwd_fallback_repository(
-    catalog: &ServeCatalogFile,
-    global: &GlobalOpts,
-) -> Result<Option<EnrolledRepository>, CliError> {
+/// Discover native state from its files alone. Even a missing database must
+/// have its mount checked before a writer can recover it from the event log.
+fn discover_cwd_workspace(global: &GlobalOpts) -> Result<Option<ResolvedWorkspace>, CliError> {
     let explicit_target = global.cwd.is_some() || global.state_dir.is_some();
     let ws = match resolve_workspace(global, None) {
         Ok(ws) => ws,
@@ -1072,39 +1067,41 @@ fn collect_cwd_fallback_repository(
             }
             Ok(None)
         }
-        Ok(_) if is_initialized_state_dir(&ws.state_dir) => {
-            if let Ok(store) = Store::open(&ws.state_dir)
-                && let Ok(status) = store.status()
-            {
-                let canonical_root =
-                    fs::canonicalize(&ws.repo_root).unwrap_or_else(|_| ws.repo_root.clone());
-                let canonical_state =
-                    fs::canonicalize(&ws.state_dir).unwrap_or_else(|_| ws.state_dir.clone());
-                let id = EnrolledRepository::repository_id_for_root(&canonical_root);
-                if catalog.repositories.iter().any(|r| r.id == id) {
-                    return Ok(None);
-                }
-                if catalog.repositories.len() >= MAX_MERGED_WORKSPACES {
-                    if explicit_target {
-                        return Err(CliError::InvalidInput(format!(
-                            "merged repositories cannot exceed {MAX_MERGED_WORKSPACES}"
-                        )));
-                    }
-                    return Ok(None);
-                }
-                let label = validate_workspace_label(&status.name)
-                    .unwrap_or_else(|_| status.project_id.to_string());
-                return Ok(Some(EnrolledRepository::new(
-                    label,
-                    canonical_root,
-                    canonical_state,
-                    status.project_id.to_string(),
-                )));
-            }
-            Ok(None)
-        }
+        Ok(_) if is_initialized_state_dir(&ws.state_dir) => Ok(Some(ws)),
         _ => Ok(None),
     }
+}
+
+/// Keep catalog labels and provenance authoritative. A writable, enrolled
+/// current workspace still gets normal projection recovery after the WAL check.
+fn open_cwd_fallback_repository(
+    ws: ResolvedWorkspace,
+    catalog: &ServeCatalogFile,
+    allow_writes: bool,
+) -> Option<EnrolledRepository> {
+    let id = EnrolledRepository::repository_id_for_root(&ws.repo_root);
+    let state_dir = fs::canonicalize(&ws.state_dir).unwrap_or_else(|_| ws.state_dir.clone());
+    if let Some(repo) = catalog.repositories.iter().find(|repo| repo.id == id) {
+        if allow_writes && repo.native_writer && repo.state_dir == state_dir {
+            Store::open(&ws.state_dir).ok()?;
+        }
+        return None;
+    }
+
+    let status = if allow_writes {
+        Store::open(&ws.state_dir).ok()?.status()
+    } else {
+        ReadOnlyStore::open(&ws.state_dir).ok()?.status()
+    }
+    .ok()?;
+    let label =
+        validate_workspace_label(&status.name).unwrap_or_else(|_| status.project_id.to_string());
+    Some(EnrolledRepository::new(
+        label,
+        ws.repo_root,
+        state_dir,
+        status.project_id.to_string(),
+    ))
 }
 
 fn build_readiness_repo_summaries(
@@ -1308,10 +1305,7 @@ fn run_http_server(
     let bind_addr = parse_bind_addr(&args.host, effective_port, args.allow_non_loopback)?;
     let merged_origins =
         merge_allowed_https_origins(&catalog.allowed_https_origins, &args.allowed_origins)?;
-    let static_repos: Vec<EnrolledRepository> = collect_cwd_fallback_repository(&catalog, global)?
-        .into_iter()
-        .collect();
-    let repo_summaries = build_readiness_repo_summaries(&static_repos, &catalog.repositories);
+    let cwd_workspace = discover_cwd_workspace(global)?;
     let remote_host_summaries: Vec<serde_json::Value> = catalog
         .remote_hosts
         .iter()
@@ -1332,7 +1326,6 @@ fn run_http_server(
     config.auth_mode = auth_mode;
     config.api_key = api_key;
     config.tailscale_auth = tailscale_auth;
-    config.repositories = static_repos;
     config.catalog_path = Some(catalog_loc.path().to_path_buf());
     config.home_dir = catalog_loc.home_dir();
     config.allow_writes = args.allow_writes;
@@ -1342,7 +1335,7 @@ fn run_http_server(
     if let Some(ms) = args.frontier_rescan_ms {
         config.frontier_rescan_interval = Duration::from_millis(ms);
     }
-    // Validate full server configuration (container opt-in, origins, intervals, actor, IDs) BEFORE spawning Tokio.
+    // Validate startup options before opening a writable store or spawning Tokio.
     config.validate()?;
 
     // 3b. Inspect actual resolved SQLite WAL state mounts (enrolled repos, CWD/direct state,
@@ -1352,12 +1345,26 @@ fn run_http_server(
     let (wal_mount_checks, has_non_local_wal_mount) = enforce_startup_wal_mount_policy(
         catalog_loc,
         &catalog,
-        &config.repositories,
+        cwd_workspace.as_ref(),
         using_default_settings_path,
         global,
         args.allow_writes,
         args.allow_unsafe_wal_mount,
     )?;
+
+    if let Some(repo) =
+        cwd_workspace.and_then(|ws| open_cwd_fallback_repository(ws, &catalog, args.allow_writes))
+    {
+        if catalog.repositories.len() < MAX_MERGED_WORKSPACES {
+            config.repositories.push(repo);
+        } else if global.cwd.is_some() || global.state_dir.is_some() {
+            return Err(CliError::InvalidInput(format!(
+                "merged repositories cannot exceed {MAX_MERGED_WORKSPACES}"
+            )));
+        }
+    }
+    let repo_summaries =
+        build_readiness_repo_summaries(&config.repositories, &catalog.repositories);
 
     // 4. Lazily construct the multi-threaded Tokio runtime ONLY for `anvil-rs serve` / `web`.
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1432,7 +1439,7 @@ struct WalMountTarget {
 fn collect_startup_wal_mount_targets(
     catalog_loc: &CatalogLocation,
     catalog: &ServeCatalogFile,
-    static_repos: &[EnrolledRepository],
+    cwd_workspace: Option<&ResolvedWorkspace>,
     using_default_settings_path: bool,
     global: &GlobalOpts,
 ) -> Result<Vec<WalMountTarget>, CliError> {
@@ -1449,14 +1456,14 @@ fn collect_startup_wal_mount_targets(
         }
     }
 
-    for repo in static_repos {
-        if seen.insert(repo.state_dir.clone()) {
-            targets.push(WalMountTarget {
-                scope: "workspace",
-                repository_id: Some(repo.id.clone()),
-                state_dir: repo.state_dir.clone(),
-            });
-        }
+    if let Some(ws) = cwd_workspace
+        && seen.insert(ws.state_dir.clone())
+    {
+        targets.push(WalMountTarget {
+            scope: "workspace",
+            repository_id: Some(EnrolledRepository::repository_id_for_root(&ws.repo_root)),
+            state_dir: ws.state_dir.clone(),
+        });
     }
 
     if let Some(ref explicit_state) = global.state_dir {
@@ -1498,7 +1505,7 @@ fn collect_startup_wal_mount_targets(
 fn enforce_startup_wal_mount_policy(
     catalog_loc: &CatalogLocation,
     catalog: &ServeCatalogFile,
-    static_repos: &[EnrolledRepository],
+    cwd_workspace: Option<&ResolvedWorkspace>,
     using_default_settings_path: bool,
     global: &GlobalOpts,
     allow_writes: bool,
@@ -1507,7 +1514,7 @@ fn enforce_startup_wal_mount_policy(
     let targets = collect_startup_wal_mount_targets(
         catalog_loc,
         catalog,
-        static_repos,
+        cwd_workspace,
         using_default_settings_path,
         global,
     )?;

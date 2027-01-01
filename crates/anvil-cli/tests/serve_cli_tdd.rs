@@ -3826,6 +3826,131 @@ fn escape_mountinfo_path(path: &Path) -> String {
     out
 }
 
+const WRITABLE_CWD_WEB: &[&str] = &[
+    "--json",
+    "--actor",
+    "owner",
+    "web",
+    "--port",
+    "0",
+    "--allow-writes",
+];
+
+fn init_cwd_workspace(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let repo = root.join("repo");
+    let home = root.join("home");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let init = cli(&repo, &home)
+        .with_env(&[("ANVIL_STATE_LAYOUT", "local")])
+        .json(&["init", "--name", "CWD Demo"]);
+    let state = PathBuf::from(init["data"]["state_dir"].as_str().unwrap());
+    (repo, home, state)
+}
+
+#[test]
+fn web_cwd_fallback_serves_older_projections_without_upgrading_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home, state) = init_cwd_workspace(tmp.path());
+    let db = state.join("state.db");
+    let lock = state.join("state.lock");
+    fs::remove_file(&lock).unwrap();
+    // Recreate a readable projection from before task revisions were introduced.
+    anvil_store::open_connection(&db, false)
+        .unwrap()
+        .execute_batch("ALTER TABLE tasks DROP COLUMN revision")
+        .unwrap();
+    let (_server, ready, _reader) =
+        ServerGuard::spawn(&repo, &home, &["--json", "web", "--port", "0"]);
+    let data = &ready["data"];
+    assert_eq!(data["allow_writes"], false);
+    assert_eq!(data["repositories"][0]["label"], "CWD Demo");
+    let port = u16::try_from(data["port"].as_u64().unwrap()).unwrap();
+    let id = data["repositories"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        http_get(port, &format!("/api/v2/hub/projects/{id}/status")).status,
+        200
+    );
+    assert!(!lock.exists(), "read-only startup acquired the writer lock");
+    let columns: i64 = anvil_store::open_readonly_connection(&db)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name='revision'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        columns, 0,
+        "read-only startup must leave the projection unchanged"
+    );
+}
+
+#[test]
+fn web_cwd_fallback_checks_the_mount_before_recovering_a_missing_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home, state) = init_cwd_workspace(tmp.path());
+    let db = state.join("state.db");
+    let lock = state.join("state.lock");
+    fs::remove_file(&db).unwrap();
+    fs::remove_file(&lock).unwrap();
+
+    let mountinfo = tmp.path().join("mountinfo");
+    let root = escape_mountinfo_path(&anvil_core::canonicalize_local_path(tmp.path()).unwrap());
+    let mount = |kind: &str| {
+        fs::write(
+            &mountinfo,
+            format!("20 1 0:50 / {root} rw - {kind} fixture rw\n"),
+        )
+        .unwrap();
+    };
+    let env = [("ANVIL_RS_MOUNTINFO_PATH", mountinfo.to_str().unwrap())];
+    mount("virtiofs");
+    let (ok, error, _, diagnostic) = cli(&repo, &home).with_env(&env).run(WRITABLE_CWD_WEB);
+    assert!(!ok);
+    assert_eq!(error["error"]["code"], "invalid_server_config");
+    let refusal: Value = serde_json::from_str(&diagnostic).unwrap();
+    assert!(
+        refusal["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["scope"] == "workspace" && check["fs_type"] == "virtiofs")
+    );
+    assert!(!db.exists(), "refused startup rebuilt the database");
+    assert!(!lock.exists(), "refused startup acquired the writer lock");
+
+    mount("ext4");
+    let (_server, ready, _reader) =
+        ServerGuard::spawn_with_env(&repo, &home, &env, WRITABLE_CWD_WEB);
+    assert_eq!(ready["data"]["allow_writes"], true);
+    assert_eq!(ready["data"]["repositories"][0]["label"], "CWD Demo");
+    assert!(
+        db.is_file(),
+        "authorized startup should recover the projection"
+    );
+}
+
+#[test]
+fn web_cwd_recovery_respects_the_enrolled_writer_setting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home, state) = init_cwd_workspace(tmp.path());
+    let db = state.join("state.db");
+    for read_only in [false, true] {
+        let mut enroll = vec!["web", "enroll", "--label", "Enrolled Demo"];
+        if read_only {
+            enroll.push("--read-only");
+        }
+        cli(&repo, &home).json(&enroll);
+        fs::remove_file(&db).unwrap();
+        let (_server, ready, _reader) = ServerGuard::spawn(&repo, &home, WRITABLE_CWD_WEB);
+        let repositories = ready["data"]["repositories"].as_array().unwrap();
+        assert_eq!(repositories.len(), 1);
+        assert_eq!(repositories[0]["label"], "Enrolled Demo");
+        assert_eq!(db.exists(), !read_only);
+    }
+}
+
 #[test]
 fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_ephemeral_override()
 {
