@@ -53,7 +53,7 @@ TASK_HEADING_RE = re.compile(
     r"^ {0,3}###[ \t]+((?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}:)?T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})\b"
 )
 FENCE_RE = re.compile(r"^(?:`{3,}(?=[^`]*$)|~{3,})")
-COMMENT_RE = re.compile(r"<!--.*?(?:-->|$)")
+CODE_OR_COMMENT_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|<!--.*?(?:-->|$)")
 BOLD_DEPS_RE = re.compile(r"^(\s*)\*\*Dependencies(?::\*\*|\*\*:)(.*)$", re.IGNORECASE)
 BULLET_RE = re.compile(r"^(\s*[-*+]\s+)(.*)$")
 PYTHON_ANVIL_STATE_RE = re.compile(r"\banvil-state\b(?!-rs)")
@@ -904,7 +904,22 @@ def is_task_finished(token: str, finished_ids: set[str], finished_bare: set[str]
     return cleaned in finished_ids or cleaned in finished_bare
 
 
-def dependency_tokens(value: str, lines: list[str], start: int) -> tuple[list[str], int]:
+def split_comments(text: str) -> tuple[str, list[str]]:
+    """Leave literal comment markers inside matching backtick runs alone."""
+    comments = []
+
+    def extract(match: re.Match[str]) -> str:
+        if match[1]:
+            return match[0]
+        comments.append(match[0])
+        return ""
+
+    if "<!--" in text:
+        text = CODE_OR_COMMENT_RE.sub(extract, text)
+    return text, comments
+
+
+def dependency_tokens(value: str, lines: list[str], start: int, comments: list[str]) -> tuple[list[str], int]:
     """Read an inline list or one dependency per bullet, preserving trailing blank lines."""
     if value.strip():
         return [item.strip() for item in value.split(",")], start
@@ -917,12 +932,16 @@ def dependency_tokens(value: str, lines: list[str], start: int) -> tuple[list[st
         bullet = BULLET_RE.match(lines[index].rstrip("\r\n"))
         if not bullet:
             break
-        item = bullet.group(2).strip()
+        item, notes = split_comments(bullet.group(2))
+        item = item.strip()
         task = item.strip("`")
         if not (BARE_TASK_RE.fullmatch(task) or PRD_QUALIFIED_TASK_RE.fullmatch(task) or task.lower() == "none"):
             break
         tokens.append(item)
+        comments.extend(notes)
         end = index + 1
+        if notes and not notes[-1].endswith("-->"):
+            break
     return tokens, end
 
 
@@ -994,10 +1013,7 @@ def rewrite_prd_carrying_unfinished(
             prefix = before + close
             in_comment = not close
 
-        comments = COMMENT_RE.findall(body)
-        if comments:
-            in_comment = not comments[-1].endswith("-->")
-            body = COMMENT_RE.sub("", body)
+        body, comments = split_comments(body)
 
         if section := SECTION_RE.match(heading):
             if in_tasks:
@@ -1015,7 +1031,7 @@ def rewrite_prd_carrying_unfinished(
         elif keep_block and task_id and (field := BOLD_DEPS_RE.match(body)):
             # anvil-core parses inline comma-separated dependencies only.
             start = index
-            tokens, index = dependency_tokens(field.group(2), lines, index)
+            tokens, index = dependency_tokens(field.group(2), lines, index, comments)
             dependencies, cross_prd = kept_dependencies(tokens, finished_ids, finished_bare, target_prd)
             cross_prd_deps.extend((task_id, dep, prd) for dep, prd in cross_prd)
             if start != index or dependencies != tokens:
@@ -1024,6 +1040,8 @@ def rewrite_prd_carrying_unfinished(
                 if line:
                     line += newline
 
+        if comments:
+            in_comment = not comments[-1].endswith("-->")
         if keep_block:
             output.append(line)
 

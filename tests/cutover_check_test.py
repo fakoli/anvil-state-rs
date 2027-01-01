@@ -579,6 +579,26 @@ sys.exit(0)
         self.assertNotIn("- T001\n", carried)
         self.assertNotIn("- feature-x:T001\n", carried)
 
+    def test_carry_checks_annotated_dependency_bullets_before_writing(self) -> None:
+        source = self.tmp / "local.md"
+        tasks = self.tmp / "tasks.json"
+        output = self.tmp / "out"
+        tasks.write_text(json.dumps(task_records("local", T001="done", T002="ready")))
+        source.write_text(
+            "## Tasks\n### T002: Keep\n**Dependencies:**\n"
+            "- T001\n- `other:T003` <!-- still needed -->\n- T004\n"
+        )
+        refused = self._carry(source, tasks, output, rejected=True)
+        self.assertEqual(refused["cross_prd_dependencies"], [
+            {"task_id": "T002", "dependency": "other:T003", "prd_id": "other"}
+        ])
+        self.assertFalse((output / source.name).exists())
+        self._carry(source, tasks, output, "--allow-cross-prd-deps")
+        self.assertEqual(
+            (output / source.name).read_text(),
+            "## Tasks\n### T002: Keep\n**Dependencies:** `other:T003`, T004 <!-- still needed -->\n",
+        )
+
     def test_carry_normalizes_same_prd_qualified_and_blank_line_bullets_for_anvil_rs(self) -> None:
         source_prd = self.tmp / "norm-prd.md"
         tasks = [
@@ -666,7 +686,7 @@ sys.exit(0)
         tasks.write_text(json.dumps(task_records("mixed", T001="done", T002="ready")), encoding="utf-8")
         output = self.tmp / "out"
         preamble = b"~~~md\r\n## Tasks\r\n### T001: Example\r\n~~~\r\n## Tasks\r\nIntro\n"
-        done = b"### T001: Done\r\n\r\n"
+        done = b"### T001: Done\r\nExample: `<!--` or ``` <!-- ` ```.\r\n\r\n"
         retained = (
             b"### T002: Remaining\r\n"
             b"````md\r\n## Example\r\n```\r\n### T001: Example\r\n"
