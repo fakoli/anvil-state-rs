@@ -269,3 +269,9 @@ explicit in [release-reliability.json](release-reliability.json):
 The historical rehearsal recorded `published: false` for both `github_releases`
 and `ghcr`. See [release recovery](release-recovery.md) for the current
 native release checks and rollback procedure.
+
+## Windows SSE measurements
+
+For [#97](https://github.com/fakoli/anvil-state-rs/issues/97), open **Capture native Windows SSE measurements** in the Windows workspace job. It runs the scanner and loopback suites once, serially, and prints the tested commit, run and attempt. Save the three `WINDOWS_SSE_SCANNER_JSON` objects and the `WINDOWS_SSE_QUALIFICATION_JSON` object from the same first attempt. Keep the record pending if a suite fails, a measurement is missing, or only portable results are available.
+
+Follow the `capture` field in [the evidence record](windows-sse-evidence.json) to attach the native job ID and results. Verify the completed record with `python3 tests/windows_sse_evidence_test.py --require-qualified`.

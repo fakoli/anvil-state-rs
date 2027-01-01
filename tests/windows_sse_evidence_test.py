@@ -225,6 +225,18 @@ class WindowsSseEvidenceTest(unittest.TestCase):
         else:
             self.assertTrue(qualified)
 
+    def test_ci_runs_each_native_suite_once_with_measurements_visible(self) -> None:
+        workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        windows = workflow.split("\n  windows-test:", 1)[1]
+        job = re.split(r"\n  [\w-]+:\n", windows, maxsplit=1)[0]
+        commands = json.loads(EVIDENCE_PATH.read_text(encoding="utf-8"))["native_windows_commands"]
+        self.assertEqual(len(commands), 2)
+        for command, selector in zip(commands, ("snapshot::frontier_tests::", "server_tdd_sse_")):
+            with self.subTest(selector=selector):
+                self.assertIn("--nocapture", command)
+                self.assertEqual(job.count(command), 1)
+                self.assertEqual(job.count(f"--skip {selector} "), 1)
+
     def test_synthetic_native_windows_record_qualifies(self) -> None:
         record = _synthetic_qualified_record()
         qualified, errors = validate_windows_sse_evidence(record)
