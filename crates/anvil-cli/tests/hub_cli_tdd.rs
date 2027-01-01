@@ -216,37 +216,53 @@ fn satellite_end_to_end_hub_workflow_with_local_worktree_and_local_checks_zero_l
     // Configure operator-only `~/.anvil-rs/config.yaml` (no CLI `--server` flag needed!).
     configure_satellite_home(&sat_home, &hub.origin, "sat-host-1", Some("demo-hub-app"));
 
+    let run = |args: &[&str]| satellite(&sat_home, &sat_repo).json(args);
+
     // 1. Status routed via operator `~/.anvil-rs/config.yaml`.
-    let status_json = satellite(&sat_home, &sat_repo).json(&["status"]);
+    let status_json = run(&["status"]);
     assert_eq!(status_json["data"]["mode"], "hub");
     assert_eq!(status_json["data"]["project_key"], "demo-hub-app");
     assert_eq!(status_json["data"]["host_id"], "sat-host-1");
 
-    // 2. PRD parse -> list -> show -> approve -> plan -> add.
+    // 2. Plan two revisions so T003 is withdrawn while T001 and T002 stay ready.
     let prd_file = tmp.path().join("satellite-prd.md");
-    fs::write(&prd_file, sample_hub_prd()).unwrap();
+    let plan = |markdown: &str| {
+        fs::write(&prd_file, markdown).unwrap();
+        run(&[
+            "--actor",
+            "owner",
+            "prd",
+            "parse",
+            "--file",
+            prd_file.to_str().unwrap(),
+        ]);
 
-    satellite(&sat_home, &sat_repo).json(&[
-        "--actor",
-        "owner",
-        "prd",
-        "parse",
-        "--file",
-        prd_file.to_str().unwrap(),
-    ]);
+        let prd_list_json = run(&["prd", "list"]);
+        assert_eq!(prd_list_json["data"]["total"], 1);
 
-    let prd_list_json = satellite(&sat_home, &sat_repo).json(&["prd", "list"]);
-    assert_eq!(prd_list_json["data"]["total"], 1);
+        let prd_show_json = run(&["prd", "show"]);
+        assert_eq!(prd_show_json["data"]["prd"]["prd_id"], "PRD-default");
 
-    let prd_show_json = satellite(&sat_home, &sat_repo).json(&["prd", "show"]);
-    assert_eq!(prd_show_json["data"]["prd"]["prd_id"], "PRD-default");
+        run(&["--actor", "owner", "prd", "approve"]);
+        run(&["--actor", "owner", "plan"])
+    };
+    let first_revision = format!(
+        "{}\n### T003: Verify satellite documentation\n\n\
+         **Feature:** F001\n\
+         **Priority:** low\n\
+         **Acceptance criteria:**\n- README.md exists.\n\
+         **Verification:**\n- `test -f README.md`\n",
+        sample_hub_prd()
+    );
+    assert_eq!(plan(&first_revision)["data"]["tasks"], 3);
+    let revised = plan(sample_hub_prd());
+    assert_eq!(revised["data"]["tasks"], 2);
+    assert_eq!(
+        revised["data"]["pruned_task_ids"],
+        serde_json::json!(["T003"])
+    );
 
-    satellite(&sat_home, &sat_repo).json(&["--actor", "owner", "prd", "approve"]);
-
-    let plan_json = satellite(&sat_home, &sat_repo).json(&["--actor", "owner", "plan"]);
-    assert_eq!(plan_json["data"]["tasks"], 2);
-
-    satellite(&sat_home, &sat_repo).json(&[
+    run(&[
         "--actor",
         "owner",
         "add",
@@ -256,20 +272,20 @@ fn satellite_end_to_end_hub_workflow_with_local_worktree_and_local_checks_zero_l
     ]);
 
     // 3. Next, list, show.
-    let next_json = satellite(&sat_home, &sat_repo).json(&["next"]);
+    let next_json = run(&["next"]);
     assert_eq!(
         next_json["data"]["offered_task_id"], "T001",
         "next_json={next_json}"
     );
 
-    let list_json = satellite(&sat_home, &sat_repo).json(&["list"]);
-    assert!(list_json["data"]["total"].as_u64().unwrap() >= 3);
+    let list_json = run(&["list"]);
+    assert_eq!(list_json["data"]["total"], 4);
 
-    let show_json = satellite(&sat_home, &sat_repo).json(&["show", "T001"]);
+    let show_json = run(&["show", "T001"]);
     assert_eq!(show_json["data"]["task"]["id"], "T001");
 
     // 4. Claim T001: central Hub arbitration + local isolated Git worktree creation!
-    let claim_json = satellite(&sat_home, &sat_repo).json(&["--actor", "alice", "claim", "T001"]);
+    let claim_json = run(&["--actor", "alice", "claim", "T001"]);
     assert_eq!(claim_json["data"]["host_id"], "sat-host-1");
     let claim_id = claim_json["data"]["claim_id"]
         .as_str()
@@ -291,16 +307,28 @@ fn satellite_end_to_end_hub_workflow_with_local_worktree_and_local_checks_zero_l
         "claim must isolate into a separate local Git worktree"
     );
 
-    // The Hub accepts the same lifecycle statuses as the local CLI, even with no matching tasks.
-    let listed = satellite(&sat_home, &sat_repo).json(&["list"]);
+    // The claimed task and both ready tasks stay open. Only T003 was withdrawn.
+    let listed = run(&["list"]);
     let tasks = listed["data"]["tasks"].as_array().unwrap();
+    assert!(
+        tasks
+            .iter()
+            .any(|task| task["id"] == "T003" && task["status"] == "withdrawn")
+    );
+    let open: Vec<_> = tasks.iter().filter(|task| task["id"] != "T003").collect();
+    assert_eq!(
+        run(&["list", "--open"])["data"]["tasks"],
+        serde_json::json!(open)
+    );
+
+    // The Hub accepts every lifecycle status, including statuses without matches.
     for status in anvil_core::TaskStatus::ALL {
         let label = status.to_string();
         let expected: Vec<_> = tasks
             .iter()
             .filter(|task| task["status"] == label)
             .collect();
-        let filtered = satellite(&sat_home, &sat_repo).json(&["list", "--status", &label]);
+        let filtered = run(&["list", "--status", &label]);
         assert_eq!(
             filtered["data"]["tasks"],
             serde_json::json!(expected),
@@ -367,7 +395,7 @@ fn satellite_end_to_end_hub_workflow_with_local_worktree_and_local_checks_zero_l
     assert_eq!(submit_json["data"]["commands_run"][0]["exit_code"], 0);
 
     // 9. Independent reviewer applies approval centrally on the Hub.
-    let apply_json = satellite(&sat_home, &sat_repo).json(&[
+    let apply_json = run(&[
         "apply",
         "T001",
         "--reviewer",
@@ -377,21 +405,21 @@ fn satellite_end_to_end_hub_workflow_with_local_worktree_and_local_checks_zero_l
     ]);
     assert_eq!(apply_json["data"]["status"], "done");
 
-    let open_tasks = satellite(&sat_home, &sat_repo).json(&["list", "--open", "--limit", "1"]);
-    assert_eq!(open_tasks["data"]["tasks"].as_array().unwrap().len(), 1);
-    assert_eq!(open_tasks["data"]["total"], tasks.len() - 1);
-    assert!(
-        open_tasks["data"]["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|task| task["id"] != "T001")
-    );
+    // Only T002 and the small chore remain ready. Count both before limiting the page.
+    for args in [
+        &["list", "--open", "--limit", "1"][..],
+        &["list", "--status", "ready", "--limit", "1"],
+    ] {
+        let page = run(args);
+        assert_eq!(page["data"]["total"], 2, "{args:?}");
+        assert_eq!(page["data"]["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(page["data"]["tasks"][0]["status"], "ready");
+    }
 
     // 10. Claim T002 and release it cleanly back to ready.
-    let claim2_json = satellite(&sat_home, &sat_repo).json(&["--actor", "alice", "claim", "T002"]);
+    let claim2_json = run(&["--actor", "alice", "claim", "T002"]);
     let claim2_id = claim2_json["data"]["claim_id"].as_str().unwrap().to_owned();
-    let release_json = satellite(&sat_home, &sat_repo).json(&[
+    let release_json = run(&[
         "--actor", "alice", "release", &claim2_id, "--reason", "handoff",
     ]);
     assert_eq!(release_json["data"]["status"], "ready");
