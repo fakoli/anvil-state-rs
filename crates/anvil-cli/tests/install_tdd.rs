@@ -1,9 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -37,6 +36,10 @@ fn bin_path() -> PathBuf {
     let raw = PathBuf::from(env!("CARGO_BIN_EXE_anvil-rs"));
     anvil_core::canonicalize_local_path(&raw).unwrap_or(raw)
 }
+
+#[path = "support/stdio.rs"]
+pub mod stdio;
+use stdio::StdioMcpProcess;
 
 #[path = "support/command.rs"]
 mod command;
@@ -128,75 +131,14 @@ fn check_live_mcp_config(home: &Path, cwd: &Path, server_spec: &Value, expected_
         .env_clear()
         .env("HOME", home)
         .env("USERPROFILE", home)
-        .env("PATH", "")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .expect("emitted absolute anvil-rs binary must spawn even with PATH=''");
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout);
-
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "install-tdd", "version": "1.0"}
-        }
-    });
-    writeln!(stdin, "{init_req}").unwrap();
-    stdin.flush().unwrap();
-
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    let init_resp: Value = serde_json::from_str(&line).unwrap();
-    assert!(init_resp.get("result").is_some(), "init_resp={init_resp}");
-
-    let initialized = json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized"
-    });
-    writeln!(stdin, "{initialized}").unwrap();
-    let list_req = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/list",
-        "params": {}
-    });
-    writeln!(stdin, "{list_req}").unwrap();
-    stdin.flush().unwrap();
-
-    line.clear();
-    reader.read_line(&mut line).unwrap();
-    let list_resp: Value = serde_json::from_str(&line).unwrap();
-    let tools = list_resp["result"]["tools"]
-        .as_array()
-        .unwrap_or_else(|| panic!("expected tools array in {list_resp}"));
+        .env("PATH", "");
+    let mut mcp = StdioMcpProcess::connect(&mut cmd, "2024-11-05", "install-tdd", "1.0");
+    let tools = mcp.list_tools();
     assert_eq!(tools.len(), 12);
     assert!(tools.iter().any(|tool| tool["name"] == "add_task"));
-    let status_req = json!({
-        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-        "params": {"name": "status", "arguments": {}}
-    });
-    writeln!(stdin, "{status_req}").unwrap();
-    stdin.flush().unwrap();
-    line.clear();
-    reader.read_line(&mut line).unwrap();
-    let status_resp: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(status_resp["result"]["isError"], false, "{status_resp}");
-    assert_eq!(
-        status_resp["result"]["structuredContent"]["data"]["state_dir"],
-        expected_state_dir
-    );
-
-    drop(stdin);
-    let status = child.wait().unwrap();
-    assert!(status.success(), "mcp stdio process exited {status}");
+    let status = mcp.call_ok("status", json!({}));
+    assert_eq!(status["state_dir"], expected_state_dir);
+    mcp.shutdown_cleanly();
 }
 
 #[test]

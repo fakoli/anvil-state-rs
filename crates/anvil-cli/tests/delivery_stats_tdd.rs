@@ -6,8 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::process::Stdio;
+use std::io::Write;
 
 use anvil_core::{
     AcceptanceDecision, AcceptanceProof, ApprovalAuthority, CheckCompletedData, CheckOutcomeKind,
@@ -21,6 +20,10 @@ use anvil_store::{
     ReviseTaskInput, STATE_DB_FILENAME, Store,
 };
 use serde_json::{Value, json};
+#[path = "support/stdio.rs"]
+pub mod stdio;
+use stdio::StdioMcpProcess;
+
 #[path = "support/timeline.rs"]
 mod timeline;
 use timeline::{TimelineWorkspace, actor, ts};
@@ -35,45 +38,12 @@ fn call_mcp_get_task_timeline(
     limit: usize,
     cursor: Option<&str>,
 ) -> Value {
-    let mut child = workspace
-        .command()
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout);
-
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": { "name": "delivery-stats-tdd", "version": "0.1.0" }
-        }
-    });
-    writeln!(stdin, "{init_req}").unwrap();
-    let mut init_line = String::new();
-    reader.read_line(&mut init_line).unwrap();
-    let init_resp: Value = serde_json::from_str(&init_line).unwrap();
-    assert!(
-        init_resp.get("result").is_some(),
-        "mcp init failed: {init_resp}"
+    let mut mcp = StdioMcpProcess::connect(
+        workspace.command().arg("mcp"),
+        "2025-03-26",
+        "delivery-stats-tdd",
+        "0.1.0",
     );
-
-    let notif = json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized",
-        "params": {}
-    });
-    writeln!(stdin, "{notif}").unwrap();
-
     let mut tool_args = json!({
         "task_id": task_id,
         "timeline": true,
@@ -82,25 +52,8 @@ fn call_mcp_get_task_timeline(
     if let Some(c) = cursor {
         tool_args["cursor"] = json!(c);
     }
-    let call_req = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {
-            "name": "get_task",
-            "arguments": tool_args
-        }
-    });
-    writeln!(stdin, "{call_req}").unwrap();
-    stdin.flush().unwrap();
-    drop(stdin);
-
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).unwrap();
-    let status = child.wait().unwrap();
-    assert!(status.success(), "mcp child failed: {status}");
-
-    let rpc_resp: Value = serde_json::from_str(&resp_line).unwrap();
+    let rpc_resp = mcp.call_raw("get_task", tool_args);
+    mcp.shutdown_cleanly();
     let text = rpc_resp["result"]["content"][0]["text"].as_str().unwrap();
     serde_json::from_str(text).unwrap()
 }
