@@ -1656,6 +1656,7 @@ pub fn run_approved_checks_for_task(
     req: &ApprovedChecksRequest,
     config: &CheckRunnerConfig,
 ) -> Result<Vec<CheckRunOutcome>, CheckError> {
+    require_not_closing_check("checks:run_approved")?;
     let commands = resolve_approved_check_commands(store, &req.task_id)?;
     if commands.is_empty() {
         return Err(CheckError::InvalidInput(format!(
