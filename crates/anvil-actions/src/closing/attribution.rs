@@ -33,7 +33,7 @@ impl Receipt {
 }
 
 #[derive(Default)]
-pub(super) struct Contribution {
+pub(crate) struct Contribution {
     pub claim: Option<ClaimId>,
     pub boundary: Option<String>,
     pub parent: Option<String>,
@@ -44,17 +44,23 @@ pub(super) struct Contribution {
     pub unchecked: Vec<String>,
 }
 
+pub(crate) struct DeliveredPatch {
+    pub postimage: String,
+    pub paths: Vec<String>,
+    pub text: String,
+}
+
 #[derive(Default)]
 pub(crate) struct ReviewScope {
-    pub(super) tasks: BTreeMap<TaskId, Contribution>,
+    pub(crate) tasks: BTreeMap<TaskId, Contribution>,
     pub(super) landings: Vec<TaskLandingView>,
-    pub(super) selected_at: u64,
+    pub(crate) selected_at: u64,
     pub(super) claims: BTreeSet<ClaimId>,
     pub(super) base: Option<String>,
     notes: BTreeSet<String>,
     pub(crate) limits: BTreeSet<String>,
     // Raw patches are reconstructed from Git, never read back from the writable reviewer folder.
-    pub(crate) patches: Vec<String>,
+    pub(crate) patches: Vec<DeliveredPatch>,
 }
 
 #[derive(Default)]
@@ -613,7 +619,13 @@ impl ReviewScope {
         for change in changes {
             scope.include(repo, change);
         }
-        if scope.patches.iter().map(String::len).sum::<usize>() > MAX_COMBINED_DIFF_BYTES {
+        if scope
+            .patches
+            .iter()
+            .map(|patch| patch.text.len())
+            .sum::<usize>()
+            > MAX_COMBINED_DIFF_BYTES
+        {
             scope
                 .limits
                 .insert("combined diff exceeded 512 KiB and was truncated".into());
@@ -727,7 +739,29 @@ impl ReviewScope {
                         return true;
                     }
                     let resolution = resolutions.as_ref().and_then(|r| r.get(path));
-                    let (matched, missing, resolved) = match_hunks(patch, actual, resolution);
+                    let shifts = match (base.as_deref(), info.parent.as_deref()) {
+                        (Some(from), Some(to)) if from != to => run_closing_git(
+                            repo,
+                            &[
+                                "--literal-pathspecs",
+                                "diff",
+                                "--no-ext-diff",
+                                "--no-textconv",
+                                "--no-color",
+                                "--no-renames",
+                                "--unified=0",
+                                from,
+                                to,
+                                "--",
+                                path,
+                            ],
+                            &[],
+                        )
+                        .ok(),
+                        _ => Some(String::new()),
+                    };
+                    let (matched, missing, resolved) =
+                        match_hunks(patch, actual, resolution, shifts.as_deref());
                     if missing {
                         self.limits
                             .insert(format!("{task} missing accepted changes for: {name}"));
@@ -750,7 +784,15 @@ impl ReviewScope {
         }
         info.files.extend(files.keys().cloned());
         if !files.is_empty() {
-            self.patches.push(files.into_values().collect());
+            self.patches.push(DeliveredPatch {
+                postimage: if info.projected {
+                    info.boundary.clone().unwrap_or(end)
+                } else {
+                    end
+                },
+                paths: files.keys().cloned().collect(),
+                text: files.into_values().collect(),
+            });
         }
     }
 
@@ -768,7 +810,12 @@ impl ReviewScope {
     }
 
     pub(super) fn reviewer_diff(&mut self) -> String {
-        let mut text = redact_text(&self.patches.concat());
+        let patch: String = self
+            .patches
+            .iter()
+            .map(|patch| patch.text.as_str())
+            .collect();
+        let mut text = redact_text(&patch);
         if text.len() > MAX_COMBINED_DIFF_BYTES {
             self.limits
                 .insert("combined diff exceeded 512 KiB and was truncated".into());
@@ -787,28 +834,39 @@ impl ReviewScope {
 // Each landed hunk can witness at most one edit. Keep the context, so equal lines
 // elsewhere cannot stand in for a missing change. A merge may add resolution lines
 // only in the matched region, and those additions must also differ from its topic.
-fn match_hunks(checked: &str, landed: &str, resolution: Option<&String>) -> (String, bool, bool) {
+fn match_hunks(
+    checked: &str,
+    landed: &str,
+    resolution: Option<&String>,
+    shifts: Option<&str>,
+) -> (String, bool, bool) {
     let mut actual = landed.split("\n@@ ");
     let header = actual.next().unwrap_or_default();
-    let mut remaining: Vec<_> = checked
+    let Some(mut remaining) = checked
         .split("\n@@ ")
         .skip(1)
-        .filter_map(hunk_body)
-        .collect();
+        .map(|patch| hunk_body(patch, shifts?))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return (String::new(), true, false);
+    };
     let mut result = String::new();
     let mut resolved = false;
     for patch in actual {
-        let Some(body) = hunk_body(patch) else {
+        let Some((range, body)) = hunk_body(patch, "") else {
             continue;
         };
-        let index = remaining.iter().position(|s| *s == body).or_else(|| {
-            let edits = resolution?;
-            let found = remaining
-                .iter()
-                .position(|s| preserves_hunk(s, body, edits))?;
-            resolved = true;
-            Some(found)
-        });
+        let index = remaining
+            .iter()
+            .position(|s| *s == (range, body))
+            .or_else(|| {
+                let edits = resolution?;
+                let found = remaining.iter().position(|(original, s)| {
+                    *original == range && preserves_hunk(s, body, edits)
+                })?;
+                resolved = true;
+                Some(found)
+            });
         if let Some(index) = index {
             remaining.remove(index);
             result.push_str("\n@@ ");
@@ -831,8 +889,31 @@ fn match_hunks(checked: &str, landed: &str, resolution: Option<&String>) -> (Str
     (selected, !remaining.is_empty(), resolved)
 }
 
-fn hunk_body(hunk: &str) -> Option<&str> {
-    Some(hunk.split_once('\n')?.1.trim_end_matches('\n'))
+// Compare old-side positions in the same coordinate system. An insertion or
+// deletion before the checked hunk shifts it. Overlap makes it ambiguous.
+fn hunk_body<'a>(hunk: &'a str, shifts: &str) -> Option<((i64, i64), &'a str)> {
+    let range = |field: &str| {
+        let numbers = field.get(1..)?;
+        let (line, count) = numbers.split_once(',').unwrap_or((numbers, "1"));
+        let count = count.parse::<i64>().ok()?;
+        // A zero-length hunk starts after the given line.
+        Some((line.parse::<i64>().ok()? - i64::from(count > 0), count))
+    };
+    let (header, body) = hunk.split_once('\n')?;
+    let (start, count) = range(header.split_whitespace().next()?)?;
+    let mut offset = 0;
+    for edit in shifts.lines().filter_map(|line| line.strip_prefix("@@ ")) {
+        let mut fields = edit.split_whitespace();
+        let (old, removed) = range(fields.next()?)?;
+        if old >= start + count {
+            break;
+        }
+        if old + removed > start {
+            return None;
+        }
+        offset += range(fields.next()?)?.1 - removed;
+    }
+    Some(((start + offset, count), body.trim_end_matches('\n')))
 }
 
 fn preserves_hunk(checked: &str, landed: &str, resolution: &str) -> bool {
