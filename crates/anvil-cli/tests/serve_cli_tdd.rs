@@ -476,8 +476,11 @@ fn serve_cli_tdd_web_alias_and_catalog_enroll_list_unenroll_lifecycle() {
     assert_eq!(cat_j["repositories"][0]["label"], "Enrolled Workbench");
     let _ = server.terminate_gracefully();
 
-    // 6. `unenroll` removes catalog entry while leaving canonical task state untouched!
-    let un_j = cli(&neutral_cwd, &home).json(&["serve", "--config", cfg_s, "unenroll", &repo_id]);
+    // Exercise the path fallback regardless of catalog order, then remove by ID.
+    let unenroll = |target| ["serve", "--config", cfg_s, "unenroll", target];
+    let missing = cli(&neutral_cwd, &home).refused(&unenroll("."));
+    assert_eq!(missing["error"]["code"], "not_found");
+    let un_j = cli(&neutral_cwd, &home).json(&unenroll(&repo_id));
     assert_eq!(un_j["data"]["removed"], true);
     assert_eq!(un_j["data"]["remaining_count"], 0);
 
