@@ -20,7 +20,10 @@ use anvil_core::{
     EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, ProofId, TaskId, TaskLandedRecordedData,
     TaskStatus, Timestamp, VerificationContract, sha256_hex,
 };
-use anvil_store::{ClaimIdentity, ClaimTaskInput, CreateTaskInput, Store};
+use anvil_store::{
+    AskTaskQuestionInput, AskTaskQuestionOutcome, ClaimIdentity, ClaimTaskInput, CreateTaskInput,
+    Store,
+};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -387,6 +390,17 @@ fn end_to_end_delivery_metrics_from_store_computes_throughput_waits_findings_and
                 now: t0.checked_add_secs(claim_off).unwrap(),
             })
             .unwrap();
+        let question = store
+            .ask_task_question(AskTaskQuestionInput {
+                task_id: tid,
+                actor: worker.clone(),
+                session_id: None,
+                question: "Keep the existing default?",
+                assumption: Some("Keep it."),
+                now: t0.checked_add_secs(claim_off + 5).unwrap(),
+            })
+            .unwrap();
+        assert!(matches!(question, AskTaskQuestionOutcome::Asked(result) if !result.blocked_task));
         let reuse_inputs = CheckReuseInputs {
             tree: sha.clone(),
             command: "cargo test".to_owned(),
@@ -566,12 +580,15 @@ fn end_to_end_delivery_metrics_from_store_computes_throughput_waits_findings_and
         .join("\n");
     fs::write(&obs_path, format!("{text}\n")).unwrap();
 
-    let report = compute_delivery_metrics(
-        &state_dir,
-        &DeliveryRunsRequest::new(vec![t1, t2], t0.checked_add_secs(4000).unwrap())
-            .with_observations_path(&obs_path),
-    )
-    .unwrap();
+    let request = DeliveryRunsRequest::new(vec![t1, t2], t0.checked_add_secs(4000).unwrap());
+    // Without external executions, each worker submits at +1,780s relative to its claim.
+    // The subsequent owner wait, approval and completion are outside that worker interval.
+    let native = compute_delivery_metrics(&state_dir, &request).unwrap();
+    assert_eq!(native.occupancy.worker_time_ms, 3_560_000);
+    assert_eq!(native.waits.owner.total_wait_ms, Some(20_000));
+
+    let report =
+        compute_delivery_metrics(&state_dir, &request.with_observations_path(&obs_path)).unwrap();
 
     // First claim at +10s, last confirmed reconciliation at +3610s -> exact 1 hour, 2 accepted tasks -> 2.0/hr!
     assert_eq!(report.elapsed_window.status, ElapsedWindowStatus::Complete);
@@ -617,4 +634,24 @@ fn end_to_end_delivery_metrics_from_store_computes_throughput_waits_findings_and
     );
     assert_eq!(report.tokens.uncached_input_tokens, Some(25));
     assert_eq!(report.tokens.output_tokens, Some(10));
+}
+
+#[test]
+fn elapsed_window_requires_a_claim_for_every_selected_task() {
+    let start = ts("2026-12-20T12:00:00Z");
+    let end = ts("2026-12-20T12:30:00Z");
+    let endpoints =
+        [("m:T001", Some(start)), ("m:T002", None)].map(|(task, claim)| TaskWindowEndpoint {
+            task_id: TaskId::new(task).unwrap(),
+            task_revision: 1,
+            native_approved: true,
+            first_claim_at: claim,
+            confirmed_reconciled_at: Some(end),
+        });
+    let window = compute_elapsed_window(&endpoints);
+    assert_eq!(window.status, ElapsedWindowStatus::Incomplete, "{window:?}");
+    assert_eq!(window.unreconciled_task_count, 0);
+    assert_eq!(window.missing_endpoints, ["m:T002:missing_first_claim"]);
+    assert_eq!(window.total_elapsed_ms, None);
+    assert_eq!(window.accepted_tasks_per_elapsed_hour, None);
 }

@@ -238,6 +238,26 @@ pub enum AttemptTimelineOutcome {
 }
 
 impl AttemptTimelineOutcome {
+    /// A question and a submission both use OwnerWait. Only the proof marks a submission.
+    pub(crate) fn from_item(item: &TimelineItem) -> Option<Self> {
+        match item.kind {
+            TimelineItemKind::OwnerWait
+                if item
+                    .evidence
+                    .iter()
+                    .any(|ev| ev.kind == TimelineEvidenceKind::Proof) =>
+            {
+                Some(Self::Submitted)
+            }
+            TimelineItemKind::Refused => Some(Self::Refused),
+            TimelineItemKind::Released => Some(Self::Released),
+            TimelineItemKind::Reaped => Some(Self::Reaped),
+            TimelineItemKind::Accepted => Some(Self::Accepted),
+            TimelineItemKind::Completed => Some(Self::Completed),
+            _ => None,
+        }
+    }
+
     /// Stable snake_case label for display and wire projection.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -852,22 +872,9 @@ fn summarize_attempts(items: &[TimelineItem]) -> Vec<TimelineAttemptSummary> {
             }
         }
 
-        entry.outcome = match item.kind {
-            TimelineItemKind::OwnerWait
-                if item
-                    .evidence
-                    .iter()
-                    .any(|e| e.kind == TimelineEvidenceKind::Proof) =>
-            {
-                AttemptTimelineOutcome::Submitted
-            }
-            TimelineItemKind::Refused => AttemptTimelineOutcome::Refused,
-            TimelineItemKind::Released => AttemptTimelineOutcome::Released,
-            TimelineItemKind::Reaped => AttemptTimelineOutcome::Reaped,
-            TimelineItemKind::Accepted => AttemptTimelineOutcome::Accepted,
-            TimelineItemKind::Completed => AttemptTimelineOutcome::Completed,
-            _ => entry.outcome,
-        };
+        if let Some(outcome) = AttemptTimelineOutcome::from_item(item) {
+            entry.outcome = outcome;
+        }
     }
 
     by_key

@@ -33,7 +33,7 @@ use crate::observations::{
     ObservationDiagnostic, ObservationOutcome, ObservationSourceStatus, ResourceWaitReason,
     TokenDelta,
 };
-use crate::timeline::ReconciliationOrder;
+use crate::timeline::{AttemptTimelineOutcome, ReconciliationOrder};
 
 /// Canonical schema identifier for opt-in delivery timeline metrics reports (`R008`).
 pub const DELIVERY_METRICS_SCHEMA_ID: &str = "anvil.delivery_timeline_report.v1";
@@ -672,82 +672,42 @@ pub fn compute_elapsed_window(endpoints: &[TaskWindowEndpoint]) -> ElapsedWindow
         }
     }
 
-    let distinct_accepted_tasks = accepted_revisions.len();
-    let (Some(start), Some(end)) = (first_claim, last_reconciled) else {
-        return ElapsedWindowMetrics {
-            status: ElapsedWindowStatus::Incomplete,
-            first_claim_at: first_claim,
-            last_confirmed_reconciliation_at: last_reconciled,
-            total_elapsed_ms: None,
-            total_elapsed_secs: None,
-            unreconciled_task_count,
-            distinct_accepted_tasks,
-            accepted_tasks_per_elapsed_hour: None,
-            missing_endpoints,
-        };
-    };
-
-    if end < start {
-        missing_endpoints.push("reconciliation_precedes_first_claim".to_owned());
-        return ElapsedWindowMetrics {
-            status: ElapsedWindowStatus::ClockInverted,
-            first_claim_at: Some(start),
-            last_confirmed_reconciliation_at: Some(end),
-            total_elapsed_ms: None,
-            total_elapsed_secs: None,
-            unreconciled_task_count,
-            distinct_accepted_tasks,
-            accepted_tasks_per_elapsed_hour: None,
-            missing_endpoints,
-        };
-    }
-
-    if unreconciled_task_count > 0 || endpoints.is_empty() || start == end {
-        if start == end {
-            missing_endpoints.push("zero_width_elapsed_window".to_owned());
-        }
-        return ElapsedWindowMetrics {
-            status: ElapsedWindowStatus::Incomplete,
-            first_claim_at: Some(start),
-            last_confirmed_reconciliation_at: Some(end),
-            total_elapsed_ms: None,
-            total_elapsed_secs: None,
-            unreconciled_task_count,
-            distinct_accepted_tasks,
-            accepted_tasks_per_elapsed_hour: None,
-            missing_endpoints,
-        };
-    }
-
-    let Some(elapsed_nanos) = diff_nanos_non_negative(start, end) else {
-        return ElapsedWindowMetrics {
-            status: ElapsedWindowStatus::ClockInverted,
-            first_claim_at: Some(start),
-            last_confirmed_reconciliation_at: Some(end),
-            total_elapsed_ms: None,
-            total_elapsed_secs: None,
-            unreconciled_task_count,
-            distinct_accepted_tasks,
-            accepted_tasks_per_elapsed_hour: None,
-            missing_endpoints,
-        };
-    };
-
-    let elapsed_ms = u64::try_from(elapsed_nanos / NANOS_PER_MS).unwrap_or(u64::MAX);
-    let elapsed_secs = (elapsed_nanos as f64) / NANOS_PER_SEC_F64;
-    let throughput = (distinct_accepted_tasks as f64) * NANOS_PER_HOUR_F64 / (elapsed_nanos as f64);
-
-    ElapsedWindowMetrics {
-        status: ElapsedWindowStatus::Complete,
-        first_claim_at: Some(start),
-        last_confirmed_reconciliation_at: Some(end),
-        total_elapsed_ms: Some(elapsed_ms),
-        total_elapsed_secs: Some(elapsed_secs),
-        unreconciled_task_count: 0,
-        distinct_accepted_tasks,
-        accepted_tasks_per_elapsed_hour: Some(throughput),
+    let mut window = ElapsedWindowMetrics {
+        status: ElapsedWindowStatus::Incomplete,
+        first_claim_at: first_claim,
+        last_confirmed_reconciliation_at: last_reconciled,
+        total_elapsed_ms: None,
+        total_elapsed_secs: None,
+        unreconciled_task_count,
+        distinct_accepted_tasks: accepted_revisions.len(),
+        accepted_tasks_per_elapsed_hour: None,
         missing_endpoints,
+    };
+    let (Some(start), Some(end)) = (first_claim, last_reconciled) else {
+        return window;
+    };
+    let Some(elapsed_nanos) = diff_nanos_non_negative(start, end) else {
+        window.status = ElapsedWindowStatus::ClockInverted;
+        window
+            .missing_endpoints
+            .push("reconciliation_precedes_first_claim".to_owned());
+        return window;
+    };
+    if elapsed_nanos == 0 {
+        window
+            .missing_endpoints
+            .push("zero_width_elapsed_window".to_owned());
     }
+    if !window.missing_endpoints.is_empty() {
+        return window;
+    }
+
+    window.status = ElapsedWindowStatus::Complete;
+    window.total_elapsed_ms = Some(u64::try_from(elapsed_nanos / NANOS_PER_MS).unwrap_or(u64::MAX));
+    window.total_elapsed_secs = Some(elapsed_nanos as f64 / NANOS_PER_SEC_F64);
+    window.accepted_tasks_per_elapsed_hour =
+        Some(window.distinct_accepted_tasks as f64 * NANOS_PER_HOUR_F64 / elapsed_nanos as f64);
+    window
 }
 
 /// Open `state_dir` strictly read-only, correlate native task runs and optional observations,
@@ -1021,48 +981,28 @@ fn collect_worker_occupancy_intervals(corr: &DeliveryRunsCorrelation) -> Vec<Wor
         return intervals;
     }
 
-    // Native fallback when no external worker execution observations are supplied: derive half-open
-    // claim active intervals `[claimed_at, first_terminal_or_submit_at)` strictly from closed claims.
+    // A native worker is active from claim until the first submission or terminal event.
+    // Later owner review and completion contribute only to elapsed time.
     for task in &corr.tasks {
-        let mut by_claim: BTreeMap<String, (Option<Timestamp>, Option<Timestamp>)> =
-            BTreeMap::new();
+        let mut by_claim = BTreeMap::new();
         for item in &task.timeline_items {
-            let Some(ref attempt) = item.attempt else {
+            let Some(attempt) = &item.attempt else {
                 continue;
             };
-            let entry = by_claim
-                .entry(format!("{}:{}", task.task_id, attempt.claim_id))
-                .or_insert((None, None));
-            match item.kind {
-                TimelineItemKind::Claimed => {
-                    entry.0 = Some(
-                        entry
-                            .0
-                            .map_or(item.recorded_at, |p| p.min(item.recorded_at)),
-                    );
-                }
-                TimelineItemKind::OwnerWait
-                | TimelineItemKind::Released
-                | TimelineItemKind::Reaped
-                | TimelineItemKind::Refused
-                | TimelineItemKind::Accepted
-                | TimelineItemKind::Completed => {
-                    entry.1 = Some(
-                        entry
-                            .1
-                            .map_or(item.recorded_at, |p| p.max(item.recorded_at)),
-                    );
-                }
-                _ => {}
+            let interval = by_claim
+                .entry((&attempt.claim_id, attempt.generation))
+                .or_insert_with(|| WorkerInterval {
+                    identity: format!("{}:{}", task.task_id, attempt.claim_id),
+                    start: None,
+                    end: None,
+                });
+            if item.kind == TimelineItemKind::Claimed {
+                interval.start.get_or_insert(item.recorded_at);
+            } else if AttemptTimelineOutcome::from_item(item).is_some() {
+                interval.end.get_or_insert(item.recorded_at);
             }
         }
-        for (identity, (start, end)) in by_claim {
-            intervals.push(WorkerInterval {
-                identity,
-                start,
-                end,
-            });
-        }
+        intervals.extend(by_claim.into_values());
     }
     intervals
 }
@@ -1125,7 +1065,15 @@ fn build_wait_breakdown(corr: &DeliveryRunsCorrelation) -> WaitBreakdownMetrics 
     for task in &corr.tasks {
         for (idx, item) in task.timeline_items.iter().enumerate() {
             let category = match item.kind {
-                TimelineItemKind::OwnerWait => WaitCategory::Owner,
+                // The store marks submissions and blocking questions as blocked. A question
+                // with a working assumption also emits OwnerWait but the worker can continue.
+                TimelineItemKind::OwnerWait
+                    if item.eligibility.as_ref().is_some_and(|state| {
+                        state.observation == EligibilityObservationKind::Blocked
+                    }) =>
+                {
+                    WaitCategory::Owner
+                }
                 TimelineItemKind::DependencyWait => WaitCategory::Dependency,
                 TimelineItemKind::FileConflict => WaitCategory::Conflict,
                 _ => continue,
