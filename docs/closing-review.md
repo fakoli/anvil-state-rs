@@ -67,19 +67,28 @@ Before each review Anvil qualifies the configured command in a disposable projec
 
 ## Verify the evidence
 
-The reviewer gets the approved revision, combined change and review context in a detached copy under `<state_dir>/closing-review/runs/<review_id>/copy/`. `ANVIL_RS_CLOSING=1` blocks state-changing Anvil commands. The worker holds no task claim while running the model or checks. Reviews run serially within one project.
+The reviewer tests the pinned integrated commit in a detached copy. The patch shows only the changes Anvil can attribute to the approved PRD from its checked attempts and Git landings. The context and instructions explain missing history, inseparable edits and clipped patches. A neighboring change can affect the tests without belonging to the PRD.
 
-The report must identify the PRD, review and integrated commit, and account for every requirement. Anvil independently checks it on clean landed code. A passing command must exit successfully and run at least one test. A confirmed finding needs two counted failures.
+The worker runs reviews serially within a project and holds no task claim. The copy lives under `<state_dir>/closing-review/runs/<review_id>/copy/`. The `ANVIL_RS_CLOSING=1` guard blocks state-changing Anvil commands. The report must identify the PRD, review and commit and account for every requirement. A passing command must exit successfully and run at least one test.
 
-For `cargo test`, use one integration test target. In both guarded and isolated checks, the same named test must fail twice at the same `assert!`, `assert_eq!` or `assert_ne!` in the test source. A failure count alone cannot confirm a finding. Setup errors, ambiguous failures, timeouts and empty runs provide no passing evidence and create no repair task. Anvil treats a closing guard refusal in a panic message as a setup error. If Cargo changes the test source during a run, Anvil leaves a failure unconfirmed.
+### How Anvil decides whether to open a repair
 
-To resolve a repair, the test source must match the original reviewed or retained file before and after the run. Anvil leaves the finding open if the assertion changed or the Cargo target matches multiple paths in either checkout.
+1. Anvil checks the named test on the delivered code. Two runs must fail at the same assertion with the same test source and count. A summary count alone cannot identify the assertion.
+2. In a separate checkout, Anvil reverses the proven changes, checks the affected files against their recorded versions and verifies that restoring the changes reproduces the integrated tree. It keeps the delivered tests and any validated reviewer tests.
+3. Anvil repeats the delivered failure with a clean build and matching Git metadata. The same command must then pass twice on the comparison tree with the original test and count.
+4. If the same assertion already failed, Anvil keeps the observation without charging the PRD. An exception applies when the exact approved check directly covers the promised outcome, passed on the checked task revision, and the same single assertion still fails on both trees. A requirement ID alone cannot establish this link.
 
-For Node use explicit relative JavaScript files, such as `node --test tests/export.test.mjs`. The reviewer can name multiple `.js`, `.cjs` or `.mjs` files. Shell syntax, extra flags and directory traversal are refused.
+For example, if a journal repair lands just before a guide update, the guide review tests the integrated journal. Removing the guide must fix the failure before Anvil attributes a regression to the guide.
 
-When a reviewer supplies a test commit, Anvil imports the Git objects into a fresh repository. It ignores the reviewer’s Git settings, refs and alternate object stores. Anvil retains confirmed test-only commits under `refs/anvil/closing/` before removing the temporary review directory. When a repair lands, Anvil reruns the original test.
+Read the finding’s `status_reason` in the full delivery result for the comparison, outcome and later repair decision. Unresolved ownership, later overlapping edits, a changed test harness, inconsistent results, incomplete output, setup errors, timeouts and empty runs can leave the finding unconfirmed. They create no corrective work.
 
-For an older Cargo repair, both confirmation records may lack a test identifier. Only then does Anvil repeat the recorded command twice under the same protections and limits. Each attempt uses a fresh copy of the retained reviewer test commit or, when there is none, the commit originally reviewed. Both runs must fail at the same assertion. The same test in the same target must then pass on the repair. Missing or conflicting proof leaves the finding unresolved. The original records stay intact.
+### Choosing a reproducer
+
+Use a focused `cargo test`, `cargo nextest run`, `pytest`, `vitest`, `go test` or `node --test` command. For Cargo, use a single integration target and an `assert!`, `assert_eq!` or `assert_ne!` site in the test source. A closing write refusal in a panic message is a setup error. For Node, name an explicit relative file such as `node --test tests/export.test.mjs`. Multiple files can count toward requirement checks, but ambiguous test names or packages cannot prove a repair. Shell syntax, extra Node flags and directory traversal are refused.
+
+Anvil imports reviewer test commits into a fresh repository and ignores the reviewer’s Git settings, refs and alternate object stores. It retains confirmed test commits under `refs/anvil/closing/`. When a repair lands, the original test must pass with its source unchanged before and after the run. Altering runner settings, replacing the assertion or passing a sibling test leaves the finding unresolved.
+
+Older records that lack an assertion identity may require two fresh reproductions on the original commit. Missing or conflicting evidence leaves the finding unresolved. The original records stay intact.
 
 - A requirement failure creates a high-priority correction.
 - For a low-impact issue outside the plan, Anvil links an existing task when one covers the issue, even in another PRD. If no task covers it, or the linked task becomes blocked, withdrawn or closed, Anvil creates or reuses a low-priority correction.

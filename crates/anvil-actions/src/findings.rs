@@ -267,7 +267,8 @@ pub fn verify_closing_report(
     let timeout_secs = config.timeout_secs.clamp(1, CLOSING_REVIEW_TIMEOUT_SECS);
     let mut verified_findings: Vec<(VerifiedClosingFinding, Option<String>)> =
         Vec::with_capacity(report.findings.len());
-    let mut broken_req_ids: BTreeSet<String> = BTreeSet::new();
+    let mut broken_req_ids = BTreeSet::new();
+    let mut failed_commands = BTreeSet::new();
 
     let context = FindingVerification {
         store,
@@ -288,6 +289,19 @@ pub fn verify_closing_report(
             && let Some(ref req_id) = verified.requirement_id
         {
             broken_req_ids.insert(req_id.clone());
+        }
+        // Never cherry-pick a later pass from the very command that already
+        // failed on the integrated tree. Reviewer-only tests have different inputs.
+        if raw_finding
+            .test_commit
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            && verified
+                .runs
+                .iter()
+                .any(|run| run.outcome != CheckOutcomeKind::Passed)
+        {
+            failed_commands.insert(raw_finding.test_command.trim());
         }
         verified_findings.push((verified, confirmed_commit_oid));
     }
@@ -311,6 +325,14 @@ pub fn verify_closing_report(
                 ClosingRequirementStatus::NotShown,
                 Some("reviewer reported could not tell".to_owned()),
             ),
+            RawClosingRequirementStatus::Met
+                if command.is_some_and(|cmd| failed_commands.contains(cmd.trim())) =>
+            {
+                (
+                    ClosingRequirementStatus::NotShown,
+                    Some("this command already failed on the same integrated commit".to_owned()),
+                )
+            }
             RawClosingRequirementStatus::Met => verify_requirement_met(
                 store.state_dir(),
                 workspace,
@@ -573,6 +595,12 @@ fn evaluate_one_finding(
                     "failure could not be confirmed: {}; {}",
                     run1.reason, run2.reason
                 )
+            };
+            let reason = if let Some(limit) = context.scope().and_then(|scope| scope.limits.first())
+            {
+                format!("{reason}. Change attribution is unproven: {limit}")
+            } else {
+                reason
             };
             finding.status_reason = Some(sanitize_untrusted_text(
                 &reason,
@@ -3156,6 +3184,15 @@ fn verify_finding_on_landed_commit(
         review.integrated_commit.clone()
     };
 
+    comparison::check_repair_inputs(
+        ctx.repo_dir,
+        &parsed_cmd,
+        &review.integrated_commit,
+        &original_commit,
+        landed_commit,
+    )?;
+    let build_dir = verify_root.join("build");
+    ensure_private_dir(&build_dir, "repair build directory")?;
     let workspace = ClosingReviewWorkspace {
         review_id: review.review_id.clone(),
         prd_id: review.prd_id.clone(),
@@ -3163,7 +3200,7 @@ fn verify_finding_on_landed_commit(
         base_commit: None,
         run_dir: verify_root.clone(),
         copy_dir,
-        build_dir: paths.build_dir,
+        build_dir,
         instructions_path: verify_root.join("INSTRUCTIONS.md"),
         approved_prd_path: verify_root.join("APPROVED_PRD.md"),
         combined_diff_path: verify_root.join("COMBINED_DIFF.patch"),
@@ -3224,6 +3261,15 @@ fn verify_finding_on_landed_commit(
     };
     if matches!(
         run.outcome,
+        CheckOutcomeKind::Passed | CheckOutcomeKind::CheckFailed
+    ) && confirmations
+        .iter()
+        .any(|c| c.test_count.is_some() && c.test_count != run.test_count)
+    {
+        run = CountedTestRunResult::unavailable("the original test count changed during replay");
+    }
+    if matches!(
+        run.outcome,
         CheckOutcomeKind::NoTestsRan | CheckOutcomeKind::TimedOut
     ) {
         run.outcome = CheckOutcomeKind::CouldNotRun;
@@ -3278,10 +3324,12 @@ fn recover_historical_failure(
     let reproduce = |directory: &str| -> Result<CountedTestRunResult, Refusal> {
         let original = ClosingReviewWorkspace {
             copy_dir: workspace.run_dir.join(directory),
+            build_dir: workspace.run_dir.join(format!("{directory}-build")),
             integrated_commit: original_commit.to_owned(),
             ..workspace.clone()
         };
         ensure_private_dir(&original.copy_dir, "original test copy")?;
+        ensure_private_dir(&original.build_dir, "original test build directory")?;
         materialize_isolated_commit_copy(ctx.repo_dir, &original.copy_dir, original_commit)?;
         Ok(execute_counted_test_once(
             ctx.store.state_dir(),
