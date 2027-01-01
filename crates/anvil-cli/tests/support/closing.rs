@@ -158,14 +158,15 @@ case "$file" in
 "#,
     );
     #[cfg(windows)]
+    // The journey supplies one relative file followed by pytest's report flags.
+    // Use the native path for IO and the original slash form in pytest node IDs.
     let mut script = String::from(
         r#"@echo off
-setlocal enabledelayedexpansion
-for %%A in (%*) do (
-  set arg=%%~A
-  if not "!arg:~0,1!"=="-" set file=%%~A
-)
-if not exist "%file%" exit /b 2
+setlocal
+set "file=%~1"
+set "file=%file:\=/%"
+set "marker="
+if not exist "%~f1" exit /b 2
 "#,
     );
     for PytestCase { file, name, marker } in cases {
@@ -173,7 +174,7 @@ if not exist "%file%" exit /b 2
         script.push_str(&format!("{file}) name={name}; marker={marker} ;;\n"));
         #[cfg(windows)]
         script.push_str(&format!(
-            "if \"%file%\"==\"{file}\" (set name={name}& set marker={marker}& goto run)\n"
+            "if \"%file%\"==\"{file}\" (\n  set \"name={name}\"\n  set \"marker={marker}\"\n)\n"
         ));
     }
     #[cfg(unix)]
@@ -197,12 +198,12 @@ fi
     ));
     #[cfg(windows)]
     script.push_str(&format!(
-        r#"exit /b 2
-:run
-findstr /c:"%name%" "%file%" >nul || exit /b 2
-findstr /c:"%marker%" "%file%" >nul || exit /b 2
+        r#"if not defined marker exit /b 2
+findstr /l /c:"%name%" <"%~f1" >nul || exit /b 2
+findstr /l /c:"%marker%" <"%~f1" >nul || exit /b 2
 if not exist "{input}" exit /b 2
-findstr /c:"%marker%" "{input}" >nul
+findstr /l /c:"%marker%" <"{input}" >nul
+if errorlevel 2 exit /b 2
 if errorlevel 1 (
   >>"%~dp0attempts" echo %file% fail
   echo %file%:2: AssertionError
@@ -213,7 +214,9 @@ if errorlevel 1 (
 >>"%~dp0attempts" echo %file% pass
 echo PASSED %file%::%name%
 echo 1 passed in 0.01s
-"#
+exit /b 0
+"#,
+        input = input.replace('/', "\\")
     ));
     stub(bin, "pytest", &script);
 }

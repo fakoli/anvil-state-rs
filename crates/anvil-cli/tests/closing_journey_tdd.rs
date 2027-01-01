@@ -443,6 +443,12 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
         ClosingReviewStatus::Completed,
         "{reviewed:?}"
     );
+    for check in store
+        .list_closing_finding_tests(Some(&reviewed.review_id), None)
+        .unwrap()
+    {
+        assert_eq!(check.test_count, Some(1), "{check:?}");
+    }
     let open = check_delivery("open_findings");
     assert_eq!(open["counts"]["requirements_shown"], 1);
     assert_eq!(open["counts"]["requirements_broken"], 1);
@@ -507,7 +513,6 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
             assert_eq!(test.run_number, number as u32 + 1);
             assert_eq!(test.phase, ClosingFindingTestPhase::Confirmation);
             assert_eq!(test.commit_sha, test_commit);
-            assert_eq!(test.test_count, Some(1));
             assert_eq!(test.exit_code, Some(1));
             assert_eq!(test.outcome, CheckOutcomeKind::CheckFailed);
             assert_eq!(test.command, finding(id).test_command);
