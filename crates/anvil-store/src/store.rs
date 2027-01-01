@@ -3993,6 +3993,7 @@ impl Store {
     ///
     /// Fails closed without appending an event or publishing a reusable pass if the checked
     /// Git tree or any required `R004` reuse input is missing or inconsistent with `reuse_key`.
+    /// Superseded checks cannot be revived, and cancelled checks cannot publish a pass.
     pub fn record_check_completed(
         &self,
         data: CheckCompletedData,
@@ -4019,7 +4020,7 @@ impl Store {
         self.run_locked_mutation(&actor, "check_completed", &target_id, now, |lock, conn| {
             projection::load_task(conn, &data.task_id)?;
             if let Some(check_id) = &data.check_id {
-                pending_check_status(conn, &data.task_id, check_id)?;
+                require_current_check(conn, &data.task_id, check_id, Some(data.outcome))?;
             }
             self.append_and_project_locked(
                 lock,
@@ -9487,6 +9488,32 @@ fn pending_check_status(
     Ok(Some(row.status))
 }
 
+// Check new writes under state.lock, leaving historical replay unchanged.
+// A completed check may still receive results for its other commands.
+fn require_current_check(
+    conn: &Connection,
+    task_id: &TaskId,
+    check_id: &str,
+    standalone_outcome: Option<anvil_core::CheckOutcomeKind>,
+) -> Result<(), StoreError> {
+    match pending_check_status(conn, task_id, check_id)? {
+        // Worker recovery records CouldNotRun after marking the check cancelled.
+        Some(PendingCheckStatus::Cancelled)
+            if standalone_outcome.is_some_and(|outcome| !outcome.is_reusable_pass()) =>
+        {
+            Ok(())
+        }
+        Some(status @ (PendingCheckStatus::Cancelled | PendingCheckStatus::Superseded)) => Err(
+            StoreError::Transition(TransitionError::EvidenceGateFailed {
+                reason: format!(
+                    "pending check `{check_id}` for task {task_id} is no longer active (status={status:?})"
+                ),
+            }),
+        ),
+        _ => Ok(()),
+    }
+}
+
 // Recheck the task revision and every referenced queue entry under state.lock.
 fn load_submit_task(
     conn: &Connection,
@@ -9506,17 +9533,7 @@ fn load_submit_task(
         });
     }
     for check_id in check_ids {
-        if let Some(status @ (PendingCheckStatus::Cancelled | PendingCheckStatus::Superseded)) =
-            pending_check_status(conn, task_id, check_id)?
-        {
-            return Err(StoreError::Transition(
-                TransitionError::EvidenceGateFailed {
-                    reason: format!(
-                        "pending check `{check_id}` for task {task_id} is no longer active (status={status:?})"
-                    ),
-                },
-            ));
-        }
+        require_current_check(conn, task_id, check_id, None)?;
     }
     Ok(task)
 }
