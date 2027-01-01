@@ -8795,6 +8795,79 @@ fn accept_without_completing(h: &TestHarness, store: &Store, claim: ClaimTaskInp
 }
 
 #[tokio::test]
+async fn hub_next_requires_current_approval_for_planned_and_closing_tasks_only() {
+    use anvil_protocol::v2::{HubClaimResponseV2, HubErrorCodeV2, HubNextResponseV2};
+
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let now = Timestamp::now();
+    let owner = PrdId::new("PRD-default").unwrap();
+    let planned = TaskId::new("T001").unwrap();
+    ready_drafted_task(&store, &planned, &h.actor, now);
+    let closing = store
+        .add_closing_review_task(
+            &owner,
+            "Repair finding",
+            "Fix regression",
+            anvil_core::TaskPriority::High,
+            &[SERVER_CHECK.into()],
+            &[],
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+    let small = store
+        .add_small_task("Independent", SERVER_CHECK, &[], h.actor.clone(), now)
+        .unwrap();
+    let server = build_hub_server(&h, true);
+    let router = server.router();
+    let next_url = "/api/v2/hub/projects/demo-proj/next";
+    let filtered_url = format!("{next_url}?prd_id=default");
+    let claim_url = |id: &TaskId| format!("/api/v2/hub/projects/demo-proj/tasks/{id}/claim");
+    let claim = serde_json::json!({"actor": "agent-a", "host": linux_host("host-alpha")});
+
+    // Revising the PRD leaves task statuses ready but revokes claim eligibility.
+    let revised = SAMPLE_PRD_MD.replace("cargo test", "cargo check");
+    sync_prd(&store, &owner, &revised, &h.actor, now);
+    let before = store.read_events(0, None).unwrap();
+    let filtered: HubNextResponseV2 = hub_get(&router, &filtered_url).await;
+    let next: HubNextResponseV2 = hub_get(&router, next_url).await;
+    assert_eq!(store.read_events(0, None).unwrap(), before);
+    for task in [&planned, &closing] {
+        assert_eq!(store.get_task(task).unwrap().status, TaskStatus::Ready);
+        hub_refusal(
+            &router,
+            &claim_url(task),
+            &claim,
+            StatusCode::CONFLICT,
+            HubErrorCodeV2::StateConflict,
+        )
+        .await;
+    }
+    assert!(filtered.task.is_none());
+    assert_eq!(
+        (filtered.ready_count, filtered.blocked_by_conflicts),
+        (0, 0)
+    );
+    assert_eq!(next.state_version, before.last().unwrap().seq);
+    assert_eq!(next.ready_count, 1);
+    assert_eq!(next.task.unwrap().id, small.as_str());
+    let claimed: HubClaimResponseV2 = hub_post(&router, &claim_url(&small), &claim).await;
+    assert_eq!(claimed.claim.task_id, small.as_str());
+
+    approve_prd(&store, &owner, &h.actor, now);
+    let mut remaining = std::collections::HashSet::from([planned, closing]);
+    while !remaining.is_empty() {
+        let next: HubNextResponseV2 = hub_get(&router, &filtered_url).await;
+        assert_eq!(next.ready_count, remaining.len() as u64);
+        let id = TaskId::new(next.task.unwrap().id).unwrap();
+        assert!(remaining.remove(&id), "unexpected recommendation {id}");
+        let claimed: HubClaimResponseV2 = hub_post(&router, &claim_url(&id), &claim).await;
+        assert_eq!(claimed.claim.task_id, id.as_str());
+    }
+}
+
+#[tokio::test]
 async fn hub_next_predicts_claims_for_expired_file_folder_and_group_reservations() {
     use anvil_protocol::v2::{HubClaimResponseV2, HubErrorCodeV2, HubNextResponseV2};
     use serde_json::json;
