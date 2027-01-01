@@ -38,6 +38,17 @@ fn prepare_review(
 
 #[test]
 fn uppercase_reviewer_test_commit_replays_and_resolves_on_repair() {
+    cargo_repair("fix");
+    cargo_repair("adopt");
+}
+
+#[test]
+fn changing_cargo_inputs_cannot_resolve_a_broken_product() {
+    cargo_repair("config");
+    cargo_repair("helper");
+}
+
+fn cargo_repair(mode: &str) {
     let (dir, store) = fixture();
     let repo = dir.path().join("repo");
     let task = prepare(&store, &repo, false).remove(0);
@@ -52,6 +63,12 @@ fn uppercase_reviewer_test_commit_replays_and_resolves_on_repair() {
     )
     .unwrap();
     fs::create_dir(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("tests/common")).unwrap();
+    fs::write(
+        repo.join("tests/common/mod.rs"),
+        "pub fn ready() -> bool { option_env!(\"PROBE_BYPASS_TEST\").is_some() || probe::READY }\n",
+    )
+    .unwrap();
     fs::write(repo.join("src/lib.rs"), "pub const READY: bool = true;\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "initial implementation"]);
@@ -60,10 +77,9 @@ fn uppercase_reviewer_test_commit_replays_and_resolves_on_repair() {
     let (review, workspace) = prepare_review(&store, &repo, &task);
     let head = &review.integrated_commit;
     let copy = &workspace.copy_dir;
-    fs::create_dir(copy.join("tests")).unwrap();
     fs::write(
         copy.join("tests/replay.rs"),
-        "#[test]\nfn ready() {\n    assert!(probe::READY);\n}\n",
+        "mod common;\n#[test]\nfn ready() {\n    assert!(common::ready());\n}\n",
     )
     .unwrap();
     git(copy, &["add", "tests/replay.rs"]);
@@ -99,8 +115,32 @@ fn uppercase_reviewer_test_commit_replays_and_resolves_on_repair() {
         .unwrap()
         .created_tasks
         .remove(0);
-    fs::write(repo.join("src/lib.rs"), "pub const READY: bool = true;\n").unwrap();
-    git(&repo, &["commit", "-qam", "make ready"]);
+    match mode {
+        "config" => {
+            fs::create_dir(repo.join(".cargo")).unwrap();
+            fs::write(
+                repo.join(".cargo/config.toml"),
+                "[env]\nPROBE_BYPASS_TEST = '1'\n",
+            )
+            .unwrap();
+        }
+        "helper" => {
+            fs::write(
+                repo.join("tests/common/mod.rs"),
+                "pub fn ready() -> bool { true }\n",
+            )
+            .unwrap();
+        }
+        _ => {
+            fs::write(repo.join("src/lib.rs"), "pub const READY: bool = true;\n").unwrap();
+            if mode == "adopt" {
+                let original = git(copy, &["show", &format!("{test_commit}:tests/replay.rs")]);
+                fs::write(repo.join("tests/replay.rs"), format!("{original}\n")).unwrap();
+            }
+        }
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", mode]);
     complete_task(&store, &repo, &repair, &actor(), Timestamp::now(), true);
     let result = poll_closing_findings_once_with_config(
         &store,
@@ -111,7 +151,22 @@ fn uppercase_reviewer_test_commit_replays_and_resolves_on_repair() {
         Timestamp::now(),
     )
     .unwrap();
-    assert_eq!(result.resolved_count, 1, "{result:?}");
+    let fixed = matches!(mode, "fix" | "adopt");
+    assert_eq!(result.resolved_count, usize::from(fixed), "{result:?}");
+    let stored = store
+        .list_closing_findings(Some(&review.review_id))
+        .unwrap()
+        .remove(0);
+    let reason = stored.status_reason.as_deref().unwrap();
+    assert!(
+        reason.contains("confirmed regression") && reason.contains("without this PRD"),
+        "{reason}"
+    );
+    assert_eq!(
+        reason.contains("test harness inputs changed"),
+        !fixed,
+        "{reason}"
+    );
 }
 
 // The stubs emit runner diagnostics only. The checkout, task, evidence, routing and replay are real.
@@ -164,6 +219,7 @@ fn assertion_identity_survives_confirmation_routing_and_repair() {
             ("missing identity", 0, 0),
             ("pre-existing", 0, 0),
             ("wrong baseline test", 0, 0),
+            ("stale cache", 0, 0),
             ("sibling passed", 1, 0),
             ("test changed", 1, 0),
             ("real fix", 1, 1),
@@ -185,11 +241,18 @@ fn assertion_identity_survives_confirmation_routing_and_repair() {
                 "missing identity" => failed.lines().last().unwrap().to_owned(),
                 _ => failed.to_owned(),
             };
+            if mode == "stale cache" {
+                fs::write(workspace.build_dir.join("previous"), "old result").unwrap();
+            }
             let stub = dir.path().join(command.split_whitespace().next().unwrap());
             fs::write(
                 &stub,
                 format!(
                     r#"#!/bin/sh
+if [ "{mode}" = "stale cache" ] && [ ! -f "$CARGO_TARGET_DIR/previous" ]; then
+  echo "{passed}"
+  exit 0
+fi
 if [ ! -f broken ]; then
   echo "{baseline}"
   exit {baseline_status}

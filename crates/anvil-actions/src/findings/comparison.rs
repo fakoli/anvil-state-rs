@@ -4,9 +4,9 @@
 use super::{
     ClosingFindingStatus, ClosingFindingView, ClosingReviewPaths, ClosingReviewWorkspace,
     CountedFailure, CountedTestRunResult, FindingVerification, MAX_FINDING_REASON_BYTES,
-    ParsedCountedTestCommand, TempDirGuard, VerifiedClosingFinding, execute_identity_check,
-    is_closing_test_path, is_full_hex_oid, materialize_isolated_commit_copy,
-    reset_copy_dir_to_commit, resolve_ref_oid, sanitize_untrusted_text,
+    ParsedCountedTestCommand, Refusal, RefusalKind, TempDirGuard, TestRunnerKind,
+    VerifiedClosingFinding, execute_identity_check, is_closing_test_path, is_full_hex_oid,
+    materialize_isolated_commit_copy, resolve_ref_oid, sanitize_untrusted_text,
 };
 use crate::closing::{attribution::ReviewScope, run_closing_git};
 use anvil_core::{
@@ -14,7 +14,7 @@ use anvil_core::{
     fs_safe::{create_private_dir, write_private_nofollow_file},
 };
 
-const MARKER: &str = "Comparison: ";
+const MARKER: &str = "Closing comparison ";
 
 // Preserve the proof when a later event links, disputes or resolves the finding.
 pub(super) fn retain_decision(
@@ -44,6 +44,12 @@ pub(super) fn retain_decision(
 }
 
 impl FindingVerification<'_> {
+    pub(super) fn scope(&self) -> Option<&ReviewScope> {
+        self.scope
+            .get_or_init(|| ReviewScope::resolve(self.store, self.repo_dir, self.review).ok())
+            .as_ref()
+    }
+
     pub(super) fn compare(
         &self,
         finding: &mut VerifiedClosingFinding,
@@ -79,9 +85,7 @@ impl FindingVerification<'_> {
             .as_ref()
             .ok_or("missing assertion identity")?;
         let scope = self
-            .scope
-            .get_or_init(|| ReviewScope::resolve(self.store, self.repo_dir, self.review).ok())
-            .as_ref()
+            .scope()
             .ok_or("inconclusive, Git history or task evidence unavailable")?;
         if let Some(limit) = scope.limits.first() {
             return Err(format!("inconclusive, attribution is unproven: {limit}"));
@@ -92,18 +96,19 @@ impl FindingVerification<'_> {
 
         let paths = ClosingReviewPaths::for_state_dir(self.store.state_dir());
         let mut control = self.workspace.clone();
+        control
+            .integrated_commit
+            .clone_from(&self.review.integrated_commit);
         control.run_dir = paths
             .comparison_dir(&self.review.review_id)
             .map_err(|_error| "invalid comparison directory")?;
-        control.copy_dir = control.run_dir.join("copy");
+        control.copy_dir = control.run_dir.join("source");
         control.build_dir = control.run_dir.join("build");
         create_private_dir(&control.run_dir)
             .map_err(|_error| "inconclusive, comparison directory unavailable")?;
         let _guard = TempDirGuard(control.run_dir.clone());
-        for dir in [&control.copy_dir, &control.build_dir] {
-            create_private_dir(dir)
-                .map_err(|_error| "inconclusive, could not isolate comparison")?;
-        }
+        create_private_dir(&control.copy_dir)
+            .map_err(|_error| "inconclusive, could not isolate comparison")?;
         // A reviewer commit lives only in the original review copy. Fetch by
         // exact object name. The integrated tree always comes from the project.
         if target != self.review.integrated_commit {
@@ -117,21 +122,39 @@ impl FindingVerification<'_> {
         )
         .map_err(|_error| "inconclusive, integrated commit unavailable")?;
 
-        let (tree, commit) = comparison_tree(&control, scope, target)?;
-        let mut outcomes = Vec::new();
-        let mut passed = 0;
-        let mut failed = 0;
-        for _ in 0..2 {
-            reset_copy_dir_to_commit(&control.copy_dir, &commit)
+        let (tree, original, baseline) =
+            comparison_tree(self.repo_dir, &control, scope, target, command.runner)?;
+        // Use identical metadata and identical paths, with a fresh checkout and
+        // empty cache each time. A stale artifact or a property of the original
+        // Git history cannot be the only reason the reported test failed.
+        let source = std::mem::replace(&mut control.copy_dir, control.run_dir.join("copy"));
+        let run_clean = |commit: &str| -> Result<_, &'static str> {
+            let isolate = |dir: &std::path::Path| {
+                create_private_dir(dir)
+                    .map(|()| TempDirGuard(dir.to_owned()))
+                    .map_err(|_error| "inconclusive, could not isolate comparison")
+            };
+            let _copy = isolate(&control.copy_dir)?;
+            let _build = isolate(&control.build_dir)?;
+            materialize_isolated_commit_copy(&source, &control.copy_dir, commit)
                 .map_err(|_error| "inconclusive, could not restore the comparison tree")?;
-            let run = execute_identity_check(
+            Ok(execute_identity_check(
                 self.store.state_dir(),
                 &control,
                 command,
                 self.timeout_secs,
                 self.config,
                 failure,
-            );
+            ))
+        };
+        if !delivered.same_failure(&run_clean(&original)?) {
+            return Err("inconclusive, the delivered assertion did not reproduce with identical metadata and a fresh build".into());
+        }
+        let mut outcomes = Vec::new();
+        let mut passed = 0;
+        let mut failed = 0;
+        for _ in 0..2 {
+            let run = run_clean(&baseline)?;
             if run.test_count == delivered.test_count && run.outcome == CheckOutcomeKind::Passed {
                 passed += 1;
             } else if delivered.same_failure(&run) {
@@ -176,10 +199,12 @@ impl FindingVerification<'_> {
 // Reverse in the index only. Reapplying the same patches must reproduce the
 // pinned tree byte for byte, including unrelated changes and file modes.
 fn comparison_tree(
+    repo: &std::path::Path,
     control: &ClosingReviewWorkspace,
     scope: &ReviewScope,
     target: &str,
-) -> Result<(String, String), &'static str> {
+    runner: TestRunnerKind,
+) -> Result<(String, String, String), String> {
     let root = &control.copy_dir;
     let git = |args: &[&str]| {
         run_closing_git(root, args, &[])
@@ -196,23 +221,68 @@ fn comparison_tree(
             &format!("../change-{index}.patch"),
         ])
     };
+    let mut seen = std::collections::BTreeSet::new();
     for (index, patch) in scope.patches.iter().enumerate().rev() {
+        // Git can relocate a hunk onto identical text in a different section,
+        // then reapply it there. Check every postimage before trying reversal.
+        let staged = git(&["write-tree"])?;
+        for paths in patch.paths.chunks(32) {
+            // Matching final bytes cannot distinguish a surviving edit from
+            // one reverted and subsequently reintroduced by a different PRD.
+            let latest: Vec<_> = paths.iter().filter(|p| seen.insert(p.as_str())).collect();
+            if patch.postimage != control.integrated_commit && !latest.is_empty() {
+                let changed = super::git_command(repo)
+                    .args([
+                        "--literal-pathspecs",
+                        "log",
+                        "--first-parent",
+                        "-1",
+                        "--format=%H",
+                        &format!("{}..{}", patch.postimage, control.integrated_commit),
+                        "--",
+                    ])
+                    .args(latest)
+                    .output();
+                if !changed.is_ok_and(|out| out.status.success() && out.stdout.is_empty()) {
+                    return Err(format!(
+                        "inconclusive, cannot exclude later edits to the same files after {}",
+                        patch.postimage
+                    ));
+                }
+            }
+            let entries = |root: &std::path::Path, id: &str| {
+                super::git_command(root)
+                    .args(["--literal-pathspecs", "ls-tree", "-rz", id, "--"])
+                    .args(paths)
+                    .output()
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .map(|out| out.stdout)
+                    .ok_or("inconclusive, cannot verify the landed files")
+            };
+            if entries(repo, &patch.postimage)? != entries(root, &staged)? {
+                return Err(format!(
+                    "inconclusive, a later edit overlaps the delivered files at {}",
+                    patch.postimage
+                ));
+            }
+        }
         write_private_nofollow_file(
             &control.run_dir.join(format!("change-{index}.patch")),
-            patch.as_bytes(),
+            patch.text.as_bytes(),
         )
         .map_err(|_error| "inconclusive, could not isolate the delivered patch")?;
         apply(index, "--reverse")?;
     }
     let baseline = git(&["write-tree"])?;
     if baseline == integrated || baseline == git(&["hash-object", "-t", "tree", "--stdin"])? {
-        return Err("inconclusive, no distinct nonempty baseline");
+        return Err("inconclusive, no distinct nonempty baseline".into());
     }
     for index in 0..scope.patches.len() {
         apply(index, "--")?;
     }
     if git(&["write-tree"])? != integrated {
-        return Err("inconclusive, reversing the change did not round-trip");
+        return Err("inconclusive, reversing the change did not round-trip".into());
     }
     git(&["read-tree", &baseline])?;
 
@@ -230,7 +300,12 @@ fn comparison_tree(
     let mut tests = Vec::new();
     for path in paths.split_terminator('\0') {
         if path.contains(char::REPLACEMENT_CHARACTER) {
-            return Err("inconclusive, unsupported test path");
+            return Err("inconclusive, unsupported test path".into());
+        }
+        if runner_setting(runner, path) {
+            return Err(format!(
+                "inconclusive, runner settings or harness changed at {path}"
+            ));
         }
         if is_closing_test_path(path) {
             tests.extend_from_slice(path.as_bytes());
@@ -250,23 +325,36 @@ fn comparison_tree(
         ])?;
     }
     let tree = git(&["write-tree"])?;
-    if tree == git(&["rev-parse", &format!("{target}^{{tree}}")])? {
-        return Err("inconclusive, only the tests changed");
+    let target_tree = git(&["rev-parse", &format!("{target}^{{tree}}")])?;
+    if tree == target_tree {
+        return Err("inconclusive, only the tests changed".into());
     }
-    let commit = git(&[
-        "-c",
-        "user.name=Anvil",
-        "-c",
-        "user.email=closing@example.test",
-        "commit-tree",
-        &tree,
-        "-m",
-        "Closing comparison",
-    ])?;
-    if !is_full_hex_oid(&commit) {
-        return Err("inconclusive, comparison commit unavailable");
-    }
-    Ok((tree, commit))
+    let commit = |oid: &str| {
+        let created = run_closing_git(
+            root,
+            &[
+                "-c",
+                "user.name=Anvil",
+                "-c",
+                "user.email=closing@example.test",
+                "commit-tree",
+                oid,
+                "-m",
+                "Closing comparison",
+            ],
+            &[
+                ("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z"),
+                ("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z"),
+            ],
+        )
+        .map_err(|_error| "inconclusive, comparison commit unavailable")?;
+        let id = created.trim();
+        is_full_hex_oid(id)
+            .then(|| id.to_owned())
+            .ok_or("invalid comparison commit")
+    };
+    let baseline_commit = commit(&tree)?;
+    Ok((tree, commit(&target_tree)?, baseline_commit))
 }
 
 impl FindingVerification<'_> {
@@ -327,4 +415,107 @@ impl FindingVerification<'_> {
             ))
         })
     }
+}
+
+// Comparing two invocations with different collection rules or build inputs
+// would let a changed runner make the same assertion appear fixed or broken.
+fn runner_setting(runner: TestRunnerKind, path: &str) -> bool {
+    use TestRunnerKind::*;
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    match runner {
+        CargoTest | CargoNextest => {
+            matches!(
+                name,
+                "cargo.toml" | "cargo.lock" | "build.rs" | "rust-toolchain" | "rust-toolchain.toml"
+            ) || matches!(name, "config" | "config.toml")
+                && lower.split('/').any(|dir| dir == ".cargo")
+                || runner == CargoNextest && name == "nextest.toml"
+        }
+        Pytest => matches!(
+            name.trim_start_matches('.'),
+            "pytest.ini"
+                | "pytest.toml"
+                | "pyproject.toml"
+                | "conftest.py"
+                | "setup.cfg"
+                | "tox.ini"
+        ),
+        Vitest => {
+            ["vitest.config.", "vitest.workspace.", "vite.config."]
+                .iter()
+                .any(|p| name.starts_with(p))
+                || name == "package.json"
+        }
+        NodeTest => name == "package.json",
+        GoTest => matches!(name, "go.mod" | "go.sum" | "go.work" | "go.work.sum"),
+    }
+}
+
+pub(super) fn check_repair_inputs(
+    repo: &std::path::Path,
+    command: &ParsedCountedTestCommand,
+    integrated: &str,
+    original: &str,
+    landed: &str,
+) -> Result<(), Refusal> {
+    let runner = command.runner;
+    let paths = run_closing_git(
+        repo,
+        &[
+            "diff",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            integrated,
+            landed,
+            "--",
+        ],
+        &[],
+    )?;
+    for path in paths.split_terminator('\0') {
+        let extension = path.rsplit_once('.').map(|(_, ext)| ext);
+        let helper = is_closing_test_path(path)
+            && match runner {
+                TestRunnerKind::CargoTest | TestRunnerKind::CargoNextest => extension == Some("rs"),
+                TestRunnerKind::Pytest => extension == Some("py"),
+                TestRunnerKind::GoTest => extension == Some("go"),
+                _ => matches!(extension, Some("js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx")),
+            };
+        if !path.contains(char::REPLACEMENT_CHARACTER) && helper {
+            // A repair can adopt the exact files supplied by the reviewer.
+            let entry = |commit| {
+                run_closing_git(
+                    repo,
+                    &["--literal-pathspecs", "ls-tree", "-z", commit, "--", path],
+                    &[],
+                )
+            };
+            let repaired = entry(landed)?;
+            if original != integrated && !repaired.is_empty() && entry(original)? == repaired {
+                continue;
+            }
+            // Node only runs the named files. Adding an unrelated test does
+            // not replace any of those files or an existing helper.
+            if runner == TestRunnerKind::NodeTest
+                && path.contains(".test.")
+                && entry(integrated)?.is_empty()
+                && !command
+                    .args
+                    .iter()
+                    .any(|arg| arg.trim_start_matches("./") == path)
+            {
+                continue;
+            }
+        }
+        if path.contains(char::REPLACEMENT_CHARACTER) || runner_setting(runner, path) || helper {
+            let label = match runner {
+                TestRunnerKind::CargoTest | TestRunnerKind::CargoNextest => "Cargo",
+                _ => "Original",
+            };
+            return Err(Refusal::new(RefusalKind::InvalidInput)
+                .with_detail(format!("{label} test harness inputs changed at {path}")));
+        }
+    }
+    Ok(())
 }

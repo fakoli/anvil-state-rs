@@ -936,7 +936,7 @@ fn node_accepts_only_explicit_relative_files() {
 #[cfg(unix)]
 #[test]
 fn node_footers_count_executions_without_proving_identity() {
-    let case = Review::new(4);
+    let case = Review::new(5);
 
     let stub_bin = case.dir.path().join("bin");
     fs::create_dir_all(&stub_bin).unwrap();
@@ -969,7 +969,8 @@ esac
     { "req_id": "R001", "status": "met", "test_command": "node --test tests/case.test.mjs ./tests/fail_twice.test.mjs" },
     { "req_id": "R002", "status": "met", "test_command": "node --test tests/exit0_fail.test.mjs" },
     { "req_id": "R003", "status": "met", "test_command": "node --test tests/nonzero_zero.test.mjs" },
-    { "req_id": "R004", "status": "met", "test_command": "node --test tests/link.test.mjs" }
+    { "req_id": "R004", "status": "met", "test_command": "node --test tests/link.test.mjs" },
+    { "req_id": "R005", "status": "met", "test_command": "node --test tests/flaky_once.test.mjs" }
   ],
   "findings": [
     { "title": "Exit zero with failures", "user_impact": "x", "test_command": "node --test tests/exit0_fail.test.mjs" },
@@ -983,8 +984,9 @@ esac
 
     assert!(v.accepted);
     assert_eq!(v.review_status, ClosingReviewStatus::Completed);
+    // A third pass cannot turn contradictory results into proof.
     assert_eq!(v.shown_requirements_count, 1);
-    assert_eq!(v.not_shown_requirements_count, 3);
+    assert_eq!(v.not_shown_requirements_count, 4);
     assert_eq!((v.confirmed_count, v.unconfirmed_count), (0, 4));
     assert!(
         v.findings
@@ -1054,4 +1056,110 @@ echo "1 failed in 0.02s"
             .unwrap()
             .contains("truncated")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_original_approved_assertion_can_charge_an_existing_failure() {
+    use anvil_actions::findings::route_confirmed_findings;
+    let command = "pytest tests/test_history.py";
+    for (scenario, confirmed) in [
+        ("explicit requirement", 1),
+        ("different criterion", 0),
+        ("different command", 0),
+        ("different source", 0),
+    ] {
+        let (dir, store) = fixture();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        let mut plan = SOURCE
+            .replace("cargo test", command)
+            .replace("Refuse stale approval.", "Return all history rows.");
+        if scenario != "different criterion" {
+            plan = plan.replace("Changed plans are refused.", "Return all history rows.");
+        }
+        if scenario == "different command" {
+            plan = plan.replace(command, "pytest tests/test_guide.py");
+        }
+        let task = closing::plan_review(&store, reviewed(&store, &plan)).remove(0);
+        let test = repo.join("tests/test_history.py");
+        fs::write(&test, "def test_rows():\n    assert all_rows()\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "accepted probe"]);
+        fs::write(repo.join("guide.md"), "Read the history.").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "deliver the guide"]);
+        let now = Timestamp::now();
+        let (head, _) = complete_task(&store, &repo, &task, &actor(), now, true);
+        apply_landed(&store, &task, Some(&head), None, &actor(), now).unwrap();
+
+        // A neighbor breaks the product after the approved command passed.
+        if scenario == "different source" {
+            fs::write(&test, "def test_rows():\n    assert stricter()\n").unwrap();
+        }
+        fs::write(repo.join("missing-row"), "").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "neighbor removes a row"]);
+        let record = record_due_reviews_if_landed(&store, &repo, "main", &actor(), now)
+            .unwrap()
+            .remove(0);
+        let workspace =
+            prepare_closing_review_folder(&store, &repo, &record, &Default::default()).unwrap();
+        let case = Review {
+            repo,
+            store,
+            record,
+            workspace,
+            dir,
+        };
+        // Comparison must use the recorded landing, never the reviewer's patch.
+        fs::write(&case.workspace.combined_diff_path, "untrusted review input").unwrap();
+        let path = case.stub(
+            "pytest",
+            r#"
+if [ -f missing-row ]; then
+  echo 'tests/test_history.py:2: AssertionError'
+  echo 'FAILED tests/test_history.py::test_rows - assert False'
+  echo '1 failed in 0.01s'
+  exit 1
+fi
+echo 'PASSED tests/test_history.py::test_rows'
+echo '1 passed in 0.01s'
+"#,
+        );
+        let report = serde_json::json!({
+            "requirements":[{"req_id":"R001","status":"not_met"}],
+            "findings":[{"title":"A row is missing","user_impact":"Incomplete history",
+                      "test_command":command,"requirement_id":"R001"}]
+        });
+        let outcome = case.verify(&report.to_string(), Some(path)).unwrap();
+        assert_eq!(
+            outcome.confirmed_count, confirmed,
+            "{scenario}: {outcome:?}"
+        );
+        assert_eq!(outcome.broken_requirements_count, confirmed);
+        let reason = outcome.findings[0].status_reason.as_ref().unwrap();
+        let expected = if confirmed == 1 {
+            "unmet approved requirement R001"
+        } else {
+            "pre-existing"
+        };
+        assert!(
+            reason.contains(expected) && reason.contains("without this PRD"),
+            "{scenario}: {reason}"
+        );
+        let route = || {
+            route_confirmed_findings(&case.store, &case.record.review_id, &actor(), now).unwrap()
+        };
+        assert_eq!(route().created_tasks.len(), confirmed);
+        assert!(route().created_tasks.is_empty());
+        let persisted = case
+            .store
+            .list_closing_findings(Some(&case.record.review_id))
+            .unwrap()
+            .remove(0);
+        assert_eq!(persisted.status_reason.as_ref(), Some(reason));
+        assert_eq!(persisted.linked_task_id.is_some(), confirmed == 1);
+    }
 }

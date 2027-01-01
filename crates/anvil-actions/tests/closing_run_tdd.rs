@@ -37,9 +37,10 @@ use anvil_actions::agents::{
 };
 use anvil_core::{
     ActorId, CLOSING_REVIEWER_EXAMPLE, ClosingResultIdentity, ClosingReviewRecordedData,
-    ClosingReviewStatus, EvidenceGatePolicy, PrdId, ProjectId, TaskId, Timestamp,
-    inspect_doctor_notices,
+    ClosingReviewStatus, PrdId, TaskId, Timestamp, inspect_doctor_notices,
 };
+#[cfg(unix)]
+use anvil_core::{EvidenceGatePolicy, ProjectId};
 use anvil_store::Store;
 
 #[cfg(unix)]
@@ -1970,7 +1971,13 @@ fn ancestry_does_not_credit_a_discarded_topic() {
 #[test]
 fn mixed_squash_preserves_only_landed_edits_and_cannot_count_a_hunk_twice() {
     let block = |value: &str| format!("a\nb\nc\nd\n{value}\ne\nf\ng\nh\n");
-    for (second, actual) in [("mine", "old"), ("checked", "replacement")] {
+    for (second, first_landed, last_landed, merge, expected) in [
+        ("mine", "mine", "old", false, 1),
+        ("checked", "mine", "replacement", false, 1),
+        // Only the sibling changed, despite identical surrounding text.
+        ("old", "old", "mine", false, 0),
+        ("old", "old", "mine", true, 0),
+    ] {
         let (dir, store) = fixture();
         let repo = dir.path().join("repo");
         let task = prepare(&store, &repo, false).remove(0);
@@ -1982,9 +1989,17 @@ fn mixed_squash_preserves_only_landed_edits_and_cannot_count_a_hunk_twice() {
         save("mine", second);
         submit_from(&store, &repo, &task, &root);
         git(&repo, &["checkout", "-q", "main"]);
-        land(&store, &task, &save("mine", actual));
+        if merge {
+            git(&repo, &["merge", "--no-ff", "--no-commit", "topic"]);
+        }
+        land(&store, &task, &save(first_landed, last_landed));
         let inputs = Inputs::load(&store, &repo, &recorded(&store, &repo, &task));
-        assert_eq!(inputs.patch.matches("+mine").count(), 1);
+        assert_eq!(
+            inputs.patch.matches("+mine").count(),
+            expected,
+            "{}",
+            inputs.patch
+        );
         assert!(!inputs.patch.contains("+replacement") && !inputs.patch.contains("+checked"));
         assert!(inputs.context.contains("Attribution limit"));
     }
