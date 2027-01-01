@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import copy
 import http.server
 import io
@@ -32,46 +31,12 @@ import install_smoke  # noqa: E402
 import upgrade_fleet  # noqa: E402
 
 
-def _decode_encoded_ps(argv: list[str]) -> str:
-    idx = argv.index("-EncodedCommand")
-    return base64.b64decode(argv[idx + 1]).decode("utf-16-le")
-
-
 def _synthetic_fleet_manifest() -> dict[str, Any]:
     return {
         "schema_version": 1,
-        "repo": "fakoli/anvil-state-rs",
         "hosts": [
-            {
-                "name": "linux-node-01",
-                "os": "linux",
-                "service_manager": "systemd",
-                "transport": "ssh",
-                "ssh_host": "operator@linux-node-01.example.test",
-                "install_dir": "$HOME/.local/bin",
-                "service_name": "anvil-web.service",
-                "healthz_port": 8780,
-            },
-            {
-                "name": "macos-node-01",
-                "os": "macos",
-                "service_manager": "launchd",
-                "transport": "ssh",
-                "ssh_host": "operator@macos-node-01.example.test",
-                "install_dir": "$HOME/.local/bin",
-                "service_name": "dev.anvil.web",
-                "healthz_port": 8780,
-            },
-            {
-                "name": "windows-node-01",
-                "os": "windows",
-                "service_manager": "schtasks",
-                "transport": "ssh",
-                "ssh_host": "operator@windows-node-01.example.test",
-                "install_dir": r"%USERPROFILE%\.local\bin",
-                "service_name": r"\Anvil\AnvilWebWorkbench",
-                "healthz_port": 8780,
-            },
+            {"name": f"{system}-node-01", "os": system, "ssh_host": f"operator@{system}-node-01.example.test"}
+            for system in ("linux", "macos")
         ],
     }
 
@@ -117,10 +82,10 @@ class UpgradeFleetTest(unittest.TestCase):
         for label, text in (("scripts/upgrade_fleet.py", script_text), ("docs/fleet-upgrade.md", doc_text)):
             for forbidden in FORBIDDEN_PUBLIC_TOKENS:
                 self.assertNotIn(forbidden, text, f"forbidden token {forbidden!r} found in {label}")
-        for required in ("systemd", "launchd", "schtasks", "install.sh", "install.ps1", "/api/v2/healthz", "--dry-run"):
+        for required in ("systemd", "launchd", "install.sh", "Linux container", "/api/v2/healthz", "--dry-run"):
             self.assertIn(required, doc_text)
 
-    def test_dry_run_plans_linux_macos_and_windows_with_zero_mutations(self) -> None:
+    def test_dry_run_plans_linux_and_macos_with_zero_mutations(self) -> None:
         manifest_path = self.tmp / "fleet.json"
         manifest_path.write_text(json.dumps(_synthetic_fleet_manifest(), indent=2), encoding="utf-8")
         before_files = sorted(p.name for p in self.tmp.iterdir())
@@ -129,38 +94,64 @@ class UpgradeFleetTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), before_files)
         self.assertEqual(plan["mode"], "dry_run")
         self.assertEqual(plan["version"], "v0.2.0")
-        self.assertEqual([h["name"] for h in plan["hosts"]], ["linux-node-01", "macos-node-01", "windows-node-01"])
+        self.assertEqual([h["name"] for h in plan["hosts"]], ["linux-node-01", "macos-node-01"])
+        for host, restart in zip(plan["hosts"], [
+            "systemctl --user restart anvil-web.service",
+            'launchctl kickstart -k "gui/$(id -u)/dev.anvil.web"',
+        ]):
+            with self.subTest(host=host["name"]):
+                install, service, health = host["steps"]
+                self.assertEqual([step["kind"] for step in host["steps"]], ["install", "restart", "healthcheck"])
+                self.assertTrue(install["checksum_verified"])
+                for step in host["steps"]:
+                    self.assertEqual(step["argv"][:3], ["ssh", "--", f"operator@{host['name']}.example.test"])
+                self.assertIn("v0.2.0/install.sh", install["argv"][-1])
+                self.assertIn("--version v0.2.0", install["argv"][-1])
+                self.assertIn('"$HOME/".local/bin', install["argv"][-1])
+                self.assertIn(restart, service["argv"][-1])
+                self.assertEqual(health["url"], "http://127.0.0.1:8780/api/v2/healthz")
+                self.assertIn(health["url"], health["argv"][-1])
 
-        by_name = {h["name"]: h for h in plan["hosts"]}
+    def test_windows_host_rejected_before_planning_or_executing_any_host(self) -> None:
+        manifest = _synthetic_fleet_manifest()
+        plan = upgrade_fleet.build_upgrade_plan(manifest, version="v0.2.0")
+        manifest["hosts"][1]["os"] = "windows"
+        with self.assertRaisesRegex(upgrade_fleet.FleetValidationError, "Linux container"):
+            upgrade_fleet.build_upgrade_plan(manifest, version="v0.2.0")
 
-        linux_steps = {s["kind"]: s for s in by_name["linux-node-01"]["steps"]}
-        self.assertTrue(linux_steps["install"]["checksum_verified"])
-        self.assertIn("install.sh", " ".join(linux_steps["install"]["argv"]))
-        self.assertIn("--version v0.2.0", " ".join(linux_steps["install"]["argv"]))
-        self.assertIn('"$HOME/".local/bin', " ".join(linux_steps["install"]["argv"]))
-        self.assertIn("systemctl --user restart anvil-web.service", " ".join(linux_steps["restart"]["argv"]))
-        self.assertEqual(linux_steps["healthcheck"]["url"], "http://127.0.0.1:8780/api/v2/healthz")
+        # An older plan can still include a Windows host after a native one.
+        plan["hosts"][1]["os"] = "windows"
+        with mock.patch.object(upgrade_fleet, "_execute_step") as execute:
+            with self.assertRaisesRegex(upgrade_fleet.FleetValidationError, "Linux container"):
+                upgrade_fleet.execute_upgrade_plan(plan)
+            execute.assert_not_called()
 
-        macos_steps = {s["kind"]: s for s in by_name["macos-node-01"]["steps"]}
-        self.assertTrue(macos_steps["install"]["checksum_verified"])
-        self.assertIn("install.sh", " ".join(macos_steps["install"]["argv"]))
-        self.assertIn("launchctl kickstart -k", " ".join(macos_steps["restart"]["argv"]))
-        self.assertIn("dev.anvil.web", " ".join(macos_steps["restart"]["argv"]))
-        self.assertEqual(macos_steps["healthcheck"]["url"], "http://127.0.0.1:8780/api/v2/healthz")
+    def test_windows_cannot_run_a_local_upgrade_for_a_linux_manifest(self) -> None:
+        manifest = _synthetic_fleet_manifest()
+        manifest["hosts"][0]["transport"] = "local"
+        with mock.patch.object(upgrade_fleet.platform, "system", return_value="Windows"):
+            with self.assertRaisesRegex(upgrade_fleet.FleetValidationError, "Linux container"):
+                upgrade_fleet.build_upgrade_plan(manifest, version="v0.2.0")
 
-        win_steps = {s["kind"]: s for s in by_name["windows-node-01"]["steps"]}
-        self.assertTrue(win_steps["install"]["checksum_verified"])
-        self.assertIn("-EncodedCommand", win_steps["install"]["argv"])
-        win_install_ps = _decode_encoded_ps(win_steps["install"]["argv"])
-        self.assertIn("install.ps1", win_install_ps)
-        self.assertIn("-Version 'v0.2.0'", win_install_ps)
-        self.assertIn("[System.Environment]::ExpandEnvironmentVariables", win_install_ps)
-        win_restart_ps = _decode_encoded_ps(win_steps["restart"]["argv"])
-        self.assertIn("schtasks /End /TN", win_restart_ps)
-        self.assertIn("schtasks /Run /TN", win_restart_ps)
-        self.assertIn(r"\Anvil\AnvilWebWorkbench", win_restart_ps)
-        win_health_ps = _decode_encoded_ps(win_steps["healthcheck"]["argv"])
-        self.assertIn("http://127.0.0.1:8780/api/v2/healthz", win_health_ps)
+    def test_remote_download_must_succeed_before_running_installer(self) -> None:
+        plan = upgrade_fleet.build_upgrade_plan(_synthetic_fleet_manifest(), version="v0.2.0")
+        script = plan["hosts"][0]["steps"][0]["argv"][-1]
+        # Exercise the remote shell locally, including a failed download with partial content.
+        stub = 'curl() { printf "%s\\n" "$PAYLOAD"; return "$RESULT"; }\n'
+        for payload, code in [("echo partial", 22), ("", 0), ('printf "%s\\n" "$@"', 0)]:
+            with self.subTest(payload=payload):
+                result = subprocess.run(
+                    ["sh", "-c", stub + script], capture_output=True, text=True,
+                    env={"PAYLOAD": payload, "RESULT": str(code), "HOME": "/test user", "PATH": os.defpath},
+                )
+                if code or not payload:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), [
+                        "--version", "v0.2.0", "--repo", "fakoli/anvil-state-rs", "--install-dir", "/test user/.local/bin",
+                    ])
 
     def test_cli_only_skip_restart_defaults_to_skipping_healthcheck(self) -> None:
         manifest = _synthetic_fleet_manifest()
@@ -197,6 +188,8 @@ class UpgradeFleetTest(unittest.TestCase):
             ("install_dir", "$HOME//etc"),
             ("install_dir", "/tmp/../bin"),
             ("service_manager", "launchd"),
+            ("service_manager", "schtasks"),
+            ("os", "freebsd"),
             ("healthz_port", True),
             ("service_name", "anvil.service;id"),
             ("os", ["linux"]),
@@ -285,12 +278,7 @@ class UpgradeFleetTest(unittest.TestCase):
         self.assertTrue(json.loads(last["stdout"])["ok"])
 
     def test_local_apply_expands_default_home_install_dir_and_checks_healthz(self) -> None:
-        try:
-            target, extension = install_smoke.detect_target()
-        except install_smoke.SmokeError as error:
-            self.skipTest(str(error))
-        if extension != "tar.gz":
-            self.skipTest(f"Unsupported local apply test host: {target}")
+        target, _ = install_smoke.detect_target()
         host_os = "linux" if platform.system() == "Linux" else "macos"
         serve_dir = self.tmp / "release"
         fake_home = self.tmp / "fake-home"

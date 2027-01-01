@@ -3,13 +3,13 @@ set -eu
 
 DEFAULT_REPO="fakoli/anvil-state-rs"
 VERSION="${ANVIL_RS_VERSION:-latest}"
-INSTALL_DIR="${ANVIL_RS_INSTALL_DIR:-${HOME}/.local/bin}"
+INSTALL_DIR="${ANVIL_RS_INSTALL_DIR:-}"
 REPO="${ANVIL_RS_REPO:-${DEFAULT_REPO}}"
 BASE_URL="${ANVIL_RS_BASE_URL:-}"
 
 usage() {
   cat <<'EOF'
-Install the standalone anvil-rs binary from GitHub Releases.
+Install anvil-rs from GitHub Releases on Linux or macOS. On Windows, use a Linux container.
 
 Usage:
   install.sh [OPTIONS]
@@ -31,7 +31,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     --install-dir)
-      [ "$#" -ge 2 ] || { echo "ERROR: --install-dir requires a value" >&2; exit 1; }
+      [ -n "${2:-}" ] || { echo "ERROR: --install-dir requires a value" >&2; exit 1; }
       INSTALL_DIR="$2"
       shift 2
       ;;
@@ -64,14 +64,6 @@ need_cmd() {
   fi
 }
 
-need_cmd curl
-need_cmd tar
-need_cmd mktemp
-need_cmd uname
-need_cmd awk
-need_cmd sed
-need_cmd head
-
 detect_target() {
   os="$(uname -s)"
   arch="$(uname -m)"
@@ -89,7 +81,7 @@ detect_target() {
       printf '%s\n' "x86_64-apple-darwin"
       ;;
     *)
-      echo "ERROR: unsupported platform (${os} ${arch}). Download a release binary from https://github.com/${REPO}/releases or build with cargo install." >&2
+      echo "ERROR: unsupported platform (${os} ${arch}). Native installs require Linux or macOS on x86_64 or arm64. On Windows, use a Linux container." >&2
       exit 1
       ;;
   esac
@@ -106,6 +98,13 @@ compute_sha256() {
     exit 1
   fi
 }
+
+need_cmd uname
+TARGET="$(detect_target)"
+INSTALL_DIR="${INSTALL_DIR:-${HOME}/.local/bin}"
+for cmd in curl tar mktemp awk sed head; do
+  need_cmd "$cmd"
+done
 
 if [ "$VERSION" = "latest" ]; then
   if [ -n "$BASE_URL" ]; then
@@ -141,7 +140,6 @@ case "$VERSION_NO_V" in
     ;;
 esac
 
-TARGET="$(detect_target)"
 ARCHIVE="anvil-rs-${VERSION_NO_V}-${TARGET}.tar.gz"
 
 if [ -n "$BASE_URL" ]; then

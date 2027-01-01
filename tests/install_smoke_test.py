@@ -11,7 +11,6 @@ import sys
 import tarfile
 import tempfile
 import unittest
-import zipfile
 from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -27,16 +26,27 @@ class InstallSmokeTest(unittest.TestCase):
         self.assertEqual(install_smoke.detect_target("Linux", "aarch64"), ("aarch64-unknown-linux-gnu", "tar.gz"))
         self.assertEqual(install_smoke.detect_target("Darwin", "arm64"), ("aarch64-apple-darwin", "tar.gz"))
         self.assertEqual(install_smoke.detect_target("Darwin", "x86_64"), ("x86_64-apple-darwin", "tar.gz"))
-        self.assertEqual(install_smoke.detect_target("Windows", "AMD64"), ("x86_64-pc-windows-msvc", "zip"))
-        with self.assertRaises(install_smoke.SmokeError):
-            install_smoke.detect_target("FreeBSD", "amd64")
+        for system, arch in (("Windows", "AMD64"), ("FreeBSD", "amd64"), ("Linux", "i686")):
+            with self.subTest(system=system, arch=arch), self.assertRaises(install_smoke.SmokeError):
+                install_smoke.detect_target(system, arch)
 
-    def test_package_release_archive_tar_gz_and_zip(self) -> None:
+    def test_windows_fails_before_any_smoke_setup_or_download(self) -> None:
+        with (
+            mock.patch.object(install_smoke.platform, "system", return_value="Windows"),
+            mock.patch.object(install_smoke.tempfile, "mkdtemp") as temp,
+            mock.patch.object(install_smoke.subprocess, "run") as run,
+        ):
+            for options in ({"live_version": "latest"}, {"anvil_bin": pathlib.Path("anvil-rs")}):
+                with self.subTest(options=options), self.assertRaisesRegex(install_smoke.SmokeError, "Linux container"):
+                    install_smoke.run_install_smoke(**options)
+            temp.assert_not_called()
+            run.assert_not_called()
+
+    def test_package_release_archive_tar_gz(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             fake_bin = root / "anvil-rs"
             fake_bin.write_bytes(b"#!/bin/sh\necho anvil-rs 0.1.0\n")
-            fake_bin.chmod(0o755)
 
             tar_name, tar_sha = install_smoke.package_release_archive(
                 fake_bin, root / "tar_out", "v0.1.0", "x86_64-unknown-linux-gnu", "tar.gz"
@@ -46,15 +56,15 @@ class InstallSmokeTest(unittest.TestCase):
             self.assertEqual(hashlib.sha256(tar_path.read_bytes()).hexdigest(), tar_sha)
             with tarfile.open(tar_path, "r:gz") as tf:
                 self.assertEqual(tf.getnames(), ["anvil-rs-0.1.0-x86_64-unknown-linux-gnu/anvil-rs"])
+                self.assertEqual(tf.getmembers()[0].mode, 0o755)
 
-            zip_name, zip_sha = install_smoke.package_release_archive(
-                fake_bin, root / "zip_out", "v0.1.0", "x86_64-pc-windows-msvc", "zip"
-            )
-            self.assertEqual(zip_name, "anvil-rs-0.1.0-x86_64-pc-windows-msvc.zip")
-            zip_path = root / "zip_out" / zip_name
-            self.assertEqual(hashlib.sha256(zip_path.read_bytes()).hexdigest(), zip_sha)
-            with zipfile.ZipFile(zip_path, "r") as zf:
-                self.assertEqual(zf.namelist(), ["anvil-rs-0.1.0-x86_64-pc-windows-msvc/anvil-rs.exe"])
+    def test_rejects_unsupported_archives_before_creating_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td) / "out"
+            for target, extension in (("x86_64-pc-windows-msvc", None), ("x86_64-unknown-linux-gnu", "zip")):
+                with self.subTest(target=target), self.assertRaises(install_smoke.SmokeError):
+                    install_smoke.package_release_archive(pathlib.Path(__file__), out, "0.1.0", target, extension)
+            self.assertFalse(out.exists())
 
     def test_package_rejects_traversal_version(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -65,29 +75,6 @@ class InstallSmokeTest(unittest.TestCase):
                 install_smoke.package_release_archive(
                     fake_bin, root / "out", "../0.1.0", "x86_64-unknown-linux-gnu"
                 )
-
-    def test_remove_readonly_retries_executable_only(self) -> None:
-        exe = os.path.join("install", "anvil-rs.exe")
-        locked = PermissionError("locked")
-        locked.winerror = 32
-        with (
-            mock.patch.object(install_smoke.os, "chmod"),
-            mock.patch.object(install_smoke.time, "monotonic", return_value=0.0) as clock,
-            mock.patch.object(install_smoke.time, "sleep") as sleep,
-        ):
-            remove = mock.Mock(side_effect=[locked, None])
-            install_smoke._remove_readonly(remove, exe, None)
-            self.assertEqual(remove.call_count, 2)
-            sleep.assert_called_once_with(0.05)
-
-            locked.winerror = 5
-            sleep.reset_mock()
-            for path, error, elapsed in [(exe, locked, 2.0), ("other", locked, 0.0), (exe, PermissionError(), 0.0)]:
-                clock.side_effect = [0.0, elapsed]
-                with self.assertRaises(PermissionError) as raised:
-                    install_smoke._remove_readonly(mock.Mock(side_effect=error), path, None)
-                self.assertIs(raised.exception, error)
-                sleep.assert_not_called()
 
     def test_waits_for_closing_worker_and_rejects_unfinished_work(self) -> None:
         final = {"task_counts_by_status": {"done": 2}, "active_claim_count": 0}
@@ -108,29 +95,6 @@ class InstallSmokeTest(unittest.TestCase):
                 with self.assertRaises(install_smoke.SmokeError):
                     install_smoke._wait_for_final_status("anvil-rs", REPO_ROOT, {}, [])
 
-    def test_windows_installer_modes_propagate_the_same_local_release(self) -> None:
-        url = "http://127.0.0.1:8800"
-        env = {"PATH": "synthetic"}
-        install_dir = pathlib.Path("test bin")
-        with mock.patch.object(install_smoke, "_find_powershell", return_value="pwsh"), mock.patch.object(
-            install_smoke, "_run_step",
-        ) as run:
-            for use_iex in (False, True):
-                install_smoke._run_installer_invocation(
-                    is_windows=True, version="v0.1.0", install_dir=install_dir, base_url=url,
-                    env=env, cwd=REPO_ROOT, steps=[], step_name="install", use_iex=use_iex,
-                )
-        direct, expression = run.call_args_list
-        command = direct.args[2]
-        for flag, value in [("-Version", "v0.1.0"), ("-InstallDir", str(install_dir)), ("-BaseUrl", url)]:
-            self.assertEqual(command[command.index(flag) + 1], value)
-        self.assertIn("Invoke-Expression", expression.args[2][-1])
-        self.assertEqual(expression.kwargs["env"], {
-            "PATH": "synthetic", "ANVIL_RS_VERSION": "v0.1.0",
-            "ANVIL_RS_INSTALL_DIR": str(install_dir), "ANVIL_RS_BASE_URL": url,
-        })
-        self.assertEqual(env, {"PATH": "synthetic"})
-
     def test_malformed_status_is_reported_as_a_smoke_failure(self) -> None:
         for output in ("not-json", "[]", '{"ok": true}', '{"ok": true, "data": []}'):
             with self.subTest(output=output), mock.patch.object(
@@ -139,15 +103,9 @@ class InstallSmokeTest(unittest.TestCase):
                 install_smoke._wait_for_final_status("anvil-rs", REPO_ROOT, {}, [])
 
     def test_end_to_end_smoke_against_built_binary(self) -> None:
-        exe = "anvil-rs.exe" if os.name == "nt" else "anvil-rs"
         env_bin = os.environ.get("ANVIL_RS_TEST_BIN")
         candidates = [pathlib.Path(env_bin)] if env_bin else []
-        candidates.extend(
-            [
-                REPO_ROOT / "target" / "debug" / exe,
-                REPO_ROOT / "target" / "release" / exe,
-            ]
-        )
+        candidates.extend(REPO_ROOT / "target" / profile / "anvil-rs" for profile in ("debug", "release"))
         anvil_bin = next((c for c in candidates if c.is_file()), None)
         if anvil_bin is None:
             self.skipTest("No compiled anvil-rs binary found; build anvil-cli or set ANVIL_RS_TEST_BIN")
@@ -165,8 +123,9 @@ class InstallSmokeTest(unittest.TestCase):
         self.assertTrue(report["bad_checksum_rejected"])
         self.assertEqual(report["mode"], "local_archive")
         self.assertEqual(len(report["tasks_done"]), 2)
-        if os.name == "nt":
-            self.assertTrue(report["windows_iex_verified"])
+        self.assertEqual(report["installer"], "install.sh")
+        self.assertEqual(report["target"], install_smoke.detect_target()[0])
+        self.assertIn("anvil-rs", report["installed_version"])
 
         names = [step["name"] for step in report["steps"]]
         required_order = [
