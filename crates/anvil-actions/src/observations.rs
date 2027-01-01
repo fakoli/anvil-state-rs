@@ -1193,7 +1193,7 @@ fn inspect_staleness(
     is_stale
 }
 
-fn earliest_timestamp(obs: &HarnessObservation) -> Option<Timestamp> {
+pub(crate) fn earliest_timestamp(obs: &HarnessObservation) -> Option<Timestamp> {
     [obs.queued_at, obs.started_at, obs.finished_at]
         .into_iter()
         .flatten()

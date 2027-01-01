@@ -1066,6 +1066,6 @@ fn make_blocker(
     })
 }
 
-fn map_store_err(err: StoreError, context: &'static str) -> TimelineActionError {
+pub(crate) fn map_store_err(err: StoreError, context: &str) -> TimelineActionError {
     TimelineActionError::Timeline(map_store_error_to_unavailable(err, context))
 }
