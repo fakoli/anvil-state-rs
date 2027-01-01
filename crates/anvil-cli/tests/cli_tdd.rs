@@ -9406,6 +9406,8 @@ fn t109_closing_marker_refuses_state_mutations_and_keeps_reads_and_author_comman
     // Every state-changing command must fail closed with `closing_review_read_only`.
     let blocked_commands: &[&[&str]] = &[
         &["--json", "--actor", "reviewer", "claim", "T001"],
+        &["--json", "ask", "T001", "Keep this contract?"],
+        &["--json", "answer", "Q-1", "Yes"],
         &[
             "--json",
             "--actor",

@@ -459,7 +459,16 @@ fn satellite_end_to_end_hub_workflow_with_local_worktree_and_local_checks_zero_l
     let packet_json = satellite(&sat_home, &worktree_root).json(&["packet", "T001"]);
     assert_eq!(packet_json["data"]["active_claim"]["claim_id"], claim_id);
 
-    let ask_json = satellite(&sat_home, &worktree_root).json(&[
+    let author_command = |args: &[&str]| {
+        let mut closing = satellite(&sat_home, &worktree_root);
+        closing.env("ANVIL_RS_CLOSING", "1");
+        assert_eq!(
+            closing.refused(args)["error"]["code"],
+            "closing_review_read_only"
+        );
+        satellite(&sat_home, &worktree_root).json(args)
+    };
+    let ask_json = author_command(&[
         "--actor",
         "alice",
         "ask",
@@ -470,7 +479,7 @@ fn satellite_end_to_end_hub_workflow_with_local_worktree_and_local_checks_zero_l
     ]);
     let qid = ask_json["data"]["question_id"].as_str().unwrap().to_owned();
 
-    satellite(&sat_home, &worktree_root).json(&["--actor", "owner", "answer", &qid, "Confirmed"]);
+    author_command(&["--actor", "owner", "answer", &qid, "Confirmed"]);
 
     // 6. Custody mismatch fails closed BEFORE mutating Hub!
     let wrong_host_json = satellite(&sat_home, &worktree_root).refused(&[
