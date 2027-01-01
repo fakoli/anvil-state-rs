@@ -162,6 +162,8 @@ fn assertion_identity_survives_confirmation_routing_and_repair() {
             ("different assertion", 0, 0),
             ("different test", 0, 0),
             ("missing identity", 0, 0),
+            ("pre-existing", 0, 0),
+            ("wrong baseline test", 0, 0),
             ("sibling passed", 1, 0),
             ("test changed", 1, 0),
             ("real fix", 1, 1),
@@ -188,12 +190,25 @@ fn assertion_identity_survives_confirmation_routing_and_repair() {
                 &stub,
                 format!(
                     r#"#!/bin/sh
-if [ ! -f broken ]; then echo "{passed}"; exit 0; fi
+if [ ! -f broken ]; then
+  echo "{baseline}"
+  exit {baseline_status}
+fi
 if [ -f skip ]; then echo "{other}"; exit 0; fi
 if [ -f "$0.ran" ]; then echo "{second}"; else echo "{failed}"; fi
 : > "$0.ran"
 exit {status}
 "#,
+                    baseline = match mode {
+                        "pre-existing" => failed.to_owned(),
+                        "wrong baseline test" => passed.replace("test_rows", "test_other"),
+                        _ => passed.to_owned(),
+                    },
+                    baseline_status = match (mode, command) {
+                        ("pre-existing", "cargo nextest run") => 100,
+                        ("pre-existing", _) => 1,
+                        _ => 0,
+                    },
                     other = passed.replace("test_rows", "test_other"),
                     status = if command == "cargo nextest run" {
                         100

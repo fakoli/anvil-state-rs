@@ -33,7 +33,7 @@ impl Receipt {
 }
 
 #[derive(Default)]
-pub(super) struct Contribution {
+pub(crate) struct Contribution {
     pub claim: Option<ClaimId>,
     pub boundary: Option<String>,
     pub parent: Option<String>,
@@ -46,9 +46,9 @@ pub(super) struct Contribution {
 
 #[derive(Default)]
 pub(crate) struct ReviewScope {
-    pub(super) tasks: BTreeMap<TaskId, Contribution>,
+    pub(crate) tasks: BTreeMap<TaskId, Contribution>,
     pub(super) landings: Vec<TaskLandingView>,
-    pub(super) selected_at: u64,
+    pub(crate) selected_at: u64,
     pub(super) claims: BTreeSet<ClaimId>,
     pub(super) base: Option<String>,
     notes: BTreeSet<String>,

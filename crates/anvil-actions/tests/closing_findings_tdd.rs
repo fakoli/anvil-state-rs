@@ -1028,3 +1028,30 @@ esac
         .unwrap();
     assert_eq!(runs.len(), 2);
 }
+
+#[cfg(unix)]
+#[test]
+fn clipped_runner_output_cannot_show_a_requirement() {
+    let case = Review::new(1);
+    let path = case.stub(
+        "pytest",
+        r#"
+echo "1 passed in 0.01s"
+printf '%270000s\n' ''
+echo "1 failed in 0.02s"
+"#,
+    );
+    let report = r#"{
+        "requirements": [{"req_id":"R001", "status":"met", "test_command":"pytest"}],
+        "findings":[]
+    }"#;
+    let result = case.verify(report, Some(path)).unwrap();
+    assert_eq!(result.not_shown_requirements_count, 1, "{result:?}");
+    assert!(
+        result.requirement_results[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("truncated")
+    );
+}

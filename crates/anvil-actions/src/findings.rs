@@ -12,8 +12,10 @@
 //!   (`v0.5-automatic-proof` T004) and retains it under `refs/anvil/closing/<review>/<finding>`
 //!   only once confirmed.
 //! - Resets `workspace.copy_dir` cleanly before each test run and confirms a finding ONLY when its
-//!   counted test identifies the same failing test, assertion and source on both attempts.
+//!   counted test identifies the same failing test, assertion and source on both attempts
+//!   and an independent comparison proves a regression or a violated approved check.
 
+mod comparison;
 mod identity;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -91,7 +93,7 @@ pub struct ParsedCountedTestCommand {
     pub args: Vec<String>,
 }
 
-/// Result of one finding after command validation, test-commit validation, and 0..=2 test runs.
+/// A finding and its zero to two delivered confirmations. The comparison is summarized in the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedClosingFinding {
     pub finding_id: String,
@@ -262,25 +264,26 @@ pub fn verify_closing_report(
         let reason = format!("report omitted requirement(s): {}", omitted.join(", "));
         return reject(omitted, &reason);
     }
-    let expected_req_set = ordered_reqs.iter().map(|(id, _)| *id).collect();
     let timeout_secs = config.timeout_secs.clamp(1, CLOSING_REVIEW_TIMEOUT_SECS);
     let mut verified_findings: Vec<(VerifiedClosingFinding, Option<String>)> =
         Vec::with_capacity(report.findings.len());
     let mut broken_req_ids: BTreeSet<String> = BTreeSet::new();
 
+    let context = FindingVerification {
+        store,
+        repo_dir,
+        workspace,
+        review: &live_review,
+        approved: &parsed_prd,
+        config,
+        timeout_secs,
+        scope: std::cell::OnceCell::new(),
+    };
     // Evaluate all findings in memory first so mid-run errors never leave partial findings (`F007`).
     for (idx, raw_finding) in report.findings.iter().enumerate() {
         let finding_id = format!("{}-F{:03}", live_review.review_id, idx + 1);
-        let (verified, confirmed_commit_oid) = evaluate_one_finding(
-            store.state_dir(),
-            workspace,
-            &live_review,
-            &finding_id,
-            raw_finding,
-            &expected_req_set,
-            timeout_secs,
-            config,
-        )?;
+        let (verified, confirmed_commit_oid) =
+            evaluate_one_finding(&context, &finding_id, raw_finding)?;
         if verified.status == ClosingFindingStatus::Confirmed
             && let Some(ref req_id) = verified.requirement_id
         {
@@ -421,17 +424,24 @@ fn sanitize_optional_req_cmd(raw: Option<&str>) -> Option<String> {
         .filter(|c| !c.is_empty())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct FindingVerification<'a> {
+    store: &'a Store,
+    repo_dir: &'a Path,
+    workspace: &'a ClosingReviewWorkspace,
+    review: &'a ClosingReviewView,
+    approved: &'a anvil_core::ParsedPrd,
+    config: &'a ClosingVerificationConfig,
+    timeout_secs: u64,
+    scope: std::cell::OnceCell<Option<crate::closing::attribution::ReviewScope>>,
+}
+
 fn evaluate_one_finding(
-    state_dir: &Path,
-    workspace: &ClosingReviewWorkspace,
-    review: &ClosingReviewView,
+    context: &FindingVerification<'_>,
     finding_id: &str,
     raw: &RawClosingFinding,
-    expected_req_set: &BTreeSet<&str>,
-    timeout_secs: u64,
-    config: &ClosingVerificationConfig,
 ) -> Result<(VerifiedClosingFinding, Option<String>), Refusal> {
+    let workspace = context.workspace;
+    let review = context.review;
     let title = sanitize_untrusted_text(&raw.title, MAX_FINDING_TITLE_BYTES, "(untitled finding)");
     let user_impact = sanitize_untrusted_text(
         &raw.user_impact,
@@ -449,20 +459,14 @@ fn evaluate_one_finding(
         .requirement_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && expected_req_set.contains(s))
+        .filter(|id| {
+            context
+                .approved
+                .requirements
+                .iter()
+                .any(|req| req.id == *id)
+        })
         .map(ToOwned::to_owned);
-    // Discard any untrusted reviewer `linked_task_id` on requirement-breaking or high-impact
-    // findings so it can never survive into `AwaitingOwner` (`R009`, `R011`, `F04`).
-    let linked_task_id = if requirement_id.is_none() && !raw.high_impact {
-        raw.linked_task_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|s| TaskId::new(s).ok())
-    } else {
-        None
-    };
-
     let mut finding = VerifiedClosingFinding {
         finding_id: finding_id.to_owned(),
         title,
@@ -471,7 +475,7 @@ fn evaluate_one_finding(
         requirement_id,
         high_impact: raw.high_impact,
         test_commit_ref: None,
-        linked_task_id,
+        linked_task_id: None,
         status: ClosingFindingStatus::Unconfirmed,
         status_reason: None,
         runs: Vec::new(),
@@ -519,11 +523,11 @@ fn evaluate_one_finding(
         .unwrap_or(&review.integrated_commit);
     let mut confirm = |run_number| {
         let run = execute_counted_test_once(
-            state_dir,
+            context.store.state_dir(),
             workspace,
             &parsed_cmd,
-            timeout_secs,
-            config,
+            context.timeout_secs,
+            context.config,
             None,
         );
         finding.runs.push(ClosingFindingTestRecordedData {
@@ -548,7 +552,17 @@ fn evaluate_one_finding(
         reset_copy_dir_to_commit(&workspace.copy_dir, target_commit)?;
         let run2 = confirm(2);
         if run1.same_failure(&run2) {
-            finding.status = ClosingFindingStatus::Confirmed;
+            context.compare(&mut finding, &parsed_cmd, target_commit, &run1);
+            // Reviewer links are hints only for proven, low-impact, out-of-plan findings.
+            if finding.status == ClosingFindingStatus::Confirmed
+                && finding.requirement_id.is_none()
+                && !finding.high_impact
+            {
+                finding.linked_task_id = raw
+                    .linked_task_id
+                    .as_deref()
+                    .and_then(|s| TaskId::new(s.trim()).ok());
+            }
         } else {
             let reason = if run2.outcome == CheckOutcomeKind::Passed {
                 "test failed only once (passed on second run)".to_owned()
@@ -1413,37 +1427,13 @@ fn retain_confirmed_tests(
 }
 
 fn reset_copy_dir_to_commit(copy_dir: &Path, commit_oid: &str) -> Result<(), Refusal> {
-    let checkout = git_command(copy_dir)
-        .args(["checkout", "--force", "--detach", commit_oid])
-        .output()
-        .map_err(|err| {
-            Refusal::new(RefusalKind::IoError).with_detail(format!(
-                "git checkout {commit_oid} in copy_dir failed: {err}"
-            ))
-        })?;
-    if !checkout.status.success() {
-        return Err(
-            Refusal::new(RefusalKind::GitCommandFailed).with_detail(format!(
-                "git checkout {commit_oid} in copy_dir failed: {}",
-                sanitize_notice_fallback_field(&String::from_utf8_lossy(&checkout.stderr), 160)
-            )),
-        );
-    }
-    let clean = git_command(copy_dir)
-        .args(["clean", "-fdx"])
-        .output()
-        .map_err(|err| {
-            Refusal::new(RefusalKind::IoError)
-                .with_detail(format!("git clean in copy_dir failed: {err}"))
-        })?;
-    if !clean.status.success() {
-        return Err(
-            Refusal::new(RefusalKind::GitCommandFailed).with_detail(format!(
-                "git clean in copy_dir failed: {}",
-                sanitize_notice_fallback_field(&String::from_utf8_lossy(&clean.stderr), 160)
-            )),
-        );
-    }
+    crate::closing::run_closing_git(
+        copy_dir,
+        &["checkout", "--force", "--detach", commit_oid],
+        &[],
+    )?;
+    // Nested disposable repositories must not leak from a prior test either.
+    crate::closing::run_closing_git(copy_dir, &["clean", "-ffdx"], &[])?;
     Ok(())
 }
 
@@ -2311,6 +2301,7 @@ fn record_finding_status_update(
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<(), Refusal> {
+    let status_reason = comparison::retain_decision(finding, status_reason);
     let _ = store.record_closing_finding(
         ClosingFindingRecordedData {
             finding_id: finding.finding_id.clone(),
