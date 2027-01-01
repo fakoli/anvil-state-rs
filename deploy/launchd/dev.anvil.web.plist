@@ -12,7 +12,7 @@
     launchctl kickstart -k gui/$(id -u)/dev.anvil.web
 
   Keep WorkingDirectory set to `/` so the service stays CWD-independent and
-  reads workspaces and remote hosts from `~/.anvil/serve-catalog.json`.
+  reads workspaces and remote hosts from `~/.anvil-rs/serve-catalog.json`.
   Umask 63 (octal 0077) ensures newly created files remain owner-private.
 -->
 <plist version="1.0">

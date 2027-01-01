@@ -1,0 +1,24 @@
+# Local stdio client. Keep Git worktrees and operator settings in Linux volumes.
+name: anvil-client
+services:
+  anvil:
+    build:
+      context: ..
+    image: ${ANVIL_IMAGE:-anvil-rs:local}
+    command: ["mcp"]
+    stdin_open: true
+    healthcheck:
+      disable: true
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m
+    volumes:
+      - client-home:/var/lib/anvil
+      - client-work:/workspaces
+
+volumes:
+  client-home:
+  client-work:

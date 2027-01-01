@@ -280,13 +280,14 @@ fn cargo_and_installer_packaging_metadata_is_valid_and_synced() {
     let tag = format!("v{ws_version}");
     for doc in ["README.md", "docs/installation.md"] {
         let text = fs::read_to_string(root.join(doc)).expect("read installation examples");
-        for prefix in [
-            "--version ",
-            "ANVIL_RS_VERSION=",
-            "ANVIL_RS_VERSION = '",
-            "-Version ",
-            "--tag ",
-        ] {
+        assert!(
+            !text.contains("install.ps1"),
+            "{doc} offers a native Windows install"
+        );
+        assert!(
+            text.contains("docker run --rm --read-only --network none anvil-rs:local --version")
+        );
+        for prefix in ["--version ", "ANVIL_RS_VERSION=", "--tag "] {
             assert!(text.contains(prefix), "{doc} missing {prefix} example");
             for pin in text.split(prefix).skip(1) {
                 let value = pin
@@ -1636,6 +1637,33 @@ fn validate_compose_hardening(raw_yaml: &str) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[test]
+fn compose_client_uses_stdio_and_container_owned_storage() {
+    let yaml = fs::read_to_string(repo_root().join("deploy/compose.client.yml")).unwrap();
+    let compose: Value = serde_saphyr::from_str(&yaml).unwrap();
+    let client = &compose["services"]["anvil"];
+    assert_eq!(client["user"], "10001:10001");
+    assert_eq!(client["read_only"], true);
+    assert_eq!(client["cap_drop"], serde_json::json!(["ALL"]));
+    assert_eq!(
+        client["security_opt"],
+        serde_json::json!(["no-new-privileges:true"])
+    );
+    assert_eq!(client["command"], serde_json::json!(["mcp"]));
+    assert_eq!(client["stdin_open"], true);
+    assert_eq!(client["healthcheck"]["disable"], true);
+    for key in ["ports", "environment", "env_file", "tty", "privileged"] {
+        assert!(client.get(key).is_none(), "unexpected client setting {key}");
+    }
+    assert_eq!(
+        client["volumes"],
+        serde_json::json!(["client-home:/var/lib/anvil", "client-work:/workspaces"])
+    );
+    for volume in ["client-home", "client-work"] {
+        assert_eq!(compose["volumes"].get(volume), Some(&Value::Null));
+    }
 }
 
 #[test]
