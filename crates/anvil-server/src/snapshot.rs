@@ -1902,13 +1902,6 @@ pub fn evaluate_task_editability(
     }
 }
 
-// The browser has no client session authority, even for the same actor.
-fn web_claim_holder(claim: Option<&ActiveClaimBulkRow>) -> Option<&str> {
-    claim
-        .filter(|row| row.session_id.is_none())
-        .map(|row| row.holder.as_str())
-}
-
 fn can_manage_claim(holder: Option<&str>, actor: Option<&str>) -> bool {
     holder.is_some_and(|holder| actor.is_none_or(|actor| actor == holder))
 }
@@ -2056,7 +2049,7 @@ struct PrdBulkRow {
     updated_at: String,
 }
 
-struct TaskBulkRow {
+struct TaskRow {
     task_id: String,
     prd_id: String,
     title: String,
@@ -2076,18 +2069,105 @@ struct TaskBulkRow {
     updated_at: String,
 }
 
-struct ActiveClaimBulkRow {
-    claim_id: String,
+impl TaskRow {
+    // Inspect each transaction's schema so a pooled reader sees a writer upgrade.
+    fn select_sql(conn: &Connection, clause: &'static str) -> String {
+        let (spec, closure) = if table_has_column(conn, "tasks", "revision") {
+            ("description, priority, revision", "closure_resolution")
+        } else {
+            ("'', 'medium', 1", "NULL")
+        };
+        format!(
+            "SELECT task_id, prd_id, title, {spec}, status,
+                    acceptance_criteria_json, verification_contract_json, depends_on_json,
+                    conflict_files_json, conflict_groups_json, active_claim_id,
+                    block_reason, {closure}, created_at, updated_at
+             FROM tasks {clause}"
+        )
+    }
+
+    fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let revision: i64 = row.get(5)?;
+        Ok(Self {
+            task_id: row.get(0)?,
+            prd_id: row.get(1)?,
+            title: row.get(2)?,
+            description: row.get(3)?,
+            priority: row.get(4)?,
+            revision: u64::try_from(revision).unwrap_or(1),
+            status: row.get(6)?,
+            acceptance_criteria_json: row.get(7)?,
+            verification_contract_json: row.get(8)?,
+            depends_on_json: row.get(9)?,
+            conflict_files_json: row.get(10)?,
+            conflict_groups_json: row.get(11)?,
+            active_claim_id: row.get(12)?,
+            block_reason: row.get(13)?,
+            closure_resolution: row.get(14)?,
+            created_at: row.get(15)?,
+            updated_at: row.get(16)?,
+        })
+    }
+}
+
+fn claim_host_sql(conn: &Connection) -> &'static str {
+    if table_has_column(conn, "claims", "host_id") {
+        "c.host_id"
+    } else {
+        "NULL"
+    }
+}
+
+struct ActiveClaimRow {
     task_id: String,
     prd_id: String,
-    holder: String,
-    session_id: Option<String>,
-    host_id: Option<String>,
-    claimed_at: String,
-    lease_expires_at: String,
-    updated_at: String,
-    renewed_count: u64,
-    latest_progress_phase: Option<String>,
+    // Keep raw identity for authorization separate from scrubbed display values.
+    // A browser cannot manage a session-bound claim, even for the same actor.
+    web_holder: Option<String>,
+    telemetry: ClaimTelemetryV2,
+}
+
+impl ActiveClaimRow {
+    fn select_sql(host_id: &'static str, clause: &'static str) -> String {
+        format!(
+            "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
+                    c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
+                    p.phase, {host_id}
+             FROM claims c
+             LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
+             WHERE c.status = 'active' {clause}"
+        )
+    }
+
+    fn decode(row: &rusqlite::Row<'_>, forbidden: &[&Path]) -> rusqlite::Result<Self> {
+        let holder: String = row.get(3)?;
+        let session_id: Option<String> = row.get(4)?;
+        let updated_at: String = row.get(7)?;
+        let renewal_count = u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0);
+        let scrub = |text: &str| sanitize_message(text, forbidden);
+        let telemetry = ClaimTelemetryV2 {
+            claim_id: row.get(0)?,
+            claimed_by: scrub(&holder),
+            session_id: session_id.as_deref().map(scrub),
+            created_at: row.get(5)?,
+            lease_expires_at: row.get(6)?,
+            last_renewed_at: (renewal_count > 0).then(|| updated_at.clone()),
+            last_heartbeat_at: updated_at,
+            renewal_count,
+            latest_progress_phase: row.get::<_, Option<String>>(9)?.as_deref().map(scrub),
+            host_id: row
+                .get::<_, Option<String>>(10)?
+                .as_deref()
+                .map(scrub)
+                .filter(|host| !host.is_empty()),
+        };
+        Ok(Self {
+            task_id: row.get(1)?,
+            prd_id: row.get(2)?,
+            web_holder: session_id.is_none().then_some(holder),
+            telemetry,
+        })
+    }
 }
 
 #[inline]
@@ -2297,12 +2377,12 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
         claim_id: &'a str,
         task_id: &'a str,
         prd_id: &'a str,
-        holder: String,
-        session_id: Option<String>,
+        holder: &'a str,
+        session_id: Option<&'a str>,
         claimed_at: &'a str,
         lease_expires_at: &'a str,
         renewed_count: u64,
-        latest_progress_phase: Option<String>,
+        latest_progress_phase: Option<&'a str>,
     }
 
     let writable = allow_writes && repo.native_writer;
@@ -2372,124 +2452,24 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
             }
         }
 
-        let tasks_has_v03 = table_has_column(conn, "tasks", "revision");
-        let mut tasks = Vec::new();
-        if tasks_has_v03 {
+        let tasks = {
+            let sql = TaskRow::select_sql(conn, "ORDER BY prd_id, task_id");
             let mut stmt = conn
-                .prepare_cached(
-                    "SELECT task_id, prd_id, title, description, priority, revision, status,
-                            acceptance_criteria_json, verification_contract_json, depends_on_json,
-                            conflict_files_json, conflict_groups_json, active_claim_id,
-                            block_reason, closure_resolution, created_at, updated_at
-                     FROM tasks ORDER BY prd_id, task_id",
-                )
+                .prepare_cached(&sql)
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    let rev: i64 = row.get(5)?;
-                    Ok(TaskBulkRow {
-                        task_id: row.get(0)?,
-                        prd_id: row.get(1)?,
-                        title: row.get(2)?,
-                        description: row.get(3)?,
-                        priority: row.get(4)?,
-                        revision: u64::try_from(rev).unwrap_or(1),
-                        status: row.get(6)?,
-                        acceptance_criteria_json: row.get(7)?,
-                        verification_contract_json: row.get(8)?,
-                        depends_on_json: row.get(9)?,
-                        conflict_files_json: row.get(10)?,
-                        conflict_groups_json: row.get(11)?,
-                        active_claim_id: row.get(12)?,
-                        block_reason: row.get(13)?,
-                        closure_resolution: row.get(14)?,
-                        created_at: row.get(15)?,
-                        updated_at: row.get(16)?,
-                    })
-                })
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            for r in rows {
-                tasks.push(r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?);
-            }
-        } else {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
-                            verification_contract_json, depends_on_json, conflict_files_json,
-                            conflict_groups_json, active_claim_id, block_reason, created_at, updated_at
-                     FROM tasks ORDER BY prd_id, task_id",
-                )
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok(TaskBulkRow {
-                        task_id: row.get(0)?,
-                        prd_id: row.get(1)?,
-                        title: row.get(2)?,
-                        description: String::new(),
-                        priority: "medium".to_owned(),
-                        revision: 1,
-                        status: row.get(3)?,
-                        acceptance_criteria_json: row.get(4)?,
-                        verification_contract_json: row.get(5)?,
-                        depends_on_json: row.get(6)?,
-                        conflict_files_json: row.get(7)?,
-                        conflict_groups_json: row.get(8)?,
-                        active_claim_id: row.get(9)?,
-                        block_reason: row.get(10)?,
-                        closure_resolution: None,
-                        created_at: row.get(11)?,
-                        updated_at: row.get(12)?,
-                    })
-                })
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            for r in rows {
-                tasks.push(r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?);
-            }
-        }
+            stmt.query_map([], TaskRow::decode)
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?
+        };
 
-        let mut active_claims_by_task: HashMap<String, ActiveClaimBulkRow> = HashMap::new();
+        let mut active_claims_by_task = HashMap::new();
         {
-            let claims_has_host_id = table_has_column(conn, "claims", "host_id");
-            let active_claim_sql = if claims_has_host_id {
-                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
-                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
-                        p.phase, c.host_id
-                 FROM claims c
-                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
-                 WHERE c.status = 'active'"
-            } else {
-                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
-                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
-                        p.phase, NULL
-                 FROM claims c
-                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
-                 WHERE c.status = 'active'"
-            };
+            let sql = ActiveClaimRow::select_sql(claim_host_sql(conn), "");
             let mut stmt = conn
-                .prepare_cached(active_claim_sql)
+                .prepare_cached(&sql)
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let rows = stmt
-                .query_map([], |row| {
-                    let renewed: i64 = row.get(8)?;
-                    Ok(ActiveClaimBulkRow {
-                        claim_id: row.get(0)?,
-                        task_id: row.get(1)?,
-                        prd_id: row.get(2)?,
-                        holder: row.get(3)?,
-                        session_id: row.get(4)?,
-                        claimed_at: row.get(5)?,
-                        lease_expires_at: row.get(6)?,
-                        updated_at: row.get(7)?,
-                        renewed_count: u64::try_from(renewed).unwrap_or(0),
-                        latest_progress_phase: row.get(9)?,
-                        host_id: row.get(10)?,
-                    })
-                })
+                .query_map([], |row| ActiveClaimRow::decode(row, &forbidden))
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             for r in rows {
                 let claim = r.map_err(|e| {
@@ -2592,7 +2572,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
         let mut closure_tmp = Vec::with_capacity(192);
         let mut first_closure = true;
         let mut first_blocker = true;
-        let mut claim_telemetry: BTreeMap<String, ClaimTelemetryV2> = BTreeMap::new();
+        let mut claim_telemetry = BTreeMap::new();
         let mut validated_json: HashSet<&str> = HashSet::with_capacity(64);
         let mut key_buf = String::with_capacity(64);
 
@@ -2712,42 +2692,15 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
 
             // claim_telemetry entry (only for active claims)
             if let Some(claim) = active_claim {
-                claim_telemetry.insert(
-                    key_buf.clone(),
-                    ClaimTelemetryV2 {
-                        claim_id: claim.claim_id.clone(),
-                        claimed_by: sanitize_message(&claim.holder, &forbidden),
-                        session_id: claim
-                            .session_id
-                            .as_deref()
-                            .map(|s| sanitize_message(s, &forbidden)),
-                        host_id: claim
-                            .host_id
-                            .as_deref()
-                            .map(|s| sanitize_message(s, &forbidden))
-                            .filter(|s| !s.is_empty()),
-                        created_at: claim.claimed_at.clone(),
-                        lease_expires_at: claim.lease_expires_at.clone(),
-                        last_heartbeat_at: claim.updated_at.clone(),
-                        renewal_count: claim.renewed_count,
-                        last_renewed_at: if claim.renewed_count > 0 {
-                            Some(claim.updated_at.clone())
-                        } else {
-                            None
-                        },
-                        latest_progress_phase: claim
-                            .latest_progress_phase
-                            .as_deref()
-                            .map(|s| sanitize_message(s, &forbidden)),
-                    },
-                );
+                claim_telemetry.insert(key_buf.clone(), &claim.telemetry);
             }
 
             // workflow.actions entry (zero reflection, pure static byte slices with canonical KanbanColumnId)
             push_json_str(&mut act_buf, &key_buf);
             act_buf.extend_from_slice(b":[");
             if writable {
-                let can_manage = can_manage_claim(web_claim_holder(active_claim), actor.as_deref());
+                let holder = active_claim.and_then(|claim| claim.web_holder.as_deref());
+                let can_manage = can_manage_claim(holder, actor.as_deref());
                 let mut first_act = true;
                 let mut push_act = |slice: &'static [u8]| {
                     if !first_act {
@@ -3071,21 +3024,15 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
         let fast_claims: Vec<FastActiveClaim<'_>> = active_claims_by_task
             .values()
             .map(|c| FastActiveClaim {
-                claim_id: &c.claim_id,
+                claim_id: &c.telemetry.claim_id,
                 task_id: &c.task_id,
                 prd_id: &c.prd_id,
-                holder: sanitize_message(&c.holder, &forbidden),
-                session_id: c
-                    .session_id
-                    .as_deref()
-                    .map(|s| sanitize_message(s, &forbidden)),
-                claimed_at: &c.claimed_at,
-                lease_expires_at: &c.lease_expires_at,
-                renewed_count: c.renewed_count,
-                latest_progress_phase: c
-                    .latest_progress_phase
-                    .as_deref()
-                    .map(|s| sanitize_message(s, &forbidden)),
+                holder: &c.telemetry.claimed_by,
+                session_id: c.telemetry.session_id.as_deref(),
+                claimed_at: &c.telemetry.created_at,
+                lease_expires_at: &c.telemetry.lease_expires_at,
+                renewed_count: c.telemetry.renewal_count,
+                latest_progress_phase: c.telemetry.latest_progress_phase.as_deref(),
             })
             .collect();
 
@@ -4852,69 +4799,10 @@ pub async fn build_task_inspection(
                 ));
             };
 
-            let tasks_has_v03 = table_has_column(conn, "tasks", "revision");
-            let task_row: TaskBulkRow = if tasks_has_v03 {
-                conn.query_row(
-                    "SELECT task_id, prd_id, title, description, priority, revision, status,
-                            acceptance_criteria_json, verification_contract_json, depends_on_json,
-                            conflict_files_json, conflict_groups_json, active_claim_id,
-                            block_reason, closure_resolution, created_at, updated_at
-                     FROM tasks WHERE task_id = ?1",
-                    params![stored_task_id],
-                    |row| {
-                        let rev: i64 = row.get(5)?;
-                        Ok(TaskBulkRow {
-                            task_id: row.get(0)?,
-                            prd_id: row.get(1)?,
-                            title: row.get(2)?,
-                            description: row.get(3)?,
-                            priority: row.get(4)?,
-                            revision: u64::try_from(rev).unwrap_or(1),
-                            status: row.get(6)?,
-                            acceptance_criteria_json: row.get(7)?,
-                            verification_contract_json: row.get(8)?,
-                            depends_on_json: row.get(9)?,
-                            conflict_files_json: row.get(10)?,
-                            conflict_groups_json: row.get(11)?,
-                            active_claim_id: row.get(12)?,
-                            block_reason: row.get(13)?,
-                            closure_resolution: row.get(14)?,
-                            created_at: row.get(15)?,
-                            updated_at: row.get(16)?,
-                        })
-                    },
-                )
-            } else {
-                conn.query_row(
-                    "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
-                            verification_contract_json, depends_on_json, conflict_files_json,
-                            conflict_groups_json, active_claim_id, block_reason, created_at, updated_at
-                     FROM tasks WHERE task_id = ?1",
-                    params![stored_task_id],
-                    |row| {
-                        Ok(TaskBulkRow {
-                            task_id: row.get(0)?,
-                            prd_id: row.get(1)?,
-                            title: row.get(2)?,
-                            description: String::new(),
-                            priority: "medium".to_owned(),
-                            revision: 1,
-                            status: row.get(3)?,
-                            acceptance_criteria_json: row.get(4)?,
-                            verification_contract_json: row.get(5)?,
-                            depends_on_json: row.get(6)?,
-                            conflict_files_json: row.get(7)?,
-                            conflict_groups_json: row.get(8)?,
-                            active_claim_id: row.get(9)?,
-                            block_reason: row.get(10)?,
-                            closure_resolution: None,
-                            created_at: row.get(11)?,
-                            updated_at: row.get(12)?,
-                        })
-                    },
-                )
-            }
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let task_sql = TaskRow::select_sql(conn, "WHERE task_id = ?1");
+            let task_row = conn
+                .query_row(&task_sql, params![stored_task_id], TaskRow::decode)
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
 
             let unplanned = small_owner.as_ref() == Some(&task_row.prd_id);
             let ready_allowed = unplanned || conn
@@ -4925,45 +4813,12 @@ pub async fn build_task_inspection(
                 )
                 .unwrap_or(false);
 
-            let claims_has_host_id = table_has_column(conn, "claims", "host_id");
-            let active_claim_sql = if claims_has_host_id {
-                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
-                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
-                        p.phase, c.host_id
-                 FROM claims c
-                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
-                 WHERE c.task_id = ?1 AND c.status = 'active'
-                 LIMIT 1"
-            } else {
-                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
-                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
-                        p.phase, NULL
-                 FROM claims c
-                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
-                 WHERE c.task_id = ?1 AND c.status = 'active'
-                 LIMIT 1"
-            };
-            let active_claim: Option<ActiveClaimBulkRow> = conn
-                .query_row(
-                    active_claim_sql,
-                    params![stored_task_id],
-                    |row| {
-                        let renewed: i64 = row.get(8)?;
-                        Ok(ActiveClaimBulkRow {
-                            claim_id: row.get(0)?,
-                            task_id: row.get(1)?,
-                            prd_id: row.get(2)?,
-                            holder: row.get(3)?,
-                            session_id: row.get(4)?,
-                            claimed_at: row.get(5)?,
-                            lease_expires_at: row.get(6)?,
-                            updated_at: row.get(7)?,
-                            renewed_count: u64::try_from(renewed).unwrap_or(0),
-                            latest_progress_phase: row.get(9)?,
-                            host_id: row.get(10)?,
-                        })
-                    },
-                )
+            let host_sql = claim_host_sql(conn);
+            let active_claim_sql = ActiveClaimRow::select_sql(host_sql, "AND c.task_id = ?1 LIMIT 1");
+            let active_claim = conn
+                .query_row(&active_claim_sql, params![stored_task_id], |row| {
+                    ActiveClaimRow::decode(row, &forbidden)
+                })
                 .optional()
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
 
@@ -4975,30 +4830,20 @@ pub async fn build_task_inspection(
                 branch: Option<String>,
                 host_id: Option<String>,
             }
-            let claims_has_branch = table_has_column(conn, "claims", "branch");
             let mut task_claims: Vec<TaskClaimMeta> = Vec::new();
             let mut claim_holder_by_id: HashMap<String, String> = HashMap::new();
             {
-                let sql = match (claims_has_branch, claims_has_host_id) {
-                    (true, true) => {
-                        "SELECT claim_id, holder, status, branch, host_id FROM claims
-                         WHERE task_id = ?1 ORDER BY generation DESC"
-                    }
-                    (true, false) => {
-                        "SELECT claim_id, holder, status, branch, NULL FROM claims
-                         WHERE task_id = ?1 ORDER BY generation DESC"
-                    }
-                    (false, true) => {
-                        "SELECT claim_id, holder, status, NULL, host_id FROM claims
-                         WHERE task_id = ?1 ORDER BY generation DESC"
-                    }
-                    (false, false) => {
-                        "SELECT claim_id, holder, status, NULL, NULL FROM claims
-                         WHERE task_id = ?1 ORDER BY generation DESC"
-                    }
+                let branch = if table_has_column(conn, "claims", "branch") {
+                    "c.branch"
+                } else {
+                    "NULL"
                 };
+                let sql = format!(
+                    "SELECT c.claim_id, c.holder, c.status, {branch}, {host_sql} FROM claims c
+                     WHERE c.task_id = ?1 ORDER BY c.generation DESC"
+                );
                 let mut stmt = conn
-                    .prepare_cached(sql)
+                    .prepare_cached(&sql)
                     .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
                 let rows = stmt
                     .query_map(params![stored_task_id], |r| {
@@ -5079,7 +4924,7 @@ pub async fn build_task_inspection(
             // Determine current attempt claim_id (active claim first, else newest evidence claim, else newest claim).
             let active_claim_id_ref = active_claim
                 .as_ref()
-                .map(|c| c.claim_id.as_str())
+                .map(|c| c.telemetry.claim_id.as_str())
                 .or(task_row.active_claim_id.as_deref());
             let target_claim_id: Option<String> = active_claim_id_ref
                 .map(ToOwned::to_owned)
@@ -5380,35 +5225,11 @@ pub async fn build_task_inspection(
                 &task_row.status,
                 ready_allowed,
                 has_active_claim,
-                web_claim_holder(active_claim.as_ref()),
+                active_claim.as_ref().and_then(|claim| claim.web_holder.as_deref()),
                 actor.as_deref(),
                 writable,
                 inspect_checks_passed,
             );
-
-            let claim_telemetry = active_claim.as_ref().map(|c| ClaimTelemetryV2 {
-                claim_id: c.claim_id.clone(),
-                claimed_by: sanitize_message(&c.holder, &forbidden),
-                session_id: c.session_id.as_deref().map(|s| sanitize_message(s, &forbidden)),
-                host_id: c
-                    .host_id
-                    .as_deref()
-                    .map(|s| sanitize_message(s, &forbidden))
-                    .filter(|s| !s.is_empty()),
-                created_at: c.claimed_at.clone(),
-                lease_expires_at: c.lease_expires_at.clone(),
-                last_heartbeat_at: c.updated_at.clone(),
-                renewal_count: c.renewed_count,
-                last_renewed_at: if c.renewed_count > 0 {
-                    Some(c.updated_at.clone())
-                } else {
-                    None
-                },
-                latest_progress_phase: c
-                    .latest_progress_phase
-                    .as_deref()
-                    .map(|s| sanitize_message(s, &forbidden)),
-            });
 
             let task_slug = prd_slug(&task_row.prd_id);
             let task_local_id = local_task_id(&task_row.task_id, &task_row.prd_id);
@@ -5670,7 +5491,7 @@ pub async fn build_task_inspection(
                 }));
             }
             if let Some(ref claim) = active_claim
-                && let Ok(exp) = Timestamp::parse_rfc3339_z(&claim.lease_expires_at)
+                && let Ok(exp) = Timestamp::parse_rfc3339_z(&claim.telemetry.lease_expires_at)
                 && exp <= Timestamp::now()
             {
                 problems.push("claim_lease_expired".to_owned());
@@ -5771,7 +5592,7 @@ pub async fn build_task_inspection(
                     truncated: false,
                     reason: None,
                 },
-                claim_telemetry,
+                claim_telemetry: active_claim.map(|claim| claim.telemetry),
                 proof,
             };
             Ok((resp, diff_hint, declared_conflict_files, evidence_changed_files))
@@ -6602,44 +6423,15 @@ pub async fn build_conflicts(
         let mut active_task_ids: HashSet<String> = HashSet::new();
         let mut active_claims: Vec<ActiveClaimSummaryV2> = Vec::new();
         {
-            let claims_has_host_id = table_has_column(conn, "claims", "host_id");
-            let conflict_claim_sql = if claims_has_host_id {
-                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
-                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
-                        p.phase, c.host_id
-                 FROM claims c
-                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
-                 WHERE c.status = 'active'
-                 ORDER BY c.claimed_at ASC, c.claim_id ASC"
-            } else {
-                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
-                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
-                        p.phase, NULL
-                 FROM claims c
-                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
-                 WHERE c.status = 'active'
-                 ORDER BY c.claimed_at ASC, c.claim_id ASC"
-            };
+            let sql = ActiveClaimRow::select_sql(
+                claim_host_sql(conn),
+                "ORDER BY c.claimed_at ASC, c.claim_id ASC",
+            );
             let mut stmt = conn
-                .prepare_cached(conflict_claim_sql)
+                .prepare_cached(&sql)
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let rows = stmt
-                .query_map([], |row| {
-                    let renewed: i64 = row.get(8)?;
-                    Ok(ActiveClaimBulkRow {
-                        claim_id: row.get(0)?,
-                        task_id: row.get(1)?,
-                        prd_id: row.get(2)?,
-                        holder: row.get(3)?,
-                        session_id: row.get(4)?,
-                        claimed_at: row.get(5)?,
-                        lease_expires_at: row.get(6)?,
-                        updated_at: row.get(7)?,
-                        renewed_count: u64::try_from(renewed).unwrap_or(0),
-                        latest_progress_phase: row.get(9)?,
-                        host_id: row.get(10)?,
-                    })
-                })
+                .query_map([], |row| ActiveClaimRow::decode(row, &forbidden))
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             for r in rows {
                 let c = r.map_err(|e| {
@@ -6651,34 +6443,20 @@ pub async fn build_conflicts(
                     .is_none_or(|p| p == c.prd_id || prd_opt.as_deref() == Some(c.prd_id.as_str()))
                 {
                     active_claims.push(ActiveClaimSummaryV2 {
-                        claim_id: c.claim_id,
+                        claim_id: c.telemetry.claim_id,
                         local_task_id: local_task_id(&c.task_id, &c.prd_id).to_owned(),
                         task_id: c.task_id,
                         prd_id: c.prd_id,
-                        claimed_by: sanitize_message(&c.holder, &forbidden),
-                        session_id: c
-                            .session_id
-                            .as_deref()
-                            .map(|s| sanitize_message(s, &forbidden)),
+                        claimed_by: c.telemetry.claimed_by,
+                        session_id: c.telemetry.session_id,
                         branch: None,
-                        host_id: c
-                            .host_id
-                            .as_deref()
-                            .map(|s| sanitize_message(s, &forbidden))
-                            .filter(|s| !s.is_empty()),
-                        created_at: c.claimed_at,
-                        lease_expires_at: c.lease_expires_at,
-                        last_heartbeat_at: c.updated_at.clone(),
-                        renewal_count: c.renewed_count,
-                        last_renewed_at: if c.renewed_count > 0 {
-                            Some(c.updated_at)
-                        } else {
-                            None
-                        },
-                        latest_progress_phase: c
-                            .latest_progress_phase
-                            .as_deref()
-                            .map(|s| sanitize_message(s, &forbidden)),
+                        host_id: c.telemetry.host_id,
+                        created_at: c.telemetry.created_at,
+                        lease_expires_at: c.telemetry.lease_expires_at,
+                        last_heartbeat_at: c.telemetry.last_heartbeat_at,
+                        renewal_count: c.telemetry.renewal_count,
+                        last_renewed_at: c.telemetry.last_renewed_at,
+                        latest_progress_phase: c.telemetry.latest_progress_phase,
                     });
                 }
             }
