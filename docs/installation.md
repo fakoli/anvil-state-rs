@@ -1,136 +1,65 @@
 # Installation & Harnesses
 
-Install the standalone `anvil-rs` Rust binary and connect your coding-agent harness in minutes. Every official release installer verifies `SHA256SUMS.txt` before extracting.
+For a team, run one [Central Hub](hub-mode.md) to coordinate tasks and record verification results. Install `anvil-rs` on each client. The CLI and the local stdio MCP server share the same Hub settings. Git worktrees, builds and tests stay on each client.
+
+To work standalone, leave `server` unset. No configuration is required.
 
 ## Install `anvil-rs`
 
-Choose your operating system below. Each installer detects your architecture, downloads the matching release archive and `SHA256SUMS.txt`, and verifies the SHA-256 digest before extracting.
-
-The examples below use `v0.2.0`. To pin a version, choose a tag listed in [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases).
+On macOS and Linux, `install.sh` selects the native archive for your architecture and verifies it against `SHA256SUMS.txt` before extracting to `~/.local/bin`.
 
 === "macOS"
 
-    Install the latest release (default directory: `~/.local/bin`):
-
     ```sh
     curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh
-    ```
-
-    Pin a specific release tag or choose a custom install directory:
-
-    ```sh
-    curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh \
-      | sh -s -- --version v0.2.0 --install-dir /usr/local/bin
-    ```
-
-    If `~/.local/bin` is not yet on your `PATH`, add it to `~/.zshrc`:
-
-    ```sh
-    export PATH="$HOME/.local/bin:$PATH"
-    ```
-
-    Verify the binary runs:
-
-    ```sh
     anvil-rs --version
-    anvil-rs --help
     ```
+
+    If needed, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` and open a new shell.
 
 === "Linux"
 
-    Install the latest release (default directory: `~/.local/bin`):
-
     ```sh
     curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh
-    ```
-
-    Pin a specific release tag or choose a custom install directory:
-
-    ```sh
-    curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh \
-      | sh -s -- --version v0.2.0 --install-dir /usr/local/bin
-    ```
-
-    You can also pass `ANVIL_RS_VERSION=v0.2.0` and `ANVIL_RS_INSTALL_DIR=/usr/local/bin` via environment variables.
-
-    If `~/.local/bin` is not yet on your `PATH`, add it to `~/.bashrc` (or your shell profile):
-
-    ```sh
-    export PATH="$HOME/.local/bin:$PATH"
-    ```
-
-    Verify the binary runs:
-
-    ```sh
     anvil-rs --version
-    anvil-rs --help
     ```
 
-=== "Windows (PowerShell)"
+    If needed, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile and open a new shell.
 
-    Install the latest release (default directory: `$HOME\.local\bin`):
+=== "Windows (Linux container)"
 
-    ```powershell
-    irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex
+    On Windows, `anvil-rs` runs only in a Linux container. Set Docker Desktop to Linux container mode. If you already have a checkout, start at `docker build` in its root.
+
+    ```sh
+    git clone https://github.com/fakoli/anvil-state-rs.git
+    cd anvil-state-rs
+    docker build -t anvil-rs:local .
+    docker run --rm --read-only --network none anvil-rs:local --version
     ```
 
-    Pin a version or target directory:
+    Follow the [container guide](container-deployment.md) to start the Web Workbench and persist state. Run CLI commands inside the Linux container.
 
-    ```powershell
-    $env:ANVIL_RS_VERSION = 'v0.2.0'
-    irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex
-    ```
+## Connect to the Hub
 
-    Or download `install.ps1` and run `.\install.ps1 -Version v0.2.0 -InstallDir <dir>`.
+Follow the [Hub setup guide](hub-mode.md) to enroll the project on the server. On each client, set `server` to the Hub’s HTTPS address, choose a distinct `host_id` and point `api_key_file` to a protected file (`0600`). Keep these settings outside your checkout in `$ANVIL_RS_HOME/config.yaml` (default `~/.anvil-rs/config.yaml`).
 
-    If `$HOME\.local\bin` is not yet on your `PATH`, add it for the current session or persistently for your user account:
+Run `anvil-rs status` in the checkout to confirm the Hub and project. If a configured Hub is unreachable, fix the connection before continuing. For a new standalone project, follow [Getting Started](getting-started.md).
 
-    ```powershell
-    $installDir = Join-Path $HOME '.local\bin'
-    $env:PATH = "$installDir;$env:PATH"
-    $userPath = [Environment]::GetEnvironmentVariable('PATH', 'User')
-    [Environment]::SetEnvironmentVariable('PATH', (@($installDir, $userPath) | Where-Object { $_ }) -join ';', 'User')
-    ```
+## Native installation options
 
-    Verify the binary runs:
+[GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases) lists macOS and Linux archives for x86_64 and arm64, plus `SHA256SUMS.txt` for direct downloads. To choose a specific release and install directory, use a published tag.
 
-    ```powershell
-    anvil-rs --version
-    anvil-rs --help
-    ```
+```sh
+curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh -s -- --version v0.2.0 --install-dir /usr/local/bin
+```
 
-### Prebuilt GitHub Releases binaries
-
-Download platform archives (`linux x86_64/arm64`, `macos arm64/x86_64`, `windows x86_64`) and `SHA256SUMS.txt` directly from [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases).
-
-### Build from source with Cargo
-
-Requires Rust `1.89` or newer (Edition 2024):
+You can also set `ANVIL_RS_VERSION=v0.2.0` and `ANVIL_RS_INSTALL_DIR`. To build from source with Rust 1.89 or newer, use Cargo.
 
 ```sh
 cargo install --git https://github.com/fakoli/anvil-state-rs --tag v0.2.0 anvil-cli --locked
 ```
 
-### Container image
-
-GitHub Releases provides native binaries. For Docker, clone the repository and build the image locally from its Dockerfile.
-
-```sh
-git clone https://github.com/fakoli/anvil-state-rs.git
-cd anvil-state-rs
-docker build -t anvil-rs:local .
-docker run --rm --read-only --network none anvil-rs:local --version
-```
-
-For a specific release, run `git checkout v0.2.0` (or another release tag) before `docker build`. Follow the [container guide](container-deployment.md) to start the Web Workbench.
-
-## Cross-OS install smoke test
-
-CI runs `scripts/install_smoke.py` on Linux, macOS, and Windows for every pull request. In a temporary directory, the test checks that the installer rejects a bad checksum, installs `anvil-rs`, and completes a small task and a planned PRD task.
-
-The test waits for `submit --wait` to return before it fast-forwards the test repository to the PRD commit. It checks `status` until the closing worker stops, then runs `list` and `doctor`. The test uses an empty owner configuration and needs no model. For a live Pi test, follow [Closing review](https://github.com/fakoli/anvil-state-rs/blob/main/docs/closing-review.md).
-
-To smoke-test the latest published GitHub Release on your machine without touching your existing install or state directory:
+On macOS and Linux, `scripts/install_smoke.py` checks that the installer rejects a bad checksum and verifies a clean installation with two tasks. To test the latest published release in a temporary directory, run the following command from this repository.
 
 ```sh
 python3 scripts/install_smoke.py --live-version latest

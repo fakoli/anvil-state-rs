@@ -1,61 +1,45 @@
 # Anvil State-RS
 
-Clean-slate Rust 2024 implementation of the **Anvil State** event-sourced project-state engine (MSRV `1.89`, `resolver = "3"`, `unsafe_code = "forbid"`).
+Coordinate your team through one [Central Hub](docs/hub-mode.md). The Hub runs `anvil-rs web` and keeps shared project state, claims and verification records. Agents connect to a local `anvil-rs mcp` process over stdio. Each machine keeps its own Git worktrees and runs the CLI, builds and tests locally.
 
-Documentation site: [https://anvilstate.com/](https://anvilstate.com/) · [Getting Started](docs/getting-started.md) · [Installation & Harnesses](docs/installation.md) · [Central Hub Mode](docs/hub-mode.md) · [Where State Lives](docs/state-location.md) · [Glossary](docs/glossary.md)
+Enroll the repository on the Hub and connect each client over HTTPS. Set `server`, `api_key_file` and `host_id` in the operator’s `~/.anvil-rs/config.yaml`. Keep the key in an owner-only file outside the repository. Run `anvil-rs status` in the checkout to verify the connection.
 
-## Delivery principle
+Standalone mode needs no configuration. Leave `server` unset. If a configured Hub is unavailable, the client stops without creating local state.
 
-Keep verified work moving. Coordinate conflicting changes, let independent tasks proceed in parallel and interrupt the owner only for decisions that need their authority. Every accepted task still needs evidence.
-
-For example, when `T001` and `T002` both edit `src/parser.rs`, `T001`'s active claim holds `src/parser.rs` so `T002` waits with a `file_conflict` refusal; meanwhile, while a reviewer waits on `T001`, another ready agent can claim and complete independent `T003` (`src/render.rs`) immediately.
-
-Compare delivery changes over the **same workload and period** using five measurements together — idle time (treating sustained idle time with eligible work as an incident to diagnose), owner interruptions, verified completions, regressions, and reopened defects — see [Measuring delivery](docs/architecture.md#measuring-delivery). A run that shortens elapsed time by skipping a required check reports the failed outcome (`evidence_gate_failed`) and rejects the apparent improvement.
-
-The [architecture guide](docs/architecture.md) defines all eight canonical [delivery terms](docs/architecture.md#delivery-terms) — [readiness](docs/architecture.md#readiness), [claim](docs/architecture.md#claim), [proof](docs/architecture.md#proof), [task completion](docs/architecture.md#task-completion), [integration](docs/architecture.md#integration), [closing review](docs/architecture.md#closing-review), [follow-up](docs/architecture.md#follow-up), and [verified resolution](docs/architecture.md#verified-resolution) — alongside the shipped [closing procedure](docs/architecture.md#closing-procedure) and [closing review setup guide](docs/closing-review.md) (`closing_reviewer` and `anvil-rs prd close`).
+[Documentation](https://anvilstate.com/) · [Getting Started](docs/getting-started.md) · [Installation & Harnesses](docs/installation.md) · [Where State Lives](docs/state-location.md) · [Glossary](docs/glossary.md)
 
 ## Install
 
-Install the standalone `anvil-rs` binary from GitHub Releases (each installer verifies `SHA256SUMS.txt` before extracting):
+### macOS and Linux
 
-- **macOS / Linux:**
+`install.sh` checks the native archive against `SHA256SUMS.txt` from [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases).
 
-  ```sh
-  curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh
-  ```
+```sh
+curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh
+```
 
-- **Windows (PowerShell):**
+To pin a release, pass `--version v0.2.0` to the installer or set `ANVIL_RS_VERSION=v0.2.0`. The [installation guide](docs/installation.md) covers the install directory and direct downloads. To build the same version from source, run the following command.
 
-  ```powershell
-  irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex
-  ```
+```sh
+cargo install --git https://github.com/fakoli/anvil-state-rs --tag v0.2.0 anvil-cli --locked
+```
 
-To install a specific version, choose a published tag from [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases). These examples use `v0.2.0` and override the default `~/.local/bin` directory.
+### Windows
 
-- **macOS / Linux:** `curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh -s -- --version v0.2.0 --install-dir /usr/local/bin` (or set `ANVIL_RS_VERSION=v0.2.0` / `ANVIL_RS_INSTALL_DIR`).
-- **Windows (PowerShell):** `$env:ANVIL_RS_VERSION = 'v0.2.0'; irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex` (or download and run `.\install.ps1 -Version v0.2.0 -InstallDir <dir>`).
+Windows supports `anvil-rs` only in a Linux container. Set Docker Desktop to Linux container mode and run these commands from the root of this repository.
 
-- **Direct binary download:** Grab platform archives (`linux x86_64/arm64`, `macos arm64/x86_64`, `windows x86_64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases).
-- **Build from source with Cargo:**
+```sh
+docker build -t anvil-rs:local .
+docker run --rm --read-only --network none anvil-rs:local --version
+```
 
-  ```sh
-  cargo install --git https://github.com/fakoli/anvil-state-rs --tag v0.2.0 anvil-cli --locked
-  ```
-
-- **Docker** — From the root of an Anvil State RS checkout, build the [Dockerfile](Dockerfile) and check the installed version.
-
-  ```sh
-  docker build -t anvil-rs:local .
-  docker run --rm --read-only --network none anvil-rs:local --version
-  ```
-
-  See the [container guide](docs/container-deployment.md) to start the Web Workbench.
+Follow the [container guide](docs/container-deployment.md) to start the Web Workbench.
 
 ## Start a project
 
-New to Anvil State-RS? Follow the [getting-started guide](docs/getting-started.md) to go from an empty folder to two completed tasks (one with `add` and one from a small PRD), each backed by a real file change and passing test. The guide runs verbatim in CI.
+Run `anvil-rs init` only for a new standalone project. The [Getting Started guide](docs/getting-started.md) walks through two standalone tasks with real file changes and tests.
 
-Run `anvil-rs status` in the intended checkout to inspect the project and state directory. For a new project, run `anvil-rs init`. **No Python state migration** is available. The owner decides when to switch trackers manually (D005). Installing the Rust client leaves Python Anvil in place.
+**No Python state migration** is available. The owner decides when to switch trackers manually (D005). Installing the Rust client leaves Python Anvil in place.
 
 For planned work, follow the [PRD guide](docs/prd-template.md) to register and inspect requirements. An authorized reviewer approves the current revision with `anvil-rs prd approve`. Run `anvil-rs plan` to create tasks. Specify `--prd` when selecting among multiple PRDs.
 
@@ -96,9 +80,15 @@ Run `anvil-rs mcp` over stdio. All clients get the same 12 MCP tools.
 
 To request a lease renewal with a packet, pass the task ID and a nested `renew` object containing the claim ID. For example, use `{"task_id":"T001","renew":{"claim_id":"CLM-A"}}`. An ordinary packet request leaves the lease unchanged.
 
-## Central Hub mode
+## Delivery principle
 
-Coordinate multiple workstations, laptops, and coding agents against one central `anvil-rs web` server while keeping Git worktrees and test execution local on each satellite host. Configure `server`, `api_key_file`, and `host_id` strictly in operator-only `~/.anvil-rs/config.yaml` (or via `--server` / `ANVIL_RS_SERVER`, `--api-key-file` / `ANVIL_RS_API_KEY_FILE`, and `--host-id` / `ANVIL_RS_HOST_ID`). Both CLI commands and stdio `anvil-rs mcp` forward transparently over `crates/anvil-remote` and fail closed without creating fallback local state when the Hub is unreachable. See the [Central Hub Mode guide](docs/hub-mode.md).
+Keep verified work moving. Coordinate conflicting changes, let independent tasks proceed in parallel and interrupt the owner only for decisions that need their authority. Every accepted task still needs evidence.
+
+If `T001` holds `src/parser.rs`, a competing claim for `T002` on that file returns `file_conflict`. An agent can still claim `T003` and edit `src/render.rs` while `T001` is under review.
+
+Compare delivery changes over the **same workload and period** using five measurements together — idle time (treating sustained idle time with eligible work as an incident to diagnose), owner interruptions, verified completions, regressions, and reopened defects — see [Measuring delivery](docs/architecture.md#measuring-delivery). A run that shortens elapsed time by skipping a required check reports the failed outcome (`evidence_gate_failed`) and rejects the apparent improvement.
+
+The [architecture guide](docs/architecture.md) defines all eight canonical [delivery terms](docs/architecture.md#delivery-terms) — [readiness](docs/architecture.md#readiness), [claim](docs/architecture.md#claim), [proof](docs/architecture.md#proof), [task completion](docs/architecture.md#task-completion), [integration](docs/architecture.md#integration), [closing review](docs/architecture.md#closing-review), [follow-up](docs/architecture.md#follow-up), and [verified resolution](docs/architecture.md#verified-resolution) — alongside the shipped [closing procedure](docs/architecture.md#closing-procedure) and [closing review setup guide](docs/closing-review.md) (`closing_reviewer` and `anvil-rs prd close`).
 
 ## Workspace layout
 
@@ -109,7 +99,7 @@ Coordinate multiple workstations, laptops, and coding agents against one central
 
 ## Development and verification
 
-Run `anvil-rs --help` for the 16 everyday commands and the separate administration list. See [AGENTS.md](AGENTS.md) for crate boundaries and the additional web and container checks.
+Anvil State uses Rust 2024 (MSRV `1.89`, `resolver = "3"`, `unsafe_code = "forbid"`). Run `anvil-rs --help` for the 16 everyday commands and the separate administration list. See [AGENTS.md](AGENTS.md) for crate boundaries and the additional web and container checks.
 
 ```bash
 cargo fmt --all -- --check
