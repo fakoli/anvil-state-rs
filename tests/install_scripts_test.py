@@ -1,10 +1,9 @@
-"""Offline smoke tests for install.sh and install.ps1."""
+"""Offline tests for the native installer and the retired Windows entry point."""
 
 from __future__ import annotations
 
 import os
 import pathlib
-import platform
 import shutil
 import subprocess
 import sys
@@ -14,151 +13,106 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 INSTALL_SH = REPO_ROOT / "install.sh"
 INSTALL_PS1 = REPO_ROOT / "install.ps1"
-
-
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import install_smoke  # noqa: E402
 
 
-def _find_powershell() -> str | None:
-    for candidate in ("powershell.exe", "pwsh", "powershell"):
-        found = shutil.which(candidate)
-        if found:
-            return found
-    return None
-
-
 class InstallScriptsTest(unittest.TestCase):
-    def _check_installer(self, *, windows: bool, checksum: str) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            serve_dir = root / "release"
-            install_dir = root / "bin"
-            version = "0.1.0"
-            expected = f"anvil-rs {version}"
-            if windows:
-                powershell = _find_powershell()
-                if not powershell:
-                    self.skipTest("PowerShell not available")
-                candidate = pathlib.Path(
-                    os.environ.get("ANVIL_RS_TEST_BIN") or REPO_ROOT / "target/debug/anvil-rs.exe"
-                )
-                if checksum == "valid":
-                    if not candidate.is_file():
-                        self.skipTest(f"Set ANVIL_RS_TEST_BIN or build {candidate} to execute install.ps1")
-                    expected = self._version(candidate)
-                    version = expected.split()[-1].removeprefix("v")
-                elif not candidate.is_file():
-                    # Bad checksums must be rejected before the binary can run.
-                    candidate = pathlib.Path(sys.executable)
-                target, extension = "x86_64-pc-windows-msvc", "zip"
-                installed = install_dir / "anvil-rs.exe"
-            else:
-                try:
-                    target, extension = install_smoke.detect_target()
-                except install_smoke.SmokeError as error:
-                    self.skipTest(str(error))
-                if extension != "tar.gz":
-                    self.skipTest(f"Unsupported platform for install.sh: {target}")
-                installed = install_dir / "anvil-rs"
-                candidate = root / "anvil-rs"
-                candidate.write_text(f'#!/bin/sh\necho "{expected}"\n', encoding="utf-8")
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name)
+        self.bin_dir = self.root / "bin"
+        self.env = {"PATH": f"{self.root}:{os.environ['PATH']}", "HOME": str(self.root)}
 
-            archive, digest = install_smoke.package_release_archive(candidate, serve_dir, version, target, extension)
-            entries = {
-                "valid": (f"{digest}  {archive}", None),
-                "mismatch": (f"{'0' * 64}  {archive}", "checksum mismatch"),
-                "missing": (f"{'a' * 64}  anvil-rs-{version}-other-target.{extension}", "not found in sha256sums.txt"),
-            }
-            entry, error_message = entries[checksum]
-            (serve_dir / "SHA256SUMS.txt").write_text(entry + "\n", encoding="utf-8")
+    def _stub(self, name: str, body: str) -> None:
+        path = self.root / name
+        path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        path.chmod(0o755)
 
-            with install_smoke.local_release_server(serve_dir) as base_url:
-                if windows:
-                    cmd = [
-                        powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                        "-File", str(INSTALL_PS1), "-Version", f"v{version}",
-                        "-BaseUrl", base_url, "-InstallDir", str(install_dir),
-                    ]
-                else:
-                    cmd = [
-                        "sh", str(INSTALL_SH), "--version", f"v{version}",
-                        "--base-url", base_url, "--install-dir", str(install_dir),
-                    ]
-                result = subprocess.run(cmd, capture_output=True, text=True)
+    def _host(self, system: str, machine: str) -> None:
+        self._stub("uname", f'if [ "$1" = -s ]; then echo {system}; else echo {machine}; fi')
 
-            output = f"{result.stdout}\n{result.stderr}"
-            if error_message is not None:
-                self.assertNotEqual(result.returncode, 0, output)
-                self.assertIn(error_message, (output if windows else result.stderr).lower())
-                self.assertFalse(installed.exists())
-            else:
-                self.assertEqual(result.returncode, 0, output)
-                self.assertTrue(installed.is_file())
-                self.assertEqual(self._version(installed), expected)
-
-    @staticmethod
-    def _version(binary: pathlib.Path) -> str:
+    def _install(self, *options: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(binary), "--version"], capture_output=True, text=True, check=True,
-        ).stdout.strip()
+            ["sh", str(INSTALL_SH), "--install-dir", str(self.bin_dir), *options],
+            env=self.env, capture_output=True, text=True, timeout=15,
+        )
+
+    def _check_installer(self, checksum: str, system: str = "Linux", machine: str = "x86_64") -> None:
+        self._host(system, machine)
+        self.bin_dir = self.root / f"bin-{system}-{machine}"
+        target, _ = install_smoke.detect_target(system, machine)
+        candidate = self.root / "anvil-rs"
+        candidate.write_text('#!/bin/sh\necho "anvil-rs 0.1.0"\n', encoding="utf-8")
+        release = self.root / "release"
+        archive, digest = install_smoke.package_release_archive(candidate, release, "0.1.0", target)
+        entry, error = {
+            "valid": (f"{digest}  {archive}", None),
+            "mismatch": (f"{'0' * 64}  {archive}", "checksum mismatch"),
+            "missing": (f"{digest}  other-target.tar.gz", "not found in sha256sums.txt"),
+        }[checksum]
+        (release / "SHA256SUMS.txt").write_text(entry + "\n", encoding="utf-8")
+        with install_smoke.local_release_server(release) as url:
+            result = self._install("--version", "v0.1.0", "--base-url", url)
+
+        installed = self.bin_dir / "anvil-rs"
+        if error:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr.lower())
+            self.assertFalse(installed.exists())
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(subprocess.check_output([installed, "--version"], text=True).strip(), "anvil-rs 0.1.0")
 
     def test_install_sh_syntax(self) -> None:
-        res = subprocess.run(["sh", "-n", str(INSTALL_SH)], capture_output=True, text=True)
-        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        subprocess.run(["sh", "-n", str(INSTALL_SH)], check=True)
         sh_text = INSTALL_SH.read_text(encoding="utf-8")
         self.assertIn("User-Agent: anvil-rs-installer", sh_text)
         self.assertIn("releases/tag/", sh_text)
 
     def test_install_sh_happy_path_verifies_checksum_and_installs(self) -> None:
-        self._check_installer(windows=False, checksum="valid")
+        for system in ("Linux", "Darwin"):
+            for machine in ("x86_64", "arm64"):
+                with self.subTest(system=system, machine=machine):
+                    self._check_installer("valid", system, machine)
 
     def test_install_sh_fails_closed_on_checksum_mismatch(self) -> None:
-        self._check_installer(windows=False, checksum="mismatch")
+        self._check_installer("mismatch")
 
     def test_install_sh_fails_closed_on_missing_checksum_entry(self) -> None:
-        self._check_installer(windows=False, checksum="missing")
+        self._check_installer("missing")
 
-    def test_install_ps1_contract_and_syntax(self) -> None:
-        text = INSTALL_PS1.read_text(encoding="utf-8")
-        for required in (
-            "SHA256SUMS.txt",
-            "Get-FileHash",
-            "x86_64-pc-windows-msvc",
-            "ANVIL_RS_BASE_URL",
-            "Expand-Archive",
-            "$LASTEXITCODE -ne 0",
-            "& {",
-            "$tmpDest = $null",
-            "Tls12",
-            "User-Agent",
-            "/releases/tag/",
-        ):
-            self.assertIn(required, text, f"install.ps1 missing required marker: {required}")
+    def test_empty_install_dir_cannot_select_the_default_destination(self) -> None:
+        self._stub("curl", 'touch "$HOME/contacted"; exit 1')
+        result = self._install("--install-dir", "")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--install-dir requires a value", result.stderr)
+        self.assertFalse((self.root / "contacted").exists())
 
-        pwsh = _find_powershell()
-        if pwsh:
-            escaped = str(INSTALL_PS1).replace("'", "''")
-            script = (
-                "$errors = $null; "
-                f"[void][System.Management.Automation.Language.Parser]::ParseFile('{escaped}', [ref]$null, [ref]$errors); "
-                "if ($errors -and $errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }"
+    def test_unsupported_platform_stops_before_latest_release_lookup(self) -> None:
+        self._stub("curl", 'touch "$HOME/contacted"; exit 1')
+        systems = ("MINGW64_NT-10.0", "MSYS_NT-10.0", "CYGWIN_NT-10.0", "Windows", "FreeBSD")
+        for system, machine in [(name, "x86_64") for name in systems] + [("Linux", "i686")]:
+            with self.subTest(system=system, machine=machine):
+                self._host(system, machine)
+                result = self._install()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Linux container", result.stderr)
+                self.assertFalse((self.root / "contacted").exists())
+                self.assertFalse(self.bin_dir.exists())
+
+    def test_install_ps1_stops_with_container_guidance(self) -> None:
+        stub = INSTALL_PS1.read_text(encoding="utf-8").strip()
+        self.assertRegex(stub, r"^throw '[^']*Linux container[^']*/docs/container-deployment\.md'$")
+        if pwsh := shutil.which("pwsh"):
+            result = subprocess.run(
+                [pwsh, "-NoProfile", "-NonInteractive", "-File", str(INSTALL_PS1)],
+                env=self.env, capture_output=True, text=True,
             )
-            res = subprocess.run([pwsh, "-NoProfile", "-Command", script], capture_output=True, text=True)
-            self.assertEqual(res.returncode, 0, msg=res.stderr)
-
-    @unittest.skipUnless(platform.system() == "Windows", "Windows-only install.ps1 execution test")
-    def test_install_ps1_happy_path_verifies_checksum_and_installs(self) -> None:
-        self._check_installer(windows=True, checksum="valid")
-
-    @unittest.skipUnless(platform.system() == "Windows", "Windows-only install.ps1 execution test")
-    def test_install_ps1_fails_closed_on_checksum_mismatch(self) -> None:
-        self._check_installer(windows=True, checksum="mismatch")
-
-    @unittest.skipUnless(platform.system() == "Windows", "Windows-only install.ps1 execution test")
-    def test_install_ps1_fails_closed_on_missing_checksum_entry(self) -> None:
-        self._check_installer(windows=True, checksum="missing")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Linux container", result.stderr)
 
 
 if __name__ == "__main__":

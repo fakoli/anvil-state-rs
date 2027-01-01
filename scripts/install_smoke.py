@@ -1,17 +1,10 @@
 #!/usr/bin/env python3
-"""Cross-OS install and end-to-end Anvil State workflow smoke test.
+"""Exercise install.sh and a full anvil-rs workflow on Linux or macOS.
 
-Supports two modes:
-  - Local archive mode (`--anvil-bin <path>`): packages the given compiled
-    `anvil-rs` / `anvil-rs.exe` binary into the exact GitHub Release archive
-    layout (`.tar.gz` on Linux/macOS, `.zip` on Windows) with `SHA256SUMS.txt`,
-    serves it on `127.0.0.1:0`, verifies the real OS installer fails closed on
-    a checksum mismatch, installs via `install.sh` or `install.ps1` into an
-    isolated temp dir (and tests `Invoke-Expression` piping on Windows), then
-    exercises a full Anvil State workflow using the installed binary.
-  - Live release mode (`--live-version <vX.Y.Z|latest>`): runs the real OS
-    installer directly against GitHub Releases into an isolated temp dir and
-    exercises the same end-to-end workflow.
+With --anvil-bin, serve a temporary release on loopback and prove a bad
+checksum blocks installation before trying the correct one. With
+--live-version, fetch the requested release from GitHub. Both modes run the
+installed binary in an isolated temporary project.
 """
 
 from __future__ import annotations
@@ -28,70 +21,40 @@ import pathlib
 import platform
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
 import time
-import zipfile
 from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 INSTALL_SH = REPO_ROOT / "install.sh"
-INSTALL_PS1 = REPO_ROOT / "install.ps1"
+NATIVE_TARGETS = {
+    ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
+    ("Linux", "aarch64"): "aarch64-unknown-linux-gnu",
+    ("Darwin", "x86_64"): "x86_64-apple-darwin",
+    ("Darwin", "aarch64"): "aarch64-apple-darwin",
+}
 
 
 class SmokeError(RuntimeError):
     """Raised when an installer or workflow smoke step fails."""
 
 
-def _remove_readonly(func: Any, path: str, _exc: Any) -> None:
-    try:
-        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
-    except OSError:
-        pass
-    # The closing worker records idle just before Windows releases the executable.
-    deadline = time.monotonic() + 2.0
-    while True:
-        try:
-            func(path)
-            return
-        except PermissionError as exc:
-            if (
-                os.path.basename(path) != "anvil-rs.exe"
-                or getattr(exc, "winerror", None) not in (5, 32)
-                or time.monotonic() >= deadline
-            ):
-                raise
-            time.sleep(0.05)
-
-
-def _remove_tree(path: pathlib.Path) -> None:
-    if not path.exists() and not path.is_symlink():
-        return
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=_remove_readonly)
-    else:
-        shutil.rmtree(path, onerror=_remove_readonly)
-
-
 def detect_target(system: str | None = None, machine: str | None = None) -> tuple[str, str]:
-    """Return `(target_triple, archive_ext)` for the current or given host."""
-    sys_name = system if system is not None else platform.system()
-    mach = (machine if machine is not None else platform.machine()).lower()
-    if sys_name == "Linux" and mach in ("x86_64", "amd64"):
-        return "x86_64-unknown-linux-gnu", "tar.gz"
-    if sys_name == "Linux" and mach in ("aarch64", "arm64"):
-        return "aarch64-unknown-linux-gnu", "tar.gz"
-    if sys_name == "Darwin" and mach in ("arm64", "aarch64"):
-        return "aarch64-apple-darwin", "tar.gz"
-    if sys_name == "Darwin" and mach in ("x86_64", "amd64"):
-        return "x86_64-apple-darwin", "tar.gz"
-    if sys_name == "Windows" and mach in ("amd64", "x86_64", "x64"):
-        return "x86_64-pc-windows-msvc", "zip"
-    raise SmokeError(f"Unsupported host platform for install smoke test: {sys_name} {mach}")
+    """Return the release target and archive extension for a supported host."""
+    system = platform.system() if system is None else system
+    machine = (platform.machine() if machine is None else machine).lower()
+    arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    target = NATIVE_TARGETS.get((system, arch))
+    if not target:
+        raise SmokeError(
+            f"Unsupported host platform {system} {machine}. Native installs require Linux or macOS. "
+            "On Windows, use a Linux container."
+        )
+    return target, "tar.gz"
 
 
 def _sha256_file(path: pathlib.Path) -> str:
@@ -119,27 +82,17 @@ def package_release_archive(
     if not version_no_v or "/" in version_no_v or "\\" in version_no_v or ".." in version_no_v:
         raise SmokeError(f"Invalid version string: {version}")
 
-    if archive_ext is None:
-        archive_ext = "zip" if "windows" in target else "tar.gz"
+    if target not in NATIVE_TARGETS.values() or archive_ext not in (None, "tar.gz"):
+        raise SmokeError(f"Unsupported release archive for {target} ({archive_ext})")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = f"anvil-rs-{version_no_v}-{target}"
-    archive_name = f"{stem}.{archive_ext}"
+    archive_name = f"{stem}.tar.gz"
     archive_path = out_dir / archive_name
-    exe_name = "anvil-rs.exe" if "windows" in target else "anvil-rs"
-    member_name = f"{stem}/{exe_name}"
-
-    if archive_ext == "zip":
-        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.write(bin_path, arcname=member_name)
-    elif archive_ext == "tar.gz":
-        with tarfile.open(archive_path, "w:gz") as tf:
-            info = tf.gettarinfo(str(bin_path), arcname=member_name)
-            info.mode = 0o755
-            with bin_path.open("rb") as src:
-                tf.addfile(info, src)
-    else:
-        raise SmokeError(f"Unsupported archive extension: {archive_ext}")
+    with tarfile.open(archive_path, "w:gz") as archive, bin_path.open("rb") as source:
+        member = archive.gettarinfo(str(bin_path), arcname=f"{stem}/anvil-rs")
+        member.mode = 0o755
+        archive.addfile(member, source)
 
     return archive_name, _sha256_file(archive_path)
 
@@ -166,37 +119,16 @@ def local_release_server(
             thread.join(timeout=5.0)
 
 
-def _find_powershell() -> str:
-    for candidate in ("powershell.exe", "pwsh", "powershell"):
-        found = shutil.which(candidate)
-        if found:
-            return found
-    raise SmokeError("Neither powershell.exe nor pwsh was found on PATH")
-
-
-def _isolated_env(home_dir: pathlib.Path, rust_home: pathlib.Path, bin_dir: pathlib.Path | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    env["HOME"] = str(home_dir)
-    env["USERPROFILE"] = str(home_dir)
-    env["ANVIL_RS_HOME"] = str(rust_home)
-    env["ANVIL_HOME"] = str(home_dir / ".anvil")
-    env["NO_COLOR"] = "1"
-    if os.name == "nt":
-        drive, tail = os.path.splitdrive(str(home_dir))
-        if drive:
-            env["HOMEDRIVE"] = drive
-            env["HOMEPATH"] = tail or "\\"
-    path_entries: list[str] = []
-    if bin_dir is not None:
-        path_entries.append(str(bin_dir))
-    py_dir = str(pathlib.Path(sys.executable).resolve().parent)
-    if py_dir:
-        path_entries.append(py_dir)
-    existing = env.get("PATH", "")
-    if existing:
-        path_entries.append(existing)
-    env["PATH"] = os.pathsep.join(path_entries)
-    return env
+def _isolated_env(home: pathlib.Path, rust_home: pathlib.Path, bin_dir: pathlib.Path) -> dict[str, str]:
+    path = [str(bin_dir), str(pathlib.Path(sys.executable).resolve().parent), os.environ.get("PATH", os.defpath)]
+    return {
+        **os.environ,
+        "HOME": str(home),
+        "ANVIL_RS_HOME": str(rust_home),
+        "ANVIL_HOME": str(home / ".anvil"),
+        "NO_COLOR": "1",
+        "PATH": os.pathsep.join(path),
+    }
 
 
 def _run_step(
@@ -270,46 +202,6 @@ def _extract_worktree_path(data: dict[str, Any], fallback: pathlib.Path) -> path
     return pathlib.Path(wt) if wt else fallback
 
 
-def _run_installer_invocation(
-    *,
-    is_windows: bool,
-    install_dir: pathlib.Path,
-    version: str,
-    base_url: str | None,
-    env: dict[str, str],
-    cwd: pathlib.Path,
-    steps: list[dict[str, Any]],
-    step_name: str,
-    expect_ok: bool = True,
-    use_iex: bool = False,
-) -> subprocess.CompletedProcess[str]:
-    if is_windows:
-        cmd = [_find_powershell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
-        if use_iex:
-            env = {**env, "ANVIL_RS_VERSION": version, "ANVIL_RS_INSTALL_DIR": str(install_dir)}
-            if base_url is not None:
-                env["ANVIL_RS_BASE_URL"] = base_url
-            escaped_ps1 = str(INSTALL_PS1).replace("'", "''")
-            cmd.extend(["-Command", f"Get-Content -LiteralPath '{escaped_ps1}' -Raw | Invoke-Expression"])
-        else:
-            cmd.extend(["-File", str(INSTALL_PS1), "-Version", version, "-InstallDir", str(install_dir)])
-            if base_url is not None:
-                cmd.extend(["-BaseUrl", base_url])
-    else:
-        cmd = ["sh", str(INSTALL_SH), "--version", version, "--install-dir", str(install_dir)]
-        if base_url is not None:
-            cmd.extend(["--base-url", base_url])
-    return _run_step(steps, step_name, cmd, cwd=cwd, env=env, expect_ok=expect_ok)
-
-
-def _python_check_cmd() -> str:
-    if os.name == "nt":
-        return "python -m unittest"
-    if shutil.which("python3"):
-        return "python3 -m unittest"
-    return "python -m unittest"
-
-
 def _wait_for_final_status(
     anvil: str,
     repo_dir: pathlib.Path,
@@ -355,9 +247,9 @@ def _run_anvil_workflow(
     repo_dir: pathlib.Path,
     env: dict[str, str],
     steps: list[dict[str, Any]],
-) -> list[str]:
+) -> tuple[str, list[str]]:
     anvil = str(installed_bin)
-    py_unittest = _python_check_cmd()
+    py_unittest = "python3 -m unittest" if shutil.which("python3", path=env["PATH"]) else "python -m unittest"
 
     def git(step: str, *args: str, cwd: pathlib.Path = repo_dir) -> str:
         return _run_step(steps, step, ["git", *args], cwd=cwd, env=env).stdout.strip()
@@ -438,8 +330,7 @@ def _run_anvil_workflow(
     prd_wt = _extract_worktree_path(claim, repo_dir)
     submit_helper("prd", prd_task_id, prd_wt, "farewell", "Goodbye")
 
-    # Submit must return before landing. Let the worker finish before deleting
-    # the temporary install, since Windows locks the running executable.
+    # Land the submitted work and wait for the closing worker before cleanup.
     prd_head = git("prd_git_rev_parse", "rev-parse", "HEAD", cwd=prd_wt)
     if not prd_head:
         raise SmokeError("Could not resolve PRD worktree HEAD")
@@ -454,7 +345,7 @@ def _run_anvil_workflow(
         raise SmokeError(f"Expected done tasks {expected_ids}, got {done_ids}")
 
     run_json("anvil_doctor", "doctor")
-    return done_ids
+    return ver.stdout.strip(), done_ids
 
 
 def run_install_smoke(
@@ -467,9 +358,6 @@ def run_install_smoke(
         raise SmokeError("Specify exactly one of --anvil-bin or --live-version")
 
     target, archive_ext = detect_target()
-    is_windows = platform.system() == "Windows"
-    installer_name = "install.ps1" if is_windows else "install.sh"
-    exe_name = "anvil-rs.exe" if is_windows else "anvil-rs"
     steps: list[dict[str, Any]] = []
     started = time.monotonic()
 
@@ -483,83 +371,38 @@ def run_install_smoke(
             d.mkdir(parents=True, exist_ok=True)
         env = _isolated_env(home_dir, rust_home, install_dir)
 
-        iex_verified = False
+        installed_bin = install_dir / "anvil-rs"
+        source = anvil_bin.resolve() if anvil_bin is not None else None
+        version = _resolve_binary_version(source) if source is not None else str(live_version)
+        install = ["sh", str(INSTALL_SH), "--version", version, "--install-dir", str(install_dir)]
         bad_checksum_rejected = False
-
-        install = functools.partial(
-            _run_installer_invocation, is_windows=is_windows, env=env, cwd=tmp_root, steps=steps,
-        )
-        if anvil_bin is not None:
-            resolved_bin = anvil_bin.resolve()
-            version = _resolve_binary_version(resolved_bin)
-            serve_dir = tmp_root / "release"
-            bad_dir = tmp_root / "release-bad"
-            archive_name, digest = package_release_archive(
-                resolved_bin, serve_dir, version, target, archive_ext
-            )
-            (serve_dir / "SHA256SUMS.txt").write_text(
-                f"{digest}  {archive_name}\n", encoding="utf-8"
-            )
-
-            # Negative fixture: corrupted SHA-256 digest must fail closed.
-            bad_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(serve_dir / archive_name, bad_dir / archive_name)
-            (bad_dir / "SHA256SUMS.txt").write_text(
-                f"{'0' * 64}  {archive_name}\n", encoding="utf-8"
-            )
-            bad_install_dir = tmp_root / "install-bad"
-            with local_release_server(bad_dir) as bad_url:
-                neg = install(
-                    install_dir=bad_install_dir,
-                    version=version,
-                    base_url=bad_url,
-                    step_name="installer_rejects_bad_checksum",
-                    expect_ok=False,
-                )
-            combined_neg = f"{neg.stdout}\n{neg.stderr}".lower()
-            if "checksum mismatch" not in combined_neg:
-                raise SmokeError(f"Expected checksum mismatch message, got: {combined_neg}")
-            if (bad_install_dir / exe_name).exists():
-                raise SmokeError("Installer left binary behind after checksum mismatch")
-            bad_checksum_rejected = True
-
-            # Happy path: real OS installer against local 127.0.0.1 release server.
-            with local_release_server(serve_dir) as base_url:
-                install(
-                    install_dir=install_dir,
-                    version=version,
-                    base_url=base_url,
-                    step_name="installer_happy_path",
-                )
-                if is_windows:
-                    iex_dir = tmp_root / "install-iex"
-                    install(
-                        install_dir=iex_dir,
-                        version=version,
-                        base_url=base_url,
-                        step_name="installer_windows_iex",
-                        use_iex=True,
-                    )
-                    if not (iex_dir / exe_name).is_file():
-                        raise SmokeError("Windows Invoke-Expression install did not produce anvil-rs.exe")
-                    iex_verified = True
+        if source is not None:
             mode = "local_archive"
-        else:
-            version = str(live_version)
-            install(
-                install_dir=install_dir,
-                version=version,
-                base_url=None,
-                step_name="installer_live_release",
-            )
-            mode = "live_release"
+            release = tmp_root / "release"
+            archive, digest = package_release_archive(source, release, version, target, archive_ext)
+            checksums = release / "SHA256SUMS.txt"
+            with local_release_server(release) as url:
+                install.extend(["--base-url", url])
+                checksums.write_text(f"{'0' * 64}  {archive}\n", encoding="utf-8")
+                negative = _run_step(
+                    steps, "installer_rejects_bad_checksum", install, cwd=tmp_root, env=env, expect_ok=False,
+                )
+                if "checksum mismatch" not in negative.stderr.lower():
+                    raise SmokeError(f"Expected checksum mismatch message, got: {negative.stderr}")
+                if installed_bin.exists():
+                    raise SmokeError("Installer left binary behind after checksum mismatch")
+                bad_checksum_rejected = True
 
-        installed_bin = install_dir / exe_name
+                checksums.write_text(f"{digest}  {archive}\n", encoding="utf-8")
+                _run_step(steps, "installer_happy_path", install, cwd=tmp_root, env=env)
+        else:
+            mode = "live_release"
+            _run_step(steps, "installer_live_release", install, cwd=tmp_root, env=env)
+
         if not installed_bin.is_file():
             raise SmokeError(f"Installer did not create expected binary: {installed_bin}")
 
-        tasks_done = _run_anvil_workflow(installed_bin, repo_dir, env, steps)
-        ver_proc = subprocess.run([str(installed_bin), "--version"], capture_output=True, text=True, check=True)
+        installed_version, tasks_done = _run_anvil_workflow(installed_bin, repo_dir, env, steps)
         elapsed_secs = round(time.monotonic() - started, 3)
 
         return {
@@ -567,18 +410,17 @@ def run_install_smoke(
             "mode": mode,
             "os": platform.system().lower(),
             "target": target,
-            "installer": installer_name,
+            "installer": INSTALL_SH.name,
             "version": version,
-            "installed_version": ver_proc.stdout.strip(),
+            "installed_version": installed_version,
             "bad_checksum_rejected": bad_checksum_rejected,
-            "windows_iex_verified": iex_verified,
             "tasks_done": tasks_done,
             "elapsed_secs": elapsed_secs,
             "steps": steps,
         }
     finally:
         if not keep_temp:
-            _remove_tree(tmp_root)
+            shutil.rmtree(tmp_root)
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -587,7 +429,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     group.add_argument(
         "--anvil-bin",
         type=pathlib.Path,
-        help="Path to compiled anvil-rs (or anvil-rs.exe) binary to package and install locally",
+        help="Path to compiled anvil-rs binary to package and install locally",
     )
     group.add_argument(
         "--live-version",
