@@ -1040,6 +1040,46 @@ esac
 
 #[cfg(unix)]
 #[test]
+fn closing_requires_a_counted_pass_beyond_package_success_or_skips() {
+    use ClosingRequirementStatus::{NotShown, Shown};
+    let case = Review::new(4);
+    case.stub(
+        "go",
+        r#"
+echo '--- SKIP: TestOptional (0.00s)'
+case "$*" in *mixed*) echo '--- PASS: TestRequired (0.00s)' ;; esac
+printf 'PASS\nok  \texample.test/pkg\t0.001s\n'
+"#,
+    );
+    let path = case.stub(
+        "pytest",
+        r#"
+echo 'test_case.py::test_optional SKIPPED (only 2 passed earlier) [100%]'
+case "$*" in *mixed*) printf '1 passed, ' ;; esac
+echo '1 skipped in 0.01s'
+"#,
+    );
+    let report = r#"{
+        "requirements": [
+            {"req_id":"R001", "status":"met", "test_command":"go test ./optional"},
+            {"req_id":"R002", "status":"met", "test_command":"go test ./mixed"},
+            {"req_id":"R003", "status":"met", "test_command":"pytest -v optional"},
+            {"req_id":"R004", "status":"met", "test_command":"pytest -v mixed"}
+        ],
+        "findings":[]
+    }"#;
+    let result = case.verify(report, Some(path)).unwrap();
+    assert!(result.accepted);
+    let statuses: Vec<_> = result
+        .requirement_results
+        .iter()
+        .map(|r| r.status)
+        .collect();
+    assert_eq!(statuses, [NotShown, Shown, NotShown, Shown], "{result:?}");
+}
+
+#[cfg(unix)]
+#[test]
 fn clipped_runner_output_cannot_show_a_requirement() {
     let case = Review::new(1);
     let path = case.stub(

@@ -294,7 +294,7 @@ pub fn parse_runner_test_count(runner: TestRunnerKind, output: &str) -> Option<u
     match runner {
         TestRunnerKind::CargoTest => parse_cargo_summary(output).0,
         TestRunnerKind::CargoNextest => parse_cargo_nextest_count(output),
-        TestRunnerKind::Pytest => parse_pytest_count(output),
+        TestRunnerKind::Pytest => parse_pytest_summary(output).0,
         TestRunnerKind::Vitest => parse_vitest_summary(output).0,
         TestRunnerKind::GoTest => parse_go_test_count(output),
         TestRunnerKind::NodeTest => parse_node_summary(output).map(|(ran, _)| ran),
@@ -310,7 +310,7 @@ pub fn parse_runner_failed_test_count(runner: TestRunnerKind, output: &str) -> O
     match runner {
         TestRunnerKind::CargoTest => parse_cargo_summary(output).1,
         TestRunnerKind::CargoNextest => parse_cargo_nextest_failed_count(output),
-        TestRunnerKind::Pytest => parse_pytest_failed_count(output),
+        TestRunnerKind::Pytest => parse_pytest_summary(output).1,
         TestRunnerKind::Vitest => parse_vitest_summary(output).1,
         TestRunnerKind::GoTest => parse_go_test_failed_count(output),
         TestRunnerKind::NodeTest => parse_node_summary(output).map(|(_, failed)| failed),
@@ -481,26 +481,6 @@ fn parse_cargo_nextest_failed_count(output: &str) -> Option<u64> {
     None
 }
 
-fn parse_pytest_failed_count(output: &str) -> Option<u64> {
-    let lower = output.to_ascii_lowercase();
-    if lower.contains("error during collection") || lower.contains("interrupted:") {
-        return None;
-    }
-    let mut last_failed: Option<u64> = None;
-    for line in lower.lines() {
-        let trimmed = line.trim();
-        let is_summary_line = (trimmed.starts_with('=') && trimmed.ends_with('='))
-            || (trimmed.contains(" in ")
-                && (trimmed.ends_with('s')
-                    || trimmed.contains("s =")
-                    || (trimmed.contains("s (") && trimmed.ends_with(')'))));
-        if is_summary_line && let Some(n) = extract_number_before_word(trimmed, "failed") {
-            last_failed = Some(n);
-        }
-    }
-    last_failed
-}
-
 fn parse_go_test_failed_count(output: &str) -> Option<u64> {
     let failed = output
         .lines()
@@ -564,28 +544,61 @@ fn parse_cargo_nextest_count(output: &str) -> Option<u64> {
     None
 }
 
-fn parse_pytest_count(output: &str) -> Option<u64> {
+// Pytest -q omits the banner and can append a wall time after 60 seconds.
+fn is_pytest_summary(line: &str) -> bool {
+    let counts = line.trim_start_matches('=').trim_start();
+    if !counts.starts_with(|ch: char| ch.is_ascii_digit()) {
+        return false;
+    }
+    (line.starts_with('=') && line.ends_with('='))
+        || line.split_once(" in ").is_some_and(|(_, elapsed)| {
+            elapsed
+                .split_whitespace()
+                .next()
+                .and_then(|seconds| seconds.strip_suffix('s'))
+                .is_some_and(|seconds| seconds.parse::<f64>().is_ok())
+        })
+}
+
+fn parse_pytest_summary(output: &str) -> (Option<u64>, Option<u64>) {
     let lower = output.to_ascii_lowercase();
-    let mut total: u64 = 0;
-    let mut saw = false;
-    for line in lower.lines() {
+    let mut total: Option<u64> = None;
+    let mut last_failed = None;
+    let mut saw_summary = false;
+    for line in lower.lines().map(str::trim) {
+        if is_pytest_summary(line) {
+            // Only use bare counts when there is no summary. A verbose skip reason
+            // can itself mention earlier passes or failures.
+            if !saw_summary {
+                total = None;
+                saw_summary = true;
+            }
+            if extract_number_before_word(line, "skipped").is_some_and(|n| n > 0)
+                && !line.contains("xfailed")
+                && !line.contains("xpassed")
+            {
+                total.get_or_insert(0);
+            }
+        } else if saw_summary || line.starts_with("skipped [") {
+            // With -qq -rs, skip reasons can appear without any final counts.
+            continue;
+        }
         for word in ["passed", "failed", "error"] {
             if let Some(n) = extract_number_before_word(line, word) {
-                total = total.saturating_add(n);
-                saw = true;
+                total = Some(total.unwrap_or(0).saturating_add(n));
+                if saw_summary && word == "failed" {
+                    last_failed = Some(n);
+                }
             }
         }
     }
-    if total > 0 {
-        return Some(total);
-    }
     if lower.contains("error during collection") || lower.contains("interrupted:") {
-        return None;
+        return (total.filter(|&n| n > 0), None);
     }
     if lower.contains("no tests ran") || lower.contains("collected 0 items") {
-        return Some(0);
+        total.get_or_insert(0);
     }
-    saw.then_some(total)
+    (total, last_failed)
 }
 
 fn parse_vitest_summary(output: &str) -> (Option<u64>, Option<u64>) {
@@ -616,49 +629,33 @@ fn parse_vitest_summary(output: &str) -> (Option<u64>, Option<u64>) {
 }
 
 fn parse_go_test_count(output: &str) -> Option<u64> {
-    let mut saw_no_tests_files = false;
-    let mut saw_no_tests_warning = false;
-    let mut current_pkg_warned_no_tests = false;
-    let mut explicit_tests: u64 = 0;
-    let mut ok_packages: u64 = 0;
+    let mut saw_empty_package = false;
+    let mut current_package_empty = false;
+    let mut explicit_tests = 0;
+    let mut ok_packages = 0;
 
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.contains("[no test files]") {
-            saw_no_tests_files = true;
-            current_pkg_warned_no_tests = false;
-        }
-        if trimmed.contains("testing: warning: no tests to run") {
-            saw_no_tests_warning = true;
-            current_pkg_warned_no_tests = true;
-        }
-        if trimmed.contains("[no tests to run]") {
-            saw_no_tests_warning = true;
-            current_pkg_warned_no_tests = false;
-            continue;
-        }
-        if trimmed.starts_with("--- PASS:") || trimmed.starts_with("--- FAIL:") {
-            explicit_tests = explicit_tests.saturating_add(1);
-            current_pkg_warned_no_tests = false;
-        } else if (trimmed.starts_with("ok ") || trimmed.starts_with("ok\t"))
-            && !trimmed.contains("[no test files]")
+    for line in output.lines().map(str::trim) {
+        if line.contains("[no test files]") || line.contains("[no tests to run]") {
+            saw_empty_package = true;
+            current_package_empty = false;
+        } else if line.starts_with("--- SKIP: ")
+            || line.contains("testing: warning: no tests to run")
         {
-            if current_pkg_warned_no_tests {
-                current_pkg_warned_no_tests = false;
-            } else {
-                ok_packages = ok_packages.saturating_add(1);
-            }
+            // Go still prints PASS and an ok package summary when every test skips.
+            saw_empty_package = true;
+            current_package_empty = true;
+        } else if line.starts_with("--- PASS:") || line.starts_with("--- FAIL:") {
+            explicit_tests += 1;
+        } else if line.starts_with("ok ") || line.starts_with("ok\t") {
+            ok_packages += u64::from(!current_package_empty);
+            current_package_empty = false;
         }
     }
 
     if explicit_tests > 0 {
         Some(explicit_tests)
-    } else if ok_packages > 0 {
-        Some(ok_packages)
-    } else if saw_no_tests_warning || saw_no_tests_files {
-        Some(0)
     } else {
-        None
+        (saw_empty_package || ok_packages > 0).then_some(ok_packages)
     }
 }
 

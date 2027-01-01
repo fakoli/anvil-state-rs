@@ -206,6 +206,47 @@ fn t009_all_five_runners_detect_zero_tests_and_positive_counts() {
 }
 
 #[test]
+fn skipped_only_summaries_are_zero_but_partial_and_mixed_runs_are_distinct() {
+    use CheckOutcomeKind::{NoTestsRan, Passed};
+    let skipped_go = "=== RUN   TestOptional\n--- SKIP: TestOptional (0.00s)\nPASS\nok  \texample.test/pkg\t0.001s\n";
+    let mixed_go = format!("{skipped_go}ok\texample.test/other\t0.001s\n");
+    let skipped_pytest = "s    [100%]\n1 skipped in 0.01s\n";
+    let quiet_reason = "ss   [100%]\nSKIPPED [2] test.py:2: only 2 passed earlier\n";
+    let reason = "test.py::test_case SKIPPED (only 2 passed earlier)";
+    let skipped = format!("{reason}\n=== 1 skipped, 1 warning in 0.02s ===");
+    let mixed = format!("{reason}\n=== 10 passed, 2 skipped in 0.12s ===");
+    let expected_failure = format!("{reason}\n=== 1 skipped, 1 xfailed in 0.02s ===");
+    for (command, output, truncated, outcome, count) in [
+        ("go test -v", skipped_go, false, NoTestsRan, Some(0)),
+        ("go test -v", skipped_go, true, Passed, None),
+        (
+            "go test -v",
+            "=== RUN   TestOptional\n",
+            false,
+            Passed,
+            None,
+        ),
+        ("go test ./...", &mixed_go, false, Passed, Some(1)),
+        ("pytest -q", skipped_pytest, false, NoTestsRan, Some(0)),
+        ("pytest -q", skipped_pytest, true, Passed, None),
+        ("pytest -qq", "s    [100%]\n", false, Passed, None),
+        ("pytest -qq -rs", quiet_reason, false, Passed, None),
+        ("pytest -v", &skipped, false, NoTestsRan, Some(0)),
+        ("pytest -v", &mixed, false, Passed, Some(10)),
+        ("pytest -v", &expected_failure, false, Passed, None),
+    ] {
+        let mut raw = exec_ok(output, "").unwrap();
+        raw.truncated = truncated;
+        let result = judge_single_attempt(command, &Ok(raw));
+        assert_eq!(
+            (result.outcome, result.test_count),
+            (outcome, count),
+            "{command}: {output}"
+        );
+    }
+}
+
+#[test]
 fn t009_r008_retry_once_records_passed_flaky_and_persists_failure_details() {
     // Fails once, passes on immediate retry -> "passed, flaky" with attempt_count = 2.
     let mut attempts = 0u32;
