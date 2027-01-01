@@ -48,11 +48,13 @@ SPACE_QUALIFIED_TASK_RE = re.compile(
     r"^`?(?:PRD-)?([A-Za-z0-9][A-Za-z0-9._-]{0,59})`?\s+`?(T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})`?$"
 )
 BARE_TASK_RE = re.compile(r"^(T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})$")
+SECTION_RE = re.compile(r"^ {0,3}##(?:[ \t]+(.*))?$")
 TASK_HEADING_RE = re.compile(
-    r"^###\s+((?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}:)?T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})\b"
+    r"^ {0,3}###[ \t]+((?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}:)?T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})\b"
 )
-FENCE_RE = re.compile(r"^(?:`{3,}|~{3,})")
-BOLD_DEPS_RE = re.compile(r"^(\s*)\*\*Dependencies:?\*\*:?(.*)$", re.IGNORECASE)
+FENCE_RE = re.compile(r"^(?:`{3,}(?=[^`]*$)|~{3,})")
+COMMENT_RE = re.compile(r"<!--.*?(?:-->|$)")
+BOLD_DEPS_RE = re.compile(r"^(\s*)\*\*Dependencies(?::\*\*|\*\*:)(.*)$", re.IGNORECASE)
 BULLET_RE = re.compile(r"^(\s*[-*+]\s+)(.*)$")
 PYTHON_ANVIL_STATE_RE = re.compile(r"\banvil-state\b(?!-rs)")
 
@@ -905,7 +907,7 @@ def is_task_finished(token: str, finished_ids: set[str], finished_bare: set[str]
 def dependency_tokens(value: str, lines: list[str], start: int) -> tuple[list[str], int]:
     """Read an inline list or one dependency per bullet, preserving trailing blank lines."""
     if value.strip():
-        return value.split(","), start
+        return [item.strip() for item in value.split(",")], start
 
     tokens = []
     end = start
@@ -915,7 +917,11 @@ def dependency_tokens(value: str, lines: list[str], start: int) -> tuple[list[st
         bullet = BULLET_RE.match(lines[index].rstrip("\r\n"))
         if not bullet:
             break
-        tokens.append(bullet.group(2))
+        item = bullet.group(2).strip()
+        task = item.strip("`")
+        if not (BARE_TASK_RE.fullmatch(task) or PRD_QUALIFIED_TASK_RE.fullmatch(task) or task.lower() == "none"):
+            break
+        tokens.append(item)
         end = index + 1
     return tokens, end
 
@@ -929,8 +935,7 @@ def kept_dependencies(
     """Keep dependency order, deduplicate normalized IDs and report cross-PRD references."""
     dependencies = []
     cross_prd = []
-    for token in tokens:
-        dependency = token.strip()
+    for dependency in tokens:
         bare = dependency.strip("`")
         if not bare or bare.lower() == "none" or is_task_finished(bare, finished_ids, finished_bare):
             continue
@@ -951,46 +956,73 @@ def rewrite_prd_carrying_unfinished(
     finished_bare: set[str],
     target_prd: str | None = None,
 ) -> tuple[str, int, int, list[tuple[str, str, str]]]:
-    """Filter the first Tasks section, ignoring headings and dependencies in code fences."""
+    """Filter the first Tasks section, keeping comments and fenced examples out of the scan."""
     lines = markdown.splitlines(keepends=True)
     output: list[str] = []
     cross_prd_deps: list[tuple[str, str, str]] = []
     kept = dropped = 0
     in_tasks = False
+    in_comment = False
     fence = ""
+    nested_fence = False
     task_id = ""
     keep_block = True
     index = 0
     while index < len(lines):
         line = lines[index]
         index += 1
-        stripped = line.lstrip()
+        body = line.rstrip("\r\n")
+        newline = line[len(body):]
+        heading = "" if in_comment else body
+        prefix = ""
+        stripped = heading.lstrip()
+        indented = heading.startswith(("    ", "\t"))
+        # A list item can have a deeper fence, but it cannot hide the next root heading.
+        if nested_fence and not indented and stripped.startswith("#"):
+            fence = ""
         if fence:
-            if stripped.startswith(fence) and not stripped.lstrip(fence[0]).strip():
+            if (nested_fence or not indented) and stripped.startswith(fence) and not stripped.lstrip(fence[0]).strip():
                 fence = ""
+            heading = body = ""
         elif opening := FENCE_RE.match(stripped):
             fence = opening.group()
-        elif stripped.startswith("## "):
+            nested_fence = indented
+            heading = body = ""
+        elif in_comment:
+            # A field can start after the end of a multiline comment.
+            before, close, body = body.partition("-->")
+            prefix = before + close
+            in_comment = not close
+
+        comments = COMMENT_RE.findall(body)
+        if comments:
+            in_comment = not comments[-1].endswith("-->")
+            body = COMMENT_RE.sub("", body)
+
+        if section := SECTION_RE.match(heading):
             if in_tasks:
                 output.extend(lines[index - 1 :])
                 break
-            in_tasks = stripped[3:].strip().lower() == "tasks"
-        elif in_tasks and (heading := TASK_HEADING_RE.match(stripped)):
-            task_id = heading.group(1)
+            title = (section.group(1) or "").rstrip().lower()
+            in_tasks = re.fullmatch(r"tasks(?:[ \t]+#+)?", title) is not None
+        elif in_tasks and (task := TASK_HEADING_RE.match(heading)):
+            task_id = task.group(1)
             keep_block = not is_task_finished(task_id, finished_ids, finished_bare)
             if keep_block:
                 kept += 1
             else:
                 dropped += 1
-        elif keep_block and task_id and (field := BOLD_DEPS_RE.match(line.rstrip("\r\n"))):
+        elif keep_block and task_id and (field := BOLD_DEPS_RE.match(body)):
             # anvil-core parses inline comma-separated dependencies only.
+            start = index
             tokens, index = dependency_tokens(field.group(2), lines, index)
             dependencies, cross_prd = kept_dependencies(tokens, finished_ids, finished_bare, target_prd)
             cross_prd_deps.extend((task_id, dep, prd) for dep, prd in cross_prd)
-            if dependencies:
-                newline = line[field.end() :]
-                output.append(f"{field.group(1)}**Dependencies:** {', '.join(dependencies)}{newline}")
-            continue
+            if start != index or dependencies != tokens:
+                value = f"{field.group(1)}**Dependencies:** {', '.join(dependencies)}" if dependencies else ""
+                line = prefix + " ".join(filter(None, [value, *comments]))
+                if line:
+                    line += newline
 
         if keep_block:
             output.append(line)

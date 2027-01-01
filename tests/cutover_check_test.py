@@ -84,6 +84,32 @@ def task_records(prd: str, **statuses: str) -> list[dict[str, str]]:
     ]
 
 
+CARRY_HEADER = """# Project: Feature X Cutover
+
+## Summary
+
+Carry unfinished tasks cleanly while preserving all prose and requirements.
+
+## Goals
+
+- Keep unfinished tasks and valid dependencies intact.
+
+## Requirements
+
+- R001: Preserve remaining tasks and prose verbatim.
+- R002: Drop finished tasks and dependencies pointing to them.
+
+## Features
+
+### F001: Core Flow
+
+**Requirements:** R001, R002
+
+## Tasks
+
+"""
+
+
 def task_block(heading: str, priority: str, criterion: str, dependencies: str = "") -> str:
     # Keep whitespace verbatim to cover both inline and blank-line-separated lists.
     field = f"**Dependencies:**{dependencies}\n" if dependencies else ""
@@ -428,30 +454,6 @@ sys.exit(0)
 
     def test_carry_drops_finished_tasks_and_deps_preserves_rest_and_anvil_rs_parses_it(self) -> None:
         source_prd = self.tmp / "feature-x.md"
-        header = """# Project: Feature X Cutover
-
-## Summary
-
-Carry unfinished tasks cleanly while preserving all prose and requirements.
-
-## Goals
-
-- Keep unfinished tasks and valid dependencies intact.
-
-## Requirements
-
-- R001: Preserve remaining tasks and prose verbatim.
-- R002: Drop finished tasks and dependencies pointing to them.
-
-## Features
-
-### F001: Core Flow
-
-**Requirements:** R001, R002
-
-## Tasks
-
-"""
         tasks = [
             task_block("T001: Finished foundation task", "high", "Foundation landed."),
             task_block(
@@ -471,7 +473,7 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
                 "\n- T003\n- T004",
             ),
         ]
-        source_prd.write_text(header + "\n".join(tasks), encoding="utf-8")
+        source_prd.write_text(CARRY_HEADER + "\n".join(tasks), encoding="utf-8")
         tasks_file = self.tmp / "tasks.json"
         records = task_records("feature-x", T001="done", T002="ready", T003="closed", T004="drafted", T005="ready")
         tasks_file.write_text(json.dumps(records), encoding="utf-8")
@@ -579,29 +581,6 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
 
     def test_carry_normalizes_same_prd_qualified_and_blank_line_bullets_for_anvil_rs(self) -> None:
         source_prd = self.tmp / "norm-prd.md"
-        header = """# Project: Normalization Check
-
-## Summary
-
-Verify same-PRD qualified dependencies and blank-line-separated bullet dependencies parse cleanly.
-
-## Goals
-
-- Keep carried dependencies valid for anvil-rs.
-
-## Requirements
-
-- R001: Keep dependencies valid for anvil-rs.
-
-## Features
-
-### F001: Core
-
-**Requirements:** R001
-
-## Tasks
-
-"""
         tasks = [
             task_block("T001: Finished foundation", "high", "Done."),
             task_block("T002: Unfinished base", "high", "Ready.", " norm-prd:T001"),
@@ -616,7 +595,7 @@ Verify same-PRD qualified dependencies and blank-line-separated bullet dependenc
                 "\n\n- T001\n- norm-prd:T004\n",
             ),
         ]
-        source_prd.write_text(header + "\n".join(tasks), encoding="utf-8")
+        source_prd.write_text(CARRY_HEADER + "\n".join(tasks), encoding="utf-8")
         tasks_file = self.tmp / "norm-tasks.json"
         records = task_records("norm-prd", T001="done", T002="ready", T004="ready", T005="ready")
         tasks_file.write_text(json.dumps(records), encoding="utf-8")
@@ -629,6 +608,57 @@ Verify same-PRD qualified dependencies and blank-line-separated bullet dependenc
         self.assertNotIn("norm-prd:", carried)
 
         self._check_carried_plan(dest, "norm-prd")
+
+    def test_carry_only_edits_real_task_headings_and_dependency_fields(self) -> None:
+        header = CARRY_HEADER.replace("## Tasks", "##\tTasks ##")
+        finished = task_block("T001: Finished", "high", "Done.") + "\n<!--\n## Notes\n-->\n\n"
+        kept = """### T002: Base
+
+**Feature:** F001
+**Dependencies** are described here.
+
+**Dependencies:**
+
+- Keep this paragraph in the carried plan.
+
+<!--
+### T001: Example
+**Dependencies:** other:T002
+-->
+
+    ### T009: Indented example
+
+**Dependencies:** T001 <!-- keep this note -->
+**Acceptance criteria:**
+- Preserve the code sample.
+    ~~~md
+    **Dependencies:** T001
+    ~~~
+**Verification:**
+- `cargo test`
+"""
+        middle = task_block("T004: Middle", "medium", "Ready.", " T001, T002")
+        last = task_block("T005: Last", "low", "Ready.", " T004")
+        source = self.tmp / "example.md"
+        original = (header + finished + kept + "\n" + middle + "\n" + last).replace("\n", "\r\n").encode()
+        source.write_bytes(original)
+        repo = self.tmp / "original"
+        repo.mkdir()
+        self._anvil(repo, self.tmp / "source-home", "init", "--name", "Original")
+        parsed = self._anvil(repo, self.tmp / "source-home", "prd", "parse", "--id", "example", "--file", source)
+        self.assertEqual(parsed["task_count"], 4)
+
+        tasks = self.tmp / "tasks.json"
+        tasks.write_text(json.dumps(task_records("example", T001="done", T002="ready", T004="ready", T005="ready")))
+        output = self.tmp / "out"
+        result = self._carry(source, tasks, output)
+        self.assertEqual((result["kept_tasks"], result["dropped_tasks"]), (3, 1))
+        dest = output / source.name
+        expected = original.replace(finished.replace("\n", "\r\n").encode(), b"")
+        expected = expected.replace(b"**Dependencies:** T001 <!--", b"<!--").replace(b"T001, T002", b"T002")
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(dest.read_bytes(), expected)
+        self._check_carried_plan(dest, "example")
 
     def test_carry_preserves_line_endings_fences_preamble_and_trailing_sections(self) -> None:
         source = self.tmp / "mixed.md"
