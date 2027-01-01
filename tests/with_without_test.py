@@ -14,12 +14,14 @@ import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
-from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = REPO_ROOT / "benchmarks" / "with_without"
 RUN_PY_PATH = BENCH_DIR / "run.py"
 README_PATH = BENCH_DIR / "README.md"
+PILOT_PATH = BENCH_DIR / "pilot.json"
+STUDY_PATH = BENCH_DIR / "results.json"
+BASELINE_PATH = BENCH_DIR.parent / "build_verification/baseline.json"
 
 
 def _load_runner_module():
@@ -103,7 +105,7 @@ class ManifestAndDocsTest(unittest.TestCase):
             re.compile(r"/data/workspaces/"),
             re.compile(r"\blocalhost:\d+"),
         )
-        for path in (RUN_PY_PATH, README_PATH, BENCH_DIR / "pilot.json", BENCH_DIR / "results.json",
+        for path in (RUN_PY_PATH, README_PATH, PILOT_PATH, STUDY_PATH,
                      REPO_ROOT / "docs/does-it-help.md"):
             content = path.read_text(encoding="utf-8")
             for pattern in forbidden_patterns:
@@ -348,9 +350,87 @@ class CliSubprocessTest(unittest.TestCase):
         self.assertIn("owner budget approval", proc.stderr)
 
 
-class PublishedPilotTest(unittest.TestCase):
+class PublishedEvidenceCase(unittest.TestCase):
+    def _check_report(self, report, *, pilot, docs):
+        count = 8 if pilot else 48
+        mode = "live_pilot" if pilot else "live"
+        preflight = report["preflight"]
+        self.assertEqual(report["mode"], mode)
+        self.assertEqual(preflight["mode"], mode)
+        self.assertIs(report["pilot_only"], pilot)
+        self.assertEqual(report["completed_total_runs"], count)
+        self.assertEqual(report["model_calls"], count)
+        self.assertEqual(report["missing_runs"], [])
+        self.assertEqual(report["excluded_runs"], [])
+        self.assertEqual(preflight["verified_cold_targets"], count)
+        controller = preflight["controller"]
+        self.assertEqual(controller["sandbox"], "workspaceWrite")
+        self.assertFalse(controller["network_access"])
+        self.assertFalse(controller["provider_fallback"])
+        self.assertEqual(controller["write_read_delete_probes"], count)
+
+        rule = dict(date=RUNNER.DECISION_RULE_DATE, text=RUNNER.DECISION_RULE_TEXT)
+        self.assertEqual(preflight["decision_rule"], rule)
+        self.assertEqual(report["decision_rule"], dict(rule, preceded_all_runs=True))
+        self.assertIs(report["decision_rule"]["preceded_all_runs"], True)
+        self.assertRegex(preflight["source_commit"], RUNNER.COMMIT_SHA_RE)
+        self.assertRegex(preflight["runner_sha256"], "^[0-9a-f]{64}$")
+        documentation = docs.read_text(encoding="utf-8")
+        for field in ("source_commit", "runner_sha256"):
+            self.assertIn(preflight[field], documentation)
+
+        tasks = RUNNER.select_tasks(pilot=pilot)
+        rows = {slot_key(row): row for row in report["runs"]}
+        expected = {
+            (task.task_id, condition, repeat)
+            for task in tasks for condition in RUNNER.CONDITIONS for repeat in (1, 2)
+        }
+        self.assertEqual(len(report["runs"]), count)
+        self.assertEqual(len(rows), count)
+        self.assertEqual(set(rows), expected)
+        self.assertEqual({slot_key(entry) for entry in preflight["order"]}, expected)
+        history = RUNNER._manifest_history_root(REPO_ROOT)
+        guides = {
+            task.task_id: subprocess.check_output(
+                ["git", "--no-replace-objects", "show", task.base_sha + ":skills/anvil/SKILL.md"],
+                cwd=history, env=RUNNER._clean_git_env(),
+            ).decode()
+            for task in tasks
+        }
+        previous = preflight["approval"]["acknowledged_at"]
+        order = preflight["order"]
+        self.assertEqual(len(order), count)
+        for (task, condition, repeat), entry in zip(RUNNER.study_plan(pilot=pilot), order, strict=True):
+            key = (task.task_id, condition, repeat)
+            with self.subTest(slot=key):
+                prompt = RUNNER.session_prompt(task, condition, guides[task.task_id], historical_pilot=pilot)
+                self.assertEqual(entry, dict(
+                    task_id=task.task_id, condition=condition, repeat=repeat,
+                    prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+                ))
+                row = rows[key]
+                self.assertEqual(row["task_rev"], task.base_sha)
+                self.assertEqual(row["status"], "completed")
+                self.assertIs(row["changed_rust_sources"], True)
+                self.assertLess(previous, row["recorded_at"])
+                self.assertIsNotNone(RUNNER._parse_utc_date(row["recorded_at"]))
+                previous = row["recorded_at"]
+                self.assertGreater(row["agent_seconds"], 0)
+                self.assertLess(row["agent_seconds"], row["wall_seconds"])
+                self.assertGreater(row["command_count"], 0)
+                self.assertGreater(row["output_tokens"], 0)
+                self.assertEqual(row["total_tokens"], row["input_tokens"] + row["output_tokens"])
+                self.assertLessEqual(row["cached_input_tokens"], row["input_tokens"])
+                self.assertIn(row["outcome"], ("pass", "test_failure", "compile_failure"))
+                self.assertIs(row["hidden_tests_passed"], row["outcome"] == "pass")
+                if not pilot and task.task_id in RUNNER.LINT_PACKAGES:
+                    self.assertIs(type(row["supplemental_lints_passed"]), bool)
+        self.assertEqual(report["summaries"], RUNNER.build_report(report, pilot=pilot)["summaries"])
+
+
+class PublishedPilotTest(PublishedEvidenceCase):
     def test_direct_render_separates_setup_sessions_and_unknown_wall_time(self):
-        report = json.loads((BENCH_DIR / "pilot.json").read_text())
+        report = json.loads(PILOT_PATH.read_bytes())
         text = RUNNER.format_markdown_report(report)
         self.assertIn("3 excluded setup sessions", text)
         self.assertIn("63,143 tokens", text)
@@ -359,9 +439,8 @@ class PublishedPilotTest(unittest.TestCase):
         self.assertIsNone(report["budget"]["all_sessions"]["wall_seconds"])
 
     def test_offline_replay_of_published_pilot_has_zero_new_calls(self):
-        source = BENCH_DIR / "pilot.json"
         for explicit in (False, True):
-            code, replay = RUNNER.run_comparison(fixture_path=source, pilot=explicit)
+            code, replay = RUNNER.run_comparison(fixture_path=PILOT_PATH, pilot=explicit)
             self.assertEqual(code, 0)
             self.assertTrue(replay["pilot_only"])
             self.assertEqual(replay["mode"], "recorded_fixture")
@@ -374,68 +453,16 @@ class PublishedPilotTest(unittest.TestCase):
             self.assertIn("PartialEq", text)
 
     def test_matched_report_reconciles_and_excludes_setup_sessions(self):
-        report = json.loads((BENCH_DIR / "pilot.json").read_bytes())
+        report = json.loads(PILOT_PATH.read_bytes())
         preflight = report["preflight"]
         RUNNER.require_live_approval(preflight)
-        self.assertEqual(report["mode"], "live_pilot")
-        self.assertTrue(report["pilot_only"])
-        self.assertEqual(report["completed_total_runs"], 8)
-        self.assertEqual(report["model_calls"], 8)
-        self.assertEqual(report["missing_runs"], [])
-        self.assertEqual(report["excluded_runs"], [])
-        self.assertEqual(preflight["verified_cold_targets"], 8)
-        self.assertEqual(report["preflight"]["decision_rule"]["date"], RUNNER.DECISION_RULE_DATE)
-        self.assertEqual(report["preflight"]["decision_rule"]["text"], RUNNER.DECISION_RULE_TEXT)
-        self.assertEqual(preflight["controller"]["sandbox"], "workspaceWrite")
-        self.assertFalse(preflight["controller"]["network_access"])
-        self.assertEqual(preflight["controller"]["write_read_delete_probes"], 8)
-        self.assertFalse(preflight["controller"]["provider_fallback"])
+        self._check_report(report, pilot=True, docs=README_PATH)
         self.assertEqual(preflight["environment"]["model"], RUNNER.MODEL)
         self.assertEqual(preflight["environment"]["effort"], RUNNER.EFFORT)
-        self.assertEqual(preflight["environment"]["baseline_sha256"], hashlib.sha256(
-            (BENCH_DIR.parent / "build_verification/baseline.json").read_bytes()).hexdigest())
-        history = RUNNER._manifest_history_root(REPO_ROOT)
-        def historical_bytes(revision, path):
-            return subprocess.check_output(["git", "--no-replace-objects", "show", f"{revision}:{path}"],
-                                           cwd=history, env=RUNNER._clean_git_env())
-        self.assertRegex(preflight["source_commit"], RUNNER.COMMIT_SHA_RE)
-        # The measured source predates the offline replay and report edits in this PR.
-        self.assertRegex(preflight["runner_sha256"], "^[0-9a-f]{64}$")
-        for field in ("source_commit", "runner_sha256"):
-            self.assertIn(preflight[field], README_PATH.read_text())
-        self.assertEqual(report["decision_rule"]["date"], RUNNER.DECISION_RULE_DATE)
-        self.assertEqual(report["decision_rule"]["text"], RUNNER.DECISION_RULE_TEXT)
-        self.assertTrue(report["decision_rule"]["preceded_all_runs"])
+        expected = hashlib.sha256(BASELINE_PATH.read_bytes()).hexdigest()
+        self.assertEqual(preflight["environment"]["baseline_sha256"], expected)
         self.assertFalse(report["r002_evaluation"]["cut_recommended"])
-
         rows = report["runs"]
-        order = preflight["order"]
-        self.assertEqual(len(rows), 8)
-        self.assertEqual(len(order), 8)
-        tasks = {task.task_id: task for task in RUNNER.select_tasks(pilot=True)}
-        expected = {(task, condition, repeat) for task in tasks for condition in RUNNER.CONDITIONS
-                    for repeat in (1, 2)}
-        def key(record):
-            return record["task_id"], record["condition"], record["repeat"]
-        self.assertEqual({key(row) for row in rows}, expected)
-        self.assertEqual({key(row) for row in order}, expected)
-        for entry in order:
-            task = tasks[entry["task_id"]]
-            guide = historical_bytes(task.base_sha, "skills/anvil/SKILL.md").decode()
-            prompt = RUNNER.session_prompt(task, entry["condition"], guide, historical_pilot=True)
-            self.assertEqual(hashlib.sha256(prompt.encode()).hexdigest(), entry["prompt_sha256"])
-            row = next(row for row in rows if key(row) == key(entry))
-            self.assertEqual(row["task_rev"], task.base_sha)
-            self.assertLess(preflight["approval"]["acknowledged_at"], row["recorded_at"])
-            self.assertEqual(row["status"], "completed")
-            self.assertTrue(row["changed_rust_sources"])
-            self.assertGreater(row["command_count"], 0)
-            self.assertLess(row["agent_seconds"], row["wall_seconds"])
-            self.assertEqual(row["total_tokens"], row["input_tokens"] + row["output_tokens"])
-            self.assertLessEqual(row["cached_input_tokens"], row["input_tokens"])
-            self.assertIn(row["outcome"], ("pass", "test_failure", "compile_failure"))
-            self.assertIs(row["hidden_tests_passed"], row["outcome"] == "pass")
-        self.assertEqual(report["summaries"], RUNNER.build_report({"runs": rows}, pilot=True)["summaries"])
 
         budget = report["budget"]
         for label, factor in (("measured", 1), ("forecast_40", 5), ("forecast_48", 6)):
@@ -459,7 +486,7 @@ class PilotTest(unittest.TestCase):
         self.private = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.pilot = self.private / "pilot"
         self.baseline = self.private / "baseline.json"
-        self.baseline.write_bytes((BENCH_DIR.parent / "build_verification/baseline.json").read_bytes())
+        self.baseline.write_bytes(BASELINE_PATH.read_bytes())
         self.launch = self.enterContext(mock.patch.object(RUNNER, "measure_attempt"))
         self.enterContext(mock.patch.object(RUNNER, "BASELINE", self.baseline))
 
@@ -720,7 +747,7 @@ error: could not compile `fixture` (lib) due to 1 previous error
 class FullStudyTest(unittest.TestCase):
     def setUp(self):
         self.private = Path(self.enterContext(tempfile.TemporaryDirectory())) / "study"
-        pilot = json.loads((BENCH_DIR / "pilot.json").read_text())
+        pilot = json.loads(PILOT_PATH.read_bytes())
         self.environment = pilot["preflight"]["environment"]
         self.enterContext(mock.patch.object(RUNNER, "check_environment", return_value=self.environment))
         self.launch = self.enterContext(mock.patch.object(RUNNER, "measure_attempt"))
@@ -967,86 +994,46 @@ class FullStudyTest(unittest.TestCase):
                 RUNNER.score(control, task)
 
 
-class PublishedStudyTest(unittest.TestCase):
+class PublishedStudyTest(PublishedEvidenceCase):
     def test_approved_real_study_reconciles_with_frozen_protocol(self):
-        pilot = json.loads((BENCH_DIR / "pilot.json").read_bytes())
-        study = json.loads((BENCH_DIR / "results.json").read_bytes())
-        self.assertEqual(study["mode"], "live")
-        self.assertIs(study["pilot_only"], False)
-        self.assertEqual(study["model_calls"], 48)
-        self.assertEqual(study["completed_total_runs"], 48)
-        self.assertEqual(study["excluded_runs"], [])
-        self.assertEqual(study["missing_runs"], [])
+        pilot = json.loads(PILOT_PATH.read_bytes())
+        study = json.loads(STUDY_PATH.read_bytes())
+        self._check_report(study, pilot=False, docs=REPO_ROOT / "docs/does-it-help.md")
         self.assertEqual(study["decision_rule"], pilot["decision_rule"])
-        self.assertIs(study["decision_rule"]["preceded_all_runs"], True)
         preflight = study["preflight"]
-        approval = preflight["approval"]
-        self.assertEqual(preflight["mode"], "live")
         self.assertEqual(preflight["environment"], pilot["preflight"]["environment"])
         self.assertEqual(preflight["environment"]["model"], "gpt-6-astra")
         self.assertEqual(preflight["decision_rule"], pilot["preflight"]["decision_rule"])
         self.assertEqual(preflight["pilot_sha256"], RUNNER.PILOT_SHA)
         self.assertEqual(preflight["forecast"], pilot["budget"]["forecast_48"])
-        self.assertEqual(preflight["verified_cold_targets"], 48)
-        self.assertEqual(preflight["controller"]["write_read_delete_probes"], 48)
-        self.assertFalse(preflight["controller"]["provider_fallback"])
-        self.assertFalse(preflight["controller"]["network_access"])
+        approval = preflight["approval"]
         self.assertEqual(approval["scope"], "T001 only")
         self.assertIs(approval["owner_approved_budget"], True)
         self.assertEqual(approval["attempts"], 48)
         self.assertEqual(approval["subscription"], "ChatGPT")
         self.assertEqual(approval["api_usd"], 0)
-        docs = (REPO_ROOT / "docs/does-it-help.md").read_text()
-        self.assertIn(preflight["source_commit"], docs)
-        self.assertIn(preflight["runner_sha256"], docs)
+        self.assertLess(study["decision_rule"]["date"], approval["acknowledged_at"][:10])
+        self.assertLess(max(row["recorded_at"] for row in pilot["runs"]), approval["acknowledged_at"])
+
         self.assertEqual(study["setup_incidents"], [
             dict(before_attempt=14, kind="ProcessLookupError", model_calls=0, total_tokens=0,
                  at="2026-12-20T02:10:51.774183Z")
         ])
-        plan = RUNNER.study_plan(pilot=False)
-        by_slot = {(r["task_id"], r["condition"], r["repeat"]): r for r in study["runs"]}
-        self.assertEqual(len(study["runs"]), len(by_slot))
-        self.assertEqual(len(by_slot), 48)
-        history = RUNNER._manifest_history_root(REPO_ROOT)
-        guides = {t.task_id: subprocess.check_output(
-                    ["git", "--no-replace-objects", "show", t.base_sha + ":skills/anvil/SKILL.md"],
-                    cwd=history, env=RUNNER._clean_git_env()).decode() for t in RUNNER.TASKS}
-        previous = approval["acknowledged_at"]
-        self.assertLess(study["decision_rule"]["date"], previous[:10])
-        self.assertLess(max(row["recorded_at"] for row in pilot["runs"]), previous)
-        for (task, condition, repeat), entry in zip(plan, preflight["order"], strict=True):
+        for task in RUNNER.TASKS:
             control = preflight["controls"][task.task_id]
             self.assertEqual(control["revision"], task.merged_sha)
             self.assertEqual(control["tests"], list(task.held_back_tests))
             self.assertIs(control["passed"], True)
             self.assertEqual(control["passed_count"], RUNNER.TEST_COUNTS[task.task_id])
-            prompt = RUNNER.session_prompt(task, condition, guides[task.task_id])
-            self.assertEqual(entry, dict(task_id=task.task_id, condition=condition, repeat=repeat,
-                                         prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest()))
-            row = by_slot[task.task_id, condition, repeat]
-            self.assertEqual(row["task_rev"], task.base_sha)
-            self.assertEqual(row["status"], "completed")
-            self.assertIs(row["changed_rust_sources"], True)
-            self.assertLess(previous, row["recorded_at"])
-            self.assertIsNotNone(RUNNER._parse_utc_date(row["recorded_at"]))
-            previous = row["recorded_at"]
-            self.assertGreater(row["agent_seconds"], 0)
-            self.assertLess(row["agent_seconds"], row["wall_seconds"])
-            self.assertGreater(row["command_count"], 0)
-            self.assertGreater(row["output_tokens"], 0)
-            self.assertEqual(row["total_tokens"], row["input_tokens"] + row["output_tokens"])
-            self.assertLessEqual(row["cached_input_tokens"], row["input_tokens"])
-            self.assertIn(row["outcome"], ("pass", "test_failure", "compile_failure"))
-            self.assertIs(row["hidden_tests_passed"], row["outcome"] == "pass")
             if task.task_id in RUNNER.LINT_PACKAGES:
                 self.assertIs(control["supplemental_lints_passed"], True)
-                self.assertIs(type(row["supplemental_lints_passed"]), bool)
+
         code, rebuilt = RUNNER.study_report(preflight, study["runs"])
         self.assertEqual(code, 0)
         self.assertEqual(study, dict(rebuilt, setup_incidents=study["setup_incidents"]))
 
     def test_offline_replay_reports_measured_uncertainty_and_zero_new_calls(self):
-        path = BENCH_DIR / "results.json"
+        path = STUDY_PATH
         published = json.loads(path.read_bytes())
         with mock.patch.object(RUNNER, "codex_session") as session:
             code, replay = RUNNER.run_comparison(fixture_path=path, fail_on_missing=True)
@@ -1061,7 +1048,7 @@ class PublishedStudyTest(unittest.TestCase):
 
     def test_synthetic_fixture_cannot_claim_the_measured_decision(self):
         data = RUNNER.generate_fake_fixture()
-        data.update(mode="live", decision_rule=json.loads((BENCH_DIR / "results.json").read_bytes())["decision_rule"])
+        data.update(mode="live", decision_rule=json.loads(STUDY_PATH.read_bytes())["decision_rule"])
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "study.json"
             path.write_text(json.dumps(data))
