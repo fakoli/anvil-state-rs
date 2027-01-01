@@ -33,7 +33,7 @@ An older installation could queue a review before the implementation reached the
 
 If the reviewed tree lacks the implementation, preserve the review ID, commit and requirement results. Repeating `prd close` with a newer `--main-ref` reuses the completed review for the same approved revision and task commits. Restoring a snapshot preserves that result too.
 
-To verify the landing, check out the verified landing commit in a disposable worktree and run the original requirement checks there. Record the commit, commands and outcomes alongside the original review ID in the delivery record. This supplemental evidence leaves the historical verdict unchanged. If a requirement still fails, track the repair separately.
+To verify the landing, check out the verified landing commit in a disposable worktree and run the original requirement checks there. Keep the commit, commands, outcomes and original review ID in a test report outside Anvil. Leave the completed review unchanged. If a requirement still fails, track the repair separately.
 
 ## Understand the result
 
