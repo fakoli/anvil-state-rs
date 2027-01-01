@@ -1018,13 +1018,26 @@ fn interrupted_routing_resumes_after_evidence_is_committed() {
     let selected = serde_json::json!({(case.prd_id.as_str()): {
         "revision":1, "tasks":tasks, "review_id":review_id, "selected_at":case.now
     }});
-    for _ in 0..2 {
+    let record_selection = |pid: u32| {
         fs::write(queue.join("closing-selected.json"), selected.to_string()).unwrap();
         fs::write(
             queue.join("closing-waiter.state"),
-            format!("version=1\nrunning=true\npid={}\n", std::process::id()),
+            format!("version=1\nrunning=true\npid={pid}\n"),
         )
         .unwrap();
+    };
+    // A replaced worker must leave the repair for the current waiter.
+    let worker = std::process::id();
+    record_selection(worker.wrapping_add(1));
+    anvil_actions::closing::run_selected_worker(store.state_dir(), &repo).unwrap();
+    assert_eq!(store.list_tasks().unwrap().len(), tasks.len());
+    assert_eq!(
+        fs::read_to_string(queue.join("closing-selected.json")).unwrap(),
+        selected.to_string()
+    );
+
+    for _ in 0..2 {
+        record_selection(worker);
         anvil_actions::closing::run_selected_worker(store.state_dir(), &repo).unwrap();
         let findings = store.list_closing_findings(Some(&review_id)).unwrap();
         assert_eq!(findings[0].status, ClosingFindingStatus::Linked);

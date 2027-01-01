@@ -1,59 +1,25 @@
 # Automatic Proof: Guarantees, Limits, and Published Results
 
-Anvil verifies completed work automatically by running each task's planned
-checks itself rather than trusting an agent's self-reported exit code. Every
-published case below is executed in CI through both submission interfaces: the
-command line (`anvil-rs`) and MCP (`anvil-rs mcp`).
+**Standalone projects** use automatic proof. The CLI and local stdio MCP server run the planned checks on the committed tree or reuse qualifying results. Use `anvil-rs submit <task> --fresh --wait` for a new run.
+
+**[Central Hub clients](hub-mode.md#work-from-a-client)** run checks in their own checkout and submit evidence for independent review. Check the host, working directory and commit before submitting. The clean-copy guarantees below apply to standalone automatic proof.
 
 ## What a pass proves
 
-When Anvil marks a task `Done` through automatic proof, that pass proves all of
-the following for the recorded commit and Git tree:
-
-- **Exact code identity:** The submission came from a clean Git checkout with
-  no uncommitted changes, dirty submodules, `assume-unchanged`, or
-  `skip-worktree` masks. The proof is bound to the exact commit SHA and Git
-  tree SHA.
-- **Isolated clean-copy execution on this machine:** Anvil checked out that
-  exact tree into a dedicated clean copy outside the agent's working tree, with
-  an isolated build directory (`CARGO_TARGET_DIR`) so stale build artifacts
-  cannot leak across checkouts.
-- **Independent check execution:** Every planned check (plus any `--add-check`
-  commands) was executed by Anvil itself and exited `0` without tripping
-  collect-only/no-test evasion guards (`--collect-only`, `--co`,
-  `PYTEST_ADDOPTS`).
-- **Atomic commit of proof and completion:** The proof record and the `Done`
-  transition were committed in the same database transaction.
-- **Changed-test and replacement visibility:** If existing tests were modified,
-  deleted, or skipped, Anvil replayed the original tests from the base commit
-  and labelled the task `tests changed` (or ran the owner's local
-  `review_command` when configured). Replacing a planned check via
-  `--replace-check` always labels the task `check replaced`.
-- **Freshness against newer commits:** If newer commits appear on the task
-  branch after a pass, `show` and `status` report unchecked commits and a
-  subsequent `submit` verifies the newest commit.
+- Anvil binds the results to the commit SHA and tree SHA of a clean checkout. Dirty submodules and hidden changes behind `assume-unchanged` or `skip-worktree` fail verification.
+- Checks run in an isolated copy of the committed tree with a separate build directory (`CARGO_TARGET_DIR`).
+- Planned checks and any `--add-check` commands exit successfully. Collect-only invocations such as `pytest --collect-only` cannot count as test execution.
+- The store records passing proof and completion in one transaction.
+- Changed, deleted or skipped tests trigger replay of the original tests and a `tests changed` label or configured review. A replacement check receives a `check replaced` label.
+- Later commits need their own evidence. Use `show` or `status` to find unchecked commits.
 
 ## Known proof limits
 
-Automatic proof is a local verification boundary, not a formal proof of
-correctness. Keep these limits in mind:
-
-- **Local-machine trust boundary:** Checks run on this machine under the local
-  OS, toolchain, and environment. A pass states what succeeded on this machine,
-  not that another host or CI runner has the same environment.
-- **Test-suite coverage ceiling:** Passing checks prove only what those checks
-  actually assert. Missing, weak, or non-deterministic tests can still pass on
-  buggy code.
-- **External and ambient state:** Network calls, wall-clock time, system
-  services, or host files outside `check_env` and the Git tree are not
-  hermetically sealed by the clean copy.
-- **Labelled completions still need human judgment:** Unless `review_command`
-  is enabled, a `tests changed` or `check replaced` label does not block
-  completion by itself; it surfaces the change in `show`, `status`, and the
-  inbox for owner review.
-- **Owner override remains possible in the web inbox:** An owner can explicitly
-  accept a failing task in the web inbox (never via CLI/MCP `apply`), which
-  records the failed checks and the decision maker rather than claiming a pass.
+- A pass covers the assertions the checks actually executed. Independent review can catch weak checks and missing cases.
+- The tests use the local OS, toolchain and environment. CI still needs to verify other platforms.
+- The clean copy can depend on external services, host files and the system clock.
+- Review labels surface in `show`, `status` and the inbox. Without a configured `review_command`, a label alone allows completion.
+- An owner can accept a failed check through the web inbox. The record preserves the failure and the decision maker. CLI and MCP `apply` cannot grant that override.
 
 ## Published case results
 

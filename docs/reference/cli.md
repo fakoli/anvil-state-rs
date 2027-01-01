@@ -1,16 +1,13 @@
 # CLI Reference
 
-Every command in the single `anvil-rs` binary emits human-readable text by default or a canonical JSON envelope (`{"ok", "command", "data" | "error"}`) when `--json` is passed.
-
-## Quick Start
+Use `--json` to request a structured result. In an existing project, check the selected workspace before adding a task.
 
 ```sh
-anvil-rs init
-anvil-rs add "Add parser validation" --file src/parser.rs --check "cargo test" --claim
-anvil-rs packet small:T001
-anvil-rs submit small:T001 --cwd <worktree-path> --wait
 anvil-rs status --json
+anvil-rs add "Add parser validation" --file src/parser.rs --check "cargo test" --claim
 ```
+
+In the returned worktree, run `anvil-rs packet small:T001` with the assigned ID, make and commit the change, then run `anvil-rs submit small:T001 --wait`. See the [delivery loop](../guides/delivery-loop.md) for submission and review in each mode.
 
 ## Global options
 
@@ -26,7 +23,7 @@ Pass global flags before or after the subcommand:
 | `--server <URL>` | Opt-in Central Hub server origin (`https://hub.example.test` or loopback `http://127.0.0.1:<port>`; `ANVIL_RS_SERVER`). |
 | `--api-key-file <PATH>` | Path to an owner-private (`0600`) file holding the Central Hub Bearer API key (`ANVIL_RS_API_KEY_FILE`). |
 | `--host-id <ID>` | Stable operator host identifier attributed to Central Hub claims and proof receipts (`ANVIL_RS_HOST_ID`). |
-| `--json` | Emit one canonical JSON envelope `{"ok", "command", "data" | "error"}`. |
+| `--json` | Emit one JSON object with `ok`, `command` and either `data` or `error`. |
 | `--full` | Opt into verbose/unbounded JSON payloads instead of compact bounded defaults. |
 
 ## Everyday commands
@@ -43,7 +40,7 @@ Pass global flags before or after the subcommand:
 | `anvil-rs show <TASK_ID>` | Inspect a task's checks, dependencies, overlaps, or opt-in delivery timeline (`--timeline`). |
 | `anvil-rs claim [TASK_ID]` | Claim a named task or the next ready task (`--ttl-secs`, `--max-age-secs`, `--worktree`, `--worktree-path`, `--base-ref`, `--acknowledge-release`). |
 | `anvil-rs packet <TASK_ID>` | Read bounded task instructions, acceptance criteria, and verification checks. |
-| `anvil-rs submit <TASK_ID>` | Run verification checks and submit evidence (`--wait`, `--fresh`, `--check-only`, `--cmd`, `--diff-file`, `--add-check`, `--replace-check`, `--timeout-secs`). |
+| `anvil-rs submit <TASK_ID>` | Run verification checks and submit evidence (`--wait`, `--check-only`, `--timeout-secs`). Standalone automatic proof also accepts `--fresh`, `--add-check` and `--replace-check`. Keep legacy `--cmd` and `--diff-file` separate from automatic proof options. |
 | `anvil-rs apply <TASK_IDS>...` | Record a review decision (`--decision approved|rejected`, `--reviewer`, `--rationale`, `--landed`, `--commit`, `--reopen`, `--reject`, `--supersede`, `--no-complete`). |
 | `anvil-rs release <CLAIM_ID>` | Release a claim voluntarily (`--reason`, `--blocked`) or force a handoff (`--force --reason`). |
 | `anvil-rs ask <TASK_ID> <QUESTION>` | Ask the owner a question on a held task (add `--assume <ANSWER>` to keep working without blocking). |
@@ -134,4 +131,6 @@ See [Delivery Timeline & Opt-In Delivery Report](../delivery-timeline.md) for pr
 
 ## Central Hub mode
 
-When `--server`, `ANVIL_RS_SERVER`, or operator-only `server` in `$ANVIL_RS_HOME/config.yaml` is set, everyday commands (`status`, `next`, `list`, `show`, `packet`, `add`, `plan`, `prd`, `claim`, `submit`, `apply`, `release`, `ask`, `answer`) route through `crates/anvil-remote` to the Central Hub while running Git worktrees and verification commands locally. Local administrative commands (`init`, `snapshot`, `stats`, and `show --timeline`) run on the Hub host and fail closed in satellite Hub mode. See [Central Hub Mode](../hub-mode.md).
+[Connect a client](../hub-mode.md#connect-a-client) to forward `status`, `next`, `list`, `show`, `packet`, `add`, `plan`, managed `prd` operations, `claim`, `submit`, `apply`, `release`, `ask` and `answer` to the Hub. Git operations and checks run on the client.
+
+Use the Hub host without client forwarding for `init`, `snapshot`, `stats`, `show --timeline` and `apply --landed`. Hub clients can approve or reject a submission, but cannot use `apply --claim`, `--no-complete` or `--supersede`.

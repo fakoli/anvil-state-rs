@@ -74,7 +74,7 @@ extra:
       link: https://github.com/fakoli/anvil-state-rs
       name: Anvil State on GitHub
 
-copyright: MIT licensed · built in the open by Fakoli and contributors
+copyright: MIT or Apache-2.0 · Fakoli and contributors
 
 markdown_extensions:
   - admonition
@@ -122,17 +122,18 @@ exclude_docs: |
 
 nav:
   - Get started:
-      - Getting started: getting-started.md
+      - Central Hub mode: hub-mode.md
       - Installation & harnesses: installation.md
+      - Standalone walkthrough: getting-started.md
       - Where state lives: state-location.md
       - Glossary: glossary.md
   - Guides:
       - Daily delivery loop: guides/delivery-loop.md
       - Concurrent agents: guides/concurrent-agents.md
       - Delivery timeline: delivery-timeline.md
+      - Harness observations: delivery-observations.md
       - PRD authoring: prd-template.md
       - Web Workbench: web-setup.md
-      - Central Hub mode: hub-mode.md
       - Container deployment: container-deployment.md
   - Reference:
       - CLI: reference/cli.md
@@ -149,4 +150,7 @@ nav:
   - Project:
       - FAQ: faq.md
       - Contributing: contributing.md
+      - CI diagnostics: ci-reliability.md
+      - Fleet upgrades: fleet-upgrade.md
+      - Release recovery: release-recovery.md
       - Retirement runbook: retirement-runbook.md

@@ -915,6 +915,10 @@ capture_evidence: false
 
     #[test]
     fn redaction_scrubs_url_userinfo_bearer_auth_headers_jwts_api_keys_and_assignments() {
+        assert_eq!(
+            redact_text("example :// then ssh://git@example.test/repo"),
+            "example :// then ssh://[REDACTED]@example.test/repo"
+        );
         // URL userinfo including password containing '@' and single-token userinfo
         assert_eq!(
             redact_text("git clone https://user:s3cr3t@github.com/org/repo.git"),

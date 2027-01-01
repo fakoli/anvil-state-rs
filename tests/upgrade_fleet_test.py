@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import http.server
 import io
 import json
@@ -59,11 +58,7 @@ class _ReleaseAndHealthHandler(http.server.SimpleHTTPRequestHandler):
 
 class UpgradeFleetTest(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.tmp = pathlib.Path(self._tmp.name)
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
+        self.tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def _run_upgrade(
         self, manifest: pathlib.Path, *args: str, env: dict[str, str] | None = None,
@@ -197,45 +192,35 @@ class UpgradeFleetTest(unittest.TestCase):
         ]
         for field, invalid in invalid_manifest_cases:
             with self.subTest(field=field, invalid=invalid):
-                candidate = copy.deepcopy(base_manifest)
+                candidate = _synthetic_fleet_manifest()
                 candidate["hosts"][0][field] = invalid
                 with self.assertRaises(upgrade_fleet.FleetValidationError):
                     upgrade_fleet.build_upgrade_plan(candidate, version="v0.2.0")
 
     def test_execute_upgrade_plan_captures_oserror_and_timeout_cleanly(self) -> None:
-        oserror_plan = {
-            "schema_version": 1,
-            "mode": "dry_run",
-            "version": "v0.2.0",
-            "repo": "fakoli/anvil-state-rs",
-            "hosts": [
-                {
-                    "name": "missing-bin-host",
-                    "os": "linux",
-                    "service_manager": "systemd",
-                    "transport": "ssh",
-                    "ssh_host": "operator@node.example.test",
-                    "healthz_url": None,
-                    "steps": [{"kind": "install", "argv": ["/nonexistent/anvil-upgrade-cmd"]}],
+        # An immediate deadline exercises the real subprocess timeout without a one-second wait.
+        for name, argv, timeout in (
+            ("missing-bin-host", ["/nonexistent/anvil-upgrade-cmd"], 120),
+            ("slow-host", [sys.executable, "-c", "import time; time.sleep(5)"], 0),
+        ):
+            with self.subTest(host=name):
+                host = {
+                    "name": name, "os": "linux", "transport": "ssh",
+                    "service_manager": "systemd", "ssh_host": "operator@node.example.test",
+                    "healthz_url": None, "steps": [{"kind": "install", "argv": argv}],
                 }
-            ],
-        }
-        res_os = upgrade_fleet.execute_upgrade_plan(oserror_plan)
-        self.assertFalse(res_os["ok"])
-        self.assertEqual(res_os["hosts"][0]["status"], "failed")
-        self.assertEqual(res_os["hosts"][0]["steps"][0]["exit_code"], 1)
-        self.assertTrue(res_os["hosts"][0]["steps"][0]["stderr"])
-
-        timeout_plan = copy.deepcopy(oserror_plan)
-        timeout_plan["hosts"][0]["name"] = "slow-host"
-        timeout_plan["hosts"][0]["steps"] = [
-            {"kind": "install", "argv": [sys.executable, "-c", "import time; time.sleep(5)"]}
-        ]
-        res_to = upgrade_fleet.execute_upgrade_plan(timeout_plan, timeout_seconds=1)
-        self.assertFalse(res_to["ok"])
-        self.assertEqual(res_to["hosts"][0]["status"], "failed")
-        self.assertEqual(res_to["hosts"][0]["steps"][0]["exit_code"], 1)
-        self.assertIn("timed out", res_to["hosts"][0]["steps"][0]["stderr"].lower())
+                plan = {
+                    "schema_version": 1, "mode": "dry_run", "version": "v0.2.0",
+                    "repo": "fakoli/anvil-state-rs", "hosts": [host],
+                }
+                result = upgrade_fleet.execute_upgrade_plan(plan, timeout_seconds=timeout)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["hosts"][0]["status"], "failed")
+                step = result["hosts"][0]["steps"][0]
+                self.assertEqual(step["exit_code"], 1)
+                self.assertTrue(step["stderr"])
+                if name == "slow-host":
+                    self.assertIn("timed out", step["stderr"].lower())
 
     def test_loopback_healthchecks_ignore_ambient_http_proxy(self) -> None:
         with (

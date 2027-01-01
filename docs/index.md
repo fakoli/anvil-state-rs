@@ -87,7 +87,7 @@ description: Coordinate tasks and claims through a Central Hub while each agent 
       </div>
 
       <ul class="hero__facts">
-        <li>&lt;10ms cold start</li>
+        <li>12 MCP tools</li>
         <li>CLI · MCP · Embedded Web UI</li>
         <li>SQLite WAL + SHA-256 event log</li>
         <li>MIT / Apache-2.0</li>
@@ -149,19 +149,19 @@ description: Coordinate tasks and claims through a Central Hub while each agent 
     <ol class="loop pillars">
       <li>
         <h3>Init &amp; Plan</h3>
-        <p>Enroll the repository on the Hub or run <code>anvil-rs init</code> for a standalone project. Add a focused task with <code>anvil-rs add</code> or parse and approve a Markdown PRD with <code>anvil-rs prd parse</code> and <code>anvil-rs plan</code>.</p>
+        <p>Enroll your project on the Hub or initialize a new standalone project. Add a task with <code>anvil-rs add</code> or <a href="guides/delivery-loop/#planned-path-prd-to-ready-tasks">plan an approved PRD</a>.</p>
       </li>
       <li>
         <h3>Claim &amp; Isolate</h3>
-        <p><code>anvil-rs claim</code> grants one exclusive timed lease and creates a dedicated Git worktree. Competing claims on the same task or overlapping file fail closed.</p>
+        <p><code>anvil-rs claim</code> reserves the task and its declared files. Open the worktree on the claiming machine.</p>
       </li>
       <li>
         <h3>Automatic Proof</h3>
-        <p><code>anvil-rs submit --wait</code> checks out the exact committed tree into a fresh clean copy and runs every planned verification check itself before marking the task done.</p>
+        <p>Commit your changes and run <code>anvil-rs submit &lt;task&gt; --wait</code>. Hub clients run checks locally and send evidence for review.</p>
       </li>
       <li>
         <h3>Review &amp; Land</h3>
-        <p>Inspect state, open questions, and event history from the CLI, over stdio MCP (<code>anvil-rs mcp</code>), or in the embedded Web Workbench (<code>anvil-rs web</code>).</p>
+        <p>Review the evidence, verify the pull request and confirm the merge before <a href="guides/delivery-loop/#review-and-land">recording a landing</a>.</p>
       </li>
     </ol>
   </div>
@@ -171,7 +171,7 @@ description: Coordinate tasks and claims through a Central Hub while each agent 
   <div class="wrap">
     <div class="head">
       <p class="kicker">Built in Rust</p>
-      <h2 class="title">One static binary. Zero runtime sprawl.</h2>
+      <h2 class="title">One binary for agents and operators</h2>
       <p class="lede">
         One Rust executable includes the CLI, MCP server and Hub. SQLite stores project state without a separate database server.
       </p>
@@ -180,23 +180,23 @@ description: Coordinate tasks and claims through a Central Hub while each agent 
     <div class="grid grid--2">
       <article class="card">
         <p class="card__label">Performance</p>
-        <h3 class="card__title">Sub-10ms CLI &amp; fast replay</h3>
-        <p class="card__text">Cold starts complete in under 10ms, 1,000-task snapshots stay under 50ms, and full SHA-256 event-log replay runs deterministically from disk.</p>
+        <h3 class="card__title">Release timing checks</h3>
+        <p class="card__text">CI checks release builds against budgets of 10 ms for CLI cold start and 50 ms for a 1,000-task snapshot.</p>
       </article>
       <article class="card">
         <p class="card__label">Coordination</p>
         <h3 class="card__title">Exclusive leases &amp; Git worktrees</h3>
-        <p class="card__text">Each active claim holds a timed lease and a linked Git worktree so parallel agents never clobber uncommitted files or race on the same task.</p>
+        <p class="card__text">Independent tasks can run in parallel. Anvil refuses conflicting claims while a lease is active.</p>
       </article>
       <article class="card">
         <p class="card__label">Integration</p>
-        <h3 class="card__title">First-class harness support</h3>
-        <p class="card__text">One command (<code>anvil-rs install</code>) previews, wires, or rolls back Codex, Claude Code, Pi, and Antigravity with the same 12-tool stdio MCP server.</p>
+        <h3 class="card__title">Connect a coding agent</h3>
+        <p class="card__text">Preview <code>anvil-rs install codex</code> or see <a href="installation/#connect-a-coding-agent-harness">setup and rollback</a> for Claude Code, Pi and Antigravity.</p>
       </article>
       <article class="card">
         <p class="card__label">Observability</p>
         <h3 class="card__title">Embedded Web Workbench</h3>
-        <p class="card__text">Run <code>anvil-rs web</code> to launch a read-only-by-default visual cockpit on <code>127.0.0.1:8780</code> with live SSE frontier updates and dark/light themes.</p>
+        <p class="card__text">Run <code>anvil-rs web</code> to inspect tasks and claims at <code>127.0.0.1:8780</code>. The Workbench starts read-only.</p>
       </article>
     </div>
 
@@ -235,9 +235,9 @@ description: Coordinate tasks and claims through a Central Hub while each agent 
   <div class="wrap">
     <div class="head">
       <p class="kicker kicker--proof">Automatic Proof</p>
-      <h2 class="title">Verified by execution, never by self-report</h2>
+      <h2 class="title">Standalone checks verify the committed tree</h2>
       <p class="lede">
-        When an agent submits a task, Anvil checks out the committed Git tree into an isolated clean copy and executes every planned check itself.
+        Standalone automatic proof runs planned checks in an isolated clean copy or reuses qualifying results. For shared projects, see <a href="hub-mode/#work-from-a-client">Hub submission and review</a>.
       </p>
     </div>
 
@@ -246,7 +246,7 @@ description: Coordinate tasks and claims through a Central Hub while each agent 
         <h3>What a passing proof guarantees</h3>
         <ul>
           <li>Clean Git tree identity bound to the exact commit SHA and tree SHA.</li>
-          <li>Independent check execution in a fresh clean copy outside the agent worktree.</li>
+          <li>Check results from an isolated copy outside the agent worktree.</li>
           <li>Atomic event-log and SQLite WAL commit pairing proof with completion.</li>
           <li>Visibility when existing tests were modified, skipped, or replaced.</li>
         </ul>
@@ -254,8 +254,8 @@ description: Coordinate tasks and claims through a Central Hub while each agent 
       <div class="terms--doesnt">
         <h3>What it does not claim</h3>
         <ul>
-          <li>Tests only prove what they assert — weak checks still require review.</li>
-          <li>Checks run under the local OS and toolchain, not a remote CI matrix.</li>
+          <li>Weak checks still require review.</li>
+          <li>Local results cover the toolchain and OS that ran the checks.</li>
           <li>External services outside the Git tree are not hermetically sandboxed.</li>
         </ul>
       </div>

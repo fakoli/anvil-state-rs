@@ -31,7 +31,7 @@ use anvil_core::{
     TaskId, TaskStatus, Timestamp, is_valid_json_object_with_max_depth, parse_prd, redact_text,
 };
 use anvil_git::GitRepo;
-use anvil_store::{ClosingReviewView, ReadOnlyStore, Store};
+use anvil_store::{ClosingReviewView, ReadOnlyStore, Store, TaskView};
 
 use crate::agents::{
     AgentHelperError, AllowlistedAgentCli, ClosingReviewerPlan, NOT_REVIEWED_NO_REVIEWER_REASON,
@@ -256,6 +256,20 @@ where
     })
 }
 
+/// Keep the store's task ID order. None means a planned task still blocks closing.
+/// An empty list means there is no work to review (R001, R002).
+fn finished_planned_tasks(mut tasks: Vec<TaskView>) -> Option<Vec<TaskView>> {
+    tasks.retain(|task| {
+        !task.unplanned
+            && !task.closing_review
+            && !matches!(task.status, TaskStatus::Withdrawn | TaskStatus::Closed)
+    });
+    tasks
+        .iter()
+        .all(|task| task.status == TaskStatus::Done)
+        .then_some(tasks)
+}
+
 /// Assess whether `prd_id` is building, has no finished tasks, is waiting to land, ready to
 /// record a `Due` review, or already has an active review for its current result (`R001`, `R002`).
 pub fn assess_prd_closing(
@@ -270,30 +284,12 @@ pub fn assess_prd_closing(
     }
     let approved_revision = prd.approved_revision.unwrap_or(prd.revision).max(1);
 
-    // Exclude unplanned/corrective small tasks: they never belong to a PRD's closing result (R002).
-    let planned_tasks: Vec<_> = store
-        .list_tasks_for_prd(prd_id)?
-        .into_iter()
-        .filter(|t| !t.unplanned && !t.closing_review)
-        .collect();
-
-    let mut done_tasks = Vec::new();
-    for task in planned_tasks {
-        match task.status {
-            TaskStatus::Withdrawn | TaskStatus::Closed => continue,
-            TaskStatus::Done => done_tasks.push(task),
-            // Blocked, Rejected, Drafted, Ready, Claimed, InProgress, NeedsReview, etc. keep
-            // the PRD in `Building` (R001: blocked tasks hold up the review; withdrawn and closed
-            // superseded tasks do not).
-            _ => return Ok(PrdClosingReadiness::Building),
-        }
-    }
-
+    let Some(done_tasks) = finished_planned_tasks(store.list_tasks_for_prd(prd_id)?) else {
+        return Ok(PrdClosingReadiness::Building);
+    };
     if done_tasks.is_empty() {
         return Ok(PrdClosingReadiness::NoFinishedTasks);
     }
-
-    done_tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
 
     let mut unlanded_tasks = Vec::new();
     let mut task_commits = BTreeMap::new();
@@ -664,21 +660,15 @@ fn write_selection_file(path: &Path, value: &impl serde::Serialize) -> Result<()
     })
 }
 
-fn finished_tasks(store: &Store, prd_id: &PrdId) -> Result<BTreeMap<TaskId, u64>, Refusal> {
-    let mut tasks = BTreeMap::new();
-    for task in store.list_tasks_for_prd(prd_id)? {
-        if task.unplanned
-            || task.closing_review
-            || matches!(task.status, TaskStatus::Withdrawn | TaskStatus::Closed)
-        {
-            continue;
-        }
-        if task.status != TaskStatus::Done {
-            return Ok(BTreeMap::new());
-        }
-        tasks.insert(task.task_id, task.revision);
-    }
-    Ok(tasks)
+fn finished_task_revisions(
+    store: &Store,
+    prd_id: &PrdId,
+) -> Result<BTreeMap<TaskId, u64>, Refusal> {
+    Ok(finished_planned_tasks(store.list_tasks_for_prd(prd_id)?)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|task| (task.task_id, task.revision))
+        .collect())
 }
 
 fn select(
@@ -699,7 +689,7 @@ fn select(
     }
     let paths = RunnerPaths::for_state_dir(store.state_dir());
     let _lock = acquire_closing_waiter_lock(&paths)?;
-    let tasks = finished_tasks(store, prd_id)?;
+    let tasks = finished_task_revisions(store, prd_id)?;
     if tasks.is_empty() {
         return Ok(());
     }
@@ -746,7 +736,7 @@ pub(crate) fn warn_background_failure(state_dir: &Path, loss: String, next_comma
 }
 
 /// Completion is already durable. A scheduling error must leave that outcome intact.
-pub(crate) fn select_finished_task_or_warn(store: &Store, task: &anvil_store::TaskView) {
+pub(crate) fn select_finished_task_or_warn(store: &Store, task: &TaskView) {
     if let Err(error) = select_finished_task(store, task) {
         warn_background_failure(
             store.state_dir(),
@@ -797,7 +787,7 @@ pub(crate) fn select_after_close_or_withdrawal(store: &Store, retired: &[TaskId]
     }
 }
 
-fn select_finished_task(store: &Store, task: &anvil_store::TaskView) -> Result<(), Refusal> {
+fn select_finished_task(store: &Store, task: &TaskView) -> Result<(), Refusal> {
     let existing = store.current_closing_review(&task.prd_id)?;
     if existing.is_none() && !task.unplanned && !task.closing_review {
         select(store, &task.prd_id, None, None)?;
@@ -901,7 +891,7 @@ fn selection_current(
     let prd = store.get_prd(prd_id)?;
     Ok(prd.status == PrdStatus::Approved
         && prd.revision == selection.revision
-        && finished_tasks(store, prd_id)? == selection.tasks)
+        && finished_task_revisions(store, prd_id)? == selection.tasks)
 }
 
 enum SelectionState {
@@ -3834,65 +3824,34 @@ where
             waiter.running = false;
         }
     }
-    let planned_tasks: Vec<_> = ro
-        .list_tasks()?
-        .into_iter()
-        .filter(|t| &t.prd_id == prd_id && !t.unplanned && !t.closing_review)
-        .collect();
-
-    if prd.status != PrdStatus::Approved || prd.approved_revision.is_none() {
-        return Ok(PrdDeliveryStatus {
+    let pending = |state, reason: Option<String>| {
+        let counts = PrdDeliveryCounts::default();
+        PrdDeliveryStatus {
             prd_id: prd_id.clone(),
-            state: PrdDeliveryState::Building,
-            summary_label: PrdDeliveryState::Building.label().to_owned(),
-            reason: None,
+            state,
+            summary_label: format_delivery_summary_label(state, reason.as_deref(), &counts),
+            reason,
             review_id: None,
             approved_revision: prd.approved_revision,
             integrated_commit: None,
             progress: None,
-            counts: PrdDeliveryCounts::default(),
+            counts,
             requirements: Vec::new(),
             findings: Vec::new(),
-        });
-    }
-
-    let mut done_tasks = Vec::new();
-    for task in planned_tasks {
-        match task.status {
-            TaskStatus::Withdrawn | TaskStatus::Closed => continue,
-            TaskStatus::Done => done_tasks.push(task),
-            _ => {
-                return Ok(PrdDeliveryStatus {
-                    prd_id: prd_id.clone(),
-                    state: PrdDeliveryState::Building,
-                    summary_label: PrdDeliveryState::Building.label().to_owned(),
-                    reason: None,
-                    review_id: None,
-                    approved_revision: prd.approved_revision,
-                    integrated_commit: None,
-                    progress: None,
-                    counts: PrdDeliveryCounts::default(),
-                    requirements: Vec::new(),
-                    findings: Vec::new(),
-                });
-            }
         }
+    };
+    let tasks = ro.list_tasks_for_prd(prd_id)?;
+    if prd.status != PrdStatus::Approved || prd.approved_revision.is_none() {
+        return Ok(pending(PrdDeliveryState::Building, None));
     }
-
+    let Some(done_tasks) = finished_planned_tasks(tasks) else {
+        return Ok(pending(PrdDeliveryState::Building, None));
+    };
     if done_tasks.is_empty() {
-        return Ok(PrdDeliveryStatus {
-            prd_id: prd_id.clone(),
-            state: PrdDeliveryState::Building,
-            summary_label: PrdDeliveryState::Building.label().to_owned(),
-            reason: Some("no finished planned tasks".to_owned()),
-            review_id: None,
-            approved_revision: prd.approved_revision,
-            integrated_commit: None,
-            progress: None,
-            counts: PrdDeliveryCounts::default(),
-            requirements: Vec::new(),
-            findings: Vec::new(),
-        });
+        return Ok(pending(
+            PrdDeliveryState::Building,
+            Some("no finished planned tasks".into()),
+        ));
     }
 
     if let Some(review) = ro
@@ -4048,7 +4007,7 @@ where
     let main_ref_oid = resolve_ref_oid(repo_dir, main_ref);
     for task in &done_tasks {
         if !is_done_task_landed_readonly(ro, repo_dir, main_ref_oid.as_deref(), &task.task_id)? {
-            unlanded_tasks.push(task.task_id.clone());
+            unlanded_tasks.push(task.task_id.as_str());
         }
     }
 
@@ -4060,48 +4019,21 @@ where
         .or(fallback_since);
 
     if !unlanded_tasks.is_empty() {
-        let names: Vec<&str> = unlanded_tasks.iter().map(TaskId::as_str).collect();
-        let reason = Some(format!("waiting for tasks to land: {}", names.join(", ")));
-        let progress = build_delivery_progress(&waiter, wait_since, now);
+        let reason = format!("waiting for tasks to land: {}", unlanded_tasks.join(", "));
         return Ok(PrdDeliveryStatus {
-            prd_id: prd_id.clone(),
-            state: PrdDeliveryState::WaitingToLand,
-            summary_label: PrdDeliveryState::WaitingToLand.label().to_owned(),
-            reason,
-            review_id: None,
-            approved_revision: prd.approved_revision,
-            integrated_commit: None,
-            progress: Some(progress),
-            counts: PrdDeliveryCounts::default(),
-            requirements: Vec::new(),
-            findings: Vec::new(),
+            progress: Some(build_delivery_progress(&waiter, wait_since, now)),
+            ..pending(PrdDeliveryState::WaitingToLand, Some(reason))
         });
     }
 
-    // All finished tasks have landed on `main_ref`, and no active closing review has been recorded yet.
-    let reason = Some("no closing review recorded yet".to_owned());
-    let summary_label = format_delivery_summary_label(
-        PrdDeliveryState::NotReviewed,
-        reason.as_deref(),
-        &PrdDeliveryCounts::default(),
-    );
-    let progress = if waiter.running || waiter.last_fetch_at.is_some() {
-        Some(build_delivery_progress(&waiter, wait_since, now))
-    } else {
-        None
-    };
     Ok(PrdDeliveryStatus {
-        prd_id: prd_id.clone(),
-        state: PrdDeliveryState::NotReviewed,
-        summary_label,
-        reason,
-        review_id: None,
-        approved_revision: prd.approved_revision,
         integrated_commit: main_ref_oid,
-        progress,
-        counts: PrdDeliveryCounts::default(),
-        requirements: Vec::new(),
-        findings: Vec::new(),
+        progress: (waiter.running || waiter.last_fetch_at.is_some())
+            .then(|| build_delivery_progress(&waiter, wait_since, now)),
+        ..pending(
+            PrdDeliveryState::NotReviewed,
+            Some("no closing review recorded yet".into()),
+        )
     })
 }
 

@@ -1,6 +1,6 @@
 # Central Hub mode
 
-Use one `anvil-rs web` server to coordinate a team. The Hub owns the event log, task queue, leases, file conflicts and review records. Each developer or agent works in a local Git checkout and runs checks there. A local `anvil-rs mcp` process serves the same 12 tools over stdio and sends project requests to the Hub.
+The Hub owns shared tasks, leases, file conflicts and review records. Run `anvil-rs web` on the server. Each client runs Git, checks and a local `anvil-rs mcp` process. Agents use stdio for all 12 tools. If a Hub is already running, [connect your client](#connect-a-client).
 
 | Setup | Client configuration | Access |
 | --- | --- | --- |
@@ -50,15 +50,25 @@ host_id: workstation-a
 api_key_file: ~/.anvil-rs/hub.key
 ```
 
-For a keyless same-machine Hub, change `server` to `http://127.0.0.1:8780` and omit `api_key_file`. Plain HTTP requires that literal address. A configured key that cannot be read or a rejected request stops the operation. Clients never retry anonymously or create fallback project state.
+For a keyless same-machine Hub, use `http://127.0.0.1:8780` and omit `api_key_file`. Plain HTTP requires the literal loopback address. Keep the [operator settings](reference/configuration.md#hub-client-settings) outside the repository.
 
-Keep `server`, `api_key_file` and `api_key_env` out of the repository. The CLI and MCP accept the same operator overrides. Flags (`--server`, `--api-key-file`, `--host-id`) take precedence over `ANVIL_RS_SERVER`, `ANVIL_RS_API_KEY_FILE` and `ANVIL_RS_HOST_ID`. Existing `ANVIL_RS_API_KEY` and named `api_key_env` configurations remain supported. See the [configuration reference](reference/configuration.md).
+The CLI and MCP clients accept `--server`, `--api-key-file` and `--host-id`. These flags override `ANVIL_RS_SERVER`, `ANVIL_RS_API_KEY_FILE` and `ANVIL_RS_HOST_ID`.
 
-Anvil matches clones by normalized Git `origin`. For clones without a common origin, set the same `hub_project: shared-app` in the project's `.anvil-rs/config.yaml` on each host, including the Hub. Run `anvil-rs status --json` from a client checkout and check for `"mode":"hub"`. Start the agent's existing `anvil-rs mcp` command from that checkout. The [MCP reference](reference/mcp.md) lists supported options.
+Anvil matches clones by normalized Git `origin`. If they have no common origin, set the same `hub_project: shared-app` in the project's `.anvil-rs/config.yaml` on each host, including the Hub.
+
+Check the connection from the client checkout.
+
+```sh
+anvil-rs status --json
+```
+
+Verify `"mode":"hub"` and the project key. An unavailable Hub or rejected key stops the client without retrying anonymously or creating fallback state. [Connect your agent](installation.md#connect-a-coding-agent-harness) in that checkout. The [MCP reference](reference/mcp.md) lists supported options.
 
 ## Work from a client
 
-Run `anvil-rs next`, then `anvil-rs claim`. Open the returned worktree on the claiming machine, read the packet and commit your changes there. Use `anvil-rs submit <task> --wait` to run checks locally and send the evidence to the Hub. The Workbench shows the actor and host for each claim.
+Run `anvil-rs next` and `anvil-rs claim`. In the returned worktree, read the packet, implement the change and commit it. Use the same actor and host to submit.
+
+`anvil-rs submit <task> --wait` runs checks in the client checkout. The Hub records the evidence as `needs_review`. An independent reviewer can use `anvil-rs apply <task> --decision approved` to mark it `done`. Track the Git merge separately. See the [daily workflow](guides/delivery-loop.md) for both modes.
 
 - To require a pushed evidence commit before `apply --decision approved`, set `require_pushed_commit: true` in the Hub project's state configuration.
 - `prd parse --expect-absent` creates a new PRD only. The Hub refuses `--base-digest` and `release --blocked` because it cannot honor those options.

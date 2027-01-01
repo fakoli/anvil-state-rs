@@ -45,7 +45,7 @@
     "cli_mcp_parity_test": "tests/docs_parity_test.py",
     "site_build_test": "tests/docs_site_test.py",
     "browser_signoff": {
-      "site_tree_sha256": "78e14e77a529c3c8fd4815839c6221dbd87f7242cbb031f2bba44bfbc7fea75c",
+      "site_tree_sha256": "406ff59d2de1a1dd046180d67dcda7061836c2c929c37c3219787bd5b400f1bf",
       "viewports": [
         "1280x800",
         "390x844"
@@ -54,7 +54,7 @@
       "failures": 0,
       "broken_images": 0,
       "horizontal_overflow_px": 0,
-      "verified_at": "2027-01-01T05:38:17Z"
+      "verified_at": "2027-01-01T15:34:53Z"
     }
   },
   "readiness_gate_template": {

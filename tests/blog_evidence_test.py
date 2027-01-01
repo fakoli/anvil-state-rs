@@ -4,7 +4,8 @@ Verifies that every numeric benchmark, architectural count, and cutover figure
 cited in `docs/blog/rewriting-anvil-in-rust.md`, `docs/concepts/why-rust.md`,
 and `docs/evidence/rust-conversion-brief.md` matches tracked repository sources
 (`Cargo.toml`, `crates/anvil-mcp/src/lib.rs`, `crates/anvil-cli/tests/large_log_tdd.rs`,
-`crates/anvil-server/tests/snapshot_perf_tdd.rs`, `docs/proof.md`, `docs/proof-cases.md`,
+`crates/anvil-server/tests/snapshot_perf_tdd.rs`, `crates/anvil-store/tests/support/large_log.rs`,
+`docs/proof.md`, `docs/proof-cases.md`,
 `docs/container-deployment.md`, and `docs/cutover-trial.json`), with negative
 fixtures rejecting ungrounded metrics or missing citations.
 """
@@ -74,16 +75,21 @@ class BlogEvidenceTests(unittest.TestCase):
         self.assertIn("`8` crates", brief)
 
     def test_performance_budgets_match_ci_and_rust_tests(self) -> None:
-        large_log = (REPO_ROOT / "crates" / "anvil-cli" / "tests" / "large_log_tdd.rs").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("const MIN_LARGE_LOG_EVENTS: u64 = 50_000;", large_log)
-        self.assertIn("const CLI_OP_BUDGET_MS: u64 = 250;", large_log)
+        crates = REPO_ROOT / "crates"
+        fixture = "anvil-store/tests/support/large_log.rs"
+        shared = (crates / fixture).read_text(encoding="utf-8")
+        self.assertIn("pub const MIN_LARGE_LOG_EVENTS: u64 = 50_000;", shared)
+        self.assertIn("if head_seq >= MIN_LARGE_LOG_EVENTS", shared)
+        self.assertIn("require_min_event_count(log_lines, MIN_LARGE_LOG_EVENTS)", shared)
 
-        snapshot_perf = (
-            REPO_ROOT / "crates" / "anvil-server" / "tests" / "snapshot_perf_tdd.rs"
-        ).read_text(encoding="utf-8")
-        self.assertIn("thousand_task_snapshot_returns_complete_board_state_under_50ms", snapshot_perf)
+        cli = (crates / "anvil-cli/tests/large_log_tdd.rs").read_text(encoding="utf-8")
+        server = (crates / "anvil-server/tests/snapshot_perf_tdd.rs").read_text(encoding="utf-8")
+        for suite in (cli, server):
+            self.assertIn(f'#[path = "../../{fixture}"]', suite)
+            gate = suite.partition("fn large_log_50k_events_")[2].partition("\n}")[0]
+            self.assertRegex(gate, r"(?m)^ +let .+ = seed_large_log\(\s*&store,")
+        self.assertIn("const CLI_OP_BUDGET_MS: u64 = 250;", cli)
+        self.assertIn("thousand_task_snapshot_returns_complete_board_state_under_50ms", server)
 
         ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         for marker in ("<10ms", "<20ms", "<50ms", "<1s"):

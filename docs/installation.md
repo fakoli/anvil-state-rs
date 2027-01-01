@@ -1,8 +1,6 @@
 # Installation & Harnesses
 
-For a team, run one [Central Hub](hub-mode.md) to coordinate tasks and record verification results. Install `anvil-rs` on each client. The CLI and the local stdio MCP server share the same Hub settings. Git worktrees, builds and tests stay on each client.
-
-To work standalone, leave `server` unset. No configuration is required.
+Install the CLI and stdio MCP server together. For a team, use one [Central Hub](hub-mode.md). Standalone projects need no server or key.
 
 ## Install `anvil-rs`
 
@@ -41,9 +39,9 @@ On macOS and Linux, `install.sh` selects the native archive for your architectur
 
 ## Connect to the Hub
 
-Follow the [Hub setup guide](hub-mode.md) to enroll the project on the server. On each client, set `server` to the Hub’s HTTPS address, choose a distinct `host_id` and point `api_key_file` to a protected file (`0600`). Keep these settings outside your checkout in `$ANVIL_RS_HOME/config.yaml` (default `~/.anvil-rs/config.yaml`).
+[Enroll the project on the Hub](hub-mode.md#enroll-projects-on-the-hub) once, then [configure each client](hub-mode.md#connect-a-client). For a shared Hub, set the HTTPS origin, a distinct `host_id` and a protected `api_key_file` in the operator's config. A trusted loopback Hub can accept keyless connections.
 
-Run `anvil-rs status` in the checkout to confirm the Hub and project. If a configured Hub is unreachable, fix the connection before continuing. For a new standalone project, follow [Getting Started](getting-started.md).
+Run `anvil-rs status --json` in the checkout and verify `"mode":"hub"` before claiming work. A connection failure stops the client. For a new standalone project, follow [Getting Started](getting-started.md).
 
 ## Native installation options
 
@@ -67,55 +65,26 @@ python3 scripts/install_smoke.py --live-version latest
 
 ## Connect a coding-agent harness
 
-`anvil-rs install <TARGET>` previews, applies, or rolls back MCP server registration and marked project instructions for four first-class harnesses.
-
-| Target | Aliases | Instruction File | Native Registration |
-| --- | --- | --- | --- |
-| `codex` | — | `AGENTS.md` | `codex mcp add` (`--native`) |
-| `claude-code` | `claude` | `CLAUDE.md` | `claude mcp add` (`--native`) |
-| `pi` | `pi-coding-agent` | `AGENTS.md` | `pi install -l <spec>` (`--package`) |
-| `antigravity` | `agy` | `AGENTS.md` | `agy plugin install <dir>` (`--plugin-dir`) |
-
-### 1. Preview changes (dry-run by default)
-
-Running `anvil-rs install` without `--write` never modifies disk. Inspect the planned file writes, MCP server spec, and native commands first:
+From the project root, preview the paths, `server_spec` and any native commands.
 
 ```sh
 anvil-rs install codex --json
 ```
 
-### 2. Apply setup
+After reviewing the preview, run `anvil-rs install codex --write`. Replace `codex` with your target. By default, the installer registers the local `anvil-rs` stdio server and adds a marked block of project instructions. Use `--pin-root` in both commands to pin the checkout, `--binary <PATH>` for an absolute executable path or `--no-instructions` to skip the block.
 
-```sh
-anvil-rs install codex --write
-```
+| Target | Instructions | Native registration |
+| --- | --- | --- |
+| `codex` | `AGENTS.md` | Always uses `codex mcp add`. |
+| `claude-code` (`claude`) | `CLAUDE.md` | `--native` uses `claude mcp add`. |
+| `pi` (`pi-coding-agent`) | `AGENTS.md` | `--package <SPEC>` or `ANVIL_RS_PI_PACKAGE` selects a dedicated package for `pi install -l`. |
+| `antigravity` (`agy`) | `AGENTS.md` | `--plugin-dir <DIR>` or `ANVIL_RS_ANTIGRAVITY_PLUGIN` selects a plugin named `anvil-rs` in `plugin.json`. |
 
-Replace `codex` with `claude-code`, `pi`, or `antigravity`. By default, `anvil-rs install --write`:
+### Retry or undo setup
 
-- Registers the stdio MCP server named `anvil-rs` pointing to your canonical `anvil-rs` executable.
-- Splices Anvil's marked agent instructions block into `CLAUDE.md` (Claude Code) or `AGENTS.md` (Codex, Pi, Antigravity).
-- Saves backups of any modified files with the `.anvil-rs-bak` suffix and records the install manifest under `~/.anvil-rs` (or `$ANVIL_RS_HOME`).
+Check the registration result. If the executable is missing, restore it and repeat the write. After a failed or interrupted command, inspect the harness for partial changes first. Repeat writes skip unchanged files and successful commands, so reconcile any later external edits directly in the harness.
 
-### Useful install options
-
-| Flag | Purpose |
-| --- | --- |
-| `--write` | Apply planned writes and native harness registrations (omit for dry-run). |
-| `--rollback` | Surgically undo a prior `--write` for this target and project without discarding later user edits. |
-| `--pin-root` | Pass the resolved repository root to `anvil-rs mcp` via `--cwd`. |
-| `--no-instructions` | Skip splicing the marked instructions block into `AGENTS.md` or `CLAUDE.md`. |
-| `--binary <PATH>` | Pin an explicit absolute path to the `anvil-rs` executable. |
-| `--native` | Delegate registration to the harness's own CLI (`codex`, `claude`, `pi`, `agy`). |
-| `--package <SPEC>` | Pi only: install a Pi package spec via `pi install -l <spec>` (overrides `ANVIL_RS_PI_PACKAGE`). |
-| `--plugin-dir <DIR>` | Antigravity only: install a plugin directory via `agy plugin install <dir>` (overrides `ANVIL_RS_ANTIGRAVITY_PLUGIN`). |
-
-### 3. Roll back cleanly
-
-To undo Anvil's configuration for a target in the current repository without touching your other edits:
-
-```sh
-anvil-rs install codex --rollback
-```
+For Codex, run `anvil-rs install codex --rollback`. Use the original target, project and Rust home. The install record and lock live under `$ANVIL_RS_HOME` (default `~/.anvil-rs`). Backups use `.anvil-rs-bak`. Only successful native registrations qualify for automatic removal.
 
 ## Next steps
 

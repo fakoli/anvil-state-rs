@@ -1,24 +1,20 @@
 # Anvil State-RS
 
-Coordinate your team through one [Central Hub](docs/hub-mode.md). The Hub runs `anvil-rs web` and keeps shared project state, claims and verification records. Agents connect to a local `anvil-rs mcp` process over stdio. Each machine keeps its own Git worktrees and runs the CLI, builds and tests locally.
+Use one [Central Hub](docs/hub-mode.md) to coordinate tasks, file reservations and reviews across machines. Each agent talks to a local `anvil-rs mcp` process over stdio. Git worktrees, builds and tests stay on the machine that claimed the task.
 
-Enroll the repository on the Hub and connect each client over HTTPS. Set `server`, `api_key_file` and `host_id` in the operator’s `~/.anvil-rs/config.yaml`. Keep the key in an owner-only file outside the repository. Run `anvil-rs status` in the checkout to verify the connection.
-
-Standalone mode needs no configuration. Leave `server` unset. If a configured Hub is unavailable, the client stops without creating local state.
-
-[Documentation](https://anvilstate.com/) · [Getting Started](docs/getting-started.md) · [Installation & Harnesses](docs/installation.md) · [Where State Lives](docs/state-location.md) · [Glossary](docs/glossary.md)
+[Documentation](https://anvilstate.com/) · [Installation](docs/installation.md) · [Daily workflow](docs/guides/delivery-loop.md) · [CLI](docs/reference/cli.md) · [MCP](docs/reference/mcp.md) · [Web Workbench](docs/web-setup.md)
 
 ## Install
 
 ### macOS and Linux
 
-`install.sh` checks the native archive against `SHA256SUMS.txt` from [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases).
+The installer verifies the native archive against `SHA256SUMS.txt` from [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh
 ```
 
-To pin a release, pass `--version v0.2.0` to the installer or set `ANVIL_RS_VERSION=v0.2.0`. The [installation guide](docs/installation.md) covers the install directory and direct downloads. To build the same version from source, run the following command.
+To pin the release, use `--version v0.2.0` or `ANVIL_RS_VERSION=v0.2.0`. To build that tag from source, run the following command.
 
 ```sh
 cargo install --git https://github.com/fakoli/anvil-state-rs --tag v0.2.0 anvil-cli --locked
@@ -26,85 +22,52 @@ cargo install --git https://github.com/fakoli/anvil-state-rs --tag v0.2.0 anvil-
 
 ### Windows
 
-Windows supports `anvil-rs` only in a Linux container. Set Docker Desktop to Linux container mode and run these commands from the root of this repository.
+Use Docker Desktop in Linux container mode. From the root of this repository, build and check the image.
 
 ```sh
 docker build -t anvil-rs:local .
 docker run --rm --read-only --network none anvil-rs:local --version
 ```
 
-Follow the [container guide](docs/container-deployment.md) to start the Web Workbench.
+Follow the [Windows client guide](docs/container-deployment.md#linux-container-client-on-windows) to persist your checkout and run the CLI and stdio MCP server inside Linux.
 
-## Start a project
+## Connect a project
 
-Run `anvil-rs init` only for a new standalone project. The [Getting Started guide](docs/getting-started.md) walks through two standalone tasks with real file changes and tests.
+| Where you work | Setup |
+| --- | --- |
+| Team | [Enroll the repository](docs/hub-mode.md#enroll-projects-on-the-hub) on the Hub. On each client, [configure](docs/hub-mode.md#connect-a-client) the HTTPS origin, stable host ID and protected key file. |
+| Same machine | A Hub at `http://127.0.0.1:8780` accepts keyless clients unless the server requires a key. |
+| Standalone | Leave `server` unset. Run `anvil-rs init` only for a [new standalone project](docs/getting-started.md). |
 
-**No Python state migration** is available. The owner decides when to switch trackers manually (D005). Installing the Rust client leaves Python Anvil in place.
+Run `anvil-rs status --json` in your checkout. A Hub client reports `"mode":"hub"` and stops if the Hub is unavailable. **No Python state migration** is available. The owner controls any tracker switch (D005).
 
-For planned work, follow the [PRD guide](docs/prd-template.md) to register and inspect requirements. An authorized reviewer approves the current revision with `anvil-rs prd approve`. Run `anvil-rs plan` to create tasks. Specify `--prd` when selecting among multiple PRDs.
+## Deliver a change
 
-Run `anvil-rs next` to preview work or `anvil-rs claim` to take the next eligible task. In the returned checkout, read `anvil-rs packet T001` with the actual task ID. Implement, test and commit the change. Run `anvil-rs submit T001 --cmd "cargo test"` with the required checks, repeating `--cmd` as needed.
+For a small fix in a Rust project, reserve the file and name the required check.
 
-Arrange independent verification and review. Follow the project's `AGENTS.md` to open a pull request when authorized, wait for CI and approvals, resolve findings and merge the reviewed head. The [agent guide](skills/anvil/SKILL.md) covers refusals and updating a branch.
+```sh
+anvil-rs add "Fix the parser" --file src/parser.rs --check "cargo test" --claim
+```
+
+In the returned worktree, read `anvil-rs packet small:T001` using the actual task ID. Make the change, test and commit. Run `anvil-rs submit small:T001 --wait` there. Check the resulting status. A Hub submission sends evidence for independent review.
+
+For [planned work](docs/prd-template.md), have an authorized reviewer approve the current PRD before planning. Run `anvil-rs next` to preview available tasks or `anvil-rs claim` to take one. Follow the [agent guide](skills/anvil/SKILL.md) for independent verification, pull request review, CI and merge.
 
 ## Connect an agent
 
-Preview with `anvil-rs install codex --json`. Check the target paths, native commands and `server_spec`. To pin the server to this project, include `--pin-root` in both preview and write. Apply the default setup with `anvil-rs install codex --write`. Check the reported registration result. To undo this project's setup, run `anvil-rs install codex --rollback` from the same project and Rust home.
+Preview `anvil-rs install codex --json`. The [installation guide](docs/installation.md#connect-a-coding-agent-harness) covers setup and rollback for Codex, Claude Code, Pi and Antigravity.
 
-Replace `codex` with `claude-code`, `pi` or `antigravity` as needed. All four receive the same page from [skills/anvil/SKILL.md](skills/anvil/SKILL.md) in a marked block in the project's `CLAUDE.md` for Claude Code or `AGENTS.md` for the others. Use `--no-instructions` to skip that block.
+All four clients share 12 MCP tools.
 
-The Rust server registers as `anvil-rs`. The install record and lock live under `~/.anvil-rs` or the directory selected by `ANVIL_RS_HOME`. Backups of existing files use the suffix `.anvil-rs-bak`.
-
-The default Pi and Antigravity setups merge an MCP entry. Native delegation uses `--package` or `ANVIL_RS_PI_PACKAGE` for Pi and `--plugin-dir` or `ANVIL_RS_ANTIGRAVITY_PLUGIN` for Antigravity. The plugin must declare the name `anvil-rs` in `plugin.json`. Use a dedicated package or plugin. The installer ignores Python's package and plugin overrides.
-
-An identical repeat write skips unchanged files and previously successful native commands. The reported change count covers agent files and completed registrations. It does not check external tools for later edits. If a registration was removed outside Anvil, reconcile it with the agent before reinstalling. A missing executable leaves the native step pending. Restore the executable and repeat the write. Only a successful native registration permits automatic removal. If a command fails or is interrupted, check the agent for partial changes before retrying.
-
-## Small tasks
-
-In an initialized project, run `anvil-rs add "Fix the parser" --check "cargo test" --file src/parser.rs --claim`. Commit the fix in the returned checkout, then run `anvil-rs submit small:T001 --cmd "cargo test"` there, using the ID Anvil gave you.
-
-Use a direct check such as `cargo test`, `npm test`, `pytest` or `test -f output`. For a single commit, `git diff --check HEAD~1 HEAD` checks that commit for whitespace errors. For two revisions, use `HEAD~N HEAD` with a positive number and put any file paths after `--`. Join checks with `&&`.
-
-Direct checks support a limited set of commands and options. Examples include `make test`, `ruff check .` and `ctest --output-on-failure`. Anvil rejects common no-ops, inline environment assignments, shell expansions, pipelines and fallbacks. For a custom tool or unsupported options, put the command and its arguments in a project script such as `./scripts/check`. Invoke the script without arguments and have it exit nonzero on failure. The reviewer still needs to check what the script verifies.
-
-Anvil marks these tasks as unplanned. Omit `--claim` to leave the task ready. If another worker holds the file, the refusal includes the new task ID so you can claim it later. Ordinary PRD tasks still need approval.
-
-## MCP clients
-
-Run `anvil-rs mcp` over stdio. All clients get the same 12 MCP tools.
-
-- Use `add_task` for a small task with a required check and an optional immediate claim.
 - Inspect work with `status`, `list_tasks`, `get_task` and `get_packet`.
-- Use `claim`, `submit`, `apply`, `ask` and `release` to deliver a task. Run checks from the checkout returned by `claim`. Submission records its Git commit.
-- Use `parse_prd` and `show_prd` to register and inspect a PRD. Approve and plan through the CLI.
-
-To request a lease renewal with a packet, pass the task ID and a nested `renew` object containing the claim ID. For example, use `{"task_id":"T001","renew":{"claim_id":"CLM-A"}}`. An ordinary packet request leaves the lease unchanged.
-
-## Delivery principle
-
-Keep verified work moving. Coordinate conflicting changes, let independent tasks proceed in parallel and interrupt the owner only for decisions that need their authority. Every accepted task still needs evidence.
-
-If `T001` holds `src/parser.rs`, a competing claim for `T002` on that file returns `file_conflict`. An agent can still claim `T003` and edit `src/render.rs` while `T001` is under review.
-
-Compare delivery changes over the **same workload and period** using five measurements together — idle time (treating sustained idle time with eligible work as an incident to diagnose), owner interruptions, verified completions, regressions, and reopened defects — see [Measuring delivery](docs/architecture.md#measuring-delivery). A run that shortens elapsed time by skipping a required check reports the failed outcome (`evidence_gate_failed`) and rejects the apparent improvement.
-
-The [architecture guide](docs/architecture.md) defines all eight canonical [delivery terms](docs/architecture.md#delivery-terms) — [readiness](docs/architecture.md#readiness), [claim](docs/architecture.md#claim), [proof](docs/architecture.md#proof), [task completion](docs/architecture.md#task-completion), [integration](docs/architecture.md#integration), [closing review](docs/architecture.md#closing-review), [follow-up](docs/architecture.md#follow-up), and [verified resolution](docs/architecture.md#verified-resolution) — alongside the shipped [closing procedure](docs/architecture.md#closing-procedure) and [closing review setup guide](docs/closing-review.md) (`closing_reviewer` and `anvil-rs prd close`).
-
-## Workspace layout
-
-- `crates/anvil-core` defines validated IDs, normalized conflict paths, state transitions, strict evidence checks and bounded command verification. It uses canonical UTF-8 JSON, domain-separated SHA-256 hashes, strict Ed25519 verification and fail-closed trust lists.
-- `crates/anvil-store` locks `state.lock`, verifies the event and database heads and appends to `events.jsonl` before committing the SQLite WAL projection. The log supports deterministic replay.
-- `crates/anvil-actions` shares workspace, lease and review rules across the CLI, MCP and web clients.
-- `crates/anvil-remote` provides the hardened `hyper` + `tokio-rustls` Central Hub API v2 client (zero `reqwest` or `oauth2`, `#![forbid(unsafe_code)]`) powering opt-in satellite CLI and stdio MCP forwarding.
+- Register and inspect requirements with `parse_prd` and `show_prd`. Approve and plan through the CLI.
+- Coordinate changes with `add_task`, `claim`, `submit`, `apply`, `ask` and `release`.
 
 ## Development and verification
 
-Anvil State uses Rust 2024 (MSRV `1.89`, `resolver = "3"`, `unsafe_code = "forbid"`). Run `anvil-rs --help` for the 16 everyday commands and the separate administration list. See [AGENTS.md](AGENTS.md) for crate boundaries and the additional web and container checks.
+See the [crate map and local checks](docs/contributing.md), [delivery terms](docs/architecture.md#delivery-terms), [delivery measurements](docs/architecture.md#measuring-delivery) and [closing review setup](docs/closing-review.md). Follow [AGENTS.md](AGENTS.md) for web and container checks.
 
-```bash
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
+```sh
 cargo build --locked --release -p anvil-cli
 ./target/release/anvil-rs --version
 ```

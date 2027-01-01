@@ -143,6 +143,86 @@ pub fn validate_task_id_param<'a>(raw: &'a str, field: &str) -> Result<&'a str, 
     }
 }
 
+fn query_error<E: std::fmt::Display>(forbidden: &[&Path]) -> impl Fn(E) -> ApiError {
+    move |error| ApiError::bad_gateway("db_query_failed", error.to_string(), forbidden)
+}
+
+// Consume each row in query order without buffering another copy of a snapshot.
+// Preparation, parameter binding, iteration and decoding share one redaction policy.
+fn visit_rows(
+    conn: &Connection,
+    forbidden: &[&Path],
+    sql: &str,
+    params: impl rusqlite::Params,
+    mut visit: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
+) -> Result<(), ApiError> {
+    let mut statement = conn.prepare_cached(sql).map_err(query_error(forbidden))?;
+    let mut rows = statement.query(params).map_err(query_error(forbidden))?;
+    while let Some(row) = rows.next().map_err(query_error(forbidden))? {
+        visit(row).map_err(query_error(forbidden))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn row_failures_keep_the_database_error_contract() -> Result<(), Box<dyn std::error::Error>> {
+    let conn = Connection::open_in_memory()?;
+    let private = Path::new("private_repo");
+    for sql in [
+        "SELECT * FROM private_repo",                          // prepare
+        "SELECT ?1",                                           // bind
+        "SELECT abs(-9223372036854775808)",                    // step
+        "SELECT 1 UNION ALL SELECT 'invalid' AS private_repo", // decode after a valid row
+    ] {
+        let Err(error) = visit_rows(&conn, &[private], sql, [], |row| {
+            row.get::<_, i64>(0).map(drop)
+        }) else {
+            return Err(format!("expected query failure for {sql}").into());
+        };
+        assert_eq!(error.status, axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(error.code, "db_query_failed");
+        assert!(!error.message.contains("private_repo"));
+    }
+    Ok(())
+}
+
+fn event_frontier(
+    conn: &Connection,
+    forbidden: &[&Path],
+) -> Result<(u64, Option<String>), ApiError> {
+    let frontier: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT seq, event_id FROM events_index ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(query_error(forbidden))?;
+    Ok(match frontier {
+        Some((seq, id)) => (u64::try_from(seq).unwrap_or(0), Some(id)),
+        None => (0, None),
+    })
+}
+
+fn latest_evidence_by_task(
+    conn: &Connection,
+    forbidden: &[&Path],
+) -> Result<HashMap<String, u64>, ApiError> {
+    let mut latest = HashMap::new();
+    visit_rows(
+        conn,
+        forbidden,
+        "SELECT task_id, MAX(seq) FROM task_evidence GROUP BY task_id",
+        [],
+        |row| {
+            let seq: i64 = row.get(1)?;
+            latest.insert(row.get(0)?, u64::try_from(seq).unwrap_or(0));
+            Ok(())
+        },
+    )?;
+    Ok(latest)
+}
+
 /// Compute the live 64-hex board `snapshot.digest` inside a read-only SQLite connection,
 /// matching [`build_repository_snapshot_json_bytes`] byte-for-byte.
 pub fn compute_snapshot_digest_in_conn(
@@ -162,36 +242,8 @@ pub(crate) fn snapshot_stamp(
     forbidden: &[&Path],
     revision: &'static str,
 ) -> Result<SnapshotStamp, ApiError> {
-    let frontier: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT seq, event_id FROM events_index ORDER BY seq DESC LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-    let (last_event_seq, last_event_id) = match frontier {
-        Some((seq, id)) => (u64::try_from(seq).unwrap_or(0), Some(id)),
-        None => (0, None),
-    };
-
-    let mut latest_evidence_seq: HashMap<String, u64> = HashMap::new();
-    {
-        let mut stmt = conn
-            .prepare_cached("SELECT task_id, MAX(seq) FROM task_evidence GROUP BY task_id")
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-        let rows = stmt
-            .query_map([], |row| {
-                let seq: i64 = row.get(1)?;
-                Ok((row.get::<_, String>(0)?, u64::try_from(seq).unwrap_or(0)))
-            })
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-        for r in rows {
-            let (tid, seq) =
-                r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-            latest_evidence_seq.insert(tid, seq);
-        }
-    }
+    let (last_event_seq, last_event_id) = event_frontier(conn, forbidden)?;
+    let latest_evidence_seq = latest_evidence_by_task(conn, forbidden)?;
 
     let mut snap_hasher = Sha256::new();
     snap_hasher.update(b"anvil.v2.snapshot\0");
@@ -200,45 +252,41 @@ pub(crate) fn snapshot_stamp(
         snap_hasher.update(eid.as_bytes());
     }
 
-    let mut stmt = conn
-        .prepare_cached(&format!(
+    visit_rows(
+        conn,
+        forbidden,
+        &format!(
             "SELECT task_id, prd_id, title, status, updated_at, active_claim_id, {revision}
              FROM tasks ORDER BY prd_id, task_id"
-        ))
-        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                read_task_revision(row, 6)?,
-            ))
-        })
-        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-    for r in rows {
-        let (tid, pid, title, status, updated_at, active_claim, revision) =
-            r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-        let ev_seq = latest_evidence_seq.get(&tid).copied();
-        let ver = compute_task_version(
-            &tid,
-            &pid,
-            &title,
-            &status,
-            &updated_at,
-            active_claim.as_deref(),
-            revision,
-            ev_seq,
-        );
-        snap_hasher.update(ver.as_bytes());
-    }
+        ),
+        [],
+        |row| {
+            let tid: String = row.get(0)?;
+            let pid: String = row.get(1)?;
+            let title: String = row.get(2)?;
+            let status: String = row.get(3)?;
+            let updated_at: String = row.get(4)?;
+            let active_claim: Option<String> = row.get(5)?;
+            let revision = read_task_revision(row, 6)?;
+            let ev_seq = latest_evidence_seq.get(&tid).copied();
+            let ver = compute_task_version(
+                &tid,
+                &pid,
+                &title,
+                &status,
+                &updated_at,
+                active_claim.as_deref(),
+                revision,
+                ev_seq,
+            );
+            snap_hasher.update(ver.as_bytes());
+            Ok(())
+        },
+    )?;
     let event_id = last_event_id
         .map(anvil_core::EventId::new)
         .transpose()
-        .map_err(|error| ApiError::bad_gateway("db_query_failed", error.to_string(), forbidden))?;
+        .map_err(query_error(forbidden))?;
     Ok(SnapshotStamp {
         digest: hex::encode(snap_hasher.finalize()),
         head: (last_event_seq, event_id),
@@ -527,7 +575,7 @@ fn load_active_visible_labels(
             |_| Ok(true),
         )
         .optional()
-        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?
+        .map_err(query_error(forbidden))?
         .unwrap_or(false)
     } else {
         false
@@ -535,24 +583,23 @@ fn load_active_visible_labels(
     if !has_labels_table || landed {
         return Ok((Vec::new(), landed));
     }
-    let mut stmt = conn
-        .prepare_cached("SELECT seq, label FROM task_labels WHERE task_id = ?1 ORDER BY seq ASC")
-        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-    let rows = stmt
-        .query_map(params![stored_task_id], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })
-        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
     let mut entries = Vec::new();
     let mut dismiss_seq: Option<i64> = None;
-    for r in rows {
-        let (seq, label) =
-            r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-        if label == "owner:dismiss_label" {
-            dismiss_seq = Some(seq);
-        }
-        entries.push((seq, label));
-    }
+    visit_rows(
+        conn,
+        forbidden,
+        "SELECT seq, label FROM task_labels WHERE task_id = ?1 ORDER BY seq ASC",
+        params![stored_task_id],
+        |row| {
+            let seq: i64 = row.get(0)?;
+            let label: String = row.get(1)?;
+            if label == "owner:dismiss_label" {
+                dismiss_seq = Some(seq);
+            }
+            entries.push((seq, label));
+            Ok(())
+        },
+    )?;
     let mut active = Vec::new();
     let mut seen = HashSet::new();
     for (seq, label) in entries {
@@ -586,7 +633,7 @@ fn load_last_failing_output(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
-        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+        .map_err(query_error(forbidden))?;
     Ok(row.map(|(cmd, outcome, extract)| {
         let safe_cmd = sanitize_message(&cmd, forbidden);
         let safe_extract = sanitize_message(&extract, forbidden);
@@ -632,7 +679,7 @@ fn load_task_proof_summary(
             |_| Ok(true),
         )
         .optional()
-        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?
+        .map_err(query_error(forbidden))?
         .unwrap_or(false)
     } else {
         false
@@ -659,41 +706,18 @@ fn load_task_proof_summary(
              WHERE task_id = ?1
              ORDER BY event_seq ASC"
         };
-        let mut stmt = conn
-            .prepare_cached(check_sql)
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-        let rows = stmt
-            .query_map(params![stored_task_id], |r| {
-                Ok((
-                    r.get::<_, Option<String>>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<i32>>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, Option<i64>>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, Option<String>>(10)?,
-                ))
-            })
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-        for r in rows {
-            let (
-                commit_sha,
-                command,
-                outcome,
-                exit_code,
-                attempt_count_raw,
-                test_count_raw,
-                output_extract,
-                reused_from,
-                duration_ms_raw,
-                recorded_at,
-                host_id,
-            ) =
-                r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+        visit_rows(conn, forbidden, check_sql, params![stored_task_id], |row| {
+            let commit_sha: Option<String> = row.get(0)?;
+            let command: String = row.get(1)?;
+            let outcome: String = row.get(2)?;
+            let exit_code: Option<i32> = row.get(3)?;
+            let attempt_count_raw: i64 = row.get(4)?;
+            let test_count_raw: Option<i64> = row.get(5)?;
+            let output_extract: String = row.get(6)?;
+            let reused_from: Option<String> = row.get(7)?;
+            let duration_ms_raw: i64 = row.get(8)?;
+            let recorded_at: String = row.get(9)?;
+            let host_id: Option<String> = row.get(10)?;
             if let Some(sha) = commit_sha
                 .as_deref()
                 .map(str::trim)
@@ -735,7 +759,8 @@ fn load_task_proof_summary(
                     .filter(|s| !s.is_empty()),
                 recorded_at,
             });
-        }
+            Ok(())
+        })?;
     }
 
     let required_cmds: Vec<&str> = required_commands
@@ -764,40 +789,36 @@ fn load_task_proof_summary(
     let mut owner_decisions = Vec::new();
     let mut changed_tests_set = BTreeSet::new();
     if has_labels {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT seq, label, commit_sha, detail, replaced_check_old, replaced_check_new,
+        let mut raw_rows = Vec::new();
+        let mut dismiss_seq: Option<i64> = None;
+        visit_rows(
+            conn,
+            forbidden,
+            "SELECT seq, label, commit_sha, detail, replaced_check_old, replaced_check_new,
                         review_command, recorded_by, recorded_at
                  FROM task_labels
                  WHERE task_id = ?1
                  ORDER BY seq ASC",
-            )
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-        let rows = stmt
-            .query_map(params![stored_task_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                ))
-            })
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-        let mut raw_rows = Vec::new();
-        let mut dismiss_seq: Option<i64> = None;
-        for r in rows {
-            let row =
-                r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-            if row.1 == "owner:dismiss_label" {
-                dismiss_seq = Some(row.0);
-            }
-            raw_rows.push(row);
-        }
+            params![stored_task_id],
+            |row| {
+                let row = (
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                );
+                if row.1 == "owner:dismiss_label" {
+                    dismiss_seq = Some(row.0);
+                }
+                raw_rows.push(row);
+                Ok(())
+            },
+        )?;
         for (
             seq,
             label,
@@ -1762,7 +1783,7 @@ pub(crate) fn resolve_stored_task_id_with_owner(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &[]))?;
+        .map_err(query_error(&[]))?;
     Ok(found)
 }
 
@@ -2394,122 +2415,75 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
 
         let mut project_id = repo_clone.project_id.clone();
         let mut project_name = repo_clone.label.clone();
-        {
-            let mut stmt = conn
-                .prepare_cached("SELECT key, value FROM meta")
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            for r in rows {
-                let (k, v) = r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?;
-                if k == "project_id" {
-                    project_id = v;
-                } else if k == "name" {
-                    project_name = v;
-                }
+        visit_rows(conn, &forbidden, "SELECT key, value FROM meta", [], |row| {
+            let key: String = row.get(0)?;
+            let value: String = row.get(1)?;
+            match key.as_str() {
+                "project_id" => project_id = value,
+                "name" => project_name = value,
+                _ => (),
             }
-        }
+            Ok(())
+        })?;
 
         let small_owner = unplanned_owner(conn)?;
         let mut prds = Vec::new();
         let mut prd_approved_map: HashMap<String, bool> = HashMap::new();
-        {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT prd_id, title, status, content_sha256, revision, approved_revision,
+        visit_rows(
+            conn,
+            &forbidden,
+            "SELECT prd_id, title, status, content_sha256, revision, approved_revision,
                             created_at, updated_at
                      FROM prds ORDER BY prd_id",
-                )
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    let rev: i64 = row.get(4)?;
-                    let app_rev: Option<i64> = row.get(5)?;
-                    Ok(PrdBulkRow {
-                        prd_id: row.get(0)?,
-                        title: row.get(1)?,
-                        status: row.get(2)?,
-                        content_sha256: row.get(3)?,
-                        revision: u64::try_from(rev).unwrap_or(1),
-                        approved_revision: app_rev.and_then(|v| u64::try_from(v).ok()),
-                        created_at: row.get(6)?,
-                        updated_at: row.get(7)?,
-                    })
-                })
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            for r in rows {
-                let prd = r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?;
-                if small_owner.as_ref() == Some(&prd.prd_id) {
-                    continue;
+            [],
+            |row| {
+                let rev: i64 = row.get(4)?;
+                let app_rev: Option<i64> = row.get(5)?;
+                let prd = PrdBulkRow {
+                    prd_id: row.get(0)?,
+                    title: row.get(1)?,
+                    status: row.get(2)?,
+                    content_sha256: row.get(3)?,
+                    revision: u64::try_from(rev).unwrap_or(1),
+                    approved_revision: app_rev.and_then(|v| u64::try_from(v).ok()),
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
+                };
+                if small_owner.as_ref() != Some(&prd.prd_id) {
+                    prd_approved_map.insert(prd.prd_id.clone(), prd.status == "approved");
+                    prds.push(prd);
                 }
-                prd_approved_map.insert(prd.prd_id.clone(), prd.status == "approved");
-                prds.push(prd);
-            }
-        }
+                Ok(())
+            },
+        )?;
 
-        let tasks = {
-            let sql = TaskRow::select_sql(conn, "ORDER BY prd_id, task_id");
-            let mut stmt = conn
-                .prepare_cached(&sql)
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            stmt.query_map([], TaskRow::decode)
-                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?
-        };
+        let mut tasks = Vec::new();
+        visit_rows(
+            conn,
+            &forbidden,
+            &TaskRow::select_sql(conn, "ORDER BY prd_id, task_id"),
+            [],
+            |row| {
+                tasks.push(TaskRow::decode(row)?);
+                Ok(())
+            },
+        )?;
 
         let mut active_claims_by_task = HashMap::new();
-        {
-            let sql = ActiveClaimRow::select_sql(claim_host_sql(conn), "");
-            let mut stmt = conn
-                .prepare_cached(&sql)
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map([], |row| ActiveClaimRow::decode(row, &forbidden))
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            for r in rows {
-                let claim = r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?;
+        visit_rows(
+            conn,
+            &forbidden,
+            &ActiveClaimRow::select_sql(claim_host_sql(conn), ""),
+            [],
+            |row| {
+                let claim = ActiveClaimRow::decode(row, &forbidden)?;
                 active_claims_by_task.insert(claim.task_id.clone(), claim);
-            }
-        }
+                Ok(())
+            },
+        )?;
 
-        let mut latest_evidence_seq: HashMap<String, u64> = HashMap::new();
-        {
-            let mut stmt = conn
-                .prepare_cached("SELECT task_id, MAX(seq) FROM task_evidence GROUP BY task_id")
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    let seq: i64 = row.get(1)?;
-                    Ok((row.get::<_, String>(0)?, u64::try_from(seq).unwrap_or(0)))
-                })
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            for r in rows {
-                let (tid, seq) = r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?;
-                latest_evidence_seq.insert(tid, seq);
-            }
-        }
-
-        let frontier: Option<(i64, String)> = conn
-            .query_row(
-                "SELECT seq, event_id FROM events_index ORDER BY seq DESC LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-        let (last_event_seq, last_event_id) = match frontier {
-            Some((seq, id)) => (u64::try_from(seq).unwrap_or(0), Some(id)),
-            None => (0, None),
-        };
+        let latest_evidence_seq = latest_evidence_by_task(conn, &forbidden)?;
+        let (last_event_seq, last_event_id) = event_frontier(conn, &forbidden)?;
 
         // Extract features & parsed task metadata (feature_ref, priority) from managed PRD files
         // when present (zero extra queries; fast ENOENT skip when no managed markdown exists).
@@ -2929,7 +2903,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
         review_blockers_buf.push(b'}');
 
         let prereq_graph = anvil_store::prd_prerequisite_graph_on_conn(conn)
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            .map_err(query_error(&forbidden))?;
         let topo_pos: HashMap<&str, usize> = prereq_graph
             .topological_order
             .iter()
@@ -3409,7 +3383,7 @@ pub async fn build_prd_document(
                 },
             )
             .optional()
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            .map_err(query_error(&forbidden))?;
 
         let Some((stored_prd_id, title, status, content_sha256, rev, approved_rev)) = row else {
             return Err(ApiError::not_found(
@@ -4093,7 +4067,7 @@ fn sqlite_table_exists(
     )
     .optional()
     .map(|row| row.is_some())
-    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))
+    .map_err(query_error(forbidden))
 }
 
 /// Strictly read-only projection of owner-inbox closing findings (`R011`, `T107`) running on the
@@ -4123,10 +4097,10 @@ fn build_repo_closing_inbox_items(
     }
 
     let mut awaiting = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT f.review_id, f.finding_id, f.prd_id, f.title, f.user_impact,
+    visit_rows(
+        conn,
+        forbidden,
+        "SELECT f.review_id, f.finding_id, f.prd_id, f.title, f.user_impact,
                         f.test_command, f.test_commit_ref, f.linked_task_id, f.disputed_reason,
                         f.created_at
                  FROM closing_findings f
@@ -4134,32 +4108,23 @@ fn build_repo_closing_inbox_items(
                    ON r.review_id = f.review_id AND r.prd_id = f.prd_id
                  WHERE f.status = 'awaiting_owner' AND r.status != 'superseded'
                  ORDER BY f.event_seq ASC, f.finding_id ASC",
-            )
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(RawInboxFinding {
-                    review_id: r.get(0)?,
-                    finding_id: r.get(1)?,
-                    prd_id: r.get(2)?,
-                    title: r.get(3)?,
-                    user_impact: r.get(4)?,
-                    test_command: r.get(5)?,
-                    test_commit_ref: r.get(6)?,
-                    linked_task_id: r.get(7)?,
-                    disputed_reason: r.get(8)?,
-                    created_at: r.get(9)?,
-                })
-            })
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-        for row in rows {
-            awaiting.push(
-                row.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden)
-                })?,
-            );
-        }
-    }
+        [],
+        |row| {
+            awaiting.push(RawInboxFinding {
+                review_id: row.get(0)?,
+                finding_id: row.get(1)?,
+                prd_id: row.get(2)?,
+                title: row.get(3)?,
+                user_impact: row.get(4)?,
+                test_command: row.get(5)?,
+                test_commit_ref: row.get(6)?,
+                linked_task_id: row.get(7)?,
+                disputed_reason: row.get(8)?,
+                created_at: row.get(9)?,
+            });
+            Ok(())
+        },
+    )?;
 
     if awaiting.is_empty() {
         return Ok(Vec::new());
@@ -4167,9 +4132,10 @@ fn build_repo_closing_inbox_items(
 
     let mut latest_output: HashMap<(String, String), String> = HashMap::new();
     if sqlite_table_exists(conn, "closing_finding_tests", forbidden)? {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT t.review_id, t.finding_id, t.output_extract
+        visit_rows(
+            conn,
+            forbidden,
+            "SELECT t.review_id, t.finding_id, t.output_extract
                  FROM closing_finding_tests t
                  JOIN closing_findings f
                    ON f.review_id = t.review_id AND f.finding_id = t.finding_id
@@ -4177,24 +4143,17 @@ fn build_repo_closing_inbox_items(
                    ON r.review_id = f.review_id AND r.prd_id = f.prd_id
                  WHERE f.status = 'awaiting_owner' AND r.status != 'superseded'
                  ORDER BY t.seq ASC",
-            )
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-        for row in rows {
-            let (review_id, finding_id, output) = row
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-            if !output.trim().is_empty() {
-                latest_output.insert((review_id, finding_id), output);
-            }
-        }
+            [],
+            |row| {
+                let review_id: String = row.get(0)?;
+                let finding_id: String = row.get(1)?;
+                let output: String = row.get(2)?;
+                if !output.trim().is_empty() {
+                    latest_output.insert((review_id, finding_id), output);
+                }
+                Ok(())
+            },
+        )?;
     }
 
     let mut items = Vec::with_capacity(awaiting.len());
@@ -4259,39 +4218,17 @@ fn build_repo_question_inbox_items(
          WHERE q.answer IS NULL
          ORDER BY q.asked_at ASC, q.event_seq ASC, q.question_id ASC"
     };
-    let mut stmt = conn
-        .prepare_cached(question_sql)
-        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-    let rows = stmt
-        .query_map([], |r| {
-            let blocked_int: i64 = r.get(6)?;
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                blocked_int != 0,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, Option<String>>(8)?,
-            ))
-        })
-        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-
     let mut items = Vec::new();
-    for row in rows {
-        let (
-            question_id,
-            task_id,
-            asked_by,
-            asked_at,
-            question,
-            assumption,
-            blocked_task,
-            branch,
-            host_id,
-        ) = row.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+    visit_rows(conn, forbidden, question_sql, [], |row| {
+        let blocked_task = row.get::<_, i64>(6)? != 0;
+        let question_id: String = row.get(0)?;
+        let task_id: String = row.get(1)?;
+        let asked_by: String = row.get(2)?;
+        let asked_at: String = row.get(3)?;
+        let question: String = row.get(4)?;
+        let assumption: Option<String> = row.get(5)?;
+        let branch: Option<String> = row.get(7)?;
+        let host_id: Option<String> = row.get(8)?;
         let prd_id = task_id
             .split_once(':')
             .map_or_else(|| "default".to_owned(), |(prd, _)| prd.to_owned());
@@ -4315,7 +4252,8 @@ fn build_repo_question_inbox_items(
                 .map(|s| sanitize_message(s, forbidden))
                 .filter(|s| !s.is_empty()),
         });
-    }
+        Ok(())
+    })?;
     Ok(items)
 }
 
@@ -4374,36 +4312,22 @@ pub async fn build_inbox(
                 let small_owner = unplanned_owner(conn)?;
                 let mut prd_approved: HashMap<String, bool> = HashMap::new();
                 let mut prd_sources: Vec<(String, String)> = Vec::new();
-                {
-                    let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT prd_id, status, content_sha256 FROM prds ORDER BY prd_id",
-                        )
-                        .map_err(|e| {
-                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                        })?;
-                    let rows = stmt
-                        .query_map([], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, String>(2)?,
-                            ))
-                        })
-                        .map_err(|e| {
-                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                        })?;
-                    for r in rows {
-                        let (pid, status, content_digest) = r.map_err(|e| {
-                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                        })?;
-                        if small_owner.as_ref() == Some(&pid) {
-                            continue;
+                visit_rows(
+                    conn,
+                    &forbidden,
+                    "SELECT prd_id, status, content_sha256 FROM prds ORDER BY prd_id",
+                    [],
+                    |row| {
+                        let pid: String = row.get(0)?;
+                        let status: String = row.get(1)?;
+                        let content_digest: String = row.get(2)?;
+                        if small_owner.as_ref() != Some(&pid) {
+                            prd_approved.insert(pid.clone(), status == "approved");
+                            prd_sources.push((pid, content_digest));
                         }
-                        prd_approved.insert(pid.clone(), status == "approved");
-                        prd_sources.push((pid, content_digest));
-                    }
-                }
+                        Ok(())
+                    },
+                )?;
 
                 let mut repo_tasks = Vec::new();
                 let inbox_has_v03 = table_has_column(conn, "tasks", "revision");
@@ -4422,24 +4346,10 @@ pub async fn build_inbox(
                         "SELECT task_id, holder, NULL FROM claims
                          ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, generation DESC"
                     };
-                    let mut stmt = conn.prepare_cached(claim_sql).map_err(|e| {
-                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                    })?;
-                    let rows = stmt
-                        .query_map([], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, Option<String>>(2)?,
-                            ))
-                        })
-                        .map_err(|e| {
-                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                        })?;
-                    for r in rows {
-                        let (tid, holder, host_id) = r.map_err(|e| {
-                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                        })?;
+                    visit_rows(conn, &forbidden, claim_sql, [], |row| {
+                        let tid: String = row.get(0)?;
+                        let holder: String = row.get(1)?;
+                        let host_id: Option<String> = row.get(2)?;
                         latest_claim_by_task.entry(tid).or_insert_with(|| {
                             (
                                 sanitize_message(&holder, &forbidden),
@@ -4449,7 +4359,8 @@ pub async fn build_inbox(
                                     .filter(|s| !s.is_empty()),
                             )
                         });
-                    }
+                        Ok(())
+                    })?;
                 }
                 {
                     let where_clause = if inbox_has_labels {
@@ -4463,43 +4374,25 @@ pub async fn build_inbox(
                     } else {
                         "WHERE t.status IN ('needs_review', 'blocked')"
                     };
-                    let sql = match (inbox_has_v03, inbox_has_block_reason) {
-                        (true, true) => format!(
-                            "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
-                                    EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
-                                    t.priority, t.revision, t.status, t.block_reason
-                             FROM tasks t
-                             {where_clause}
-                             ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
-                        ),
-                        (true, false) => format!(
-                            "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
-                                    EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
-                                    t.priority, t.revision, t.status, NULL
-                             FROM tasks t
-                             {where_clause}
-                             ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
-                        ),
-                        (false, true) => format!(
-                            "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
-                                    EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
-                                    'medium', 1, t.status, t.block_reason
-                             FROM tasks t
-                             {where_clause}
-                             ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
-                        ),
-                        (false, false) => format!(
-                            "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
-                                    EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
-                                    'medium', 1, t.status, NULL
-                             FROM tasks t
-                             {where_clause}
-                             ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
-                        ),
+                    let priority_revision = if inbox_has_v03 {
+                        "t.priority, t.revision"
+                    } else {
+                        "'medium', 1"
                     };
-                    let mut stmt = conn.prepare_cached(&sql).map_err(|e| {
-                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                    })?;
+                    let block_reason = if inbox_has_block_reason {
+                        "t.block_reason"
+                    } else {
+                        "NULL"
+                    };
+                    let sql = format!(
+                        "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
+                                    EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
+                                    {priority_revision}, t.status, {block_reason}
+                             FROM tasks t
+                             {where_clause}
+                             ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
+                    );
+                    let mut stmt = conn.prepare_cached(&sql).map_err(query_error(&forbidden))?;
                     let rows = stmt
                         .query_map([], |r| {
                             let rev: i64 = r.get(6)?;
@@ -4515,9 +4408,7 @@ pub async fn build_inbox(
                                 r.get::<_, Option<String>>(8)?,
                             ))
                         })
-                        .map_err(|e| {
-                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                        })?;
+                        .map_err(query_error(&forbidden))?;
                     for r in rows {
                         let (
                             stored_id,
@@ -4529,9 +4420,7 @@ pub async fn build_inbox(
                             revision,
                             status,
                             raw_block_reason,
-                        ) = r.map_err(|e| {
-                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                        })?;
+                        ) = r.map_err(query_error(&forbidden))?;
                         let (active_labels, _landed) = load_active_visible_labels(
                             conn,
                             &stored_id,
@@ -4802,7 +4691,7 @@ pub async fn build_task_inspection(
             let task_sql = TaskRow::select_sql(conn, "WHERE task_id = ?1");
             let task_row = conn
                 .query_row(&task_sql, params![stored_task_id], TaskRow::decode)
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+                .map_err(query_error(&forbidden))?;
 
             let unplanned = small_owner.as_ref() == Some(&task_row.prd_id);
             let ready_allowed = unplanned || conn
@@ -4820,7 +4709,7 @@ pub async fn build_task_inspection(
                     ActiveClaimRow::decode(row, &forbidden)
                 })
                 .optional()
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+                .map_err(query_error(&forbidden))?;
 
             // Load claim metadata (holder, status, optional v0.3 branch, optional v0.7 host_id) ordered newest generation first.
             struct TaskClaimMeta {
@@ -4842,30 +4731,22 @@ pub async fn build_task_inspection(
                     "SELECT c.claim_id, c.holder, c.status, {branch}, {host_sql} FROM claims c
                      WHERE c.task_id = ?1 ORDER BY c.generation DESC"
                 );
-                let mut stmt = conn
-                    .prepare_cached(&sql)
-                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-                let rows = stmt
-                    .query_map(params![stored_task_id], |r| {
-                        Ok(TaskClaimMeta {
-                            claim_id: r.get(0)?,
-                            holder: r.get(1)?,
-                            status: r.get(2)?,
-                            branch: r.get(3)?,
-                            host_id: r.get(4)?,
-                        })
-                    })
-                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-                for r in rows {
-                    let cm = r.map_err(|e| {
-                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                    })?;
+                visit_rows(conn, &forbidden, &sql, params![stored_task_id], |row| {
+                    let cm = TaskClaimMeta {
+                        claim_id: row.get(0)?,
+                        holder: row.get(1)?,
+                        status: row.get(2)?,
+                        branch: row.get(3)?,
+                        host_id: row.get(4)?,
+                    };
                     claim_holder_by_id.insert(cm.claim_id.clone(), cm.holder.clone());
                     task_claims.push(cm);
-                }
+                    Ok(())
+                })?;
             }
 
             // Load all task_evidence rows for this task.
+            #[derive(Serialize)]
             struct RawEvidenceRow {
                 seq: i64,
                 claim_id: String,
@@ -4875,41 +4756,22 @@ pub async fn build_task_inspection(
                 recorded_at: String,
             }
             let mut raw_evidence_rows: Vec<RawEvidenceRow> = Vec::new();
-            let mut evidence_records: Vec<Value> = Vec::new();
-            {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT seq, claim_id, kind, proof_id, payload_json, recorded_at
+            visit_rows(
+                conn,
+                &forbidden,
+                "SELECT seq, claim_id, kind, proof_id, payload_json, recorded_at
                          FROM task_evidence WHERE task_id = ?1 ORDER BY seq ASC",
-                    )
-                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-                let rows = stmt
-                    .query_map(params![stored_task_id], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, String>(4)?,
-                            r.get::<_, String>(5)?,
-                        ))
-                    })
-                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-                for r in rows {
-                    let (seq, cid, kind, pid, payload_json, rec_at) = r.map_err(|e| {
-                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                    })?;
+                params![stored_task_id],
+                |row| {
+                    let seq: i64 = row.get(0)?;
+                    let cid: String = row.get(1)?;
+                    let kind: String = row.get(2)?;
+                    let pid: String = row.get(3)?;
+                    let payload_json: String = row.get(4)?;
+                    let rec_at: String = row.get(5)?;
                     let raw_payload: Value =
                         serde_json::from_str(&payload_json).unwrap_or_else(|_| json!({}));
                     let payload = sanitize_json_value(&raw_payload, &forbidden);
-                    evidence_records.push(json!({
-                        "seq": seq,
-                        "claim_id": cid,
-                        "kind": kind,
-                        "proof_id": pid,
-                        "payload": payload,
-                        "recorded_at": rec_at,
-                    }));
                     raw_evidence_rows.push(RawEvidenceRow {
                         seq,
                         claim_id: cid,
@@ -4918,8 +4780,9 @@ pub async fn build_task_inspection(
                         payload,
                         recorded_at: rec_at,
                     });
-                }
-            }
+                    Ok(())
+                },
+            )?;
 
             // Determine current attempt claim_id (active claim first, else newest evidence claim, else newest claim).
             let active_claim_id_ref = active_claim
@@ -4949,55 +4812,50 @@ pub async fn build_task_inspection(
                     "SELECT attempt_id, claim_id, command, exit_code, passed, duration_ms, recorded_at, NULL
                      FROM evidence_attempts WHERE task_id = ?1 ORDER BY seq ASC"
                 };
-                let mut stmt = conn
-                    .prepare_cached(attempt_sql)
-                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-                let rows = stmt
-                    .query_map(params![stored_task_id], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, i32>(3)?,
-                            r.get::<_, i64>(4)? != 0,
-                            r.get::<_, i64>(5)?,
-                            r.get::<_, String>(6)?,
-                            r.get::<_, Option<String>>(7)?,
-                        ))
-                    })
-                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-                for r in rows {
-                    let (aid, cid, cmd, exit_code, passed, dur, rec_at, host_id) = r.map_err(|e| {
-                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                    })?;
-                    let is_current = target_claim_id.as_deref() == Some(cid.as_str());
-                    if is_current && passed {
-                        passed_commands.insert(cmd.clone());
-                    }
-                    let mut att_obj = Map::new();
-                    att_obj.insert("attempt_id".to_owned(), Value::String(aid));
-                    att_obj.insert("claim_id".to_owned(), Value::String(cid));
-                    att_obj.insert(
-                        "command".to_owned(),
-                        Value::String(sanitize_message(&cmd, &forbidden)),
-                    );
-                    att_obj.insert("exit_code".to_owned(), json!(exit_code));
-                    att_obj.insert("passed".to_owned(), Value::Bool(passed));
-                    att_obj.insert("duration_ms".to_owned(), json!(dur));
-                    att_obj.insert("recorded_at".to_owned(), Value::String(rec_at));
-                    if let Some(hid) = host_id
-                        .as_deref()
-                        .map(|s| sanitize_message(s, &forbidden))
-                        .filter(|s| !s.is_empty())
-                    {
-                        att_obj.insert("host_id".to_owned(), Value::String(hid));
-                    }
-                    let att_val = Value::Object(att_obj);
-                    if is_current {
-                        current_attempts.push(att_val.clone());
-                    }
-                    attempts.push(att_val);
-                }
+                visit_rows(
+                    conn,
+                    &forbidden,
+                    attempt_sql,
+                    params![stored_task_id],
+                    |row| {
+                        let aid: String = row.get(0)?;
+                        let cid: String = row.get(1)?;
+                        let cmd: String = row.get(2)?;
+                        let exit_code: i32 = row.get(3)?;
+                        let passed = row.get::<_, i64>(4)? != 0;
+                        let dur: i64 = row.get(5)?;
+                        let rec_at: String = row.get(6)?;
+                        let host_id: Option<String> = row.get(7)?;
+                        let is_current = target_claim_id.as_deref() == Some(cid.as_str());
+                        if is_current && passed {
+                            passed_commands.insert(cmd.clone());
+                        }
+                        let mut att_obj = Map::new();
+                        att_obj.insert("attempt_id".to_owned(), Value::String(aid));
+                        att_obj.insert("claim_id".to_owned(), Value::String(cid));
+                        att_obj.insert(
+                            "command".to_owned(),
+                            Value::String(sanitize_message(&cmd, &forbidden)),
+                        );
+                        att_obj.insert("exit_code".to_owned(), json!(exit_code));
+                        att_obj.insert("passed".to_owned(), Value::Bool(passed));
+                        att_obj.insert("duration_ms".to_owned(), json!(dur));
+                        att_obj.insert("recorded_at".to_owned(), Value::String(rec_at));
+                        if let Some(hid) = host_id
+                            .as_deref()
+                            .map(|s| sanitize_message(s, &forbidden))
+                            .filter(|s| !s.is_empty())
+                        {
+                            att_obj.insert("host_id".to_owned(), Value::String(hid));
+                        }
+                        let att_val = Value::Object(att_obj);
+                        if is_current {
+                            current_attempts.push(att_val.clone());
+                        }
+                        attempts.push(att_val);
+                        Ok(())
+                    },
+                )?;
             }
 
             // Build top-level evidence summary (commands_run, files_changed, id, submitted_by, records)
@@ -5181,29 +5039,26 @@ pub async fn build_task_inspection(
             if files_changed.is_empty()
                 && let Some(ref ev_cid) = latest_ev_claim_id
             {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT files_touched_json FROM progress_entries
+                visit_rows(
+                    conn,
+                    &forbidden,
+                    "SELECT files_touched_json FROM progress_entries
                          WHERE task_id = ?1 AND claim_id = ?2 ORDER BY seq ASC",
-                    )
-                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-                let rows = stmt
-                    .query_map(params![stored_task_id, ev_cid], |r| r.get::<_, String>(0))
-                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-                for r in rows {
-                    let raw_json = r.map_err(|e| {
-                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                    })?;
-                    if let Ok(paths) = serde_json::from_str::<Vec<String>>(&raw_json) {
-                        for p in paths {
-                            push_unique_str(
-                                &mut files_changed,
-                                &mut files_seen,
-                                scrub_untruncated(&p, &forbidden),
-                            );
+                    params![stored_task_id, ev_cid],
+                    |row| {
+                        let raw_json: String = row.get(0)?;
+                        if let Ok(paths) = serde_json::from_str::<Vec<String>>(&raw_json) {
+                            for p in paths {
+                                push_unique_str(
+                                    &mut files_changed,
+                                    &mut files_seen,
+                                    scrub_untruncated(&p, &forbidden),
+                                );
+                            }
                         }
-                    }
-                }
+                        Ok(())
+                    },
+                )?;
             }
 
             let vc: VerificationContract =
@@ -5237,21 +5092,16 @@ pub async fn build_task_inspection(
                 serde_json::from_str(&task_row.depends_on_json).unwrap_or_default();
             let mut all_task_refs_owned: Vec<(String, String)> = Vec::new();
             if !raw_deps.is_empty() || task_row.status == "closed" {
-                let mut stmt = conn
-                    .prepare_cached("SELECT task_id, prd_id FROM tasks")
-                    .map_err(|e| {
-                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                    })?;
-                let rows = stmt
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                    .map_err(|e| {
-                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                    })?;
-                for r in rows {
-                    all_task_refs_owned.push(r.map_err(|e| {
-                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                    })?);
-                }
+                visit_rows(
+                    conn,
+                    &forbidden,
+                    "SELECT task_id, prd_id FROM tasks",
+                    [],
+                    |row| {
+                        all_task_refs_owned.push((row.get(0)?, row.get(1)?));
+                        Ok(())
+                    },
+                )?;
             }
             let insp_ref_map: HashMap<&str, (&str, &str)> = all_task_refs_owned
                 .iter()
@@ -5401,7 +5251,7 @@ pub async fn build_task_inspection(
             task_map.insert("created_at".to_owned(), Value::String(task_row.created_at));
             task_map.insert("updated_at".to_owned(), Value::String(task_row.updated_at));
 
-            let evidence = if evidence_records.is_empty() {
+            let evidence = if raw_evidence_rows.is_empty() {
                 None
             } else {
                 let submitted_by = latest_ev_claim_id
@@ -5423,30 +5273,21 @@ pub async fn build_task_inspection(
                 ev_map.insert("base_commit".to_owned(), json!(diff_proof_base));
                 ev_map.insert("commands_run".to_owned(), json!(commands_run));
                 ev_map.insert("files_changed".to_owned(), json!(files_changed));
-                ev_map.insert("records".to_owned(), Value::Array(evidence_records));
+                ev_map.insert("records".to_owned(), json!(raw_evidence_rows));
                 Some(ev_map)
             };
 
             let current_claim_meta = target_claim_id
                 .as_deref()
                 .and_then(|cid| task_claims.iter().find(|c| c.claim_id == cid));
-            let current_reviews_vals: Vec<Value> = current_reviews
-                .iter()
-                .cloned()
-                .map(Value::Object)
-                .collect();
-            let history_reviews_vals: Vec<Value> = history_reviews
-                .iter()
-                .cloned()
-                .map(Value::Object)
-                .collect();
+            let captured_attempts = attempts.len();
             let mut attempt_view = Map::new();
             attempt_view.insert(
                 "schema_id".to_owned(),
                 Value::String(anvil_core::ATTEMPT_VIEW_SCHEMA_ID.to_owned()),
             );
             attempt_view.insert("task_id".to_owned(), Value::String(stored_task_id.clone()));
-            attempt_view.insert("attempts".to_owned(), Value::Array(attempts.clone()));
+            attempt_view.insert("attempts".to_owned(), Value::Array(attempts));
             attempt_view.insert(
                 "current".to_owned(),
                 json!({
@@ -5458,13 +5299,13 @@ pub async fn build_task_inspection(
                         .map(|s| sanitize_message(s, &forbidden))
                         .filter(|s| !s.is_empty()),
                     "attempts": current_attempts,
-                    "reviews": current_reviews_vals,
+                    "reviews": current_reviews,
                 }),
             );
             attempt_view.insert(
                 "history".to_owned(),
                 json!({
-                    "reviews": history_reviews_vals,
+                    "reviews": history_reviews,
                 }),
             );
 
@@ -5511,7 +5352,7 @@ pub async fn build_task_inspection(
                 Value::Array(required_command_proofs),
             );
             evidence_preflight.insert("problems".to_owned(), json!(problems));
-            evidence_preflight.insert("captured_attempts".to_owned(), json!(attempts.len()));
+            evidence_preflight.insert("captured_attempts".to_owned(), json!(captured_attempts));
             evidence_preflight.insert("advisory_only".to_owned(), Value::Bool(true));
 
             let mut all_reviews = current_reviews;
@@ -6162,7 +6003,7 @@ pub async fn build_merge_check_with_git_bin(
                     |r| r.get::<_, Option<String>>(0),
                 )
                 .optional()
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?
+                .map_err(query_error(&forbidden))?
                 .flatten()
             } else {
                 None
@@ -6180,24 +6021,21 @@ pub async fn build_merge_check_with_git_bin(
                  WHERE status = 'active' AND task_id != ?1
                  ORDER BY claimed_at ASC, claim_id ASC"
             };
-            let mut stmt = conn
-                .prepare_cached(sibling_sql)
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map(params![stored_task_id], |r| {
-                    Ok(SiblingClaimRow {
-                        claim_id: r.get(0)?,
-                        task_id: r.get(1)?,
-                        holder: r.get(2)?,
-                        branch: r.get(3)?,
-                    })
-                })
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            for r in rows {
-                sibling_claims.push(r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?);
-            }
+            visit_rows(
+                conn,
+                &forbidden,
+                sibling_sql,
+                params![stored_task_id],
+                |row| {
+                    sibling_claims.push(SiblingClaimRow {
+                        claim_id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        holder: row.get(2)?,
+                        branch: row.get(3)?,
+                    });
+                    Ok(())
+                },
+            )?;
 
             Ok(MergeCheckDbContext {
                 stored_task_id,
@@ -6411,7 +6249,7 @@ pub async fn build_conflicts(
                     params![canon_pid, raw_pid],
                     |r| r.get(0),
                 )
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+                .map_err(query_error(&forbidden))?;
             if !exists {
                 return Err(ApiError::not_found(
                     "prd_not_found",
@@ -6422,21 +6260,16 @@ pub async fn build_conflicts(
 
         let mut active_task_ids: HashSet<String> = HashSet::new();
         let mut active_claims: Vec<ActiveClaimSummaryV2> = Vec::new();
-        {
-            let sql = ActiveClaimRow::select_sql(
+        visit_rows(
+            conn,
+            &forbidden,
+            &ActiveClaimRow::select_sql(
                 claim_host_sql(conn),
                 "ORDER BY c.claimed_at ASC, c.claim_id ASC",
-            );
-            let mut stmt = conn
-                .prepare_cached(&sql)
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map([], |row| ActiveClaimRow::decode(row, &forbidden))
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            for r in rows {
-                let c = r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?;
+            ),
+            [],
+            |row| {
+                let c = ActiveClaimRow::decode(row, &forbidden)?;
                 active_task_ids.insert(c.task_id.clone());
                 if prd_canonical
                     .as_deref()
@@ -6459,37 +6292,28 @@ pub async fn build_conflicts(
                         latest_progress_phase: c.telemetry.latest_progress_phase,
                     });
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
 
         // Aggregate declared conflict groups and shared conflict files across tasks.
         let mut group_tasks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut file_tasks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT task_id, prd_id, conflict_groups_json, conflict_files_json FROM tasks",
-                )
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            for r in rows {
-                let (tid, pid, groups_json, files_json) = r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?;
+        visit_rows(
+            conn,
+            &forbidden,
+            "SELECT task_id, prd_id, conflict_groups_json, conflict_files_json FROM tasks",
+            [],
+            |row| {
+                let tid: String = row.get(0)?;
+                let pid: String = row.get(1)?;
+                let groups_json: String = row.get(2)?;
+                let files_json: String = row.get(3)?;
                 if let Some(ref canon_p) = prd_canonical
                     && canon_p != &pid
                     && prd_opt.as_deref() != Some(pid.as_str())
                 {
-                    continue;
+                    return Ok(());
                 }
                 if let Ok(groups) = serde_json::from_str::<Vec<String>>(&groups_json) {
                     for g in groups {
@@ -6501,8 +6325,9 @@ pub async fn build_conflicts(
                         file_tasks.entry(f).or_default().insert(tid.clone());
                     }
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
 
         for (path, owners) in anvil_core::overlapping_path_owners(&file_tasks) {
             group_tasks.insert(format!("file:{path}"), owners);

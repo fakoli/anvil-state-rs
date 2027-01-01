@@ -108,6 +108,7 @@ dependencies = [
  "anvil-store",
  "clap",
  "libc",
+ "rustc_lexer",
  "serde",
  "serde-saphyr",
  "serde_json",

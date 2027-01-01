@@ -36,14 +36,42 @@ fn isolated_git_cmd(dir: &Path, home: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn init_disposable_git_repo(repo_dir: &Path, home: &Path) -> String {
-    fs::create_dir_all(repo_dir).unwrap();
+fn init_empty_git_repo(repo: &Path, home: &Path) {
+    fs::create_dir_all(repo).unwrap();
     fs::create_dir_all(home).unwrap();
-    isolated_git_cmd(repo_dir, home, &["init", "-q", "-b", "main"]);
-    fs::write(repo_dir.join("README.md"), "# Disposable test repo\n").unwrap();
-    isolated_git_cmd(repo_dir, home, &["add", "README.md"]);
-    isolated_git_cmd(repo_dir, home, &["commit", "-q", "-m", "initial commit"]);
-    isolated_git_cmd(repo_dir, home, &["rev-parse", "HEAD"])
+    isolated_git_cmd(repo, home, &["init", "-q", "-b", "main"]);
+}
+
+fn init_disposable_git_repo(repo: &Path, home: &Path) {
+    init_empty_git_repo(repo, home);
+    fs::write(repo.join("README.md"), "# Disposable test repo\n").unwrap();
+    commit_fixture(repo, home, "initial commit");
+}
+
+fn write_check(repo: &Path, name: &str, shell: &str, batch: &str) -> String {
+    let scripts = repo.join("scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    if cfg!(windows) {
+        fs::write(
+            scripts.join(format!("{name}.cmd")),
+            format!("@echo off\r\n{batch}\r\n"),
+        )
+        .unwrap();
+        return format!("scripts\\{name}.cmd");
+    }
+    let file = scripts.join(name);
+    fs::write(&file, format!("#!/bin/sh\nset -e\n{shell}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    format!("./scripts/{name}")
+}
+
+fn commit_fixture(repo: &Path, home: &Path, message: &str) {
+    isolated_git_cmd(repo, home, &["add", "-A"]);
+    isolated_git_cmd(repo, home, &["commit", "-qm", message]);
 }
 
 // Keep --cwd coverage distinct from selecting a checkout via current_dir.
@@ -225,7 +253,8 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     let repo_dir = root.path().join("repo");
     let state_dir = root.path().join("state");
     let cli = Cli::with_state(&repo_dir, &home_dir, &state_dir);
-    let base_sha = init_disposable_git_repo(&repo_dir, &home_dir);
+    init_disposable_git_repo(&repo_dir, &home_dir);
+    let base_sha = isolated_git_cmd(&repo_dir, &home_dir, &["rev-parse", "HEAD"]);
 
     // 1. Init + Status (all child processes isolated from caller repo/env)
     let init_json = cli.json(&["init", "--name", "CLI E2E", "--project-id", "cli-e2e"]);
@@ -418,7 +447,7 @@ fn t005_lifecycle_test_binary_isolated_from_clean_and_dirty_outer_repo_and_selec
     let outer_home = outer.path().join("outer-home");
     let outer_repo = outer.path().join("outer-repo");
     let outer_state = outer.path().join("outer-state");
-    let _outer_head = init_disposable_git_repo(&outer_repo, &outer_home);
+    init_disposable_git_repo(&outer_repo, &outer_home);
 
     Cli::with_state(&outer_repo, &outer_home, &outer_state).json(&[
         "init",
@@ -518,7 +547,7 @@ fn t005_dirty_claim_target_control_refuses_dirty_shared_tree_without_clean_devel
     let repo_dir = tmp.path().join("repo");
     let state_dir = tmp.path().join("state");
     let cli = Cli::with_state(&repo_dir, &home_dir, &state_dir);
-    let _base = init_disposable_git_repo(&repo_dir, &home_dir);
+    init_disposable_git_repo(&repo_dir, &home_dir);
 
     cli.json(&[
         "init",
@@ -566,6 +595,12 @@ fn t005_dirty_claim_target_control_refuses_dirty_shared_tree_without_clean_devel
         show_json["data"]["active_claim_id"].is_null(),
         "dirty claim refusal must not leave an active claim: {show_json}"
     );
+}
+
+fn parse_file<'a>(id: &'a str, file: &'a Path, options: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["prd", "parse", "--id", id, "--file", file.to_str().unwrap()];
+    args.extend_from_slice(options);
+    args
 }
 
 fn run_cli_with_env(
@@ -758,8 +793,6 @@ fn cli_smart_anvil_root_maps_repo_and_worktree_to_canonical_home_workspace() {
     let clone_b_parent = temp.path().join("parent-b");
     let repo_a = clone_a_parent.join("same-name");
     let repo_b = clone_b_parent.join("same-name");
-    fs::create_dir_all(&fake_home).unwrap();
-    fs::create_dir_all(&repo_a).unwrap();
     fs::create_dir_all(&repo_b).unwrap();
 
     // Initialize git repo in repo_a + linked worktree wt_a
@@ -2314,9 +2347,6 @@ fn cli_qualified_default_task_id_and_anvil_root_subdir_resolution() {
     let temp = tempfile::tempdir().unwrap();
     let fake_home = temp.path().join("home");
     let repo = temp.path().join("repo-sub");
-    fs::create_dir_all(&fake_home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-
     init_disposable_git_repo(&repo, &fake_home);
 
     let repo_sub = repo.join("crates").join("nested");
@@ -2381,9 +2411,6 @@ fn cli_linked_worktree_artifact_assertions_use_checkout_root() {
     let temp = tempfile::tempdir().unwrap();
     let fake_home = temp.path().join("home");
     let repo = temp.path().join("repo-wt");
-    fs::create_dir_all(&fake_home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-
     init_disposable_git_repo(&repo, &fake_home);
 
     // The wt-* prefix is reserved for Anvil-managed checkouts.
@@ -4039,54 +4066,19 @@ fn cli_tdd_v04_t001_isolated_rust_home_local_and_direct_state_guards_preserve_le
     fs::create_dir_all(&repo).unwrap();
 
     // Initialize real Git repo + linked worktree + nested subdir.
-    for args in [
-        &["init", "-b", "main"][..],
-        &["config", "user.name", "Anvil Test"][..],
-        &["config", "user.email", "test@example.test"][..],
-    ] {
-        assert!(
-            Command::new("git")
-                .args(args)
-                .current_dir(&repo)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-    }
+    init_empty_git_repo(&repo, &home_dir);
     fs::write(repo.join("README.md"), "# Project Alpha\n").unwrap();
-    assert!(
-        Command::new("git")
-            .args(["add", "."])
-            .current_dir(&repo)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .args(["-c", "commit.gpgsign=false", "commit", "-m", "initial"])
-            .current_dir(&repo)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .args([
-                "worktree",
-                "add",
-                "-b",
-                "feat/t001-wt",
-                wt.to_str().unwrap(),
-            ])
-            .current_dir(&repo)
-            .output()
-            .unwrap()
-            .status
-            .success()
+    commit_fixture(&repo, &home_dir, "initial");
+    isolated_git_cmd(
+        &repo,
+        &home_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/t001-wt",
+            wt.to_str().unwrap(),
+        ],
     );
     let repo_sub = repo.join("src").join("nested");
     let wt_sub = wt.join("src").join("nested");
@@ -4935,29 +4927,12 @@ fn claimed_submission() -> (tempfile::TempDir, std::path::PathBuf) {
     let state = root.path().join("state");
     Cli::state_only(&state).json(&["init", "--name", "Submission"]);
     seed_sourceless_task(&state, &["printf ok"]);
-    for args in [
-        &["init", "-b", "main"][..],
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.test",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "base",
-        ],
-    ] {
-        assert!(
-            Command::new("git")
-                .current_dir(root.path())
-                .args(args)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-    }
+    isolated_git_cmd(root.path(), root.path(), &["init", "-q", "-b", "main"]);
+    isolated_git_cmd(
+        root.path(),
+        root.path(),
+        &["commit", "--allow-empty", "-qm", "base"],
+    );
     let claim = Cli::state_only(&state).json(&["claim", "T001", "--actor", "author"]);
     let path = std::path::PathBuf::from(claim["data"]["worktree_path"].as_str().unwrap());
     (root, path)
@@ -5265,25 +5240,7 @@ fn submit_stops_between_commands_when_the_claimed_branch_changes() {
 fn unplanned_gate_ignores_unrelated_markdown_with_the_same_local_id() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
-    fs::create_dir_all(repo.join("scripts")).unwrap();
-    let (script_rel, check_cmd, script_body) = if cfg!(windows) {
-        (
-            "scripts/ok.cmd",
-            "scripts\\ok.cmd",
-            "@echo off\r\nexit /b 0\r\n",
-        )
-    } else {
-        ("scripts/ok", "./scripts/ok", "#!/bin/sh\nexit 0\n")
-    };
-    let script = repo.join(script_rel);
-    fs::write(&script, script_body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
-    }
+    let check_cmd = &write_check(repo, "ok", "exit 0", "exit /b 0");
     let call = |args: &[&str]| lease_command(repo, "worker", args, true)["data"].clone();
     let state = call(&["init"]);
     let added = call(&["add", "Standalone", "--check", check_cmd, "--claim"]);
@@ -6572,32 +6529,12 @@ fn f001_status_home_layout_recovers_interrupted_check_from_repo_root() {
     let tmp = tempfile::TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
     let cli = Cli::new(&repo, &home);
 
     // Initialize a real Git repo with one committed file.
-    for args in [
-        &["init", "-b", "main"][..],
-        &["config", "user.name", "Anvil Test"][..],
-        &["config", "user.email", "test@example.test"][..],
-    ] {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?} failed");
-    }
+    init_empty_git_repo(&repo, &home);
     fs::write(repo.join("check.txt"), "home-layout-ok\n").unwrap();
-    for args in [&["add", "-A"][..], &["commit", "-m", "initial commit"][..]] {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?} failed");
-    }
+    commit_fixture(&repo, &home, "initial commit");
     let snap = anvil_git::snapshot_clean_checkout(&repo).unwrap();
 
     // Initialize Anvil in Home layout (`state_dir` lives under `$HOME/.anvil-rs/workspaces/...`,
@@ -6664,49 +6601,26 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
     let tmp = tempfile::TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(repo.join("scripts")).unwrap();
     let home_s = home.to_str().unwrap();
     let cli = Cli::new(&repo, &home);
 
     let git = |dir: &Path, args: &[&str]| isolated_git_cmd(dir, &home, args);
 
-    git(&repo, &["init", "-q", "-b", "main"]);
+    init_empty_git_repo(&repo, &home);
     fs::write(repo.join("marker.txt"), "pass\n").unwrap();
-    let (check_rel, check_cmd, check_body, extra_rel, extra_cmd, extra_body) = if cfg!(windows) {
-        (
-            "scripts/check.cmd",
-            "scripts\\check.cmd",
-            "@echo off\r\nfindstr /c:\"pass\" marker.txt >nul\r\n",
-            "scripts/extra.cmd",
-            "scripts\\extra.cmd",
-            "@echo off\r\nif not exist extra.txt exit /b 1\r\nfindstr /c:\"extra\" extra.txt >nul\r\n",
-        )
-    } else {
-        (
-            "scripts/check",
-            "./scripts/check",
-            "#!/bin/sh\nset -e\ngrep -q pass marker.txt\n",
-            "scripts/extra",
-            "./scripts/extra",
-            "#!/bin/sh\nset -e\ngrep -q extra extra.txt\n",
-        )
-    };
-    let check_script = repo.join(check_rel);
-    fs::write(&check_script, check_body).unwrap();
-    let extra_script = repo.join(extra_rel);
-    fs::write(&extra_script, extra_body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for p in [&check_script, &extra_script] {
-            let mut perms = fs::metadata(p).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(p, perms).unwrap();
-        }
-    }
-    git(&repo, &["add", "marker.txt", check_rel, extra_rel]);
-    git(&repo, &["commit", "-q", "-m", "init"]);
+    let check_cmd = &write_check(
+        &repo,
+        "check",
+        "grep -q pass marker.txt",
+        r#"findstr /c:"pass" marker.txt"#,
+    );
+    let extra_cmd = &write_check(
+        &repo,
+        "extra",
+        "grep -q extra extra.txt",
+        "if not exist extra.txt exit /b 1\r\nfindstr /c:\"extra\" extra.txt",
+    );
+    commit_fixture(&repo, &home, "init");
 
     cli.as_actor("alice").json(&["init", "--name", "auto-cli"]);
 
@@ -6821,115 +6735,94 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
 
 #[test]
 fn t104_cli_detached_worker_survives_exit_and_wait_returns_final_result() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(repo.join("scripts")).unwrap();
-    let home_s = home.to_str().unwrap();
-    let cli = Cli::new(&repo, &home);
-
-    let git = |dir: &Path, args: &[&str]| isolated_git_cmd(dir, &home, args);
-
-    git(&repo, &["init", "-q", "-b", "main"]);
+    init_empty_git_repo(&repo, &home);
     fs::write(repo.join("marker.txt"), "pass\n").unwrap();
-    let (slow_rel, slow_cmd, slow_body) = if cfg!(windows) {
+    fs::write(repo.join(".gitignore"), "/started\n/resume\n").unwrap();
+
+    // The isolated check cannot finish until the test releases its own worktree.
+    let check = write_check(
+        &repo,
+        "slow_check",
+        r#"touch "$ANVIL_MAIN_REPO_DIR/started"
+polls=0
+until test -f "$ANVIL_MAIN_REPO_DIR/resume"; do
+    polls=$((polls + 1))
+    test "$polls" -lt 1000 || exit 1
+    sleep 0.01
+done
+grep -q pass marker.txt"#,
+        "echo ready > \"%ANVIL_MAIN_REPO_DIR%\\started\"\r\n\
+         for /L %%i in (1,1,10) do (\r\n\
+            if exist \"%ANVIL_MAIN_REPO_DIR%\\resume\" goto ready\r\n\
+            ping -n 2 127.0.0.1 >nul\r\n\
+         )\r\n\
+         exit /b 1\r\n\
+         :ready\r\n\
+         findstr /c:\"pass\" marker.txt",
+    );
+    commit_fixture(&repo, &home, "init slow check");
+    let cli = Cli::new(&repo, &home).as_actor("alice");
+    cli.json(&["init", "--name", "bg-cli"]);
+    let claim = |name: &str, file: &str| {
+        let added = cli.json(&["add", name, "--check", &check, "--file", file, "--claim"]);
+        let data = &added["data"];
         (
-            "scripts/slow_check.cmd",
-            "scripts\\slow_check.cmd",
-            "@echo off\r\nping -n 3 127.0.0.1 >nul\r\nfindstr /c:\"pass\" marker.txt >nul\r\n",
-        )
-    } else {
-        (
-            "scripts/slow_check",
-            "./scripts/slow_check",
-            "#!/bin/sh\nset -e\nsleep 2\ngrep -q pass marker.txt\n",
+            data["task_id"].as_str().unwrap().to_owned(),
+            PathBuf::from(data["worktree_path"].as_str().unwrap()),
         )
     };
-    let slow_script = repo.join(slow_rel);
-    fs::write(&slow_script, slow_body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&slow_script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&slow_script, perms).unwrap();
-    }
-    git(&repo, &["add", "marker.txt", slow_rel]);
-    git(&repo, &["commit", "-q", "-m", "init slow check"]);
+    let submit = |tree: &Path, args: &[&str]| {
+        Cli::new(tree, &home)
+            .as_actor("alice")
+            .command()
+            .with_env(&[("ANVIL_RS_SUBMIT_WAIT_SECS", "0")])
+            .json(args)
+    };
 
-    cli.as_actor("alice").json(&["init", "--name", "bg-cli"]);
-
-    // Task 1: without `--wait` and wait budget = 0s, returns `"still checking"` and detached worker
-    // finishes after CLI process exits without another call.
-    let j_add1 = cli.as_actor("alice").json(&[
-        "add",
-        "Slow background task",
-        "--check",
-        slow_cmd,
-        "--file",
-        "marker.txt",
-        "--claim",
-    ]);
-    let task1 = j_add1["data"]["task_id"].as_str().unwrap().to_owned();
-    let wt1 = std::path::PathBuf::from(j_add1["data"]["worktree_path"].as_str().unwrap());
-
-    let (ok_bg, j_bg, _, err_bg) = run_cli_with_env(
-        Some(&wt1),
-        &[
-            ("HOME", home_s),
-            ("ANVIL_ACTOR", "alice"),
-            ("ANVIL_RS_SUBMIT_WAIT_SECS", "0"),
-        ],
-        &["--json", "submit", &task1],
-    );
-    assert!(ok_bg, "background handoff failed: {j_bg} / {err_bg}");
-    assert_eq!(j_bg["data"]["still_checking"], true);
-    assert_eq!(j_bg["data"]["message"], "still checking");
-
-    // Wait for the detached child process to complete on its own without calling submit again.
-    let mut became_done = false;
-    for _ in 0..80 {
-        let (ok_s, j_s, _, _) = run_cli_with_env(
-            Some(&wt1),
-            &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-            &["--json", "show", &task1],
-        );
-        if ok_s && j_s["data"]["status"] == "done" {
-            became_done = true;
-            break;
+    let wait_for_check = |tree: &Path| {
+        let started = tree.join("started");
+        let start = Instant::now();
+        while !started.is_file() {
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "check did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+
+    // Confirm the detached check started without another CLI call to recover it.
+    let (task, tree) = claim("Slow background task", "marker.txt");
+    let handoff = submit(&tree, &["submit", &task]);
+    assert_eq!(handoff["data"]["still_checking"], true);
+    assert_eq!(handoff["data"]["message"], "still checking");
+    wait_for_check(&tree);
+    fs::write(tree.join("resume"), "").unwrap();
+    let client = Cli::new(&tree, &home).as_actor("alice");
+    let start = Instant::now();
+    while client.json(&["show", &task])["data"]["status"] != "done" {
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "detached worker did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(
-        became_done,
-        "detached worker must finish task1 after CLI process exits"
-    );
 
-    // Task 2: with `--wait` (and `--fresh` to bypass R004 reuse), CLI waits past budget and returns `done`.
-    let j_add2 = cli.as_actor("alice").json(&[
-        "add",
-        "Slow wait task",
-        "--check",
-        slow_cmd,
-        "--file",
-        "other.txt",
-        "--claim",
-    ]);
-    let task2 = j_add2["data"]["task_id"].as_str().unwrap().to_owned();
-    let wt2 = std::path::PathBuf::from(j_add2["data"]["worktree_path"].as_str().unwrap());
-
-    let (ok_wait, j_wait, _, err_wait) = run_cli_with_env(
-        Some(&wt2),
-        &[
-            ("HOME", home_s),
-            ("ANVIL_ACTOR", "alice"),
-            ("ANVIL_RS_SUBMIT_WAIT_SECS", "0"),
-        ],
-        &["--json", "submit", &task2, "--wait", "--fresh"],
-    );
-    assert!(ok_wait, "--wait submit failed: {j_wait} / {err_wait}");
-    assert_eq!(j_wait["data"]["status"], "done");
+    // A fresh check must actually run. With --wait the client must still be
+    // waiting for its reply when the check is blocked, even with a zero budget.
+    let (task, tree) = claim("Slow wait task", "other.txt");
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| submit(&tree, &["submit", &task, "--wait", "--fresh"]));
+        wait_for_check(&tree);
+        let blocked = !waiting.is_finished();
+        fs::write(tree.join("resume"), "").unwrap();
+        let result = waiting.join().unwrap();
+        assert!(blocked, "--wait must block until the fresh check completes");
+        assert_eq!(result["data"]["status"], "done");
+    });
 }
 
 #[test]
@@ -6937,58 +6830,17 @@ fn gap_trust_4_cli_release_blocked_apply_reject_reopen_landed_and_refuse_failed_
     let tmp = tempfile::TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
     let cli = Cli::new(&repo, &home);
 
-    for args in [
-        &["init", "-b", "main"][..],
-        &["config", "user.name", "Anvil Test"][..],
-        &["config", "user.email", "test@example.test"][..],
-    ] {
-        assert!(
-            Command::new("git")
-                .args(args)
-                .current_dir(&repo)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-    }
-    fs::create_dir_all(repo.join("scripts")).unwrap();
-    let (script_rel, check_cmd, script_body) = if cfg!(windows) {
-        (
-            "scripts/check.cmd",
-            "scripts\\check.cmd",
-            "@echo off\r\nfindstr /c:\"ok\" check.txt >nul\r\n",
-        )
-    } else {
-        (
-            "scripts/check",
-            "./scripts/check",
-            "#!/bin/sh\ngrep -q '^ok$' check.txt\n",
-        )
-    };
-    let script_path = repo.join(script_rel);
-    fs::write(&script_path, script_body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    init_empty_git_repo(&repo, &home);
+    let check_cmd = &write_check(
+        &repo,
+        "check",
+        "grep -q '^ok$' check.txt",
+        r#"findstr /c:"ok" check.txt"#,
+    );
     fs::write(repo.join("check.txt"), "fail\n").unwrap();
-    for args in [&["add", "-A"][..], &["commit", "-m", "initial"][..]] {
-        assert!(
-            Command::new("git")
-                .args(args)
-                .current_dir(&repo)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-    }
+    commit_fixture(&repo, &home, "initial");
 
     let j_init = cli.as_actor("alice").json(&["init"]);
     let state_dir = std::path::PathBuf::from(j_init["data"]["state_dir"].as_str().unwrap());
@@ -7044,17 +6896,7 @@ fn gap_trust_4_cli_release_blocked_apply_reject_reopen_landed_and_refuse_failed_
 
     // 3. Fix check -> submit -> done -> apply --landed -> show reports landed -> apply --reject -> ready.
     fs::write(wt2.join("check.txt"), "ok\n").unwrap();
-    for args in [&["add", "-A"][..], &["commit", "-m", "fix"][..]] {
-        assert!(
-            Command::new("git")
-                .args(args)
-                .current_dir(&wt2)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-    }
+    commit_fixture(&wt2, &home, "fix");
     let j_sub = Cli::new(&wt2, &home)
         .as_actor("alice")
         .json(&["submit", tid.as_str(), "--wait"]);
@@ -7286,15 +7128,7 @@ fn t008_cli_prd_draft_export_base_pairing_conflicts_compare_and_reconcile() {
     fs::write(&seed_file, &initial_md).unwrap();
 
     // 1. First submission for an absent ID exits 0 and creates draft rev 1.
-    let created = cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "alpha",
-        "--file",
-        seed_file.to_str().unwrap(),
-        "--expect-absent",
-    ]);
+    let created = cli.json(&parse_file("alpha", &seed_file, &["--expect-absent"]));
     assert_eq!(created["data"]["outcome"], "created");
     assert_eq!(created["data"]["revision"], 1);
     assert_eq!(created["data"]["status"], "draft");
@@ -7303,15 +7137,7 @@ fn t008_cli_prd_draft_export_base_pairing_conflicts_compare_and_reconcile() {
     let dup_file = tmp.path().join("dup.md");
     let dup_md = sample_prd_markdown("Duplicate Create Secret Prose");
     fs::write(&dup_file, &dup_md).unwrap();
-    let dup_err = cli.refused(&[
-        "prd",
-        "parse",
-        "--id",
-        "alpha",
-        "--file",
-        dup_file.to_str().unwrap(),
-        "--expect-absent",
-    ]);
+    let dup_err = cli.refused(&parse_file("alpha", &dup_file, &["--expect-absent"]));
     assert_eq!(dup_err["error"]["code"], "prd_already_exists");
     assert_eq!(dup_err["error"]["prd_id"], "PRD-alpha");
     assert_eq!(dup_err["error"]["current_revision"], 1);
@@ -7344,29 +7170,14 @@ fn t008_cli_prd_draft_export_base_pairing_conflicts_compare_and_reconcile() {
     let events_before = fs::read(state.join("events.jsonl")).unwrap();
     let edited_a = initial_md.replace("Build core module", "Build core module v2");
     fs::write(&draft_a, &edited_a).unwrap();
-    let cmp_json = cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "alpha",
-        "--file",
-        draft_a.to_str().unwrap(),
-        "--compare",
-    ]);
+    let cmp_json = cli.json(&parse_file("alpha", &draft_a, &["--compare"]));
     assert_eq!(cmp_json["data"]["submitted"], false);
     assert_eq!(cmp_json["data"]["base_matches_current"], true);
     assert_eq!(cmp_json["data"]["readiness"]["advisory_only"], true);
     assert_eq!(fs::read(state.join("events.jsonl")).unwrap(), events_before);
 
     // 5. Submit draft A -> rev 2, updates draft A's sidecar, leaves draft B's sidecar at rev 1.
-    let sub_a = cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "alpha",
-        "--file",
-        draft_a.to_str().unwrap(),
-    ]);
+    let sub_a = cli.json(&parse_file("alpha", &draft_a, &[]));
     assert_eq!(sub_a["data"]["outcome"], "revised");
     assert_eq!(sub_a["data"]["revision"], 2);
     let sidecar_b_raw =
@@ -7376,14 +7187,7 @@ fn t008_cli_prd_draft_export_base_pairing_conflicts_compare_and_reconcile() {
 
     // Unchanged resubmit on current base -> unchanged, 0 extra events.
     let events_after_rev2 = fs::read(state.join("events.jsonl")).unwrap();
-    let unch = cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "alpha",
-        "--file",
-        draft_a.to_str().unwrap(),
-    ]);
+    let unch = cli.json(&parse_file("alpha", &draft_a, &[]));
     assert_eq!(unch["data"]["outcome"], "unchanged");
     assert_eq!(unch["data"]["revision"], 2);
     assert_eq!(
@@ -7394,14 +7198,7 @@ fn t008_cli_prd_draft_export_base_pairing_conflicts_compare_and_reconcile() {
     // 6. Submitting stale draft B, an unbound file, or a wrongly scoped draft exits nonzero and preserves inputs.
     let edited_b = initial_md.replace("Write tests", "Write thorough tests B");
     fs::write(&draft_b, &edited_b).unwrap();
-    let stale_b = cli.refused(&[
-        "prd",
-        "parse",
-        "--id",
-        "alpha",
-        "--file",
-        draft_b.to_str().unwrap(),
-    ]);
+    let stale_b = cli.refused(&parse_file("alpha", &draft_b, &[]));
     assert_eq!(stale_b["error"]["code"], "stale_state");
     assert_eq!(stale_b["error"]["prd_id"], "PRD-alpha");
     assert_eq!(stale_b["error"]["expected_revision"], 1);
@@ -7413,48 +7210,18 @@ fn t008_cli_prd_draft_export_base_pairing_conflicts_compare_and_reconcile() {
     // Unbound file fails closed.
     let unbound = tmp.path().join("unbound.md");
     fs::write(&unbound, &edited_b).unwrap();
-    let unbound_err = cli.refused(&[
-        "prd",
-        "parse",
-        "--id",
-        "alpha",
-        "--file",
-        unbound.to_str().unwrap(),
-    ]);
+    let unbound_err = cli.refused(&parse_file("alpha", &unbound, &[]));
     assert_eq!(unbound_err["error"]["code"], "prd_already_exists");
 
     // Wrongly scoped draft (exported for alpha, submitted to beta) fails closed.
-    cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "beta",
-        "--file",
-        seed_file.to_str().unwrap(),
-        "--expect-absent",
-    ]);
-    let wrong_scope = cli.refused(&[
-        "prd",
-        "parse",
-        "--id",
-        "beta",
-        "--file",
-        draft_a.to_str().unwrap(),
-    ]);
+    cli.json(&parse_file("beta", &seed_file, &["--expect-absent"]));
+    let wrong_scope = cli.refused(&parse_file("beta", &draft_a, &[]));
     assert_eq!(wrong_scope["error"]["code"], "stale_state");
     assert_eq!(wrong_scope["error"]["prd_id"], "PRD-beta");
 
     // 7. Reconcile draft B explicitly -> records ZERO PRD revisions; an intervening change causes a fresh conflict.
     let events_before_reconcile = fs::read(state.join("events.jsonl")).unwrap();
-    let rec_json = cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "alpha",
-        "--file",
-        draft_b.to_str().unwrap(),
-        "--reconcile",
-    ]);
+    let rec_json = cli.json(&parse_file("alpha", &draft_b, &["--reconcile"]));
     assert_eq!(rec_json["data"]["outcome"], "reconciled");
     assert_eq!(rec_json["data"]["submitted"], false);
     assert_eq!(rec_json["data"]["reconciled_base_revision"], 2);
@@ -7466,47 +7233,18 @@ fn t008_cli_prd_draft_export_base_pairing_conflicts_compare_and_reconcile() {
     // Intervening prose-only edit from draft A advances alpha to rev 3.
     let prose_a = format!("{edited_a}\n## Problem Statement\n\nClarified summary prose.\n");
     fs::write(&draft_a, &prose_a).unwrap();
-    let intervene = cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "alpha",
-        "--file",
-        draft_a.to_str().unwrap(),
-    ]);
+    let intervene = cli.json(&parse_file("alpha", &draft_a, &[]));
     assert_eq!(intervene["data"]["revision"], 3);
 
     // Now draft B (reconciled to rev 2) MUST conflict again!
-    let fresh_conflict = cli.refused(&[
-        "prd",
-        "parse",
-        "--id",
-        "alpha",
-        "--file",
-        draft_b.to_str().unwrap(),
-    ]);
+    let fresh_conflict = cli.refused(&parse_file("alpha", &draft_b, &[]));
     assert_eq!(fresh_conflict["error"]["code"], "stale_state");
     assert_eq!(fresh_conflict["error"]["expected_revision"], 2);
     assert_eq!(fresh_conflict["error"]["current_revision"], 3);
 
     // Reconcile draft B again against rev 3, then submit -> rev 4!
-    cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "alpha",
-        "--file",
-        draft_b.to_str().unwrap(),
-        "--reconcile",
-    ]);
-    let final_json = cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "alpha",
-        "--file",
-        draft_b.to_str().unwrap(),
-    ]);
+    cli.json(&parse_file("alpha", &draft_b, &["--reconcile"]));
+    let final_json = cli.json(&parse_file("alpha", &draft_b, &[]));
     assert_eq!(final_json["data"]["revision"], 4);
 
     // Reopen & replay parity check.
@@ -7544,14 +7282,7 @@ fn t006_cli_decision_edits_protected_in_managed_and_explicit_file_modes() {
     );
     let seed = tmp.path().join("seed.md");
     fs::write(&seed, &with_oq).unwrap();
-    let created = cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "dec",
-        "--file",
-        seed.to_str().unwrap(),
-    ]);
+    let created = cli.json(&parse_file("dec", &seed, &[]));
     let managed_path = PathBuf::from(created["data"]["managed_prd_path"].as_str().unwrap());
 
     // --- Mode 1: Explicit `--file` decision edit race ---
@@ -7577,27 +7308,13 @@ fn t006_cli_decision_edits_protected_in_managed_and_explicit_file_modes() {
     // Competing writer commits rev 2 while keeping OQ001 open.
     let competing_md = with_oq.replace("Build core module", "Build core module (competing)");
     fs::write(&competing_draft, &competing_md).unwrap();
-    let comp_json = cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "dec",
-        "--file",
-        competing_draft.to_str().unwrap(),
-    ]);
+    let comp_json = cli.json(&parse_file("dec", &competing_draft, &[]));
     assert_eq!(comp_json["data"]["revision"], 2);
 
     // Operator resolves OQ001 in their stale draft and attempts to submit -> structured stale error.
     let operator_resolved = sample_prd_markdown("Decision Edit");
     fs::write(&operator_draft, &operator_resolved).unwrap();
-    let stale_err = cli.refused(&[
-        "prd",
-        "parse",
-        "--id",
-        "dec",
-        "--file",
-        operator_draft.to_str().unwrap(),
-    ]);
+    let stale_err = cli.refused(&parse_file("dec", &operator_draft, &[]));
     assert_eq!(stale_err["error"]["code"], "stale_state");
     assert_eq!(stale_err["error"]["expected_revision"], 1);
     assert_eq!(stale_err["error"]["current_revision"], 2);
@@ -7614,28 +7331,13 @@ fn t006_cli_decision_edits_protected_in_managed_and_explicit_file_modes() {
     );
 
     // Operator reads new rev 2, reconciles, applies resolution, and retries -> rev 3 with 0 open decisions.
-    cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "dec",
-        "--file",
-        operator_draft.to_str().unwrap(),
-        "--reconcile",
-    ]);
+    cli.json(&parse_file("dec", &operator_draft, &["--reconcile"]));
     let resolved_on_v2 = competing_md.replace(
         "\n## Open Questions\n\n- Which storage format should we use?\n",
         "\n## Decisions\n\n- D001: Use SQLite WAL.\n",
     );
     fs::write(&operator_draft, &resolved_on_v2).unwrap();
-    let v3_json = cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "dec",
-        "--file",
-        operator_draft.to_str().unwrap(),
-    ]);
+    let v3_json = cli.json(&parse_file("dec", &operator_draft, &[]));
     assert_eq!(v3_json["data"]["revision"], 3);
     let show_v3 = cli.json(&["prd", "show", "--id", "dec"]);
     assert_eq!(
@@ -7683,18 +7385,11 @@ fn t006_cli_decision_edits_protected_in_managed_and_explicit_file_modes() {
         .to_owned();
     let comp_v5 = with_oq2.replace("Build core module (competing)", "Build core module (v5)");
     fs::write(&competing_draft, &comp_v5).unwrap();
-    let v5_json = cli.json(&[
-        "prd",
-        "parse",
-        "--id",
+    let v5_json = cli.json(&parse_file(
         "dec",
-        "--file",
-        competing_draft.to_str().unwrap(),
-        "--base-revision",
-        "4",
-        "--base-digest",
-        &v4_sha,
-    ]);
+        &competing_draft,
+        &["--base-revision", "4", "--base-digest", &v4_sha],
+    ));
     assert_eq!(v5_json["data"]["revision"], 5);
 
     // Managed file submit using stale rev 4 sidecar fails closed with stale_state.
@@ -7735,15 +7430,7 @@ fn bpc04_review_regressions_export_compare_sidecar_flags_and_verified_show() {
     let seed = repo.join("seed.md");
     let v1_md = sample_prd_markdown("Review Regressions");
     fs::write(&seed, &v1_md).unwrap();
-    let v1_json = cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "reg",
-        "--file",
-        seed.to_str().unwrap(),
-        "--expect-absent",
-    ]);
+    let v1_json = cli.json(&parse_file("reg", &seed, &["--expect-absent"]));
     let v1_sha = v1_json["data"]["source_sha256"]
         .as_str()
         .unwrap()
@@ -7816,45 +7503,22 @@ fn bpc04_review_regressions_export_compare_sidecar_flags_and_verified_show() {
     fs::write(&malformed_draft, &v2_md).unwrap();
     fs::write(&malformed_sidecar, "{ not valid json").unwrap();
 
-    let cmp_bad = cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "reg",
-        "--file",
-        malformed_draft.to_str().unwrap(),
-        "--compare",
-    ]);
+    let cmp_bad = cli.json(&parse_file("reg", &malformed_draft, &["--compare"]));
     assert_eq!(cmp_bad["data"]["sidecar_status"], "malformed");
 
     // Explicit `--base-revision` + `--base-digest` succeeds despite malformed sidecar and overwrites it cleanly.
-    let exp_json = cli.json(&[
-        "prd",
-        "parse",
-        "--id",
+    let exp_json = cli.json(&parse_file(
         "reg",
-        "--file",
-        malformed_draft.to_str().unwrap(),
-        "--base-revision",
-        "1",
-        "--base-digest",
-        &v1_sha,
-    ]);
+        &malformed_draft,
+        &["--base-revision", "1", "--base-digest", &v1_sha],
+    ));
     assert_eq!(exp_json["data"]["revision"], 2);
 
     // Corrupt sidecar again, then recover with `--reconcile`.
     fs::write(&malformed_sidecar, "{ still broken").unwrap();
     let notices_path = state.join("notices.json");
     let notices_before = fs::read(&notices_path).ok();
-    let rec_bad = cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "reg",
-        "--file",
-        malformed_draft.to_str().unwrap(),
-        "--reconcile",
-    ]);
+    let rec_bad = cli.json(&parse_file("reg", &malformed_draft, &["--reconcile"]));
     assert_eq!(rec_bad["data"]["reconciled_base_revision"], 2);
     // F007: `--compare` and `--reconcile` must never create or mutate notices.json.
     assert_eq!(fs::read(&notices_path).ok(), notices_before);
@@ -7872,14 +7536,7 @@ fn bpc04_review_regressions_export_compare_sidecar_flags_and_verified_show() {
     .unwrap();
     let v3_md = format!("{v2_md}\n- Extra line for uppercase digest test.\n");
     fs::write(&malformed_draft, &v3_md).unwrap();
-    let v3_json = cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "reg",
-        "--file",
-        malformed_draft.to_str().unwrap(),
-    ]);
+    let v3_json = cli.json(&parse_file("reg", &malformed_draft, &[]));
     assert_eq!(v3_json["data"]["revision"], 3);
 
     // F004 symlink guard: symlinked `.anvil-base.json` still fails closed even with `--reconcile`.
@@ -7891,15 +7548,7 @@ fn bpc04_review_regressions_export_compare_sidecar_flags_and_verified_show() {
         let sym_sidecar = repo.join("sym-draft.md.anvil-base.json");
         fs::write(&sym_draft, &v3_md).unwrap();
         std::os::unix::fs::symlink(&target, &sym_sidecar).unwrap();
-        cli.refused(&[
-            "prd",
-            "parse",
-            "--id",
-            "reg",
-            "--file",
-            sym_draft.to_str().unwrap(),
-            "--reconcile",
-        ]);
+        cli.refused(&parse_file("reg", &sym_draft, &["--reconcile"]));
     }
 
     // F007: Mutually exclusive flags (`--compare --reconcile`, `--compare --base-revision`) rejected by clap.
@@ -7947,20 +7596,13 @@ fn t007_dotted_prd_id_end_to_end_and_unused_text_notices_in_parse_and_show() {
         ("HOME", home.to_str().unwrap()),
         ("ANVIL_WEB_AUTO_ENROLL", "0"),
     ];
+    let run = |args: &[&str]| {
+        let mut command = anvil_bin();
+        command.arg("--state-dir").arg(&state);
+        run_cli_command_with_env(command, Some(&repo), &env, args)
+    };
 
-    let (ok, _, stderr, _) = run_cli_with_env(
-        Some(&repo),
-        &env,
-        &[
-            "--state-dir",
-            state.to_str().unwrap(),
-            "init",
-            "--project-id",
-            "dotted-cli",
-            "--name",
-            "Dotted CLI",
-        ],
-    );
+    let (ok, _, _, stderr) = run(&["init", "--project-id", "dotted-cli", "--name", "Dotted CLI"]);
     assert!(ok, "init failed: {stderr}");
 
     let prd_md = "\
@@ -8006,40 +7648,28 @@ Introductory note before tasks.
 
     // Reject path-like / malformed dotted IDs before writing anything.
     for bad_id in ["../x", ".x", "x.", "a..b"] {
-        let (ok_bad, _, _, _) = run_cli_with_env(
-            Some(&repo),
-            &env,
-            &[
-                "--state-dir",
-                state.to_str().unwrap(),
-                "prd",
-                "parse",
-                "--id",
-                bad_id,
-                "--file",
-                prd_file.to_str().unwrap(),
-                "--json",
-            ],
-        );
+        let (ok_bad, _, _, _) = run(&[
+            "prd",
+            "parse",
+            "--id",
+            bad_id,
+            "--file",
+            prd_file.to_str().unwrap(),
+            "--json",
+        ]);
         assert!(!ok_bad, "malformed PRD id {bad_id:?} must be rejected");
     }
 
     // Parse dotted PRD ID and check managed filename + notices with exact 1-based line numbers.
-    let (ok, parse_json, stderr, _) = run_cli_with_env(
-        Some(&repo),
-        &env,
-        &[
-            "--state-dir",
-            state.to_str().unwrap(),
-            "prd",
-            "parse",
-            "--id",
-            "v0.5-cutover",
-            "--file",
-            prd_file.to_str().unwrap(),
-            "--json",
-        ],
-    );
+    let (ok, parse_json, _, stderr) = run(&[
+        "prd",
+        "parse",
+        "--id",
+        "v0.5-cutover",
+        "--file",
+        prd_file.to_str().unwrap(),
+        "--json",
+    ]);
     assert!(ok, "prd parse --id v0.5-cutover failed: {stderr}");
     let parse_data = &parse_json["data"];
     assert_eq!(parse_data["prd_id"].as_str(), Some("PRD-v0.5-cutover"));
@@ -8057,36 +7687,17 @@ Introductory note before tasks.
         3,
         "expected 3 intro notices: {parse_notices:?}"
     );
-    assert!(
-        parse_notices
-            .iter()
-            .any(|n| n["section"] == "requirements" && n["line"] == 13)
-    );
-    assert!(
-        parse_notices
-            .iter()
-            .any(|n| n["section"] == "features" && n["line"] == 19)
-    );
-    assert!(
-        parse_notices
-            .iter()
-            .any(|n| n["section"] == "tasks" && n["line"] == 27)
-    );
+    for (section, line) in [("requirements", 13), ("features", 19), ("tasks", 27)] {
+        assert!(
+            parse_notices
+                .iter()
+                .any(|notice| notice["section"] == section && notice["line"] == line),
+            "missing notice at {section}:{line}: {parse_notices:?}"
+        );
+    }
 
-    // `prd show` also surfaces the parse notices in both JSON and human output.
-    let (ok, show_json, stderr, _) = run_cli_with_env(
-        Some(&repo),
-        &env,
-        &[
-            "--state-dir",
-            state.to_str().unwrap(),
-            "prd",
-            "show",
-            "--id",
-            "v0.5-cutover",
-            "--json",
-        ],
-    );
+    // The show command also surfaces the parse notices in both JSON and human output.
+    let (ok, show_json, _, stderr) = run(&["prd", "show", "--id", "v0.5-cutover", "--json"]);
     assert!(ok, "prd show failed: {stderr}");
     let show_notices = show_json["data"]["parse_notices"]
         .as_array()
@@ -8098,18 +7709,7 @@ Introductory note before tasks.
     );
 
     // Human-readable `prd show` output also prints each notice with its 1-based line number (`F11`).
-    let (ok, _, show_human_stdout, show_human_err) = run_cli_with_env(
-        Some(&repo),
-        &env,
-        &[
-            "--state-dir",
-            state.to_str().unwrap(),
-            "prd",
-            "show",
-            "--id",
-            "v0.5-cutover",
-        ],
-    );
+    let (ok, _, show_human_stdout, show_human_err) = run(&["prd", "show", "--id", "v0.5-cutover"]);
     assert!(ok, "human prd show failed: {show_human_err}");
     assert!(
         show_human_stdout.contains("Notice [line 13, requirements]:")
@@ -8119,44 +7719,13 @@ Introductory note before tasks.
     );
 
     // Approve, plan, and inspect `v0.5-cutover:T001`.
-    let (ok, _, stderr, _) = run_cli_with_env(
-        Some(&repo),
-        &env,
-        &[
-            "--state-dir",
-            state.to_str().unwrap(),
-            "prd",
-            "approve",
-            "--id",
-            "v0.5-cutover",
-        ],
-    );
+    let (ok, _, _, stderr) = run(&["prd", "approve", "--id", "v0.5-cutover"]);
     assert!(ok, "prd approve failed: {stderr}");
 
-    let (ok, _, stderr, _) = run_cli_with_env(
-        Some(&repo),
-        &env,
-        &[
-            "--state-dir",
-            state.to_str().unwrap(),
-            "--prd",
-            "v0.5-cutover",
-            "plan",
-        ],
-    );
+    let (ok, _, _, stderr) = run(&["--prd", "v0.5-cutover", "plan"]);
     assert!(ok, "plan failed: {stderr}");
 
-    let (ok, task_json, stderr, _) = run_cli_with_env(
-        Some(&repo),
-        &env,
-        &[
-            "--state-dir",
-            state.to_str().unwrap(),
-            "show",
-            "v0.5-cutover:T001",
-            "--json",
-        ],
-    );
+    let (ok, task_json, _, stderr) = run(&["show", "v0.5-cutover:T001", "--json"]);
     assert!(ok, "show v0.5-cutover:T001 failed: {stderr}");
     assert_eq!(
         task_json["data"]["task_id"].as_str(),
@@ -8369,21 +7938,8 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
     let home = dir.path().join("home");
     let state = dir.path().join("state");
     let cli = Cli::with_state(&repo, &home, &state);
-    fs::create_dir_all(&repo).unwrap();
-    fs::create_dir_all(&home).unwrap();
-    for args in [
-        &["init", "-b", "main"][..],
-        &["config", "user.name", "Test"][..],
-        &["config", "user.email", "test@example.test"][..],
-        &["commit", "--allow-empty", "-m", "init"][..],
-    ] {
-        let st = Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .status()
-            .unwrap();
-        assert!(st.success(), "git {args:?} failed");
-    }
+    init_empty_git_repo(&repo, &home);
+    isolated_git_cmd(&repo, &home, &["commit", "--allow-empty", "-qm", "init"]);
 
     cli.json(&["init", "--name", "Prereq CLI"]);
 
@@ -8427,15 +7983,7 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
         ("mid", &mid_file),
         ("zeta", &zeta_file),
     ] {
-        let out = cli.json(&[
-            "prd",
-            "parse",
-            "--id",
-            id,
-            "--file",
-            file.to_str().unwrap(),
-            "--expect-absent",
-        ]);
+        let out = cli.json(&parse_file(id, file, &["--expect-absent"]));
         if id == "zeta" {
             zeta_sha = out["data"]["source_sha256"].as_str().unwrap().to_owned();
         }
@@ -8449,14 +7997,7 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
     )
     .unwrap();
     let events_before = fs::read(state.join("events.jsonl")).unwrap();
-    cli.refused(&[
-        "prd",
-        "parse",
-        "--id",
-        "self",
-        "--file",
-        self_file.to_str().unwrap(),
-    ]);
+    cli.refused(&parse_file("self", &self_file, &[]));
     assert_eq!(fs::read(state.join("events.jsonl")).unwrap(), events_before);
 
     // Cycle (zeta -> alpha -> mid -> zeta) rejected before publication without mutating state.
@@ -8466,18 +8007,11 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
         prd_doc("Zeta Cycle", "**Depends on PRDs:** alpha\n", "cargo test"),
     )
     .unwrap();
-    let cyc_err = cli.refused(&[
-        "prd",
-        "parse",
-        "--id",
+    let cyc_err = cli.refused(&parse_file(
         "zeta",
-        "--file",
-        cycle_file.to_str().unwrap(),
-        "--base-revision",
-        "1",
-        "--base-digest",
-        &zeta_sha,
-    ]);
+        &cycle_file,
+        &["--base-revision", "1", "--base-digest", &zeta_sha],
+    ));
     assert!(
         cyc_err.to_string().contains("PRD-zeta") && cyc_err.to_string().contains("PRD-alpha"),
         "cycle error must name cycle PRDs: {cyc_err}"
@@ -8720,7 +8254,7 @@ Verify approval refuses tasks whose checks cannot fail.
     for (id, check) in [("only-true", "true"), ("only-echo", "echo ok")] {
         let file = repo.join(format!("{id}.md"));
         fs::write(&file, make_prd(&format!("- `{check}`"))).unwrap();
-        cli.json(&["prd", "parse", "--id", id, "--file", file.to_str().unwrap()]);
+        cli.json(&parse_file(id, &file, &[]));
         let refusal = cli.refused(&["--actor", "lead", "prd", "approve", "--prd", id]);
         let detail = refusal["error"]["detail"].as_str().unwrap();
         assert!(detail.contains("T002"), "refusal must name T002: {refusal}");
@@ -8731,14 +8265,7 @@ Verify approval refuses tasks whose checks cannot fail.
     // 3. `true` AND a real test command (`cargo test`) -> `prd approve` accepts it!
     let mixed = repo.join("mixed.md");
     fs::write(&mixed, make_prd("- `true`\n- `cargo test`")).unwrap();
-    cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "mixed",
-        "--file",
-        mixed.to_str().unwrap(),
-    ]);
+    cli.json(&parse_file("mixed", &mixed, &[]));
     let a3 = cli.json(&["--actor", "lead", "prd", "approve", "--prd", "mixed"]);
     assert_eq!(a3["data"]["status"], "approved");
 }
@@ -8750,23 +8277,8 @@ fn t003_t004_cli_prd_approve_preview_and_plan_revision_apply() {
     let home = dir.path().join("home");
     let state = dir.path().join("state");
     let cli = Cli::with_state(&repo, &home, &state);
-    fs::create_dir_all(&repo).unwrap();
-    fs::create_dir_all(&home).unwrap();
-    for args in [
-        &["init", "-b", "main"][..],
-        &["config", "user.name", "Test"][..],
-        &["config", "user.email", "test@example.test"][..],
-        &["commit", "--allow-empty", "-m", "init"][..],
-    ] {
-        assert!(
-            Command::new("git")
-                .args(args)
-                .current_dir(&repo)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
+    init_empty_git_repo(&repo, &home);
+    isolated_git_cmd(&repo, &home, &["commit", "--allow-empty", "-qm", "init"]);
 
     cli.json(&["init", "--name", "Rev Apply CLI"]);
     let prd_file = repo.join("prd.md");
@@ -8931,8 +8443,6 @@ fn gap_plan_3_work_packet_includes_requirements_rationale_and_constraints() {
     let home = dir.path().join("home");
     let state = dir.path().join("state");
     let cli = Cli::with_state(&repo, &home, &state);
-    fs::create_dir_all(&repo).unwrap();
-    fs::create_dir_all(&home).unwrap();
     init_disposable_git_repo(&repo, &home);
 
     cli.json(&["init", "--name", "GapPlan3"]);
@@ -9022,12 +8532,9 @@ fn gap_plan_13_work_packet_carries_exact_commands_and_prior_review_findings() {
     let home = dir.path().join("home");
     let state = dir.path().join("state");
     let cli = Cli::with_state(&repo, &home, &state);
-    fs::create_dir_all(&repo).unwrap();
-    fs::create_dir_all(&home).unwrap();
-    init_disposable_git_repo(&repo, &home);
+    init_empty_git_repo(&repo, &home);
     fs::write(repo.join("README.md"), "# Gap PLAN-13\n").unwrap();
-    isolated_git_cmd(&repo, &home, &["add", "README.md"]);
-    isolated_git_cmd(&repo, &home, &["commit", "-m", "add readme"]);
+    commit_fixture(&repo, &home, "add readme");
 
     cli.json(&["init", "--name", "GapPlan13"]);
 
@@ -9111,12 +8618,9 @@ fn gap_plan_10_coverage_links_surface_uncovered_criterion_in_prd_show_packet_and
     let home = dir.path().join("home");
     let state = dir.path().join("state");
     let cli = Cli::with_state(&repo, &home, &state);
-    fs::create_dir_all(&repo).unwrap();
-    fs::create_dir_all(&home).unwrap();
-    init_disposable_git_repo(&repo, &home);
+    init_empty_git_repo(&repo, &home);
     fs::write(repo.join("README.md"), "# Gap PLAN-10\n").unwrap();
-    isolated_git_cmd(&repo, &home, &["add", "README.md"]);
-    isolated_git_cmd(&repo, &home, &["commit", "-m", "init"]);
+    commit_fixture(&repo, &home, "init");
 
     cli.json(&["init", "--name", "GapPlan10"]);
 
@@ -9206,14 +8710,7 @@ Link verification checks to acceptance criteria via `(covers ...)` annotations.
     let prd_unmarked = prd_with_marks.replace(" (covers 1, 2)", "");
     let prd_unmarked_file = repo.join("prd-unmarked.md");
     fs::write(&prd_unmarked_file, prd_unmarked).unwrap();
-    cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "unmarked",
-        "--file",
-        prd_unmarked_file.to_str().unwrap(),
-    ]);
+    cli.json(&parse_file("unmarked", &prd_unmarked_file, &[]));
 
     let s2_j = cli.json(&["prd", "show", "--id", "unmarked"]);
     assert_eq!(
@@ -9257,8 +8754,6 @@ fn gap_mkt_b_11_prd_show_warns_on_missing_test_file_and_unavailable_program_with
     let home = dir.path().join("home");
     let state = dir.path().join("state");
     let cli = Cli::with_state(&repo, &home, &state);
-    fs::create_dir_all(&repo).unwrap();
-    fs::create_dir_all(&home).unwrap();
     init_disposable_git_repo(&repo, &home);
     fs::create_dir_all(repo.join("tests/multi_file")).unwrap();
     fs::write(repo.join("tests/existing_test.py"), "def test_ok(): pass\n").unwrap();
@@ -9633,14 +9128,7 @@ Verify deterministic wave and stacked PR slice grouping.
     )
     .unwrap();
 
-    cli.json(&[
-        "prd",
-        "parse",
-        "--id",
-        "waves-test",
-        "--file",
-        prd_path.to_str().unwrap(),
-    ]);
+    cli.json(&parse_file("waves-test", &prd_path, &[]));
 
     cli.json(&["prd", "approve", "--id", "waves-test", "--force"]);
 
