@@ -53,6 +53,8 @@ TASK_HEADING_RE = re.compile(
     r"^ {0,3}###[ \t]+((?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}:)?T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})\b"
 )
 FENCE_RE = re.compile(r"^(?:`{3,}(?=[^`]*$)|~{3,})")
+RAW_BLOCK_RE = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?=[ \t>]|$)", re.IGNORECASE)
+LIST_ITEM_RE = re.compile(r"^( {0,3}(?:[-+*]|[0-9]{1,9}[.)]))( +|$)")
 CODE_OR_COMMENT_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|<!--.*?(?:-->|$)")
 BOLD_DEPS_RE = re.compile(r"^(\s*)\*\*Dependencies(?::\*\*|\*\*:)(.*)$", re.IGNORECASE)
 BULLET_RE = re.compile(r"^(\s*[-*+]\s+)(.*)$")
@@ -975,7 +977,7 @@ def rewrite_prd_carrying_unfinished(
     finished_bare: set[str],
     target_prd: str | None = None,
 ) -> tuple[str, int, int, list[tuple[str, str, str]]]:
-    """Filter the first Tasks section, keeping comments and fenced examples out of the scan."""
+    """Filter real task headings and dependencies in the first Tasks section."""
     lines = markdown.splitlines(keepends=True)
     output: list[str] = []
     cross_prd_deps: list[tuple[str, str, str]] = []
@@ -984,6 +986,8 @@ def rewrite_prd_carrying_unfinished(
     in_comment = False
     fence = ""
     nested_fence = False
+    raw_end = ""
+    item_indent = 0
     task_id = ""
     keep_block = True
     index = 0
@@ -994,14 +998,31 @@ def rewrite_prd_carrying_unfinished(
         newline = line[len(body):]
         heading = "" if in_comment else body
         prefix = ""
-        stripped = heading.lstrip()
-        indented = heading.startswith(("    ", "\t"))
+        expanded = heading.expandtabs(4)
+        stripped = expanded.lstrip()
+        indent = len(expanded) - len(stripped)
+        indented = indent >= 4
         # A list item can have a deeper fence, but it cannot hide the next root heading.
         if nested_fence and not indented and stripped.startswith("#"):
             fence = ""
+        # Blank lines can separate blocks in an item. Dedenting ends its scope.
+        if item_indent and stripped and indent < item_indent:
+            item_indent = 0
         if fence:
             if (nested_fence or not indented) and stripped.startswith(fence) and not stripped.lstrip(fence[0]).strip():
                 fence = ""
+            heading = body = ""
+        elif item_indent:
+            heading = body = ""
+        elif raw_end or (tag := RAW_BLOCK_RE.match(heading)):
+            raw_end = raw_end or f"</{tag[1].lower()}>"
+            if raw_end in heading.lower():
+                raw_end = ""
+            heading = body = ""
+        elif marker := LIST_ITEM_RE.match(expanded):
+            # Five or more spaces after the marker start indented code.
+            padding = len(marker[2])
+            item_indent = len(marker[1]) + (padding if 1 <= padding <= 4 else 1)
             heading = body = ""
         elif opening := FENCE_RE.match(stripped):
             fence = opening.group()

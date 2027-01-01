@@ -656,6 +656,25 @@ sys.exit(0)
     ~~~
 **Verification:**
 - `cargo test`
+
+<PRE class="markdown">
+### T001: Literal in a raw example
+**Dependencies:** T001
+</PRE>
+
+Keep the explanation after the raw example.
+
+- Example
+  ### T001: Literal under a list item
+  **Dependencies:** T001
+
+1. Another example
+
+   ## Notes
+   ### T001: Literal under a numbered item
+   **Dependencies:** T001
+
+Keep the explanation before the next task.
 """
         middle = task_block("T004: Middle", "medium", "Ready.", " T001, T002")
         last = task_block("T005: Last", "low", "Ready.", " T004")

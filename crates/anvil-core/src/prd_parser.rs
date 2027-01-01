@@ -1717,11 +1717,30 @@ fn byte_offset_to_line(line_starts: &[usize], offset: usize) -> usize {
     line_starts.partition_point(|&start| start <= offset).max(1)
 }
 
+// pulldown-cmark accepts mixed-case raw block openers but looks for lowercase
+// closers. Preserve source offsets and bytes when locating the next real task.
+fn structural_markdown(markdown: &str) -> std::borrow::Cow<'_, str> {
+    let mut text = std::borrow::Cow::Borrowed(markdown);
+    for (start, _) in markdown.match_indices("</") {
+        for close in ["</pre>", "</style>", "</script>", "</textarea>"] {
+            let end = start + close.len();
+            if let Some(tag) = markdown.get(start..end)
+                && tag != close
+                && tag.eq_ignore_ascii_case(close)
+            {
+                text.to_mut()[start..end].make_ascii_lowercase();
+            }
+        }
+    }
+    text
+}
+
 fn extract_root_atx_headings(markdown: &str, line_starts: &[usize]) -> Vec<RootHeading> {
     let mut out = Vec::new();
     let mut container_depth = 0usize;
+    let structure = structural_markdown(markdown);
 
-    for (event, range) in MdParser::new(markdown).into_offset_iter() {
+    for (event, range) in MdParser::new(&structure).into_offset_iter() {
         match event {
             MdEvent::Start(
                 Tag::BlockQuote(_) | Tag::List(_) | Tag::Item | Tag::CodeBlock(_) | Tag::HtmlBlock,
@@ -3218,6 +3237,38 @@ fn parse_features_section(
     out
 }
 
+// Match the same CommonMark containers that exclude example task headings.
+// Lists can include lazy continuations, so a flush-left field is still real.
+fn example_dependency_lines(
+    markdown: &str,
+    section: &H2Section<'_>,
+    line_starts: &[usize],
+) -> BTreeSet<usize> {
+    let body = structural_markdown(&markdown[section.body.clone()]);
+    let mut examples = BTreeSet::new();
+    let mut covered_until = 0;
+    for (event, range) in MdParser::new(&body).into_offset_iter() {
+        if range.start < covered_until {
+            continue;
+        }
+        let min_indent = match event {
+            MdEvent::Start(Tag::HtmlBlock) => 0,
+            MdEvent::Start(Tag::List(_)) => 2,
+            _ => continue,
+        };
+        covered_until = range.end;
+        let first_line = byte_offset_to_line(line_starts, section.body.start + range.start);
+        for (offset, line) in body[range].lines().enumerate() {
+            if leading_indent(line) >= min_indent
+                && strip_bold_field(line.trim(), "Dependencies").is_some()
+            {
+                examples.insert(first_line + offset);
+            }
+        }
+    }
+    examples
+}
+
 fn parse_tasks_section(
     markdown: &str,
     section: &H2Section<'_>,
@@ -3250,6 +3301,7 @@ fn parse_tasks_section(
 
     let mut tasks = Vec::new();
     let mut seen_task_ids: BTreeSet<TaskId> = BTreeSet::new();
+    let example_dependencies = example_dependency_lines(markdown, section, line_starts);
 
     for (idx, h3) in h3s.iter().enumerate() {
         let block_end = h3s.get(idx + 1).map_or(section_end, |next| next.start);
@@ -3447,7 +3499,9 @@ fn parse_tasks_section(
                 }
                 continue;
             }
-            if let Some(val) = strip_bold_field(trimmed, "Dependencies") {
+            if let Some(val) = strip_bold_field(trimmed, "Dependencies")
+                && !example_dependencies.contains(&line_no)
+            {
                 list_mode = ListMode::None;
                 for raw_dep in val.split(',') {
                     let dep = raw_dep.trim().trim_matches('`');
