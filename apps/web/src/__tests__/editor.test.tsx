@@ -16,6 +16,7 @@ import {
   makeSnapshot,
   makeTask,
   passiveSource,
+  pendingRequest,
 } from "./fixtures";
 
 function prdEditorProps() {
@@ -522,6 +523,52 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
       },
     };
   }
+
+  it.each(["task", "PRD", "PRD via palette"])("keeps the pending save when reselecting the same %s", async (target) => {
+    const task = target === "task";
+    const { client } = task ? await openTaskEditor() : await openPrdEditor();
+    const pending = pendingRequest<void>();
+    const saveTask = client.reviseTask.bind(client);
+    const savePrd = client.revisePrd.bind(client);
+    const revise = task
+      ? vi.spyOn(client, "reviseTask").mockImplementation((...args) => pending.promise.then(() => saveTask(...args)))
+      : vi.spyOn(client, "revisePrd").mockImplementation((...args) => pending.promise.then(() => savePrd(...args)));
+    const label = task ? "Title" : "PRD markdown document";
+    fireEvent.change(screen.getByLabelText(label), { target: { value: "Updated text" } });
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    expect(revise).toHaveBeenCalledTimes(1);
+    const viaPalette = target === "PRD via palette";
+    if (viaPalette) fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const reselect = viaPalette
+      ? screen.getByRole("option", { name: /Edit PRD: Alpha Spec/ })
+      : screen.getByRole("button", { name: task ? /T001/ : "Edit PRD" });
+    await act(async () => { fireEvent.click(reselect); });
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    expect(revise).toHaveBeenCalledTimes(1);
+    await act(async () => pending.resolve());
+    expect(await screen.findByText("v2", { selector: ".right-editor-header .rev-pill" })).toBeTruthy();
+    expect(screen.getByLabelText<HTMLInputElement | HTMLTextAreaElement>(label).value).toBe("Updated text");
+    expect(screen.queryByText("Unsaved draft")).toBeNull();
+  });
+
+  it("keeps the newly selected PRD editable when a previous task save finishes", async () => {
+    const { client, titleInput } = await openTaskEditor();
+    const pending = pendingRequest<TaskInspectionResponseV2>();
+    vi.spyOn(client, "reviseTask").mockReturnValue(pending.promise);
+    vi.spyOn(client, "getPrdDocument").mockResolvedValue(makePrd({ markdown: "# Spec" }));
+    fireEvent.change(titleInput, { target: { value: "New task title" } });
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    expect(client.reviseTask).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Edit PRD" }));
+    const field = await screen.findByLabelText<HTMLTextAreaElement>("PRD markdown document");
+    expect(field.disabled).toBe(false);
+    fireEvent.change(field, { target: { value: "# Edited" } });
+    await act(async () => pending.resolve(makeInspection({
+      revision: 2, task: { unplanned: false, title: "New task title" },
+    })));
+    expect(screen.getByLabelText<HTMLTextAreaElement>("PRD markdown document").value).toBe("# Edited");
+    expect(screen.getByText("Unsaved draft")).toBeTruthy();
+  });
 
   it("does not submit old PRD content when a clean editor refreshes", async () => {
     const { updateServer, reviseBodies } = await openPrdEditor();
