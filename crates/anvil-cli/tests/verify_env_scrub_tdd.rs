@@ -4,10 +4,14 @@
 //! test-runner and shell injection environment variables (such as `PYTEST_ADDOPTS=--co`)
 //! across `anvil-rs submit`.
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use tempfile::TempDir;
 
-use serde_json::Value;
+#[path = "support/command.rs"]
+pub mod command;
+use command::{CliCommand, isolated_command};
 
 const PRD_MD: &str = r#"# Project: Env Scrub Regression
 
@@ -67,39 +71,105 @@ Verify tests actually execute assertions.
 - `pytest -q tests/test_fail.py`
 "#;
 
-fn anvil_bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_anvil-rs"))
+const SUBMIT_PYTEST: &[&str] = &[
+    "--actor",
+    "builder-a",
+    "submit",
+    "T001",
+    "--cmd",
+    "pytest -q tests/test_fail.py",
+    "--diff-file",
+    "src/app.py",
+];
+
+struct VerificationWorkspace {
+    root: TempDir,
+    repo: PathBuf,
+    shim_bin: PathBuf,
 }
 
-fn run_cli(
-    state_dir: &Path,
-    cwd: &Path,
-    args: &[&str],
-    extra_env: &[(&str, &str)],
-) -> (bool, Value) {
-    let mut cmd = anvil_bin();
-    cmd.current_dir(cwd)
-        .arg("--state-dir")
-        .arg(state_dir)
-        .arg("--cwd")
-        .arg(cwd)
-        .arg("--json")
-        .args(args);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
+impl VerificationWorkspace {
+    fn new(project: &str, prd: &str, test_file: &str, test_body: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let shim_bin = root.path().join("shim-bin");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        fs::create_dir_all(&shim_bin).unwrap();
+        fs::write(repo.join("src/app.py"), "x = 1\n").unwrap();
+        fs::write(repo.join("tests").join(test_file), test_body).unwrap();
+        fs::write(repo.join("prd.md"), prd).unwrap();
+        let workspace = Self {
+            root,
+            repo,
+            shim_bin,
+        };
+        for args in [
+            &["init", "--name", project][..],
+            &["prd", "parse"],
+            &["prd", "approve"],
+            &["plan"],
+            &["--actor", "builder-a", "claim", "T001"],
+        ] {
+            workspace.cli().json(args);
+        }
+        workspace
     }
-    let output = cmd.output().expect("spawn anvil-rs");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let raw = if !stdout.trim().is_empty() {
-        stdout.trim()
-    } else {
-        stderr.trim()
+
+    fn failing_pytest(project: &str) -> Self {
+        Self::new(
+            project,
+            PRD_MD,
+            "test_fail.py",
+            "def test_fail():\n    assert False\n",
+        )
+    }
+
+    fn cli(&self) -> Command {
+        let mut cmd =
+            isolated_command(env!("CARGO_BIN_EXE_anvil-rs"), &self.repo, self.root.path());
+        cmd.arg("--state-dir")
+            .arg(self.root.path().join("state"))
+            .arg("--cwd")
+            .arg(&self.repo);
+        cmd
+    }
+
+    fn with_shim(&self) -> Command {
+        let original = std::env::var_os("PATH").unwrap_or_else(|| {
+            if cfg!(windows) {
+                "".into()
+            } else {
+                "/usr/bin:/bin".into()
+            }
+        });
+        let paths = std::iter::once(self.shim_bin.clone()).chain(std::env::split_paths(&original));
+        let mut cmd = self.cli();
+        cmd.env("PATH", std::env::join_paths(paths).unwrap());
+        cmd
+    }
+}
+
+fn assert_scrubbed_submit(write_shim: fn(&Path)) {
+    let workspace = VerificationWorkspace::failing_pytest("EnvScrub");
+    write_shim(&workspace.shim_bin);
+    let poisoned_cli = || {
+        let mut cmd = workspace.with_shim();
+        cmd.env("PYTEST_ADDOPTS", "--co")
+            .env("PYTEST_PLUGINS", "evil_plugin")
+            .env("NODE_OPTIONS", "--require=/tmp/evil.js")
+            .env("GIT_CONFIG_GLOBAL", "/tmp/evil.gitconfig");
+        #[cfg(unix)]
+        cmd.env("BASH_ENV", "/tmp/evil.sh");
+        cmd
     };
-    let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|e| {
-        panic!("expected JSON from anvil-rs {args:?}: {e}\nstdout: {stdout}\nstderr: {stderr}")
-    });
-    (output.status.success(), parsed)
+
+    let failed = poisoned_cli().refused(SUBMIT_PYTEST);
+    assert_eq!(failed["error"]["code"], "evidence_gate_failed", "{failed}");
+
+    // A genuine pass must still succeed with exactly the same poisoned environment.
+    fs::write(workspace.repo.join(".pass_tests"), "ok\n").unwrap();
+    poisoned_cli().json(SUBMIT_PYTEST);
 }
 
 /// Distinguishes a fixture that recorded all expected PIDs before timeout from an
@@ -202,10 +272,9 @@ mod unix_tests {
     use std::path::Path;
     use std::process::Command;
 
-    use super::{PRD_MD, run_cli};
+    use super::{CliCommand, SUBMIT_PYTEST, VerificationWorkspace, assert_scrubbed_submit};
 
     fn write_pytest_shim(bin_dir: &Path) {
-        fs::create_dir_all(bin_dir).unwrap();
         let shim = bin_dir.join("pytest");
         // Mirrors pytest's `--co` behavior: if `.pass_tests` is absent (failing test) AND
         // `PYTEST_ADDOPTS` leaks `--co`/`--collect-only`, exit 0 (simulating the bypass);
@@ -232,94 +301,7 @@ exit 1
 
     #[test]
     fn cli_submit_rejects_failing_test_under_poisoned_pytest_addopts() {
-        let root = tempfile::tempdir().unwrap();
-        let state_dir = root.path().join("state");
-        let work_dir = root.path().join("repo");
-        let shim_bin = root.path().join("shim-bin");
-
-        fs::create_dir_all(work_dir.join("src")).unwrap();
-        fs::create_dir_all(work_dir.join("tests")).unwrap();
-        fs::write(work_dir.join("src/app.py"), "x = 1\n").unwrap();
-        fs::write(
-            work_dir.join("tests/test_fail.py"),
-            "def test_fail():\n    assert False\n",
-        )
-        .unwrap();
-        fs::write(work_dir.join("prd.md"), PRD_MD).unwrap();
-        write_pytest_shim(&shim_bin);
-
-        let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
-        let shim_path = format!("{}:{orig_path}", shim_bin.display());
-
-        // Bootstrap project -> parse -> approve -> plan -> claim
-        let (ok, _) = run_cli(&state_dir, &work_dir, &["init", "--name", "EnvScrub"], &[]);
-        assert!(ok);
-        let (ok, _) = run_cli(&state_dir, &work_dir, &["prd", "parse"], &[]);
-        assert!(ok);
-        let (ok, _) = run_cli(&state_dir, &work_dir, &["prd", "approve"], &[]);
-        assert!(ok);
-        let (ok, _) = run_cli(&state_dir, &work_dir, &["plan"], &[]);
-        assert!(ok);
-        let (ok, _) = run_cli(
-            &state_dir,
-            &work_dir,
-            &["--actor", "builder-a", "claim", "T001"],
-            &[],
-        );
-        assert!(ok);
-
-        let poisoned_env = [
-            ("PATH", shim_path.as_str()),
-            ("PYTEST_ADDOPTS", "--co"),
-            ("PYTEST_PLUGINS", "evil_plugin"),
-            ("NODE_OPTIONS", "--require=/tmp/evil.js"),
-            ("BASH_ENV", "/tmp/evil.sh"),
-            ("GIT_CONFIG_GLOBAL", "/tmp/evil.gitconfig"),
-        ];
-
-        // 1. Failing test + PYTEST_ADDOPTS=--co -> `anvil-rs submit` MUST exit non-zero!
-        let (submit_ok, submit_json) = run_cli(
-            &state_dir,
-            &work_dir,
-            &[
-                "--actor",
-                "builder-a",
-                "submit",
-                "T001",
-                "--cmd",
-                "pytest -q tests/test_fail.py",
-                "--diff-file",
-                "src/app.py",
-            ],
-            &poisoned_env,
-        );
-        assert!(
-            !submit_ok,
-            "anvil-rs submit MUST fail closed when PYTEST_ADDOPTS=--co is inherited against a failing test: {submit_json}"
-        );
-        assert_eq!(submit_json["ok"], false);
-
-        // 2. When the test genuinely passes, `submit` succeeds even with poisoned parent env!
-        fs::write(work_dir.join(".pass_tests"), "ok\n").unwrap();
-        let (pass_submit_ok, pass_submit_json) = run_cli(
-            &state_dir,
-            &work_dir,
-            &[
-                "--actor",
-                "builder-a",
-                "submit",
-                "T001",
-                "--cmd",
-                "pytest -q tests/test_fail.py",
-                "--diff-file",
-                "src/app.py",
-            ],
-            &poisoned_env,
-        );
-        assert!(
-            pass_submit_ok,
-            "passing test must still succeed under scrubbed env: {pass_submit_json}"
-        );
+        assert_scrubbed_submit(write_pytest_shim);
     }
 
     #[test]
@@ -333,50 +315,12 @@ exit 1
             return;
         }
 
-        let root = tempfile::tempdir().unwrap();
-        let state_dir = root.path().join("state");
-        let work_dir = root.path().join("repo");
-        fs::create_dir_all(work_dir.join("src")).unwrap();
-        fs::create_dir_all(work_dir.join("tests")).unwrap();
-        fs::write(work_dir.join("src/app.py"), "x = 1\n").unwrap();
-        fs::write(
-            work_dir.join("tests/test_fail.py"),
-            "def test_fail():\n    assert False\n",
-        )
-        .unwrap();
-        fs::write(work_dir.join("prd.md"), PRD_MD).unwrap();
-
-        for args in [
-            vec!["init", "--name", "RealPytest"],
-            vec!["prd", "parse"],
-            vec!["prd", "approve"],
-            vec!["plan"],
-            vec!["--actor", "builder-a", "claim", "T001"],
-        ] {
-            let (ok, resp) = run_cli(&state_dir, &work_dir, &args, &[]);
-            assert!(ok, "bootstrap {args:?} failed: {resp}");
-        }
-
-        let (submit_ok, submit_json) = run_cli(
-            &state_dir,
-            &work_dir,
-            &[
-                "--actor",
-                "builder-a",
-                "submit",
-                "T001",
-                "--cmd",
-                "pytest -q tests/test_fail.py",
-                "--diff-file",
-                "src/app.py",
-            ],
-            &[("PYTEST_ADDOPTS", "--co")],
-        );
-        assert!(
-            !submit_ok,
-            "real pytest under PYTEST_ADDOPTS=--co MUST fail submit on assert False: {submit_json}"
-        );
-        assert_eq!(submit_json["ok"], false);
+        let workspace = VerificationWorkspace::failing_pytest("RealPytest");
+        let failed = workspace
+            .cli()
+            .with_env(&[("PYTEST_ADDOPTS", "--co")])
+            .refused(SUBMIT_PYTEST);
+        assert_eq!(failed["error"]["code"], "evidence_gate_failed", "{failed}");
     }
 }
 
@@ -387,7 +331,10 @@ mod windows_tests {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use super::{PRD_MD, PidFixtureOutcome, inspect_pid_fixture, run_cli};
+    use super::{
+        CliCommand, PidFixtureOutcome, VerificationWorkspace, assert_scrubbed_submit,
+        inspect_pid_fixture,
+    };
 
     const TIMEOUT_PRD_MD: &str = r#"# Project: Windows Timeout Cleanup Regression
 
@@ -448,7 +395,6 @@ Verify timed-out verification commands terminate their entire process tree.
 "#;
 
     fn write_windows_pytest_shim(bin_dir: &Path) {
-        fs::create_dir_all(bin_dir).unwrap();
         let shim = bin_dir.join("pytest.cmd");
         let script = "@echo off\r\n\
 if exist .pass_tests (\r\n\
@@ -501,109 +447,19 @@ exit /b 1\r\n";
 
     #[test]
     fn cli_submit_rejects_failing_test_under_poisoned_pytest_addopts() {
-        let root = tempfile::tempdir().unwrap();
-        let state_dir = root.path().join("state");
-        let work_dir = root.path().join("repo");
-        let shim_bin = root.path().join("shim-bin");
-
-        fs::create_dir_all(work_dir.join("src")).unwrap();
-        fs::create_dir_all(work_dir.join("tests")).unwrap();
-        fs::write(work_dir.join("src/app.py"), "x = 1\n").unwrap();
-        fs::write(
-            work_dir.join("tests/test_fail.py"),
-            "def test_fail():\n    assert False\n",
-        )
-        .unwrap();
-        fs::write(work_dir.join("prd.md"), PRD_MD).unwrap();
-        write_windows_pytest_shim(&shim_bin);
-
-        let orig_path = std::env::var("PATH").unwrap_or_default();
-        let shim_path = format!("{};{orig_path}", shim_bin.display());
-
-        let (ok, _) = run_cli(&state_dir, &work_dir, &["init", "--name", "EnvScrub"], &[]);
-        assert!(ok);
-        let (ok, _) = run_cli(&state_dir, &work_dir, &["prd", "parse"], &[]);
-        assert!(ok);
-        let (ok, _) = run_cli(&state_dir, &work_dir, &["prd", "approve"], &[]);
-        assert!(ok);
-        let (ok, _) = run_cli(&state_dir, &work_dir, &["plan"], &[]);
-        assert!(ok);
-        let (ok, _) = run_cli(
-            &state_dir,
-            &work_dir,
-            &["--actor", "builder-a", "claim", "T001"],
-            &[],
-        );
-        assert!(ok);
-
-        let poisoned_env = [
-            ("PATH", shim_path.as_str()),
-            ("PYTEST_ADDOPTS", "--co"),
-            ("PYTEST_PLUGINS", "evil_plugin"),
-            ("NODE_OPTIONS", "--require=/tmp/evil.js"),
-            ("GIT_CONFIG_GLOBAL", "/tmp/evil.gitconfig"),
-        ];
-
-        let (submit_ok, submit_json) = run_cli(
-            &state_dir,
-            &work_dir,
-            &[
-                "--actor",
-                "builder-a",
-                "submit",
-                "T001",
-                "--cmd",
-                "pytest -q tests/test_fail.py",
-                "--diff-file",
-                "src/app.py",
-            ],
-            &poisoned_env,
-        );
-        assert!(
-            !submit_ok,
-            "anvil-rs submit MUST fail closed when PYTEST_ADDOPTS=--co is inherited on Windows: {submit_json}"
-        );
-        assert_eq!(submit_json["ok"], false);
-
-        fs::write(work_dir.join(".pass_tests"), "ok\n").unwrap();
-        let (pass_submit_ok, pass_submit_json) = run_cli(
-            &state_dir,
-            &work_dir,
-            &[
-                "--actor",
-                "builder-a",
-                "submit",
-                "T001",
-                "--cmd",
-                "pytest -q tests/test_fail.py",
-                "--diff-file",
-                "src/app.py",
-            ],
-            &poisoned_env,
-        );
-        assert!(
-            pass_submit_ok,
-            "passing test must still succeed under scrubbed env on Windows: {pass_submit_json}"
-        );
+        assert_scrubbed_submit(write_windows_pytest_shim);
     }
 
     #[test]
     fn cli_submit_timeout_terminates_windows_process_tree_without_survivors() {
-        let root = tempfile::tempdir().unwrap();
-        let state_dir = root.path().join("state");
-        let work_dir = root.path().join("repo");
-        let shim_bin = root.path().join("shim-bin");
-
-        fs::create_dir_all(work_dir.join("src")).unwrap();
-        fs::create_dir_all(work_dir.join("tests")).unwrap();
-        fs::create_dir_all(&shim_bin).unwrap();
-        fs::write(work_dir.join("src/app.py"), "x = 1\n").unwrap();
-        fs::write(
-            work_dir.join("tests/test_timeout.py"),
+        let workspace = VerificationWorkspace::new(
+            "WinTimeout",
+            TIMEOUT_PRD_MD,
+            "test_timeout.py",
             "def test_t(): pass\n",
-        )
-        .unwrap();
-        fs::write(work_dir.join("prd.md"), TIMEOUT_PRD_MD).unwrap();
+        );
+        let work_dir = &workspace.repo;
+        let shim_bin = &workspace.shim_bin;
         fs::write(
             shim_bin.join("pytest.cmd"),
             "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File slow_check.ps1\r\n",
@@ -619,44 +475,20 @@ exit /b 1\r\n";
         )
         .unwrap();
 
-        let orig_path = std::env::var("PATH").unwrap_or_default();
-        let shim_path = format!("{};{orig_path}", shim_bin.display());
-
-        for args in [
-            vec!["init", "--name", "WinTimeout"],
-            vec!["prd", "parse"],
-            vec!["prd", "approve"],
-            vec!["plan"],
-            vec!["--actor", "builder-a", "claim", "T001"],
-        ] {
-            let (ok, resp) = run_cli(&state_dir, &work_dir, &args, &[]);
-            assert!(ok, "bootstrap {args:?} failed: {resp}");
-        }
-
         let submit_started = Instant::now();
-        let (submit_ok, submit_json) = run_cli(
-            &state_dir,
-            &work_dir,
-            &[
-                "--actor",
-                "builder-a",
-                "submit",
-                "T001",
-                "--cmd",
-                "pytest -q tests/test_timeout.py",
-                "--timeout-secs",
-                "8",
-                "--diff-file",
-                "src/app.py",
-            ],
-            &[("PATH", shim_path.as_str())],
-        );
+        workspace.with_shim().refused(&[
+            "--actor",
+            "builder-a",
+            "submit",
+            "T001",
+            "--cmd",
+            "pytest -q tests/test_timeout.py",
+            "--timeout-secs",
+            "8",
+            "--diff-file",
+            "src/app.py",
+        ]);
         let submit_elapsed_ms = submit_started.elapsed().as_millis();
-        assert!(
-            !submit_ok,
-            "timed-out submit must fail closed on Windows: {submit_json}"
-        );
-        assert_eq!(submit_json["ok"], false);
 
         match inspect_pid_fixture(&work_dir.join("gc.pid"), &work_dir.join("gc.pid.tmp"), 2) {
             PidFixtureOutcome::Ready(pid_list) => {

@@ -9,8 +9,17 @@ use anvil_core::{ActorId, ClaimId, TaskId, Timestamp};
 use anvil_store::{ClaimIdentity, ClaimTaskInput, ClaimView, RecordProgressInput, Store};
 use serde_json::{Value, json};
 
-fn anvil_bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_anvil-rs"))
+#[path = "support/environment.rs"]
+mod environment;
+
+#[track_caller]
+fn project_json(home: &str, repo: &str, args: &[&str]) -> Value {
+    let command = [&["--cwd", repo, "--json"][..], args].concat();
+    let (code, response, stdout, stderr) =
+        run_cli_with_env_and_stdin(None, &[("HOME", home)], &command, None);
+    assert_eq!(code, Some(0), "{command:?}: {stdout} / {stderr}");
+    assert_eq!(response["ok"], true, "{command:?}: {stdout} / {stderr}");
+    response
 }
 
 fn run_cli_with_env_and_stdin(
@@ -19,37 +28,12 @@ fn run_cli_with_env_and_stdin(
     args: &[&str],
     stdin_payload: Option<&str>,
 ) -> (Option<i32>, Value, String, String) {
-    let mut cmd = anvil_bin();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_anvil-rs"));
+    environment::isolate_cli(&mut cmd);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    for key in [
-        "ANVIL_ROOT",
-        "ANVIL_RS_HOME",
-        "ANVIL_RS_STATE_DIR",
-        "ANVIL_STATE_LAYOUT",
-        "ANVIL_PRD",
-        "ANVIL_ACTOR",
-        "ANVIL_GATE_ACTOR",
-        "ANVIL_HARNESS",
-        "ANVIL_CLAIM_ID",
-        "ANVIL_SESSION_ID",
-        "ANVIL_SESSION_TAG",
-        "CLAUDE_CODE",
-        "CLAUDECODE",
-        "CLAUDE_CODE_SESSION_ID",
-        "CODEX_SESSION_ID",
-        "CODEX_CLI",
-        "ANTIGRAVITY_SESSION_ID",
-        "AGY_SESSION_ID",
-        "PI_SESSION_ID",
-        "PI_CODING_AGENT",
-    ] {
-        cmd.env_remove(key);
-    }
-    for &(k, v) in envs {
-        cmd.env(k, v);
-    }
+    cmd.envs(envs.iter().copied());
     cmd.args(args);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -133,28 +117,13 @@ Implement core hook engine.
 
 fn init_project_with_ready_task(home: &str, repo: &Path, name: &str) -> String {
     let repo_s = repo.to_str().unwrap();
-    let (code, init_json, stdout, stderr) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd", repo_s, "--json", "--actor", "lead", "init", "--name", name,
-        ],
-        None,
-    );
-    assert_eq!(code, Some(0), "init failed: {stdout} / {stderr}");
+    let init_json = project_json(home, repo_s, &["--actor", "lead", "init", "--name", name]);
     let state_dir = init_json["data"]["state_dir"].as_str().unwrap().to_owned();
 
     fs::write(repo.join("prd.md"), sample_prd_markdown(name)).unwrap();
-    for step in [
-        &["prd", "parse"][..],
-        &["prd", "approve"][..],
-        &["plan"][..],
-    ] {
-        let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
-        full.extend_from_slice(step);
-        let (c, _, out, err) = run_cli_with_env_and_stdin(None, &[("HOME", home)], &full, None);
-        assert_eq!(c, Some(0), "setup {step:?} failed: {out} / {err}");
-    }
+    project_json(home, repo_s, &["--actor", "lead", "prd", "parse"]);
+    project_json(home, repo_s, &["--actor", "lead", "prd", "approve"]);
+    project_json(home, repo_s, &["--actor", "lead", "plan"]);
     state_dir
 }
 
@@ -450,20 +419,7 @@ fn hooks_post_edit_coalesces_file_change_and_heartbeat_scoped_to_target_path() {
     );
 
     // repo_b T001 MUST now be `in_progress` AND claim renewed_count >= 1 from the single invocation!
-    let (code, show_json, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_b.to_str().unwrap(),
-            "--json",
-            "--full",
-            "show",
-            "T001",
-        ],
-        None,
-    );
-    assert_eq!(code, Some(0));
+    let show_json = project_json(home, repo_b.to_str().unwrap(), &["--full", "show", "T001"]);
     assert_eq!(show_json["data"]["status"], "in_progress");
     let renewed_count = show_json["data"]["active_claim"]["renewed_count"]
         .as_u64()
@@ -498,20 +454,8 @@ fn hooks_post_edit_coalesces_file_change_and_heartbeat_scoped_to_target_path() {
     assert!(stderr.is_empty());
 
     // Mismatched session_id MUST NOT mutate the other session's claim!
-    let (code, show_before_mismatch, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_b.to_str().unwrap(),
-            "--json",
-            "--full",
-            "show",
-            "T001",
-        ],
-        None,
-    );
-    assert_eq!(code, Some(0));
+    let show_before_mismatch =
+        project_json(home, repo_b.to_str().unwrap(), &["--full", "show", "T001"]);
     let renewals_before = show_before_mismatch["data"]["active_claim"]["renewed_count"]
         .as_u64()
         .unwrap();
@@ -535,20 +479,8 @@ fn hooks_post_edit_coalesces_file_change_and_heartbeat_scoped_to_target_path() {
     );
     assert_eq!(code, Some(0));
 
-    let (code, show_after_mismatch, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_b.to_str().unwrap(),
-            "--json",
-            "--full",
-            "show",
-            "T001",
-        ],
-        None,
-    );
-    assert_eq!(code, Some(0));
+    let show_after_mismatch =
+        project_json(home, repo_b.to_str().unwrap(), &["--full", "show", "T001"]);
     assert_eq!(
         show_after_mismatch["data"]["active_claim"]["renewed_count"].as_u64(),
         Some(renewals_before),
@@ -680,13 +612,10 @@ fn gap_trust_6_pre_edit_warns_on_active_claim_conflicts_for_relative_absolute_an
     let _state = init_project_with_ready_task(home, &repo, "PreEdit Conflict");
 
     // Claim T001 (which owns `src/core.rs`) as `worker-owner`.
-    let (code, _, out, err) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
+    project_json(
+        home,
+        repo_s,
         &[
-            "--cwd",
-            repo_s,
-            "--json",
             "--actor",
             "worker-owner",
             "claim",
@@ -694,9 +623,7 @@ fn gap_trust_6_pre_edit_warns_on_active_claim_conflicts_for_relative_absolute_an
             "--claim-id",
             "CLM-OWN1",
         ],
-        None,
     );
-    assert_eq!(code, Some(0), "claim failed: {out} / {err}");
 
     // 1. Claude Code relative path -> emits PreToolUse additionalContext conflict warning, exit 0!
     let claude_rel = json!({
@@ -852,53 +779,40 @@ fn t002_malformed_and_missing_payloads_record_notice_and_fallback_to_stderr_whil
     let state_dir =
         std::path::PathBuf::from(init_project_with_ready_task(home, &repo, "Hook Notices"));
 
-    // 1. Unknown payload shape on post-edit -> records notice naming agent & source, exits 0!
-    let unknown_shape = json!({
-        "cwd": repo_s,
-        "event": "unknown_future_hook_v9"
-    })
-    .to_string();
-    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
-        Some(&repo),
-        &[("HOME", home), ("ANVIL_ACTOR", "agent-a")],
-        &["hook", "post-edit"],
-        Some(&unknown_shape),
-    );
-    assert_eq!(code, Some(0));
-    assert!(stdout.is_empty());
-    assert!(stderr.is_empty());
+    let unknown_shape = json!({"cwd": repo_s, "event": "unknown_future_hook_v9"}).to_string();
+    for (hook, operation, count) in [
+        ("pre-edit", "conflict check", 1),
+        ("post-edit", "lease renewal", 2),
+    ] {
+        for input in [unknown_shape.as_str(), "{not-json"] {
+            let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+                Some(&repo),
+                &[("HOME", home), ("ANVIL_ACTOR", "agent-a")],
+                &["hook", hook],
+                Some(input),
+            );
+            assert_eq!(code, Some(0), "{hook} {input}: {stdout} / {stderr}");
+            assert!(
+                stdout.is_empty() && stderr.is_empty(),
+                "{hook} {input}: {stdout} / {stderr}"
+            );
+        }
+        // Notices coalesce by code and audience and keep the latest hook context.
+        let notices = anvil_core::inspect_open_notices(&state_dir, Some("agent-a"), false).unwrap();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        for code in ["hook_missing_file_path", "hook_malformed_payload"] {
+            let source = format!("hook:{hook}:");
+            assert!(
+                notices.iter().any(|n| n.code == code
+                    && n.count == count
+                    && n.source.starts_with(&source)
+                    && n.loss.contains(operation)),
+                "{source} {code}: {notices:?}"
+            );
+        }
+    }
 
-    // 2. Invalid JSON on pre-edit -> records notice, exits 0!
-    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
-        Some(&repo),
-        &[("HOME", home), ("ANVIL_ACTOR", "agent-a")],
-        &["hook", "pre-edit"],
-        Some("{not-json"),
-    );
-    assert_eq!(code, Some(0));
-    assert!(stdout.is_empty());
-    assert!(stderr.is_empty());
-
-    let notices = anvil_core::inspect_open_notices(&state_dir, Some("agent-a"), false).unwrap();
-    assert_eq!(
-        notices.len(),
-        2,
-        "expected 2 recorded hook notices: {notices:?}"
-    );
-    assert!(
-        notices
-            .iter()
-            .any(|n| n.code == "hook_missing_file_path" && n.source.starts_with("hook:post-edit:")),
-        "{notices:?}"
-    );
-    assert!(
-        notices
-            .iter()
-            .any(|n| n.code == "hook_malformed_payload" && n.source.starts_with("hook:pre-edit:")),
-        "{notices:?}"
-    );
-
-    // 3. When state_dir is read-only (cannot write notices.jsonl), hook falls back to stderr warning
+    // When state_dir is read-only (cannot write notices.jsonl), hook falls back to stderr warning
     //    and STILL exits 0 so the agent can continue!
     #[cfg(unix)]
     {
@@ -961,13 +875,10 @@ fn hooks_stop_gate_is_strictly_readonly_and_enforces_shared_evidence_gate() {
     assert!(output.is_empty() && err.is_empty());
 
     // 4. Claim T001 as worker-1 WITHOUT submitting evidence -> MUST BLOCK (exit 2) strictly read-only!
-    let (code, _, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
+    project_json(
+        home,
+        repo_s,
         &[
-            "--cwd",
-            repo_s,
-            "--json",
             "--actor",
             "worker-1",
             "claim",
@@ -975,9 +886,7 @@ fn hooks_stop_gate_is_strictly_readonly_and_enforces_shared_evidence_gate() {
             "--claim-id",
             "CLM-GC1",
         ],
-        None,
     );
-    assert_eq!(code, Some(0));
 
     let events_path = Path::new(&state_dir).join("events.jsonl");
     #[cfg(unix)]
@@ -1033,13 +942,10 @@ fn hooks_stop_gate_is_strictly_readonly_and_enforces_shared_evidence_gate() {
     }
 
     // After independent verification the stop hook allows completion.
-    let (code, _, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
+    project_json(
+        home,
+        repo_s,
         &[
-            "--cwd",
-            repo_s,
-            "--json",
             "--actor",
             "worker-1",
             "submit",
@@ -1047,9 +953,7 @@ fn hooks_stop_gate_is_strictly_readonly_and_enforces_shared_evidence_gate() {
             "--cmd",
             "test -f prd.md && printf 'core-ok'",
         ],
-        None,
     );
-    assert_eq!(code, Some(0));
 
     let (code, _, sg_ok_out, sg_ok_err) = run_cli_with_env_and_stdin(
         None,
@@ -1090,13 +994,7 @@ fn hooks_doctor_runs_readonly_probes_detects_stale_claims_replay_tamper_and_pref
     fs::create_dir_all(repo.join("src")).unwrap();
     fs::write(repo.join("src").join("core.rs"), "pub fn healthy() {}\n").unwrap();
 
-    let (code, ok_doc, stdout, stderr) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "doctor", "--preflight"],
-        None,
-    );
-    assert_eq!(code, Some(0), "healthy doctor failed: {stdout} / {stderr}");
+    let ok_doc = project_json(home, repo_s, &["doctor", "--preflight"]);
     assert_eq!(ok_doc["ok"], true);
     assert_eq!(ok_doc["command"], "doctor");
     assert_eq!(ok_doc["data"]["healthy"], true);
@@ -1124,13 +1022,10 @@ fn hooks_doctor_runs_readonly_probes_detects_stale_claims_replay_tamper_and_pref
     }
 
     // 3. Stale expired claim -> `doctor` reports ERROR (exit 1) and does NOT reap the claim (read-only)!
-    let (code, _, out, err) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
+    project_json(
+        home,
+        repo_s,
         &[
-            "--cwd",
-            repo_s,
-            "--json",
             "--actor",
             "worker-stale",
             "claim",
@@ -1140,9 +1035,7 @@ fn hooks_doctor_runs_readonly_probes_detects_stale_claims_replay_tamper_and_pref
             "--ttl-secs",
             "1",
         ],
-        None,
     );
-    assert_eq!(code, Some(0), "short-ttl claim failed: {out} / {err}");
     std::thread::sleep(std::time::Duration::from_millis(1200));
 
     let events_before = fs::read(Path::new(&state_dir).join("events.jsonl")).unwrap();
@@ -1425,13 +1318,10 @@ fn hooks_sessionless_claim_accepts_harness_session_and_post_edit_renews_lease() 
     let _state = init_project_with_ready_task(home, &repo, "Sessionless Claim");
 
     // Claim WITHOUT ANVIL_SESSION_ID (`claim.session_id == None`).
-    let (code, _, out, err) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
+    project_json(
+        home,
+        repo_s,
         &[
-            "--cwd",
-            repo_s,
-            "--json",
             "--actor",
             "builder-s",
             "claim",
@@ -1439,9 +1329,7 @@ fn hooks_sessionless_claim_accepts_harness_session_and_post_edit_renews_lease() 
             "--claim-id",
             "CLM-SL1",
         ],
-        None,
     );
-    assert_eq!(code, Some(0), "claim failed: {out} / {err}");
 
     // Claude `post-edit` carries its own `session_id` -> MUST still succeed cleanly on sessionless claim!
     let edit_payload = json!({
@@ -1461,13 +1349,7 @@ fn hooks_sessionless_claim_accepts_harness_session_and_post_edit_renews_lease() 
     assert!(stdout.is_empty());
     assert!(stderr.is_empty());
 
-    let (code, show_1, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "--full", "show", "T001"],
-        None,
-    );
-    assert_eq!(code, Some(0));
+    let show_1 = project_json(home, repo_s, &["--full", "show", "T001"]);
     assert_eq!(show_1["data"]["status"], "in_progress");
     assert_eq!(show_1["data"]["active_claim"]["renewed_count"], 1);
 }
@@ -1492,13 +1374,10 @@ fn hooks_stop_gate_honors_prd_filter_and_doctor_reports_unsafe_config_without_ab
     );
     assert_eq!(code, Some(0), "{out} / {err}");
 
-    let (code, _, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
+    project_json(
+        home,
+        repo_s,
         &[
-            "--cwd",
-            repo_s,
-            "--json",
             "--actor",
             "worker-1",
             "claim",
@@ -1506,9 +1385,7 @@ fn hooks_stop_gate_honors_prd_filter_and_doctor_reports_unsafe_config_without_ab
             "--claim-id",
             "CLM-PRD1",
         ],
-        None,
     );
-    assert_eq!(code, Some(0));
 
     // An incomplete claim blocks only its own PRD.
     for (prd, expected) in [("other", 0), ("default", 2)] {
@@ -1619,13 +1496,10 @@ fn hooks_stop_gate_redacts_output_and_ignores_unreadable_state() {
     .unwrap();
     drop(conn);
     drop(store);
-    let (code, _, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
+    project_json(
+        home,
+        repo_s,
         &[
-            "--cwd",
-            repo_s,
-            "--json",
             "--actor",
             "worker-sec",
             "claim",
@@ -1633,9 +1507,7 @@ fn hooks_stop_gate_redacts_output_and_ignores_unreadable_state() {
             "--claim-id",
             "CLM-SEC2",
         ],
-        None,
     );
-    assert_eq!(code, Some(0));
 
     // Hook output must redact the declared command on both channels.
     let (code, _, sg_out, sg_err) = run_cli_with_env_and_stdin(
@@ -1742,35 +1614,18 @@ fn t006_stop_gate_reminds_once_per_claim_allows_running_check_and_handles_agent_
 
     // Helper to claim T001 with a fresh claim ID after releasing any prior claim.
     let claim_task = |actor: &str, claim_id: &str| {
-        let (code, _, out, err) = run_cli_with_env_and_stdin(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "--actor",
-                actor,
-                "claim",
-                "T001",
-                "--claim-id",
-                claim_id,
-            ],
-            None,
+        project_json(
+            home,
+            repo_s,
+            &["--actor", actor, "claim", "T001", "--claim-id", claim_id],
         );
-        assert_eq!(code, Some(0), "claim {claim_id} failed: {out} / {err}");
     };
     let release_claim = |actor: &str, claim_id: &str| {
-        let (code, _, out, err) = run_cli_with_env_and_stdin(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--json", "--actor", actor, "release", claim_id, "--reason",
-                "handoff",
-            ],
-            None,
+        project_json(
+            home,
+            repo_s,
+            &["--actor", actor, "release", claim_id, "--reason", "handoff"],
         );
-        assert_eq!(code, Some(0), "release {claim_id} failed: {out} / {err}");
     };
 
     // 1. Claude Code recorded Stop message: reminds once (exit 2, decision=block), allows second stop
@@ -1841,16 +1696,19 @@ fn t006_stop_gate_reminds_once_per_claim_allows_running_check_and_handles_agent_
     // 2. Antigravity recorded Stop message: non-normal termination reasons allow without consuming
     //    the reminder; normal NO_TOOL_CALL reminds once (exit 0, decision=continue); second stop allows ({}).
     claim_task("agy-worker", "CLM-AGY1");
-    for term_reason in ["USER_CANCELED", "ERROR", "MAX_INVOCATIONS"] {
-        let agy_abort = json!({
+    let stop_payload = |termination_reason: &str| {
+        json!({
             "conversationId": "agy-conv-t006",
             "workspacePaths": [repo_s],
             "executionNum": 0,
-            "terminationReason": term_reason,
+            "terminationReason": termination_reason,
             "fullyIdle": true,
             "continuationActive": false
         })
-        .to_string();
+        .to_string()
+    };
+    for term_reason in ["USER_CANCELED", "ERROR", "MAX_INVOCATIONS"] {
+        let agy_abort = stop_payload(term_reason);
         let (code, parsed, stdout, stderr) = run_cli_with_env_and_stdin(
             Some(&repo),
             &[("HOME", home), ("ANVIL_ACTOR", "agy-worker")],
@@ -1862,15 +1720,7 @@ fn t006_stop_gate_reminds_once_per_claim_allows_running_check_and_handles_agent_
         assert!(stderr.is_empty());
     }
 
-    let agy_stop = json!({
-        "conversationId": "agy-conv-t006",
-        "workspacePaths": [repo_s],
-        "executionNum": 0,
-        "terminationReason": "NO_TOOL_CALL",
-        "fullyIdle": true,
-        "continuationActive": false
-    })
-    .to_string();
+    let agy_stop = stop_payload("NO_TOOL_CALL");
     let (code, parsed, stdout, stderr) = run_cli_with_env_and_stdin(
         Some(&repo),
         &[("HOME", home), ("ANVIL_ACTOR", "agy-worker")],
@@ -2119,23 +1969,11 @@ fn t006_concurrent_stop_gate_and_inactive_pruning_preserve_active_reminders() {
         ("worker-b", "T002", "CLM-C2"),
         ("worker-c", "T003", "CLM-C3"),
     ] {
-        let (code, _, out, err) = run_cli_with_env_and_stdin(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "--actor",
-                actor,
-                "claim",
-                task_id,
-                "--claim-id",
-                claim_id,
-            ],
-            None,
+        project_json(
+            home,
+            repo_s,
+            &["--actor", actor, "claim", task_id, "--claim-id", claim_id],
         );
-        assert_eq!(code, Some(0), "claim {claim_id} failed: {out} / {err}");
     }
 
     // 1. Concurrent stop-gate calls on worker-a and worker-b (4 threads each):

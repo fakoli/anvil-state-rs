@@ -5,14 +5,20 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+#[path = "support/stdio.rs"]
+pub mod stdio;
+use stdio::StdioMcpProcess;
+
+#[path = "support/hub.rs"]
+pub mod hub;
 
 /// Serialize stdio subprocess tests inside this integration binary so the latency
 /// benchmark never competes with concurrent multi-process spawns on 2-core CI VMs.
@@ -79,149 +85,20 @@ fn build_batch_prd(task_count: usize) -> String {
     prd
 }
 
-struct StdioMcpProcess {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-    next_id: u64,
-}
-
 impl StdioMcpProcess {
     fn spawn(args: &[&str], env_overrides: &[(&str, &str)], clear_path: bool) -> Self {
         let mut cmd = isolated_command(anvil_bin());
-        cmd.args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(args);
         if clear_path {
             cmd.env("PATH", "");
         }
-        for (k, v) in env_overrides {
-            cmd.env(k, v);
-        }
-        let mut child = cmd.spawn().expect("spawn anvil-rs mcp");
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let mut proc = Self {
-            child,
-            stdin: Some(stdin),
-            stdout,
-            next_id: 1,
-        };
-        proc.initialize();
-        proc
+        cmd.envs(env_overrides.iter().copied());
+        Self::connect(&mut cmd, "2025-03-26", "mcp-cli-tdd", "0.1.0")
     }
 
-    fn send_json(&mut self, msg: &Value) {
-        let stdin = self.stdin.as_mut().expect("stdin open");
-        let mut line = serde_json::to_string(msg).expect("serialize JSON-RPC");
-        line.push('\n');
-        stdin.write_all(line.as_bytes()).expect("write JSON-RPC");
-        stdin.flush().expect("flush JSON-RPC");
-    }
-
-    fn recv_json(&mut self) -> Value {
-        let mut line = String::new();
-        let n = self.stdout.read_line(&mut line).expect("read JSON-RPC");
-        assert!(n > 0, "unexpected EOF reading JSON-RPC from anvil-rs mcp");
-        serde_json::from_str(&line).unwrap_or_else(|e| {
-            panic!("invalid JSON-RPC frame on stdout ({e}): {line:?}");
-        })
-    }
-
-    fn initialize(&mut self) {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.send_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": { "name": "mcp-cli-tdd", "version": "0.1.0" }
-            }
-        }));
-        let resp = self.recv_json();
-        assert_eq!(resp["id"], id);
-        assert!(resp["result"]["capabilities"]["tools"].is_object());
-        assert_eq!(resp["result"]["serverInfo"]["name"], "anvil-mcp");
-        self.send_json(&json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized"
-        }));
-    }
-
-    fn list_tools(&mut self) -> Vec<Value> {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.send_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/list",
-            "params": {}
-        }));
-        let resp = self.recv_json();
-        assert_eq!(resp["id"], id);
-        resp["result"]["tools"]
-            .as_array()
-            .expect("tools array")
-            .clone()
-    }
-
-    fn call_raw_timed(&mut self, name: &str, arguments: Value) -> (Value, Duration) {
-        let id = self.next_id;
-        self.next_id += 1;
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": {
-                "name": name,
-                "arguments": arguments
-            }
-        });
-        let start = Instant::now();
-        self.send_json(&payload);
-        let resp = self.recv_json();
-        let elapsed = start.elapsed();
-        assert_eq!(resp["id"], id);
-        (resp, elapsed)
-    }
-
-    fn call_ok_timed(&mut self, name: &str, arguments: Value) -> (Value, Duration) {
-        let (resp, elapsed) = self.call_raw_timed(name, arguments);
-        assert!(
-            resp.get("error").is_none(),
-            "unexpected JSON-RPC error calling {name}: {resp}"
-        );
-        assert_eq!(
-            resp["result"]["isError"], false,
-            "expected {name} to succeed, got: {resp}"
-        );
-        let structured = &resp["result"]["structuredContent"];
-        assert_eq!(structured["ok"], true, "not ok for {name}: {resp}");
-        assert_eq!(structured["command"], name);
-        (structured["data"].clone(), elapsed)
-    }
-
-    fn shutdown_cleanly(mut self) -> (String, String) {
-        drop(self.stdin.take());
-        let mut trailing_stdout = String::new();
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "best-effort trailing stdout drain before child.wait_with_output asserts exit status"
-        )]
-        let _ = std::io::Read::read_to_string(&mut self.stdout, &mut trailing_stdout);
-        let output = self.child.wait_with_output().expect("wait anvil-rs mcp");
-        assert!(
-            output.status.success(),
-            "anvil-rs mcp exited non-zero ({}): stderr={}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        (trailing_stdout, stderr)
+    fn in_workspace(cwd: &str, home: &Path, options: &[&str]) -> Self {
+        let args = [&["--cwd", cwd][..], options, &["mcp"]].concat();
+        Self::spawn(&args, &[("HOME", home.to_str().unwrap())], false)
     }
 }
 
@@ -263,15 +140,21 @@ fn run_cli(args: &[&str], home: &Path) -> std::process::Output {
 }
 
 fn run_cli_ok(args: &[&str], home: &Path) -> Value {
-    let out = run_cli(args, home);
+    checked_cli(args, run_cli(args, home))
+}
+
+#[track_caller]
+fn checked_cli(args: &[&str], out: std::process::Output) -> Value {
     assert!(
         out.status.success(),
-        "cli failed ({:?}): stdout={} stderr={}",
-        args,
+        "cli {args:?} failed ({}): stdout={}, stderr={}",
+        out.status,
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    serde_json::from_slice(&out.stdout).expect("parse cli json")
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse cli json");
+    assert_eq!(parsed["ok"], true, "{args:?}: {parsed}");
+    parsed
 }
 
 #[test]
@@ -348,14 +231,14 @@ fn mcp_stdio_launches_without_python_and_exposes_one_tool_set() {
             "submit_progress",
             "update_task_status",
         ] {
-            let (response, _) = server.call_raw_timed(name, json!({}));
+            let response = server.call_raw(name, json!({}));
             assert_eq!(response["error"]["code"], -32602, "{name}: {response}");
             assert_eq!(
                 response["error"]["message"], "tool not found",
                 "{name}: {response}"
             );
         }
-        assert_eq!(server.shutdown_cleanly(), (String::new(), String::new()));
+        server.shutdown_cleanly();
     }
 
     let help = run_cli(&["mcp", "--help"], &home);
@@ -390,11 +273,7 @@ fn mcp_stdio_shows_only_verified_prd_context_like_the_cli() {
     };
     let init = cli(&["init"]);
     let state = Path::new(init["state_dir"].as_str().unwrap());
-    let mut server = StdioMcpProcess::spawn(
-        &["--cwd", cwd, "mcp"],
-        &[("HOME", home.to_str().unwrap())],
-        false,
-    );
+    let mut server = StdioMcpProcess::in_workspace(cwd, &home, &[]);
     let rich = concat!(
         "# Project: Draft\n## Summary\nSave work.\n## Goals\n- Keep changes.\n",
         "## Requirements\n- R001: Preserve drafts.\n\n",
@@ -403,7 +282,7 @@ fn mcp_stdio_shows_only_verified_prd_context_like_the_cli() {
         "```text\nsrc/\n    editor.rs\n```\n[Map](docs/map.svg)\n",
     );
     fs::write(repo.join("release.md"), rich).unwrap();
-    let (parsed, _) = server.call_ok_timed("parse_prd", json!({"id":"v4", "file":"release.md"}));
+    let parsed = server.call_ok("parse_prd", json!({"id":"v4", "file":"release.md"}));
     let managed = Path::new(parsed["managed_prd_path"].as_str().unwrap());
     assert_eq!(fs::read_to_string(managed).unwrap(), rich);
     let snapshot = || ["events.jsonl", "state.db"].map(|name| fs::read(state.join(name)).unwrap());
@@ -411,7 +290,7 @@ fn mcp_stdio_shows_only_verified_prd_context_like_the_cli() {
 
     let mut check_display = |context: Value| {
         let expected = cli(&["prd", "show", "--id", "v4"]);
-        let (shown, _) = server.call_ok_timed("show_prd", json!({"prd":"v4"}));
+        let shown = server.call_ok("show_prd", json!({"prd":"v4"}));
         for (field, value) in expected.as_object().unwrap() {
             assert_eq!(shown.get(field), Some(value), "{field}");
         }
@@ -455,12 +334,12 @@ fn mcp_stdio_shows_only_verified_prd_context_like_the_cli() {
         );
         assert!(!out.status.success());
         let expected: Value = serde_json::from_slice(&out.stdout).unwrap();
-        let (response, _) = server.call_raw_timed("parse_prd", json!({"id":"v4", "file":file}));
+        let response = server.call_raw("parse_prd", json!({"id":"v4", "file":file}));
         let error = &response["result"]["structuredContent"]["error"];
         assert_eq!(error["code"], code, "{response}");
         assert_eq!(error["code"], expected["error"]["code"]);
     }
-    assert_eq!(server.shutdown_cleanly(), (String::new(), String::new()));
+    server.shutdown_cleanly();
     assert_eq!(snapshot(), before);
     assert!(!managed.exists());
 }
@@ -512,24 +391,24 @@ fn mcp_stdio_honors_global_cli_flags_and_fails_closed_without_polluting_stdout()
         &[("HOME", &home_str)],
         false,
     );
-    let (parsed, _) = proc.call_ok_timed("parse_prd", json!({ "file": prd_path }));
+    let parsed = proc.call_ok("parse_prd", json!({ "file": prd_path }));
     assert_eq!(parsed["prd_id"], "PRD-feature-x");
     approve_and_plan(global, &home);
 
-    let (list, _) = proc.call_ok_timed("list_tasks", json!({}));
+    let list = proc.call_ok("list_tasks", json!({}));
     assert_eq!(list["total"], 1);
     assert_eq!(list["tasks"][0]["task_id"], "feature-x:T001");
-    let (claimed, _) = proc.call_ok_timed("claim", json!({ "task_id": "T001" }));
+    let claimed = proc.call_ok("claim", json!({ "task_id": "T001" }));
     let claim = &claimed["claim"];
     assert_eq!(claim["task_id"], "feature-x:T001");
     assert_eq!(claim["holder"], "cli-mcp-actor");
     assert_eq!(claim["harness_name"], "antigravity");
     assert_eq!(claim["session_tag"], "loop-cli");
 
-    let (status, _) = proc.call_ok_timed("status", json!({}));
+    let status = proc.call_ok("status", json!({}));
     assert_eq!(status["state_dir"], custom_state_str);
     assert_eq!(status["active_claims_count"], 1);
-    let (packet, _) = proc.call_ok_timed(
+    let packet = proc.call_ok(
         "get_packet",
         json!({"task_id": "T001", "write_to_packets_dir": true}),
     );
@@ -538,12 +417,12 @@ fn mcp_stdio_honors_global_cli_flags_and_fails_closed_without_polluting_stdout()
     assert!(written.starts_with(custom_state.join("packets")));
     assert_eq!(fs::read_to_string(written).unwrap(), packet["markdown"]);
 
-    proc.call_ok_timed("release", json!({"claim_id":claim["claim_id"]}));
-    let (after, _) = proc.call_ok_timed("status", json!({}));
+    proc.call_ok("release", json!({"claim_id":claim["claim_id"]}));
+    let after = proc.call_ok("status", json!({}));
     assert_eq!(after["active_claims_count"], 0);
-    let (applied, _) = proc.call_ok_timed("apply", json!({"task_id":"T001", "supersede":true}));
+    let applied = proc.call_ok("apply", json!({"task_id":"T001", "supersede":true}));
     assert_eq!(applied["closed"].as_array().unwrap().len(), 1);
-    assert_eq!(proc.shutdown_cleanly(), (String::new(), String::new()));
+    proc.shutdown_cleanly();
 
     // Invalid `--cwd` with `--json` MUST emit ZERO bytes on stdout and redacted error on stderr.
     let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
@@ -583,12 +462,8 @@ fn mcp_stdio_rejects_unknown_fields_before_mutating_state_or_running_commands() 
     let state = Path::new(init["data"]["state_dir"].as_str().unwrap());
     run_cli_ok(&["--cwd", cwd, "--json", "prd", "parse"], &home);
     approve_and_plan(&["--cwd", cwd], &home);
-    let mut server = StdioMcpProcess::spawn(
-        &["--cwd", cwd, "--actor", "worker", "mcp"],
-        &[("HOME", home.to_str().unwrap())],
-        false,
-    );
-    let (claimed, _) = server.call_ok_timed("claim", json!({"task_id":"T001"}));
+    let mut server = StdioMcpProcess::in_workspace(cwd, &home, &["--actor", "worker"]);
+    let claimed = server.call_ok("claim", json!({"task_id":"T001"}));
     let claim_id = &claimed["claim"]["claim_id"];
     let checkout = Path::new(claimed["worktree_path"].as_str().unwrap());
     let before = hash_tree(state);
@@ -615,7 +490,7 @@ fn mcp_stdio_rejects_unknown_fields_before_mutating_state_or_running_commands() 
         ("apply", json!({"task_id":"T002","supersede":true})),
     ] {
         args["unexpected"] = json!(true);
-        let (response, _) = server.call_raw_timed(name, args);
+        let response = server.call_raw(name, args);
         assert_eq!(response["result"]["isError"], true, "{name}: {response}");
         assert!(
             response["result"]["content"][0]["text"]
@@ -627,7 +502,7 @@ fn mcp_stdio_rejects_unknown_fields_before_mutating_state_or_running_commands() 
         assert_eq!(hash_tree(state), before, "{name} changed state");
     }
     assert!(!checkout.join("unexpected").exists());
-    assert_eq!(server.shutdown_cleanly(), (String::new(), String::new()));
+    server.shutdown_cleanly();
 }
 
 #[test]
@@ -672,21 +547,17 @@ fn mcp_submits_the_exact_task_recovered_by_the_cli() {
     let head = git(checkout, &home, &["rev-parse", "HEAD"]);
     assert_ne!(head, git(&repo, &home, &["rev-parse", "HEAD"]));
 
-    let mut client = StdioMcpProcess::spawn(
-        &["--cwd", cwd, "--actor", "worker", "mcp"],
-        &[("HOME", home.to_str().unwrap())],
-        false,
-    );
-    let (task, _) = client.call_ok_timed("get_task", json!({"task_id":"T001","prd":"PRD-default"}));
+    let mut client = StdioMcpProcess::in_workspace(cwd, &home, &["--actor", "worker"]);
+    let task = client.call_ok("get_task", json!({"task_id":"T001","prd":"PRD-default"}));
     assert_eq!(task["active_claim"]["claim_id"], *claim);
-    let (submitted, _) = client.call_ok_timed(
+    let submitted = client.call_ok(
         "submit",
         json!({"task_id":"T001","prd":"PRD-default","claim":claim,"commands":["test -f README.md"],"cwd":checkout}),
     );
     assert_eq!(submitted["status"], "needs_review");
     assert_eq!(submitted["claim_id"], *claim);
     assert_eq!(submitted["commit_sha"], head);
-    assert_eq!(client.shutdown_cleanly(), (String::new(), String::new()));
+    client.shutdown_cleanly();
     let state = Path::new(init["data"]["state_dir"].as_str().unwrap());
     let events = fs::read_to_string(state.join("events.jsonl")).unwrap();
     let event: Value = serde_json::from_str(events.lines().last().unwrap()).unwrap();
@@ -782,11 +653,7 @@ fn mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95() {
     let setup_ms = setup_started.elapsed().as_secs_f64() * 1000.0;
 
     let launch_started = Instant::now();
-    let mut proc = StdioMcpProcess::spawn(
-        &["--cwd", cwd, "--actor", "bench-agent", "mcp"],
-        &[("HOME", home.to_str().unwrap())],
-        false,
-    );
+    let mut proc = StdioMcpProcess::in_workspace(cwd, &home, &["--actor", "bench-agent"]);
     let launch_ms = launch_started.elapsed().as_secs_f64() * 1000.0;
 
     let mut samples = ["status", "claim", "get_task", "submit"]
@@ -830,7 +697,7 @@ fn mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95() {
             all_samples.extend(durations);
         }
     }
-    assert_eq!(proc.shutdown_cleanly(), (String::new(), String::new()));
+    proc.shutdown_cleanly();
 
     let p95_all = percentile_ms(&all_samples, 0.95);
     let max_all = percentile_ms(&all_samples, 1.0);
@@ -957,20 +824,8 @@ fn seed_legacy_dot_anvil(dir: &Path, tag: &str) {
 
 fn run_cli_with_env_ok(args: &[&str], extra_env: &[(&str, &str)]) -> Value {
     let mut cmd = isolated_command(anvil_bin());
-    cmd.args(args);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().expect("run anvil-rs cli");
-    assert!(
-        out.status.success(),
-        "cli {:?} failed ({}): stdout={}, stderr={}",
-        args,
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).expect("parse cli json")
+    cmd.envs(extra_env.iter().copied());
+    checked_cli(args, cmd.args(args).output().expect("run anvil-rs cli"))
 }
 
 fn git(repo: &Path, home: &Path, args: &[&str]) -> String {
@@ -1062,11 +917,9 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
         &home_env,
     );
     let mut mcp_home = StdioMcpProcess::spawn(&["--cwd", &repo_home_str, "mcp"], &home_env, false);
-    let (mcp_status_home, _) = mcp_home.call_ok_timed("status", json!({}));
-    let (mcp_status_wt, _) = mcp_home.call_ok_timed("status", json!({ "cwd": wt_home_str }));
-    let (trailing, stderr) = mcp_home.shutdown_cleanly();
-    assert!(trailing.is_empty());
-    assert!(stderr.is_empty());
+    let mcp_status_home = mcp_home.call_ok("status", json!({}));
+    let mcp_status_wt = mcp_home.call_ok("status", json!({ "cwd": wt_home_str }));
+    mcp_home.shutdown_cleanly();
 
     let cli_status_home =
         run_cli_with_env_ok(&["--cwd", &repo_home_str, "--json", "status"], &home_env);
@@ -1118,9 +971,9 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
         &rs_home_env,
     );
     let mut mcp_rs = StdioMcpProcess::spawn(&["--cwd", &repo_home_str, "mcp"], &rs_home_env, false);
-    let (mcp_status_rs, _) = mcp_rs.call_ok_timed("status", json!({}));
+    let mcp_status_rs = mcp_rs.call_ok("status", json!({}));
     // A direct state override affects one request, even from a linked checkout.
-    let (direct, _) = mcp_rs.call_ok_timed(
+    let direct = mcp_rs.call_ok(
         "status",
         json!({
             "cwd": wt_home_str,
@@ -1129,11 +982,9 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
     );
     assert_eq!(direct["state_dir"], mcp_status_home["state_dir"]);
     assert_eq!(direct["name"], "Parity Home");
-    let (mcp_status_rs_wt, _) = mcp_rs.call_ok_timed("status", json!({ "cwd": wt_home_str }));
+    let mcp_status_rs_wt = mcp_rs.call_ok("status", json!({ "cwd": wt_home_str }));
     assert_eq!(mcp_status_rs_wt["name"], "Parity RS Home");
-    let (trailing_rs, stderr_rs) = mcp_rs.shutdown_cleanly();
-    assert!(trailing_rs.is_empty());
-    assert!(stderr_rs.is_empty());
+    mcp_rs.shutdown_cleanly();
 
     for field in [
         "project_id",
@@ -1173,12 +1024,9 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
     );
     let mut mcp_local =
         StdioMcpProcess::spawn(&["--cwd", &repo_local_str, "mcp"], &home_env, false);
-    let (mcp_status_local, _) = mcp_local.call_ok_timed("status", json!({}));
-    let (mcp_status_local_wt, _) =
-        mcp_local.call_ok_timed("status", json!({ "cwd": wt_local_str }));
-    let (trailing_l, stderr_l) = mcp_local.shutdown_cleanly();
-    assert!(trailing_l.is_empty());
-    assert!(stderr_l.is_empty());
+    let mcp_status_local = mcp_local.call_ok("status", json!({}));
+    let mcp_status_local_wt = mcp_local.call_ok("status", json!({ "cwd": wt_local_str }));
+    mcp_local.shutdown_cleanly();
 
     let cli_status_local =
         run_cli_with_env_ok(&["--cwd", &repo_local_str, "--json", "status"], &home_env);
@@ -1270,7 +1118,7 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
 
     let mut mcp_err = StdioMcpProcess::spawn(&["--cwd", &repo_home_str, "mcp"], &home_env, false);
     for bad_target in &bad_targets {
-        let (resp, _) = mcp_err.call_raw_timed("parse_prd", json!({ "state_dir": bad_target }));
+        let resp = mcp_err.call_raw("parse_prd", json!({ "state_dir": bad_target }));
         assert_eq!(
             resp["result"]["isError"], true,
             "expected MCP tool error for state_dir={bad_target:?}, got {resp}"
@@ -1284,9 +1132,7 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
             "expected invalid_state_root for state_dir={bad_target:?}, got {resp}"
         );
     }
-    let (trailing_e, stderr_e) = mcp_err.shutdown_cleanly();
-    assert!(trailing_e.is_empty());
-    assert!(stderr_e.is_empty());
+    mcp_err.shutdown_cleanly();
 
     // 5. All legacy source file hashes remain 100% unchanged!
     assert_eq!(hash_tree(&legacy_home_dir), legacy_home_before);
@@ -1307,13 +1153,9 @@ fn gap_history_7_all_clients_resolve_one_state_folder_from_a_nested_directory() 
     let cli = run(&["status"]);
     let hook = run(&["hook", "smoke"]);
     let web = run(&["web", "enroll", "--read-only"]);
-    let mut server = StdioMcpProcess::spawn(
-        &["--cwd", cwd, "mcp"],
-        &[("HOME", home.to_str().unwrap())],
-        false,
-    );
-    let (mcp, _) = server.call_ok_timed("status", json!({}));
-    assert_eq!(server.shutdown_cleanly(), (String::new(), String::new()));
+    let mut server = StdioMcpProcess::in_workspace(cwd, &home, &[]);
+    let mcp = server.call_ok("status", json!({}));
+    server.shutdown_cleanly();
     let expected = &init["data"]["state_dir"];
     assert!(expected.is_string());
     assert_eq!(cli["data"]["state_dir"], *expected);
@@ -1336,11 +1178,8 @@ fn concurrent_cli_and_mcp_claim_grant_one_lease_and_report_one_conflict() {
     let right = tmp.path().join("right");
     add_linked_checkout(&repo, &home, &left);
     add_linked_checkout(&repo, &home, &right);
-    let mut mcp = StdioMcpProcess::spawn(
-        &["--cwd", right.to_str().unwrap(), "--actor", "right", "mcp"],
-        &[("HOME", home.to_str().unwrap())],
-        false,
-    );
+    let mut mcp =
+        StdioMcpProcess::in_workspace(right.to_str().unwrap(), &home, &["--actor", "right"]);
     let barrier = std::sync::Barrier::new(2);
     let (cli, reply) = std::thread::scope(|scope| {
         let cli = scope.spawn(|| {
@@ -1359,10 +1198,10 @@ fn concurrent_cli_and_mcp_claim_grant_one_lease_and_report_one_conflict() {
             )
         });
         barrier.wait();
-        let (reply, _) = mcp.call_raw_timed("claim", json!({"task_id":"T001"}));
+        let reply = mcp.call_raw("claim", json!({"task_id":"T001"}));
         (cli.join().unwrap(), reply)
     });
-    assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
+    mcp.shutdown_cleanly();
     let body: Value = serde_json::from_slice(&cli.stdout).unwrap();
     let mcp = &reply["result"]["structuredContent"];
     assert_eq!(body["ok"], cli.status.success());
@@ -1411,8 +1250,8 @@ fn cli_and_mcp_refuse_the_same_unverified_submission_without_mutating_it() {
         &[("HOME", home.to_str().unwrap())],
         false,
     );
-    mcp.call_ok_timed("claim", json!({"task_id":"T001"}));
-    let (submission, _) = mcp.call_ok_timed(
+    mcp.call_ok("claim", json!({"task_id":"T001"}));
+    let submission = mcp.call_ok(
         "submit",
         json!({"task_id":"T001","commands":["test -f README.md"],"files_changed":["src/bench_001.rs"]}),
     );
@@ -1435,11 +1274,11 @@ fn cli_and_mcp_refuse_the_same_unverified_submission_without_mutating_it() {
     );
     assert!(!out.status.success());
     let cli: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let (response, _) = mcp.call_raw_timed(
+    let response = mcp.call_raw(
         "apply",
         json!({"task_id":"T001","reviewer":"human:reviewer","decision":"approved"}),
     );
-    assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
+    mcp.shutdown_cleanly();
     assert_eq!(cli["error"]["code"], "evidence_gate_failed", "{cli}");
     assert_eq!(
         response["result"]["structuredContent"]["error"]["code"], cli["error"]["code"],
@@ -1487,7 +1326,7 @@ fn gap_mkt_b_7_cli_and_mcp_add_agree_on_checks_claims_and_conflicting_files() {
         "npm test -v",
         "node",
     ] {
-        let (reply, _) = mcp.call_raw_timed("add_task", json!({"title":"Bad check","check":check}));
+        let reply = mcp.call_raw("add_task", json!({"title":"Bad check","check":check}));
         let error = &reply["result"]["structuredContent"]["error"];
         assert_eq!(error["code"], "invalid_input", "{reply}");
         let refused = cli("owner", &["add", "Bad check", "--check", check], false);
@@ -1499,7 +1338,7 @@ fn gap_mkt_b_7_cli_and_mcp_add_agree_on_checks_claims_and_conflicting_files() {
         &["add", "Repair", "--check", check, "--file", "src"],
         true,
     );
-    let (other, _) = mcp.call_ok_timed(
+    let other = mcp.call_ok(
         "add_task",
         json!({"title":"Repair","check":check,"files":["src"],"actor":"owner"}),
     );
@@ -1507,7 +1346,7 @@ fn gap_mkt_b_7_cli_and_mcp_add_agree_on_checks_claims_and_conflicting_files() {
     assert_eq!(added["task_id"], "small:T001");
     let id = added["task_id"].as_str().unwrap();
     let first = cli("owner", &["claim", id], true);
-    let (second, _) = mcp.call_ok_timed("claim", json!({"task_id":id,"actor":"owner"}));
+    let second = mcp.call_ok("claim", json!({"task_id":id,"actor":"owner"}));
     assert_eq!(first["claim"]["task_id"], second["claim"]["task_id"]);
     assert_eq!(first["claim"]["holder"], second["claim"]["holder"]);
     let denied = cli(
@@ -1517,7 +1356,7 @@ fn gap_mkt_b_7_cli_and_mcp_add_agree_on_checks_claims_and_conflicting_files() {
         ],
         false,
     );
-    let (reply, _) = mcp.call_raw_timed(
+    let reply = mcp.call_raw(
         "add_task",
         json!({"title":"Overlap","files":["src/file"],"check":check,"claim":true,"actor":"peer"}),
     );
@@ -1529,10 +1368,10 @@ fn gap_mkt_b_7_cli_and_mcp_add_agree_on_checks_claims_and_conflicting_files() {
     assert_eq!(error["holder"], "owner");
     let retained = error["created_task_id"].as_str().unwrap();
     assert_ne!(retained, id);
-    let (shown, _) = mcp.call_ok_timed("get_task", json!({"task_id":retained}));
+    let shown = mcp.call_ok("get_task", json!({"task_id":retained}));
     assert_eq!(shown["task"]["status"], "ready");
     assert_eq!(cli("peer", &["show", retained], true)["status"], "ready");
-    assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
+    mcp.shutdown_cleanly();
 }
 
 #[test]
@@ -1541,12 +1380,8 @@ fn mcp_resumes_unplanned_work_and_lists_dirty_paths_preserved_since_release() {
     let (_tmp, home, repo) = make_temp_workspace();
     let cwd = repo.to_str().unwrap();
     run_cli_ok(&["--cwd", cwd, "--json", "init"], &home);
-    let mut mcp = StdioMcpProcess::spawn(
-        &["--cwd", cwd, "--actor", "worker", "mcp"],
-        &[("HOME", home.to_str().unwrap())],
-        false,
-    );
-    let (added, _) = mcp.call_ok_timed(
+    let mut mcp = StdioMcpProcess::in_workspace(cwd, &home, &["--actor", "worker"]);
+    let added = mcp.call_ok(
         "add_task",
         json!({
             "title":"Check readme", "check":"test -f README.md", "claim":true
@@ -1557,14 +1392,14 @@ fn mcp_resumes_unplanned_work_and_lists_dirty_paths_preserved_since_release() {
     assert_eq!(added["dirty_paths"], json!([]));
     let draft = worktree.join("draft.txt");
     fs::write(&draft, "unfinished").unwrap();
-    mcp.call_ok_timed("release", json!({"claim_id":added["claim"]["claim_id"]}));
-    let (resumed, _) = mcp.call_ok_timed("claim", json!({"task_id":added["task_id"]}));
+    mcp.call_ok("release", json!({"claim_id":added["claim"]["claim_id"]}));
+    let resumed = mcp.call_ok("claim", json!({"task_id":added["task_id"]}));
     assert_eq!(resumed["worktree_path"], added["worktree_path"]);
     assert_eq!(resumed["unplanned"], true);
     assert_eq!(resumed["dirty_file_count"], 1);
     assert_eq!(resumed["dirty_paths"], json!(["draft.txt"]));
     assert_eq!(fs::read_to_string(draft).unwrap(), "unfinished");
-    assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
+    mcp.shutdown_cleanly();
 }
 
 #[test]
@@ -1592,14 +1427,10 @@ fn t009_cli_writer_wins_over_mcp_parse_prd_and_reconciled_resubmit_succeeds() {
     ]);
     assert_eq!(created["revision"], 1);
 
-    let mut server = StdioMcpProcess::spawn(
-        &["--cwd", cwd, "mcp"],
-        &[("HOME", home.to_str().unwrap())],
-        false,
-    );
+    let mut server = StdioMcpProcess::in_workspace(cwd, &home, &[]);
 
     // MCP reads rev 1 via `show_prd`.
-    let (shown_v1, _) = server.call_ok_timed("show_prd", json!({ "prd": "race" }));
+    let shown_v1 = server.call_ok("show_prd", json!({ "prd": "race" }));
     assert_eq!(shown_v1["revision"], 1);
     assert_eq!(shown_v1["markdown"], v1_md);
 
@@ -1624,7 +1455,7 @@ fn t009_cli_writer_wins_over_mcp_parse_prd_and_reconciled_resubmit_succeeds() {
     // MCP tries to submit its rev-1-based edit -> structured `stale_state` conflict with both revisions.
     let mcp_draft_md = v1_md.replace("Initial draft.", "MCP losing draft secret text.");
     fs::write(&mcp_file, &mcp_draft_md).unwrap();
-    let (conflict_resp, _) = server.call_raw_timed(
+    let conflict_resp = server.call_raw(
         "parse_prd",
         json!({
             "id": "race",
@@ -1645,9 +1476,9 @@ fn t009_cli_writer_wins_over_mcp_parse_prd_and_reconciled_resubmit_succeeds() {
     assert_eq!(fs::read_to_string(&mcp_file).unwrap(), mcp_draft_md);
 
     // MCP re-reads fresh rev 2 via `show_prd` and resubmits cleanly -> rev 3.
-    let (shown_v2, _) = server.call_ok_timed("show_prd", json!({ "prd": "race" }));
+    let shown_v2 = server.call_ok("show_prd", json!({ "prd": "race" }));
     assert_eq!(shown_v2["revision"], 2);
-    let (v3, _) = server.call_ok_timed(
+    let v3 = server.call_ok(
         "parse_prd",
         json!({
             "id": "race",
@@ -1658,7 +1489,7 @@ fn t009_cli_writer_wins_over_mcp_parse_prd_and_reconciled_resubmit_succeeds() {
         }),
     );
     assert_eq!(v3["revision"], 3);
-    assert_eq!(server.shutdown_cleanly(), (String::new(), String::new()));
+    server.shutdown_cleanly();
 
     // Read-only stdio MCP client (`ANVIL_MCP_READ_ONLY=1`) cannot submit via `parse_prd`.
     let mut ro_server = StdioMcpProcess::spawn(
@@ -1669,7 +1500,7 @@ fn t009_cli_writer_wins_over_mcp_parse_prd_and_reconciled_resubmit_succeeds() {
         ],
         false,
     );
-    let (ro_resp, _) = ro_server.call_raw_timed(
+    let ro_resp = ro_server.call_raw(
         "parse_prd",
         json!({
             "id": "race",
@@ -1683,7 +1514,7 @@ fn t009_cli_writer_wins_over_mcp_parse_prd_and_reconciled_resubmit_succeeds() {
         ro_resp["result"]["structuredContent"]["error"]["code"],
         "read_only_client"
     );
-    assert_eq!(ro_server.shutdown_cleanly(), (String::new(), String::new()));
+    ro_server.shutdown_cleanly();
 }
 
 #[test]
@@ -1793,12 +1624,8 @@ fn t011_two_author_cli_and_mcp_rev5_to_rev7_both_directions_detached_recovery_an
         assert_eq!(exported["revision"], 5);
         assert_eq!(fs::read(&events_path).unwrap(), events_at_rev5);
 
-        let mut mcp = StdioMcpProcess::spawn(
-            &["--cwd", cwd, "mcp"],
-            &[("HOME", home.to_str().unwrap())],
-            false,
-        );
-        let (mcp_rev5, _) = mcp.call_ok_timed("show_prd", json!({ "prd": "collab" }));
+        let mut mcp = StdioMcpProcess::in_workspace(cwd, &home, &[]);
+        let mcp_rev5 = mcp.call_ok("show_prd", json!({ "prd": "collab" }));
         assert_eq!(mcp_rev5["revision"], 5);
         assert_eq!(mcp_rev5["markdown"], rev5_md);
         assert_eq!(fs::read(&events_path).unwrap(), events_at_rev5);
@@ -1839,7 +1666,7 @@ fn t011_two_author_cli_and_mcp_rev5_to_rev7_both_directions_detached_recovery_an
             assert_eq!(v6["status"], "draft");
 
             // MCP submits stale rev 5 base -> recoverable stale_state conflict; draft intact.
-            let (conflict, _) = mcp.call_raw_timed(
+            let conflict = mcp.call_raw(
                 "parse_prd",
                 json!({
                     "id": "collab",
@@ -1857,11 +1684,11 @@ fn t011_two_author_cli_and_mcp_rev5_to_rev7_both_directions_detached_recovery_an
             assert_eq!(fs::read_to_string(&mcp_draft).unwrap(), mcp_edit);
 
             // MCP compares verified rev 6, merges both changes, and submits rev 7.
-            let (mcp_rev6, _) = mcp.call_ok_timed("show_prd", json!({ "prd": "collab" }));
+            let mcp_rev6 = mcp.call_ok("show_prd", json!({ "prd": "collab" }));
             assert_eq!(mcp_rev6["revision"], 6);
             assert_eq!(mcp_rev6["markdown"], cli_edit);
             fs::write(&mcp_draft, &reconciled_v7).unwrap();
-            let (v7, _) = mcp.call_ok_timed(
+            let v7 = mcp.call_ok(
                 "parse_prd",
                 json!({
                     "id": "collab",
@@ -1875,7 +1702,7 @@ fn t011_two_author_cli_and_mcp_rev5_to_rev7_both_directions_detached_recovery_an
             assert_eq!(v7["status"], "draft");
         } else {
             // MCP wins rev 6.
-            let (v6, _) = mcp.call_ok_timed(
+            let v6 = mcp.call_ok(
                 "parse_prd",
                 json!({
                     "id": "collab",
@@ -2056,7 +1883,7 @@ fn t011_two_author_cli_and_mcp_rev5_to_rev7_both_directions_detached_recovery_an
         assert_eq!(v8["revision"], 8);
         assert_eq!(v8["status"], "draft");
 
-        assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
+        mcp.shutdown_cleanly();
     }
 
     run_direction(true);
@@ -2145,17 +1972,13 @@ Prove CLI and MCP serve byte-identical approved packets with requirements and ea
         "submit must fail when ok.txt is missing"
     );
 
-    let mut mcp = StdioMcpProcess::spawn(
-        &["--cwd", worker_cwd, "--actor", "worker", "mcp"],
-        &[("HOME", home.to_str().unwrap())],
-        false,
-    );
+    let mut mcp = StdioMcpProcess::in_workspace(worker_cwd, &home, &["--actor", "worker"]);
 
     let baseline_cli_md = cli_worker(&["packet", "T001"])["markdown"]
         .as_str()
         .unwrap()
         .to_owned();
-    let (baseline_mcp, _) = mcp.call_ok_timed("get_packet", json!({ "task_id": "T001" }));
+    let baseline_mcp = mcp.call_ok("get_packet", json!({ "task_id": "T001" }));
     let baseline_mcp_md = baseline_mcp["markdown"].as_str().unwrap().to_owned();
 
     // Byte-identical Markdown with BOTH requirements and the prior refusal output.
@@ -2171,7 +1994,7 @@ Prove CLI and MCP serve byte-identical approved packets with requirements and ea
     // 1. Delete editable file on disk while rev 1 is approved -> both clients return byte-identical
     //    rev 1 packet, and release + claim + submit all succeed with the file missing!
     fs::remove_file(&managed).unwrap();
-    let (mcp_st_del, _) = mcp.call_ok_timed("status", json!({}));
+    let mcp_st_del = mcp.call_ok("status", json!({}));
     assert_eq!(mcp_st_del["prds"][0]["editable_missing"], true);
     assert_eq!(mcp_st_del["prds"][0]["approved_revision"], 1);
     assert_eq!(mcp_st_del["prds"][0]["has_unapproved_draft"], false);
@@ -2189,17 +2012,17 @@ Prove CLI and MCP serve byte-identical approved packets with requirements and ea
             .unwrap(),
         baseline_cli_md
     );
-    let (mcp_deleted, _) = mcp.call_ok_timed("get_packet", json!({ "task_id": "T001" }));
+    let mcp_deleted = mcp.call_ok("get_packet", json!({ "task_id": "T001" }));
     assert_eq!(mcp_deleted["markdown"].as_str().unwrap(), baseline_cli_md);
 
-    mcp.call_ok_timed("release", json!({ "claim_id": claim2_id }));
-    let (reclaimed, _) = mcp.call_ok_timed("claim", json!({ "task_id": "T001" }));
+    mcp.call_ok("release", json!({ "claim_id": claim2_id }));
+    let reclaimed = mcp.call_ok("claim", json!({ "task_id": "T001" }));
     assert_eq!(reclaimed["claim"]["task_id"], "T001");
     let reclaimed_cli_md = cli_worker(&["packet", "T001"])["markdown"]
         .as_str()
         .unwrap()
         .to_owned();
-    let (reclaimed_mcp, _) = mcp.call_ok_timed("get_packet", json!({ "task_id": "T001" }));
+    let reclaimed_mcp = mcp.call_ok("get_packet", json!({ "task_id": "T001" }));
     assert_eq!(
         reclaimed_cli_md,
         reclaimed_mcp["markdown"].as_str().unwrap()
@@ -2217,8 +2040,7 @@ Prove CLI and MCP serve byte-identical approved packets with requirements and ea
         .status()
         .unwrap();
     assert!(git_commit.success());
-    let (submitted_missing_file, _) =
-        mcp.call_ok_timed("submit", json!({ "task_id": "T001", "wait": true }));
+    let submitted_missing_file = mcp.call_ok("submit", json!({ "task_id": "T001", "wait": true }));
     assert_eq!(submitted_missing_file["status"], "done");
     let post_submit_cli_md = cli_worker(&["packet", "T001"])["markdown"]
         .as_str()
@@ -2231,7 +2053,7 @@ Prove CLI and MCP serve byte-identical approved packets with requirements and ea
         "UPDATED DRAFT R001 TEXT NOT YET APPROVED.",
     );
     fs::write(&managed, &v2_md).unwrap();
-    let (mcp_st_ed, _) = mcp.call_ok_timed("status", json!({}));
+    let mcp_st_ed = mcp.call_ok("status", json!({}));
     assert_eq!(mcp_st_ed["prds"][0]["editable_diverged"], true);
     assert_eq!(mcp_st_ed["prds"][0]["editable_missing"], false);
     assert!(
@@ -2248,7 +2070,7 @@ Prove CLI and MCP serve byte-identical approved packets with requirements and ea
             .unwrap(),
         post_submit_cli_md
     );
-    let (mcp_edited, _) = mcp.call_ok_timed("get_packet", json!({ "task_id": "T001" }));
+    let mcp_edited = mcp.call_ok("get_packet", json!({ "task_id": "T001" }));
     assert_eq!(mcp_edited["markdown"].as_str().unwrap(), post_submit_cli_md);
 
     // 3. Parse edited file as rev 2 (unapproved) -> both clients STILL return byte-identical rev 1 packet.
@@ -2261,7 +2083,7 @@ Prove CLI and MCP serve byte-identical approved packets with requirements and ea
         &rev1_sha,
     ]);
     assert_eq!(p2["revision"], 2);
-    let (mcp_st_draft, _) = mcp.call_ok_timed("status", json!({}));
+    let mcp_st_draft = mcp.call_ok("status", json!({}));
     assert_eq!(mcp_st_draft["prds"][0]["has_unapproved_draft"], true);
     assert_eq!(mcp_st_draft["prds"][0]["approved_revision"], 1);
     assert!(
@@ -2278,7 +2100,7 @@ Prove CLI and MCP serve byte-identical approved packets with requirements and ea
             .unwrap(),
         post_submit_cli_md
     );
-    let (mcp_reparsed, _) = mcp.call_ok_timed("get_packet", json!({ "task_id": "T001" }));
+    let mcp_reparsed = mcp.call_ok("get_packet", json!({ "task_id": "T001" }));
     assert_eq!(
         mcp_reparsed["markdown"].as_str().unwrap(),
         post_submit_cli_md
@@ -2290,79 +2112,19 @@ Prove CLI and MCP serve byte-identical approved packets with requirements and ea
         .as_str()
         .unwrap()
         .to_owned();
-    let (rev2_mcp, _) = mcp.call_ok_timed("get_packet", json!({ "task_id": "T001" }));
+    let rev2_mcp = mcp.call_ok("get_packet", json!({ "task_id": "T001" }));
     assert_eq!(rev2_cli_md, rev2_mcp["markdown"].as_str().unwrap());
     assert!(rev2_cli_md.contains("UPDATED DRAFT R001 TEXT NOT YET APPROVED."));
 
-    assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
+    mcp.shutdown_cleanly();
 }
 
 #[test]
 fn stdio_mcp_binary_forwards_hub_mode_over_real_pipes_and_fails_closed_without_local_state() {
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    use std::sync::mpsc;
-    use std::thread;
-
-    use anvil_core::{ActorId, EvidenceGatePolicy, ProjectId, Timestamp};
-    use anvil_server::{AnvilServer, ApiKeySecret, EnrolledRepository, ServerConfig, WebAuthMode};
-    use anvil_store::Store;
-
+    use hub::{HUB_API_KEY, HubRepo, LiveHub, write_restricted_file};
     let _guard = STDIO_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let api_key = "anvil_stdio_mcp_hub_key_0123456789abcdef012345";
-
+    let hub = LiveHub::start("stdio-hub-app", HubRepo::Empty);
     let tmp = TempDir::new().unwrap();
-    let hub_repo = tmp.path().join("hub-repo");
-    let hub_state = tmp.path().join("hub-state");
-    fs::create_dir_all(&hub_repo).unwrap();
-    fs::create_dir_all(&hub_state).unwrap();
-    let store = Store::init(
-        &hub_state,
-        ProjectId::new("stdio-hub").unwrap(),
-        "Stdio Hub".to_owned(),
-        ActorId::new("hub-init").unwrap(),
-        Timestamp::now(),
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
-    drop(store);
-    fs::write(
-        hub_state.join("config.yaml"),
-        "hub_project: stdio-hub-app\n",
-    )
-    .unwrap();
-
-    let enrolled = EnrolledRepository::new("Stdio Hub", hub_repo, hub_state, "stdio-hub");
-    let mut cfg = ServerConfig::loopback(tmp.path().join("hub-settings.yaml"));
-    cfg.auth_mode = WebAuthMode::ApiKey;
-    cfg.api_key = Some(ApiKeySecret::new(api_key).unwrap());
-    cfg.allow_writes = true;
-    cfg.actor = Some(ActorId::new("hub-operator").unwrap());
-    cfg.repositories = vec![enrolled];
-    cfg.enable_fs_watcher = false;
-
-    let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let srv_thread = thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async move {
-            let bound = AnvilServer::new(cfg).unwrap().bind().await.unwrap();
-            addr_tx.send(bound.local_addr()).unwrap();
-            bound
-                .serve_with_graceful_shutdown(async move {
-                    shutdown_rx.await.ok();
-                })
-                .await
-                .unwrap();
-        });
-    });
-    let hub_origin = format!("http://127.0.0.1:{}", addr_rx.recv().unwrap().port());
-
     let sat_home = tmp.path().join("sat-home");
     let sat_repo = tmp.path().join("sat-repo");
     fs::create_dir_all(&sat_home).unwrap();
@@ -2370,10 +2132,7 @@ fn stdio_mcp_binary_forwards_hub_mode_over_real_pipes_and_fails_closed_without_l
     fs::write(sat_repo.join("README.md"), "# Stdio Satellite\n").unwrap();
 
     let key_file = sat_home.join(".anvil-rs").join("hub.key");
-    fs::create_dir_all(key_file.parent().unwrap()).unwrap();
-    fs::write(&key_file, format!("{api_key}\n")).unwrap();
-    #[cfg(unix)]
-    fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).unwrap();
+    write_restricted_file(&key_file, HUB_API_KEY);
     fs::write(
         sat_home.join(".anvil-rs").join("config.yaml"),
         "hub_project: stdio-hub-app\n",
@@ -2390,7 +2149,7 @@ fn stdio_mcp_binary_forwards_hub_mode_over_real_pipes_and_fails_closed_without_l
             "--cwd",
             repo_str,
             "--server",
-            &hub_origin,
+            &hub.origin,
             "--api-key-file",
             key_str,
             "--host-id",
@@ -2403,12 +2162,12 @@ fn stdio_mcp_binary_forwards_hub_mode_over_real_pipes_and_fails_closed_without_l
         false,
     );
 
-    let (status_data, _) = mcp.call_ok_timed("status", json!({}));
+    let status_data = mcp.call_ok("status", json!({}));
     assert_eq!(status_data["mode"], "hub");
     assert_eq!(status_data["project_key"], "stdio-hub-app");
     assert_eq!(status_data["host_id"], "stdio-sat-1");
 
-    let (added, _) = mcp.call_ok_timed(
+    let added = mcp.call_ok(
         "add_task",
         json!({
             "title": "Stdio Hub Task",
@@ -2417,28 +2176,27 @@ fn stdio_mcp_binary_forwards_hub_mode_over_real_pipes_and_fails_closed_without_l
     );
     let task_id = added["task_id"].as_str().unwrap().to_owned();
 
-    let (listed, _) = mcp.call_ok_timed("list_tasks", json!({}));
+    let listed = mcp.call_ok("list_tasks", json!({}));
     assert_eq!(listed["total"], 1);
 
-    let (claimed, _) = mcp.call_ok_timed("claim", json!({ "task_id": task_id }));
+    let claimed = mcp.call_ok("claim", json!({ "task_id": task_id }));
     assert_eq!(claimed["host_id"], "stdio-sat-1");
     let claim_id = claimed["claim_id"].as_str().unwrap().to_owned();
 
-    let (pkt, _) = mcp.call_ok_timed("get_packet", json!({ "task_id": task_id }));
+    let pkt = mcp.call_ok("get_packet", json!({ "task_id": task_id }));
     assert!(pkt["markdown"].as_str().unwrap().contains("Stdio Hub Task"));
 
-    let (released, _) = mcp.call_ok_timed(
+    let released = mcp.call_ok(
         "release",
         json!({ "claim_id": claim_id, "reason": "stdio test release" }),
     );
     assert_eq!(released["status"], "ready");
 
-    assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
+    mcp.shutdown_cleanly();
 
     // 2. Unreachable Hub fails closed over real stdio pipes with hub_unreachable + recovery_hint.
-    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let dead_origin = format!("http://127.0.0.1:{}", closed.local_addr().unwrap().port());
-    drop(closed);
+    let dead_origin = hub.origin.clone();
+    drop(hub);
 
     let mut mcp_dead = StdioMcpProcess::spawn(
         &[
@@ -2453,7 +2211,7 @@ fn stdio_mcp_binary_forwards_hub_mode_over_real_pipes_and_fails_closed_without_l
         &[("HOME", home_str), ("USERPROFILE", home_str)],
         false,
     );
-    let (raw_err, _) = mcp_dead.call_raw_timed("status", json!({}));
+    let raw_err = mcp_dead.call_raw("status", json!({}));
     assert_eq!(raw_err["result"]["isError"], true, "raw_err={raw_err}");
     let err_payload = &raw_err["result"]["structuredContent"]["error"];
     assert_eq!(err_payload["code"], "hub_unreachable");
@@ -2462,10 +2220,7 @@ fn stdio_mcp_binary_forwards_hub_mode_over_real_pipes_and_fails_closed_without_l
             .as_str()
             .is_some_and(|s| !s.is_empty())
     );
-    assert_eq!(mcp_dead.shutdown_cleanly(), (String::new(), String::new()));
-
-    shutdown_tx.send(()).ok();
-    srv_thread.join().ok();
+    mcp_dead.shutdown_cleanly();
 
     assert!(!sat_repo.join(".anvil-rs").exists());
     assert!(!sat_home.join(".anvil-rs").join("workspaces").exists());
