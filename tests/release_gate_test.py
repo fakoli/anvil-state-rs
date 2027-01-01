@@ -305,13 +305,14 @@ class ReleaseGateIsolationTest(unittest.TestCase):
             "Check batch replay and latency without competing store tests (debug)": "workspace",
             "Verify release SLOs (Windows)": "performance",
         }
-        smoke = {
+        ci_only = {
             "Set up Python for Windows install smoke test": "tools",
             "Run Windows install and workflow smoke test": "tools",
+            "Capture native Windows SSE measurements": "workspace",
         }
         setup = ["Checkout repository", "Install Rust toolchain", "Cache Cargo artifacts"]
         for job_name, jobs, checks in (
-            ("windows-test", ci_jobs, shared | smoke),
+            ("windows-test", ci_jobs, shared | ci_only),
             ("windows-preflight", self.jobs, shared),
         ):
             with self.subTest(job=job_name):

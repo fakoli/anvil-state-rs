@@ -299,6 +299,23 @@ jobs:
           ANVIL_RS_TEST_BIN=./target/debug/anvil-rs.exe python -m unittest discover -s tests -p install_scripts_test.py -v
           ANVIL_RS_TEST_BIN=./target/debug/anvil-rs.exe python -m unittest discover -s tests -p install_smoke_test.py -v
 
+      - name: Capture native Windows SSE measurements
+        if: matrix.group == 'workspace'
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -euo pipefail
+          printf 'Tested commit %s, run %s, attempt %s\n' "$(git rev-parse HEAD)" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          cargo test --locked -p anvil-server --lib frontier_tests -- --nocapture --test-threads=1 \
+            | tee "$RUNNER_TEMP/frontier.log"
+          cargo test --locked -p anvil-server --test server_tdd server_tdd_sse_ -- --nocapture --test-threads=1 \
+            | tee "$RUNNER_TEMP/loopback.log"
+          grep -Fq 'test result: ok. 20 passed;' "$RUNNER_TEMP/frontier.log"
+          grep -Fq 'test result: ok. 7 passed;' "$RUNNER_TEMP/loopback.log"
+          test "$(grep -Fc WINDOWS_SSE_SCANNER_JSON= "$RUNNER_TEMP/frontier.log")" -eq 3
+          test "$(grep -Fc WINDOWS_SSE_QUALIFICATION_JSON= "$RUNNER_TEMP/loopback.log")" -eq 1
+
       - name: Run workspace tests (debug)
         if: matrix.group == 'workspace'
         shell: bash
@@ -307,6 +324,7 @@ jobs:
           cat <<'EOF'
           === Windows Debug Workspace Test Skips (deferred vs platform-skipped) ===
           Covered by dedicated Windows checks:
+          - snapshot::frontier_tests::* and server_tdd_sse_* : native SSE measurements in this group
           - proof_cases_tdd_* : proof cases in the tools group
           - cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical : release SLO in the performance group
           - server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity : release SLO in the performance group
@@ -320,6 +338,8 @@ jobs:
           === Total permanently skipped on Windows: 2 tests ===
           EOF
           cargo test --workspace --locked --no-fail-fast -- \
+            --skip snapshot::frontier_tests:: \
+            --skip server_tdd_sse_ \
             --skip proof_cases_tdd_ \
             --skip cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
             --skip mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
