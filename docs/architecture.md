@@ -1,8 +1,8 @@
 # Anvil State RS architecture
 
 <figure markdown="1">
-![Architecture diagram of the eight Rust crates in anvil-state-rs and the events.jsonl plus SQLite WAL storage layer](img/architecture-crates.webp)
-<figcaption>Eight Rust crates share one deterministic domain core and append-only <code>events.jsonl</code> + SQLite WAL storage layer.</figcaption>
+![Eight local Rust crates with the events.jsonl and SQLite WAL storage layer](img/architecture-crates.webp)
+<figcaption>The local stack shares a domain core and an append-only event log. A ninth crate, <code>anvil-remote</code>, connects the CLI and stdio MCP server to a Central Hub.</figcaption>
 </figure>
 
 ## Keep verified work moving
@@ -15,7 +15,7 @@ Treat a stalled build as an operational problem. If work is ready and nobody can
 
 ## Delivery terms
 
-Each term below has one canonical definition describing **who acts next**, **what action happens**, **what evidence proves the state**, and its **shipped** implementation in this repository. Existing `anvil-rs` CLI and MCP command names are preserved unchanged.
+Each term identifies the actor, action and evidence. The default path below uses standalone state. For shared projects, see [Hub coordination](#multi-host-hub-coordination).
 
 ### Readiness
 
@@ -28,14 +28,14 @@ Each term below has one canonical definition describing **who acts next**, **wha
 
 - **Status:** Shipped.
 - **Actor:** A worker acquires an exclusive lease with `anvil-rs claim` (CLI or MCP `claim`).
-- **Action:** Atomically reserves one eligible task, its declared conflict files and conflict groups across all PRDs in the project, and an isolated Git worktree and branch under `state.lock`.
+- **Action:** A lease reserves one eligible task and its declared files and conflict groups across PRDs. The worker gets a separate branch and worktree.
 - **Evidence:** Durable `task_claimed` event with `claim_id`, monotonic generation, lease expiry, and checkout identity in [claims.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/claims.rs), [store.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-store/src/store.rs), and [worktree.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-git/src/worktree.rs).
 
 ### Proof
 
 - **Status:** Shipped.
 - **Actor:** Anvil's local check runner, invoked when a worker runs `anvil-rs submit <task> --wait` (CLI or MCP `submit`).
-- **Action:** Verifies the claimed checkout is clean, materializes that exact Git tree into an isolated clean copy with its own build directory, and executes every planned check with a scrubbed environment.
+- **Action:** Verify a clean commit and run the planned checks in an isolated copy of its Git tree, or reuse matching results. Use `--fresh` to request new checks. See [automatic proof](proof.md).
 - **Evidence:** Passing local `check_results` bound to `(commit_sha, tree_sha, command)` plus any review labels (`tests changed`, `check replaced`) in [checks.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/checks.rs), [changed_tests.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/changed_tests.rs), and [gates.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-core/src/gates.rs).
 
 ### Task completion
@@ -112,14 +112,14 @@ In the Web Workbench or container deployment, `anvil-rs web healthcheck` and `GE
 | --- | --- | --- |
 | What did the owner approve? | A PRD revision records the requirements. Approval is tied to that revision and its content. | [PRD lineage](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-store/src/prd_store.rs) |
 | Which tasks can proceed together? | Dependencies determine readiness. Leased claims protect conflicting files and groups across PRDs in a project. | [Claim rules](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-core/src/transitions.rs) and [store operations](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-store/src/store.rs) |
-| What justifies completion? | Submitting a clean commit runs every planned check locally in an isolated clean copy of that Git tree. Passing local `check_results` and completion commit atomically; changed tests or replaced checks attach visible labels, and an owner can handle exceptions in the web inbox. | [Automatic submission](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/submit.rs) and [store operations](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-store/src/store.rs) |
+| What justifies completion? | Standalone automatic proof records passing checks and completion together. A Hub client submits its evidence for independent review. | [Automatic submission](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/submit.rs) and [Hub decisions](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-server/src/hub.rs) |
 | What survives a restart? | The store records events and maintains a SQLite projection. Replay lets the operator check the resulting state. | [Event store](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-store/src/store.rs) |
 
 A [PRD](prd-template.md) defines the user outcome and the checks that make it observable. An agent who encounters a defect while working should fix it or report a blocker. Listing a limitation cannot satisfy a failed acceptance criterion.
 
 ### One rule across clients
 
-[Shared actions](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/lib.rs) enforce planning, approval, claims, submission and review rules. Clients translate requests and display results. The CLI lists 16 everyday commands first. Use the CLI or MCP to submit checks from the claimed checkout. The Workbench displays evidence and accepts authorized decisions.
+[Shared actions](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/lib.rs) coordinate plans, claims, checks and decisions. Submit from the claimed checkout. The Workbench displays evidence and accepts authorized decisions.
 
 The `anvil-rs` stdio server exposes 12 MCP tools. Use `status`, `list_tasks`, `get_task` and `get_packet` to inspect work, `add_task`, `claim`, `submit`, `apply`, `ask` and `release` to manage it, and `parse_prd` and `show_prd` for requirements.
 
@@ -233,11 +233,11 @@ Track one finding per distinct failure even if several tasks mention it. Resolve
 
 ## Multi-host Hub coordination
 
-Use one **Central Hub** for multiple workstations. The CLI and local stdio MCP process share `crates/anvil-remote` to reach the Hub API v2 routes in `crates/anvil-server`. Remote clients require HTTPS and a bearer key. A Hub on `http://127.0.0.1:<port>` may allow keyless access. With no server configured, both clients use local state.
+The CLI and local stdio MCP process share `crates/anvil-remote` to call the API v2 routes in `crates/anvil-server`. With no server configured, both clients use local state. See [Central Hub mode](hub-mode.md) for enrollment, authentication and client configuration.
 
-- Clients on Linux, macOS and Windows (inside a Linux container) match each project by its normalized Git remote URL or an explicit `hub_project` override.
-- **Single-writer arbitration and custody:** The Hub serializes all claims, submissions, and approvals through `StoreBackend`, enforcing `(actor, host_id, claim_id)` custody on leases and proof submissions while checks still execute locally in each satellite's isolated Git worktree.
-- Projects can set `require_pushed_commit: true` so `apply --decision approved` checks that the evidence commit exists on a configured remote before marking a task `done`.
-- **Unified Fleet Workbench:** `anvil-rs web` surfaces `actor @ host_id` attribution badges and host filters across projects while preserving read-only vs `--allow-writes` authorization.
+1. Clients match the project by normalized Git remote URL or an explicit `hub_project`.
+2. The Hub serializes claims, submissions and approvals. A lease belongs to one actor, host and claim ID. Git worktrees stay on the claiming machine.
+3. The [CLI](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-cli/src/hub_cli.rs) or [MCP process](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-mcp/src/hub_tools.rs) runs the checks in its working directory. The Hub records the submitted evidence as `needs_review`.
+4. An independent reviewer inspects the evidence before `apply --decision approved` marks the task `done`. Projects can require a pushed commit with `require_pushed_commit: true`.
 
-See [Central Hub mode](hub-mode.md) and [multi_host_hub_tdd.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-cli/tests/multi_host_hub_tdd.rs) for the complete operational setup and contention verification suite.
+The [Workbench](web-setup.md) shows the actor and host for each claim. [Multi-host tests](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-cli/tests/multi_host_hub_tdd.rs) exercise competing claims and submissions.
