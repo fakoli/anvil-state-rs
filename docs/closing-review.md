@@ -80,7 +80,9 @@ The worker runs reviews serially within a project and holds no task claim. The c
 
 For example, if a journal repair lands just before a guide update, the guide review tests the integrated journal. Removing the guide must fix the failure before Anvil attributes a regression to the guide.
 
-Read the finding’s `status_reason` in the full delivery result for the comparison, outcome and later repair decision. Unresolved ownership, later overlapping edits, a changed test harness, inconsistent results, incomplete output, setup errors, timeouts and empty runs can leave the finding unconfirmed. They create no corrective work.
+Read `delivery.findings[].status_reason` in `anvil-rs --json --full prd show --id PRD-fresh` or MCP `show_prd` for the comparison and any repair update. The owner’s choice and explanation appear separately under `owner_decision`. When several requirements cite the same command on the same tree, they share one result. A later pass cannot erase a failed run.
+
+An unconfirmed finding remains visible with its reason. It does not mark a requirement as broken. Unresolved ownership, later overlapping edits, a changed test harness, inconsistent results, incomplete output, setup errors, timeouts and empty runs can leave the finding unconfirmed. They create no corrective work.
 
 ### Choosing a reproducer
 

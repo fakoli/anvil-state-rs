@@ -46,6 +46,7 @@ fn uppercase_reviewer_test_commit_replays_and_resolves_on_repair() {
 fn changing_cargo_inputs_cannot_resolve_a_broken_product() {
     cargo_repair("config");
     cargo_repair("helper");
+    cargo_repair("weaken");
 }
 
 fn cargo_repair(mode: &str) {
@@ -124,6 +125,9 @@ fn cargo_repair(mode: &str) {
             )
             .unwrap();
         }
+        "weaken" => {
+            fs::write(repo.join("tests/replay.rs"), "#[test]\nfn ready() {}\n").unwrap();
+        }
         "helper" => {
             fs::write(
                 repo.join("tests/common/mod.rs"),
@@ -153,6 +157,9 @@ fn cargo_repair(mode: &str) {
     .unwrap();
     let fixed = matches!(mode, "fix" | "adopt");
     assert_eq!(result.resolved_count, usize::from(fixed), "{result:?}");
+    if mode == "weaken" {
+        assert_eq!(result.reopened_tasks, [repair], "{result:?}");
+    }
     let stored = store
         .list_closing_findings(Some(&review.review_id))
         .unwrap()
@@ -164,7 +171,7 @@ fn cargo_repair(mode: &str) {
     );
     assert_eq!(
         reason.contains("test harness inputs changed"),
-        !fixed,
+        matches!(mode, "config" | "helper"),
         "{reason}"
     );
 }

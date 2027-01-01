@@ -17,8 +17,9 @@
 
 mod comparison;
 mod identity;
+pub(crate) use comparison::status_after_owner_decision;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -86,7 +87,7 @@ impl Default for ClosingVerificationConfig {
 }
 
 /// Strictly parsed, shell-free counted test command (`R008`, `T003`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ParsedCountedTestCommand {
     pub runner: TestRunnerKind,
     pub program: String,
@@ -268,7 +269,7 @@ pub fn verify_closing_report(
     let mut verified_findings: Vec<(VerifiedClosingFinding, Option<String>)> =
         Vec::with_capacity(report.findings.len());
     let mut broken_req_ids = BTreeSet::new();
-    let mut failed_commands = BTreeSet::new();
+    let mut integrated_checks = HashMap::new();
 
     let context = FindingVerification {
         store,
@@ -300,8 +301,15 @@ pub fn verify_closing_report(
                 .runs
                 .iter()
                 .any(|run| run.outcome != CheckOutcomeKind::Passed)
+            && let Ok(parsed) = parse_counted_test_command(raw_finding.test_command.trim())
         {
-            failed_commands.insert(raw_finding.test_command.trim());
+            integrated_checks.insert(
+                identity::named_results(&parsed),
+                (
+                    ClosingRequirementStatus::NotShown,
+                    Some("this command already failed on the same integrated commit".to_owned()),
+                ),
+            );
         }
         verified_findings.push((verified, confirmed_commit_oid));
     }
@@ -325,22 +333,9 @@ pub fn verify_closing_report(
                 ClosingRequirementStatus::NotShown,
                 Some("reviewer reported could not tell".to_owned()),
             ),
-            RawClosingRequirementStatus::Met
-                if command.is_some_and(|cmd| failed_commands.contains(cmd.trim())) =>
-            {
-                (
-                    ClosingRequirementStatus::NotShown,
-                    Some("this command already failed on the same integrated commit".to_owned()),
-                )
+            RawClosingRequirementStatus::Met => {
+                verify_requirement_met(&context, command, &mut integrated_checks)?
             }
-            RawClosingRequirementStatus::Met => verify_requirement_met(
-                store.state_dir(),
-                workspace,
-                &live_review.integrated_commit,
-                command,
-                timeout_secs,
-                config,
-            )?,
         };
         requirement_results.push(ClosingRequirementResult {
             requirement_id: req_id.to_owned(),
@@ -645,14 +640,13 @@ fn finding_record(
     }
 }
 
+type RequirementEvidence = (ClosingRequirementStatus, Option<String>);
+
 fn verify_requirement_met(
-    state_dir: &Path,
-    workspace: &ClosingReviewWorkspace,
-    integrated_commit: &str,
+    context: &FindingVerification<'_>,
     raw_command: Option<&str>,
-    timeout_secs: u64,
-    config: &ClosingVerificationConfig,
-) -> Result<(ClosingRequirementStatus, Option<String>), Refusal> {
+    checks: &mut HashMap<ParsedCountedTestCommand, RequirementEvidence>,
+) -> Result<RequirementEvidence, Refusal> {
     let not_shown = |reason: &str, fallback| {
         (
             ClosingRequirementStatus::NotShown,
@@ -670,13 +664,32 @@ fn verify_requirement_met(
         Ok(parsed) => parsed,
         Err(reason) => return Ok(not_shown(&reason, "unsupported command")),
     };
-    reset_copy_dir_to_commit(&workspace.copy_dir, integrated_commit)?;
-    let run = execute_counted_test_once(state_dir, workspace, &parsed, timeout_secs, config, None);
-    if run.outcome == CheckOutcomeKind::Passed && matches!(run.test_count, Some(1..)) {
-        Ok((ClosingRequirementStatus::Shown, None))
-    } else {
-        Ok(not_shown(&run.reason, "test did not pass"))
+    // Requirements sharing one invocation must see the same result, including
+    // when the reviewer used different whitespace or implicit runner options.
+    let command = identity::named_results(&parsed);
+    if let Some(evidence) = checks.get(&command) {
+        return Ok(evidence.clone());
     }
+    reset_copy_dir_to_commit(
+        &context.workspace.copy_dir,
+        &context.review.integrated_commit,
+    )?;
+    let run = execute_counted_test_once(
+        context.store.state_dir(),
+        context.workspace,
+        &parsed,
+        context.timeout_secs,
+        context.config,
+        None,
+    );
+    let evidence = if run.outcome == CheckOutcomeKind::Passed && matches!(run.test_count, Some(1..))
+    {
+        (ClosingRequirementStatus::Shown, None)
+    } else {
+        not_shown(&run.reason, "test did not pass")
+    };
+    checks.insert(command, evidence.clone());
+    Ok(evidence)
 }
 
 #[derive(PartialEq, Eq)]
@@ -753,6 +766,11 @@ fn confirmation_outputs<'a>(
                 && row.exit_code == Some(expected_exit)
         })
     {
+        if let Some((identity, _)) =
+            comparison::evidence(&first.output_extract, &second.output_extract)
+        {
+            return Ok([identity; 2]);
+        }
         return Ok([&first.output_extract, &second.output_extract]);
     }
     Err(Refusal::new(RefusalKind::InvalidInput)
@@ -2329,7 +2347,8 @@ fn record_finding_status_update(
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<(), Refusal> {
-    let status_reason = comparison::retain_decision(finding, status_reason);
+    let status_reason =
+        comparison::retain_decision(finding.status_reason.as_deref(), status_reason);
     let _ = store.record_closing_finding(
         ClosingFindingRecordedData {
             finding_id: finding.finding_id.clone(),
@@ -3178,17 +3197,18 @@ fn verify_finding_on_landed_commit(
 
     materialize_isolated_commit_copy(ctx.repo_dir, &copy_dir, landed_commit)?;
 
-    let original_commit = if let Some(test_commit_ref) = finding.test_commit_ref.as_deref() {
-        restore_reviewer_test_files_onto_copy(ctx.repo_dir, &copy_dir, review, test_commit_ref)?
-    } else {
-        review.integrated_commit.clone()
-    };
+    let (original_commit, restored) =
+        if let Some(test_commit_ref) = finding.test_commit_ref.as_deref() {
+            restore_reviewer_test_files_onto_copy(ctx.repo_dir, &copy_dir, review, test_commit_ref)?
+        } else {
+            (review.integrated_commit.clone(), BTreeSet::new())
+        };
 
     comparison::check_repair_inputs(
         ctx.repo_dir,
         &parsed_cmd,
         &review.integrated_commit,
-        &original_commit,
+        &restored,
         landed_commit,
     )?;
     let build_dir = verify_root.join("build");
@@ -3394,7 +3414,7 @@ fn restore_reviewer_test_files_onto_copy(
     copy_dir: &Path,
     review: &ClosingReviewView,
     test_commit_ref: &str,
-) -> Result<String, Refusal> {
+) -> Result<(String, BTreeSet<String>), Refusal> {
     if !test_commit_ref.starts_with("refs/anvil/closing/")
         || test_commit_ref.contains("..")
         || test_commit_ref
@@ -3412,6 +3432,7 @@ fn restore_reviewer_test_files_onto_copy(
                 "retained reviewer test ref `{test_commit_ref}` could not be resolved"
             ))
         })?;
+    let mut restored = BTreeSet::new();
     for (path, mode) in reviewer_test_changes(repo_dir, review, &test_commit_oid)? {
         let rel_path = path.as_str();
         if !is_closing_test_path(rel_path) {
@@ -3479,9 +3500,10 @@ fn restore_reviewer_test_files_onto_copy(
                 ))
             })?;
         }
+        restored.insert(path);
     }
 
-    Ok(test_commit_oid)
+    Ok((test_commit_oid, restored))
 }
 
 fn validate_safe_relative_test_path(rel_path: &str) -> Result<(), Refusal> {
