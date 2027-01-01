@@ -42,9 +42,8 @@ AGENT_DIRS = (
 )
 MOVE_NOTE_FILENAMES = ("MOVED.md", "MOVED_TO_ANVIL_RS.txt", "MOVED_TO_ANVIL_RS.md")
 
-PRD_QUALIFIED_TASK_RE = re.compile(
-    r"^(?:PRD-)?([A-Za-z0-9][A-Za-z0-9._-]{0,59}):(T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})$"
-)
+TASK_REFERENCE = r"(?:PRD-)?([A-Za-z0-9][A-Za-z0-9._-]{0,59}):(T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})"
+PRD_QUALIFIED_TASK_RE = re.compile(f"^{TASK_REFERENCE}$")
 SPACE_QUALIFIED_TASK_RE = re.compile(
     r"^`?(?:PRD-)?([A-Za-z0-9][A-Za-z0-9._-]{0,59})`?\s+`?(T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})`?$"
 )
@@ -187,19 +186,12 @@ def _parse_gap_table_headers(parts: list[str]) -> tuple[dict[str, int] | None, b
 def _classify_gap_entry(answer: str, timing: str) -> tuple[bool, bool]:
     """Return `(is_before_cutover, is_fix)` strictly from answer & timing."""
     answer_lower = answer.strip().lower()
-    timing_lower = timing.strip().lower()
-    combined = f"{answer_lower} {timing_lower}"
-    is_after_cutover = "after cutover" in combined or "after-cutover" in combined
-    is_before_cutover = (not is_after_cutover) and (
-        "before cutover" in combined or "before-cutover" in combined
-    )
-    is_already_fixed = "already fixed" in answer_lower
-    is_fix = (
-        (not is_already_fixed)
-        and (not is_after_cutover)
-        and bool(re.search(r"\bfix\b|\bfixed\b", answer_lower))
-    )
-    return is_before_cutover, is_fix
+    combined = f"{answer_lower} {timing.strip().lower()}"
+    if answer_lower in OPEN_ANSWER_TOKENS or re.search(r"after[ -]cutover", combined):
+        return False, False
+    before = bool(re.search(r"before[ -]cutover", combined))
+    fix = "already fixed" not in answer_lower and bool(re.search(r"\bfix(?:ed)?\b", answer_lower))
+    return before, fix
 
 
 def parse_gap_checklist(path: Path) -> list[dict[str, Any]]:
@@ -232,24 +224,20 @@ def parse_gap_checklist(path: Path) -> list[dict[str, Any]]:
             if skip_table:
                 continue
 
+            finding_id = parts[0].lstrip("-* ").strip().strip("`")
             if active_columns is not None:
-                id_idx = active_columns["id"]
-                finding_id = parts[id_idx].lstrip("-* ").strip().strip("`") if id_idx < len(parts) else ""
-                ans_idx = active_columns.get("answer")
-                when_idx = active_columns.get("when")
-                where_idx = active_columns.get("where")
-                answer = parts[ans_idx].strip("`") if ans_idx is not None and ans_idx < len(parts) else ""
-                timing = parts[when_idx].strip("`") if when_idx is not None and when_idx < len(parts) else ""
-                ref = parts[where_idx] if where_idx is not None and where_idx < len(parts) else ""
+                cells = {key: parts[i] for key, i in active_columns.items() if i < len(parts)}
+                answer = cells.get("answer", "").strip("`")
+                timing = cells.get("when", "").strip("`")
+                ref = cells.get("where", "")
             else:
-                finding_id = parts[0].lstrip("-* ").strip().strip("`")
                 answer = parts[1].strip("`") if len(parts) > 1 else ""
                 timing = parts[2].strip("`") if len(parts) > 2 else ""
                 ref = parts[3] if len(parts) > 3 else ""
-                # Support headerless 3-column rows: `ID | Answer/Timing | Ref`
+                # Headerless three-column rows combine the answer and timing.
                 if len(parts) == 3:
-                    ref = timing
-                    timing = ""
+                    ref, timing = timing, ""
+
             entries.append(
                 {
                     "line": line_no,
@@ -329,143 +317,88 @@ def run_gap_test_filter(cargo_cmd: list[str], repo_root: Path, filter_prefix: st
     return True, f"{passed_total} passed"
 
 
+def check_gap_task(entry: dict[str, Any], tasks: dict[tuple[str, str], str]) -> str | None:
+    """A pre-cutover finding must name a finished task in the specified PRD."""
+    reference = normalize_task_reference(entry["reference"])
+    if not reference:
+        # A task reference may also appear in the timing or answer.
+        embedded = re.search(TASK_REFERENCE, f"{entry['timing'].strip()} {entry['answer'].strip()}")
+        if embedded:
+            reference = embedded.group()
+    qualified = PRD_QUALIFIED_TASK_RE.match(reference)
+    if not qualified:
+        if BARE_TASK_RE.match(reference):
+            return f"bare task ID `{reference}` is not PRD-qualified; specify `<prd>:{reference}`"
+        return f"'before cutover' finding requires a PRD-qualified task ID (`<prd>:Txxx`), got {reference!r}"
+
+    prd = normalize_prd_slug(qualified.group(1))
+    task = qualified.group(2)
+    status = tasks.get((prd, task))
+    if status is None:
+        return f"required task `{prd}:{task}` not found in tracker"
+    if status not in FINISHED_TASK_STATUSES:
+        return f"required task `{prd}:{task}` is unfinished (status={status!r})"
+    return None
+
+
+def check_gap_test(finding: str, tests: list[str], cargo: list[str], root: Path) -> str | None:
+    prefix = f"gap_{normalize_finding_id(finding)}_"
+    if not matching_gap_tests(tests, finding):
+        return f"missing matching `{prefix}` test in `cargo test --workspace -- --list`"
+    passed, detail = run_gap_test_filter(cargo, root, prefix)
+    return None if passed else detail
+
+
 def check_gaps(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    """Validate an R001 gap register checklist file."""
-    gaps_path = Path(args.gaps)
-    if not gaps_path.is_file():
-        return 1, {"ok": False, "mode": "gaps", "file": str(gaps_path), "errors": [f"checklist not found: {gaps_path}"]}
+    """Discover tracker status and Cargo tests once, only when the register needs them."""
+    path = Path(args.gaps)
+    report = {"mode": "gaps", "file": str(path)}
+    if not path.is_file():
+        return 1, {**report, "ok": False, "errors": [f"checklist not found: {path}"]}
 
-    entries = parse_gap_checklist(gaps_path)
-    errors: list[dict[str, Any]] = []
-    checked: list[dict[str, Any]] = []
+    findings = [
+        (entry, *_classify_gap_entry(entry["answer"], entry["timing"]))
+        for entry in parse_gap_checklist(path)
+    ]
+    if not findings:
+        empty = {"line": 0, "finding_id": "", "reason": "checklist contains zero findings"}
+        return 1, {**report, "ok": False, "checked": [], "errors": [empty]}
 
-    if not entries:
-        errors.append({"line": 0, "finding_id": "", "reason": "checklist contains zero findings"})
-        return 1, {"ok": False, "mode": "gaps", "file": str(gaps_path), "checked": checked, "errors": errors}
+    root = Path(args.repo_root)
+    tracker_error = cargo_error = None
+    tasks: dict[tuple[str, str], str] = {}
+    tests: list[str] = []
+    cargo: list[str] = []
+    if any(before for _, before, _ in findings):
+        records, tracker_error = extract_tracker_tasks(split_command_arg(args.tracker_cmd), cwd=root)
+        tasks = build_qualified_task_map(records)
 
-    needs_tracker = False
-    needs_cargo = False
-    for entry in entries:
-        if entry["answer"].strip().lower() in OPEN_ANSWER_TOKENS:
-            continue
-        is_before_cutover, is_fix = _classify_gap_entry(
-            entry["answer"], entry["timing"]
-        )
-        if is_before_cutover:
-            needs_tracker = True
-        if is_fix:
-            needs_cargo = True
+    if any(fix for _, _, fix in findings):
+        cargo = split_command_arg(args.cargo_cmd)
+        tests, cargo_error = discover_cargo_tests(cargo, root)
+        if not cargo_error and not any(test.rsplit("::", 1)[-1].startswith("gap_") for test in tests):
+            cargo_error = "zero `gap_` tests discovered via `cargo test --workspace -- --list`"
 
-    tracker_map: dict[tuple[str, str], str] = {}
-    tracker_err: str | None = None
-    if needs_tracker:
-        tracker_tasks, tracker_err = extract_tracker_tasks(
-            split_command_arg(args.tracker_cmd), cwd=Path(args.repo_root)
-        )
-        if tracker_err is None:
-            tracker_map = build_qualified_task_map(tracker_tasks)
-
-    discovered_tests: list[str] = []
-    cargo_err: str | None = None
-    all_gap_tests: list[str] = []
-    if needs_cargo:
-        discovered_tests, cargo_err = discover_cargo_tests(
-            split_command_arg(args.cargo_cmd), Path(args.repo_root)
-        )
-        if cargo_err is None:
-            all_gap_tests = [
-                t for t in discovered_tests if t.rsplit("::", 1)[-1].startswith("gap_")
-            ]
-
-    for entry in entries:
-        line_no = entry["line"]
-        fid = entry["finding_id"]
+    checked, errors = [], []
+    for entry, before, fix in findings:
+        finding = {"line": entry["line"], "finding_id": entry["finding_id"]}
         answer = entry["answer"].strip()
-        timing = entry["timing"].strip()
-        ref = entry["reference"].strip()
-        entry_errors: list[str] = []
-
+        reasons = []
         if answer.lower() in OPEN_ANSWER_TOKENS:
-            entry_errors.append(f"line {line_no} ({fid}): answer is omitted or still open ({answer!r})")
-        else:
-            is_before_cutover, is_fix = _classify_gap_entry(answer, timing)
+            reasons.append(f"answer is omitted or still open ({answer!r})")
+        if before and (reason := tracker_error or check_gap_task(entry, tasks)):
+            reasons.append(reason)
+        if fix and (reason := cargo_error or check_gap_test(entry["finding_id"], tests, cargo, root)):
+            reasons.append(reason)
+        for reason in reasons:
+            detail = f"line {entry['line']} ({entry['finding_id']}): {reason}"
+            errors.append({**finding, "reason": detail})
+        checked.append({**finding, "answer": answer, "ok": not reasons})
 
-            if is_before_cutover:
-                if tracker_err is not None:
-                    entry_errors.append(f"line {line_no} ({fid}): {tracker_err}")
-                else:
-                    candidate_ref = normalize_task_reference(ref) if ref else ""
-                    if not candidate_ref:
-                        # Also allow task ID embedded in timing or answer
-                        m_emb = re.search(
-                            r"(?:PRD-)?[A-Za-z0-9][A-Za-z0-9._-]{0,59}:T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4}",
-                            f"{timing} {answer}",
-                        )
-                        if m_emb:
-                            candidate_ref = m_emb.group(0)
-                    m_qual = PRD_QUALIFIED_TASK_RE.match(candidate_ref)
-                    if not m_qual:
-                        if BARE_TASK_RE.match(candidate_ref):
-                            entry_errors.append(
-                                f"line {line_no} ({fid}): bare task ID `{candidate_ref}` is not PRD-qualified; specify `<prd>:{candidate_ref}`"
-                            )
-                        else:
-                            entry_errors.append(
-                                f"line {line_no} ({fid}): 'before cutover' finding requires a PRD-qualified task ID (`<prd>:Txxx`), got {candidate_ref!r}"
-                            )
-                    else:
-                        prd_slug = normalize_prd_slug(m_qual.group(1))
-                        bare_tid = m_qual.group(2)
-                        status = tracker_map.get((prd_slug, bare_tid))
-                        if status is None:
-                            entry_errors.append(
-                                f"line {line_no} ({fid}): required task `{prd_slug}:{bare_tid}` not found in tracker"
-                            )
-                        elif status not in FINISHED_TASK_STATUSES:
-                            entry_errors.append(
-                                f"line {line_no} ({fid}): required task `{prd_slug}:{bare_tid}` is unfinished (status={status!r})"
-                            )
-
-            if is_fix:
-                if cargo_err is not None:
-                    entry_errors.append(f"line {line_no} ({fid}): {cargo_err}")
-                elif not all_gap_tests:
-                    entry_errors.append(
-                        f"line {line_no} ({fid}): zero `gap_` tests discovered via `cargo test --workspace -- --list`"
-                    )
-                else:
-                    norm_id = normalize_finding_id(fid)
-                    matches = matching_gap_tests(discovered_tests, fid)
-                    if not matches:
-                        entry_errors.append(
-                            f"line {line_no} ({fid}): missing matching `gap_{norm_id}_` test in `cargo test --workspace -- --list`"
-                        )
-                    else:
-                        passed, detail = run_gap_test_filter(
-                            split_command_arg(args.cargo_cmd),
-                            Path(args.repo_root),
-                            f"gap_{norm_id}_",
-                        )
-                        if not passed:
-                            entry_errors.append(f"line {line_no} ({fid}): {detail}")
-
-        for reason in entry_errors:
-            errors.append({"line": line_no, "finding_id": fid, "reason": reason})
-        checked.append(
-            {
-                "line": line_no,
-                "finding_id": fid,
-                "answer": answer,
-                "ok": len(entry_errors) == 0,
-            }
-        )
-
-    ok = len(errors) == 0
-    return (0 if ok else 1), {
-        "ok": ok,
-        "mode": "gaps",
-        "file": str(gaps_path),
-        "total_findings": len(entries),
+    return (1 if errors else 0), {
+        **report,
+        "ok": not errors,
+        "total_findings": len(findings),
         "checked": checked,
         "errors": errors,
     }
