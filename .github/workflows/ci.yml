@@ -76,7 +76,7 @@ jobs:
           # 4. Enforce R014 error-lint allow reason policy and disposable clippy fixtures (single source of truth in packaging_tdd).
           cargo test --locked -p anvil-cli --test packaging_tdd -- --exact t006_workspace_error_lints_enforced_in_ci_and_reject_disposable_fixtures
 
-      - name: Validate Cargo packaging metadata and installer scripts
+      - name: Validate Cargo packaging metadata and installer
         shell: bash
         run: |
           set -euo pipefail
@@ -96,9 +96,8 @@ jobs:
           bins = cli_cargo.get("bin", [])
           assert len(bins) == 1 and bins[0]["name"] == "anvil-rs", bins
 
-          for installer in ("install.sh", "install.ps1"):
-              assert pathlib.Path(installer).is_file(), f"missing {installer}"
-          print(f"Verified Cargo packaging metadata and installers (version={ws_version}, bin=anvil-rs)")
+          assert pathlib.Path("install.sh").is_file(), "missing install.sh"
+          print(f"Verified Cargo packaging metadata and installer (version={ws_version}, bin=anvil-rs)")
           PY
           python3 -m unittest discover -s tests -p install_scripts_test.py -v
 
@@ -234,135 +233,6 @@ jobs:
           grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/store-batch-macos.log"
 
       - name: Verify release SLOs (macOS)
-        shell: bash
-        env:
-          CARGO_PROFILE_RELEASE_LTO: "false"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-        run: |
-          set -euo pipefail
-          cargo test --locked --release --no-fail-fast -p anvil-cli -p anvil-server -p anvil-store \
-            --test cli_tdd --test serve_cli_tdd \
-            --test server_tdd --test snapshot_perf_tdd --test store_tdd -- \
-            --exact --test-threads=1 --nocapture \
-            cli_tdd_retained_commands_cold_start_and_end_to_end \
-            cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
-            large_log_50k_events_snapshot_returns_complete_board_state_under_50ms \
-            serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path \
-            server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
-            store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
-            thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
-
-  windows-test:
-    name: Windows Workspace Test Suite (${{ matrix.group }})
-    runs-on: windows-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        group: [tools, workspace, performance]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: windows-test-${{ matrix.group }}
-
-      - name: Run Clippy (Windows)
-        if: matrix.group == 'tools'
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-      - name: Run published proof cases (CLI and MCP)
-        if: matrix.group == 'tools'
-        run: cargo test --locked -p anvil-cli --test proof_cases_tdd
-
-      - name: Set up Python for Windows install smoke test
-        if: matrix.group == 'tools'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Run Windows install and workflow smoke test
-        if: matrix.group == 'tools'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --locked -p anvil-cli
-          ANVIL_RS_TEST_BIN=./target/debug/anvil-rs.exe python -m unittest discover -s tests -p install_scripts_test.py -v
-          ANVIL_RS_TEST_BIN=./target/debug/anvil-rs.exe python -m unittest discover -s tests -p install_smoke_test.py -v
-
-      - name: Capture native Windows SSE measurements
-        if: matrix.group == 'workspace'
-        shell: bash
-        env:
-          CARGO_TERM_COLOR: never
-        run: |
-          set -euo pipefail
-          printf 'Tested commit %s, run %s, attempt %s\n' "$(git rev-parse HEAD)" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
-          cargo test --locked -p anvil-server --lib frontier_tests -- --nocapture --test-threads=1 \
-            | tee "$RUNNER_TEMP/frontier.log"
-          cargo test --locked -p anvil-server --test server_tdd server_tdd_sse_ -- --nocapture --test-threads=1 \
-            | tee "$RUNNER_TEMP/loopback.log"
-          grep -Fq 'test result: ok. 20 passed;' "$RUNNER_TEMP/frontier.log"
-          grep -Fq 'test result: ok. 7 passed;' "$RUNNER_TEMP/loopback.log"
-          test "$(grep -Fc WINDOWS_SSE_SCANNER_JSON= "$RUNNER_TEMP/frontier.log")" -eq 3
-          test "$(grep -Fc WINDOWS_SSE_QUALIFICATION_JSON= "$RUNNER_TEMP/loopback.log")" -eq 1
-
-      - name: Run workspace tests (debug)
-        if: matrix.group == 'workspace'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat <<'EOF'
-          === Windows Debug Workspace Test Skips (deferred vs platform-skipped) ===
-          Covered by dedicated Windows checks:
-          - snapshot::frontier_tests::* and server_tdd_sse_* : native SSE measurements in this group
-          - proof_cases_tdd_* : proof cases in the tools group
-          - cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical : release SLO in the performance group
-          - server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity : release SLO in the performance group
-          - store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks : isolated debug replay and release performance checks
-          - thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs : release SLO in the performance group
-          - large_log_50k_events_snapshot_returns_complete_board_state_under_50ms : release SLO in the performance group
-
-          Skipped on Windows (enforced on Linux CI/preflight; Linux-calibrated write-fsync SLOs):
-          - large_log_50k_events_cli_status_next_claim_under_250ms : Windows NTFS flush + process spawn latency on shared CI runner; enforced on Linux
-          - mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 : Windows NTFS flush submit write latency on shared CI runner; enforced on Linux
-          === Total permanently skipped on Windows: 2 tests ===
-          EOF
-          cargo test --workspace --locked --no-fail-fast -- \
-            --skip snapshot::frontier_tests:: \
-            --skip server_tdd_sse_ \
-            --skip proof_cases_tdd_ \
-            --skip cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
-            --skip mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
-            --skip server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
-            --skip store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
-            --skip thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs \
-            --skip large_log_50k_events_cli_status_next_claim_under_250ms \
-            --skip large_log_50k_events_snapshot_returns_complete_board_state_under_50ms
-
-      - name: Check batch replay and latency without competing store tests (debug)
-        if: matrix.group == 'workspace'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked -p anvil-store --test store_tdd --color never -- \
-            --exact --test-threads=1 \
-            store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
-            | tee "$RUNNER_TEMP/store-batch-windows.log"
-          # An exact filter that matches no tests also exits successfully.
-          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/store-batch-windows.log"
-
-      - name: Verify release SLOs (Windows)
-        if: matrix.group == 'performance'
         shell: bash
         env:
           CARGO_PROFILE_RELEASE_LTO: "false"

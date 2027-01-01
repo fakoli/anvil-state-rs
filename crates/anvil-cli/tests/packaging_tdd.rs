@@ -241,15 +241,12 @@ fn cargo_and_installer_packaging_metadata_is_valid_and_synced() {
         "[workspace.package].license must be non-empty"
     );
 
-    for installer in ["install.sh", "install.ps1"] {
-        let content = fs::read_to_string(root.join(installer))
-            .unwrap_or_else(|e| panic!("{installer} must exist at repo root: {e}"));
-        for marker in ["SHA256SUMS.txt", "anvil-rs", "releases/download"] {
-            assert!(
-                content.contains(marker),
-                "{installer} must reference {marker:?}"
-            );
-        }
+    let installer = fs::read_to_string(root.join("install.sh")).expect("missing install.sh");
+    for marker in ["SHA256SUMS.txt", "anvil-rs", "releases/download"] {
+        assert!(
+            installer.contains(marker),
+            "install.sh must reference {marker:?}"
+        );
     }
 
     // Confirm target crate builds the single `anvil-rs` binary (no second web server binary).
@@ -445,6 +442,7 @@ fn ci_workflow_enforces_workspace_tests_clippy_and_dependency_policy_guards() {
     assert!(
         check_runs.contains("Cargo.toml")
             && check_runs.contains("tomllib")
+            && check_runs.contains("install.sh")
             && check_runs.contains("install_scripts_test.py"),
         "ci.yml `check` job must validate Cargo packaging metadata and run install_scripts_test.py"
     );
@@ -620,8 +618,8 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         .and_then(Value::as_object)
         .expect("release.yml must define jobs");
 
-    // Only the six native jobs checked below may run. Docker smoke belongs in PR CI.
-    assert_eq!(jobs.len(), 6, "unexpected release job");
+    // Only the five native jobs checked below may run. Docker smoke belongs in PR CI.
+    assert_eq!(jobs.len(), 5, "unexpected release job");
     for (name, job) in jobs {
         let steps = job["steps"].as_array().expect("release job steps");
         for step in steps {
@@ -695,33 +693,6 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         "macos-preflight must run cargo test --workspace --locked"
     );
 
-    // 1c. Windows preflight job: runs workspace test suite on Windows and gates release qualification.
-    let windows_preflight = jobs
-        .get("windows-preflight")
-        .expect("release.yml must define windows-preflight job");
-    assert!(
-        windows_preflight.get("permissions").is_none(),
-        "windows-preflight must inherit read-only top-level permissions"
-    );
-    let windows_runner = windows_preflight
-        .get("runs-on")
-        .and_then(Value::as_str)
-        .expect("windows-preflight must declare runs-on");
-    assert!(
-        windows_runner.starts_with("windows-"),
-        "windows-preflight must run on a Windows runner, got {windows_runner}"
-    );
-    let windows_preflight_runs: String = runs
-        .iter()
-        .filter(|(j, _, _)| j == "windows-preflight")
-        .map(|(_, _, s)| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        windows_preflight_runs.contains("cargo test --workspace --locked"),
-        "windows-preflight must run cargo test --workspace --locked"
-    );
-
     // 2. Retired maturin wheels and PyPI publishing must remain absent.
     let uses = collect_all_uses(&doc);
     assert!(
@@ -750,7 +721,6 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
     );
     assert_needs_contains(binaries, "preflight", "binaries");
     assert_needs_contains(binaries, "macos-preflight", "binaries");
-    assert_needs_contains(binaries, "windows-preflight", "binaries");
     let bin_matrix = serde_json::to_string(
         binaries
             .get("strategy")
@@ -758,7 +728,7 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
             .expect("binaries job must define strategy.matrix"),
     )
     .expect("serialize binaries matrix");
-    for os_marker in ["ubuntu", "macos", "windows"] {
+    for os_marker in ["ubuntu", "macos"] {
         assert!(
             bin_matrix.contains(os_marker),
             "binaries matrix must include {os_marker} runner"
@@ -777,14 +747,6 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
     assert!(
         binaries_runs.contains("codesign") && binaries_runs.contains("notarytool"),
         "binaries job must include macOS Developer ID codesign/notarization readiness hook"
-    );
-    assert!(
-        binaries_runs.contains("WINDOWS_SIGNING") || binaries_runs.contains("signtool"),
-        "binaries job must include Windows Authenticode / Artifact Signing readiness hook"
-    );
-    assert!(
-        binaries_runs.contains("MSYS_NO_PATHCONV=1") && binaries_runs.contains("cygpath -w"),
-        "Windows signtool bash hook must disable MSYS2 path conversion and pass native cygpath -w paths"
     );
     assert!(
         binaries_runs.contains("ANVIL_REQUIRE_SIGNING"),
@@ -982,7 +944,6 @@ fn workspace_lockfile_and_packaging_files_are_public_safe_and_policy_clean() {
     ];
     for rel in [
         "install.sh",
-        "install.ps1",
         "Dockerfile",
         ".dockerignore",
         "deploy/compose.yml",
@@ -2304,7 +2265,6 @@ fn packaging_tdd_import_command_is_absent_from_production_and_deployment() {
         "Dockerfile",
         ".dockerignore",
         "install.sh",
-        "install.ps1",
         "Cargo.toml",
         ".github/workflows",
         "scripts/container_acceptance.py",

@@ -1,4 +1,4 @@
-"""Offline validator for Issue #97 / T009 Windows SSE qualification evidence."""
+"""Offline validator for historical Issue #97 / T009 native Windows SSE evidence."""
 
 from __future__ import annotations
 
@@ -225,17 +225,12 @@ class WindowsSseEvidenceTest(unittest.TestCase):
         else:
             self.assertTrue(qualified)
 
-    def test_ci_runs_each_native_suite_once_with_measurements_visible(self) -> None:
-        workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        windows = workflow.split("\n  windows-test:", 1)[1]
-        job = re.split(r"\n  [\w-]+:\n", windows, maxsplit=1)[0]
-        commands = json.loads(EVIDENCE_PATH.read_text(encoding="utf-8"))["native_windows_commands"]
-        self.assertEqual(len(commands), 2)
-        for command, selector in zip(commands, ("snapshot::frontier_tests::", "server_tdd_sse_")):
-            with self.subTest(selector=selector):
-                self.assertIn("--nocapture", command)
-                self.assertEqual(job.count(command), 1)
-                self.assertEqual(job.count(f"--skip {selector} "), 1)
+    def test_archived_capture_commands_identify_both_serial_native_suites(self) -> None:
+        record = json.loads(EVIDENCE_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(record["native_windows_commands"], [
+            "cargo test --locked -p anvil-server --lib frontier_tests -- --nocapture --test-threads=1",
+            "cargo test --locked -p anvil-server --test server_tdd server_tdd_sse_ -- --nocapture --test-threads=1",
+        ])
 
     def test_synthetic_native_windows_record_qualifies(self) -> None:
         record = _synthetic_qualified_record()
