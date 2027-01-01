@@ -13,6 +13,7 @@ import argparse
 from collections import defaultdict
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -148,10 +149,16 @@ SCHEDULING_STEP_KEYWORDS = (
 def parse_json_strict(text: str) -> Any:
     """Parse JSON while rejecting duplicate keys and non-finite floats."""
 
-    def _reject_nonfinite(value: str) -> Any:
-        raise ValueError(f"Nonfinite JSON number: {value}")
+    def finite_number(value: str) -> float:
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(f"Nonfinite JSON number: {value}")
+        return number
 
-    return json.loads(text, object_pairs_hook=build_run.unique_fields, parse_constant=_reject_nonfinite)
+    return json.loads(
+        text, object_pairs_hook=build_run.unique_fields,
+        parse_constant=finite_number, parse_float=finite_number,
+    )
 
 
 def redact_diagnostic_text(text: str) -> str:
@@ -590,108 +597,83 @@ def normalize_custom_observations(
     return normalized
 
 
-def reconcile_attempts(observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Deduplicate carried results across attempts and link retries to failing first attempts.
+def _carried_source(job: dict[str, Any], earlier: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Find the executed job behind a carried result within one revision and job slot."""
+    target = job.get("carried_from_job_id")
+    if target is not None:
+        for prior in earlier:
+            if prior["job_id"] == int(target):
+                return prior
+        slot = (int(job["run_id"]), str(job["job_name"]), str(job["os"]))
+        raise ValueError(f"Job {job['job_id']} references unknown carried_from_job_id={target} in slot {slot}")
+    if job.get("carried"):
+        if not earlier:
+            raise ValueError(f"Job {job['job_id']} is marked carried without an earlier execution")
+        return earlier[-1]
 
-    Rules:
-    - Each unique job_id may appear only once.
-    - When a later attempt carries a result from an earlier attempt (explicitly flagged,
-      matching log_sha256 + identical execution window, or started_at preceding
-      attempt_created_at while matching an earlier executed job for the same
-      (run_id, job_name, os)), its cost is counted ONCE (counted_elapsed_ms = 0 on
-      the carried copy) and it is linked to carried_from_job_id.
-    - A real retry (not carried) must not start before the previous executed attempt
-      of the same (run_id, job_name, os) started, and is linked onto the original
-      attempt's retry_job_ids without replacing or erasing the failing attempt.
-    """
+    if not earlier:
+        return None
+    started = job.get("started_at")
+    created = job.get("attempt_created_at")
+    precedes_attempt = started and created and build_run.timestamp(started) < build_run.timestamp(created)
+    for prior in earlier:
+        same_log = job.get("log_sha256") and job["log_sha256"] == prior.get("log_sha256")
+        same_window = (
+            started and started == prior.get("started_at")
+            and job.get("completed_at") == prior.get("completed_at")
+        )
+        if same_log or same_window or (precedes_attempt and job["conclusion"] == prior["conclusion"]):
+            return prior
+    return None
+
+
+def _link_retry(job: dict[str, Any], previous: dict[str, Any]) -> None:
+    if job.get("started_at") and previous.get("started_at"):
+        start = build_run.timestamp(job["started_at"])
+        prior_start = build_run.timestamp(previous["started_at"])
+        prior_end = build_run.timestamp(previous["completed_at"]) if previous.get("completed_at") else prior_start
+        if start < prior_end or start <= prior_start:
+            raise ValueError(
+                f"Retry job {job['job_id']} (attempt {job['attempt']}) started before "
+                f"previous attempt job {previous['job_id']} completed without matching carried evidence"
+            )
+    job["retry_of_job_id"] = previous["job_id"]
+    if job["job_id"] not in previous["retry_job_ids"]:
+        previous["retry_job_ids"].append(job["job_id"])
+
+
+def reconcile_attempts(observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Charge each executed job once and preserve the failing attempt behind a retry."""
     seen_job_ids: set[int] = set()
     ordered = sorted(
         observations,
         key=lambda row: (int(row["run_id"]), int(row["attempt"]), str(row.get("started_at") or ""), int(row["job_id"])),
     )
-
-    reconciled: list[dict[str, Any]] = []
-    # Track executed (non-carried) jobs per (run_id, job_name, os)
-    executed_by_slot: dict[tuple[int, str, str], list[dict[str, Any]]] = defaultdict(list)
-
+    executed = defaultdict(list)
+    reconciled = []
     for row in ordered:
         job_id = int(row["job_id"])
         if job_id in seen_job_ids:
             raise ValueError(f"Duplicate job_id: {job_id}")
         seen_job_ids.add(job_id)
 
-        item = dict(row)
-        item["retry_job_ids"] = list(dict.fromkeys(int(rid) for rid in row.get("retry_job_ids", [])))
-        slot = (int(item["run_id"]), str(item["job_name"]), str(item["os"]))
-        prior_executed = executed_by_slot[slot]
-
-        carried_source: dict[str, Any] | None = None
-        if item["attempt"] > 1 and prior_executed:
-            if item.get("carried") or item.get("carried_from_job_id") is not None:
-                target_id = item.get("carried_from_job_id")
-                if target_id is not None:
-                    carried_source = next(
-                        (prev for prev in prior_executed if prev["job_id"] == int(target_id)),
-                        None,
-                    )
-                    if carried_source is None:
-                        raise ValueError(
-                            f"Job {job_id} references unknown carried_from_job_id={target_id} in slot {slot}"
-                        )
-                else:
-                    carried_source = prior_executed[-1]
-            else:
-                for prev in prior_executed:
-                    same_log = bool(item.get("log_sha256")) and item.get("log_sha256") == prev.get("log_sha256")
-                    same_window = (
-                        bool(item.get("started_at"))
-                        and item.get("started_at") == prev.get("started_at")
-                        and item.get("completed_at") == prev.get("completed_at")
-                    )
-                    precedes_attempt = (
-                        bool(item.get("attempt_created_at"))
-                        and bool(item.get("started_at"))
-                        and build_run.timestamp(item["started_at"]) < build_run.timestamp(item["attempt_created_at"])
-                    )
-                    if same_log or same_window or (precedes_attempt and item["conclusion"] == prev["conclusion"]):
-                        carried_source = prev
-                        break
-
-        if carried_source is not None:
-            item["carried"] = True
-            item["carried_from_job_id"] = int(carried_source["job_id"])
-            item["carried_from_attempt"] = int(carried_source["attempt"])
-            item["counted_elapsed_ms"] = 0
-            item["retry_of_job_id"] = None
-        else:
-            item["carried"] = False
-            item["carried_from_job_id"] = None
-            item["carried_from_attempt"] = None
-            item["counted_elapsed_ms"] = int(item["elapsed_ms"])
-            item["retry_of_job_id"] = None
-
-            if item["attempt"] > 1 and prior_executed:
-                prev = prior_executed[-1]
-                if item.get("started_at") and prev.get("started_at"):
-                    cur_start = build_run.timestamp(item["started_at"])
-                    prev_bound = (
-                        build_run.timestamp(prev["completed_at"])
-                        if prev.get("completed_at")
-                        else build_run.timestamp(prev["started_at"])
-                    )
-                    if cur_start < prev_bound or cur_start <= build_run.timestamp(prev["started_at"]):
-                        raise ValueError(
-                            f"Retry job {job_id} (attempt {item['attempt']}) started before "
-                            f"previous attempt job {prev['job_id']} completed without matching carried evidence"
-                        )
-                item["retry_of_job_id"] = int(prev["job_id"])
-                if job_id not in prev["retry_job_ids"]:
-                    prev["retry_job_ids"].append(job_id)
-
-            prior_executed.append(item)
-
-        reconciled.append(item)
-
+        job = dict(row)
+        job["retry_job_ids"] = list(dict.fromkeys(map(int, row.get("retry_job_ids", []))))
+        slot = (job["head_sha"], int(job["run_id"]), job["job_name"], job["os"])
+        earlier = executed[slot]
+        if earlier and earlier[-1]["attempt"] == job["attempt"]:
+            earlier = [prior for prior in earlier if prior["attempt"] < job["attempt"]]
+        source = _carried_source(job, earlier)
+        job["carried"] = source is not None
+        job["carried_from_job_id"] = int(source["job_id"]) if source else None
+        job["carried_from_attempt"] = int(source["attempt"]) if source else None
+        job["counted_elapsed_ms"] = 0 if source else int(job["elapsed_ms"])
+        job["retry_of_job_id"] = None
+        if source is None:
+            if earlier:
+                _link_retry(job, earlier[-1])
+            executed[slot].append(job)
+        reconciled.append(job)
     return reconciled
 
 
