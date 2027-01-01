@@ -2,75 +2,23 @@
 
 from __future__ import annotations
 
-import functools
-import hashlib
-import http.server
-import io
 import os
 import pathlib
 import platform
 import shutil
 import subprocess
-import tarfile
+import sys
 import tempfile
-import threading
 import unittest
-import zipfile
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 INSTALL_SH = REPO_ROOT / "install.sh"
 INSTALL_PS1 = REPO_ROOT / "install.ps1"
 
 
-def detect_host_target() -> str:
-    sys_name = platform.system()
-    machine = platform.machine().lower()
-    if sys_name == "Linux" and machine in ("x86_64", "amd64"):
-        return "x86_64-unknown-linux-gnu"
-    if sys_name == "Linux" and machine in ("aarch64", "arm64"):
-        return "aarch64-unknown-linux-gnu"
-    if sys_name == "Darwin" and machine in ("arm64", "aarch64"):
-        return "aarch64-apple-darwin"
-    if sys_name == "Darwin" and machine in ("x86_64", "amd64"):
-        return "x86_64-apple-darwin"
-    raise unittest.SkipTest(f"Unsupported host platform for install.sh test: {sys_name} {machine}")
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-
-class _QuietHandler(http.server.SimpleHTTPRequestHandler):
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        return
-
-
-def _build_fake_release(out_dir: pathlib.Path, version: str, target: str) -> tuple[str, str]:
-    archive_name = f"anvil-rs-{version}-{target}.tar.gz"
-    archive_path = out_dir / archive_name
-    payload = b"#!/bin/sh\necho \"anvil-rs " + version.encode("ascii") + b"\"\n"
-    member_name = f"anvil-rs-{version}-{target}/anvil-rs"
-    with tarfile.open(archive_path, "w:gz") as tf:
-        info = tarfile.TarInfo(name=member_name)
-        info.size = len(payload)
-        info.mode = 0o755
-        tf.addfile(info, io.BytesIO(payload))
-    digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-    return archive_name, digest
-
-
-class _LocalReleaseServer:
-    def __init__(self, directory: pathlib.Path) -> None:
-        handler = functools.partial(_QuietHandler, directory=str(directory))
-        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        host, port = self.httpd.server_address[:2]
-        self.base_url = f"http://{host}:{port}"
-        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
-
-    def __enter__(self) -> str:
-        self._thread.start()
-        return self.base_url
-
-    def __exit__(self, *args: object) -> None:
-        self.httpd.shutdown()
-        self.httpd.server_close()
-        self._thread.join(timeout=5.0)
+import install_smoke  # noqa: E402
 
 
 def _find_powershell() -> str | None:
@@ -81,20 +29,81 @@ def _find_powershell() -> str | None:
     return None
 
 
-def _build_windows_release_zip(
-    out_dir: pathlib.Path, version: str, bin_path: pathlib.Path
-) -> tuple[str, str]:
-    target = "x86_64-pc-windows-msvc"
-    archive_name = f"anvil-rs-{version}-{target}.zip"
-    archive_path = out_dir / archive_name
-    member_name = f"anvil-rs-{version}-{target}/anvil-rs.exe"
-    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.write(bin_path, arcname=member_name)
-    digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-    return archive_name, digest
-
-
 class InstallScriptsTest(unittest.TestCase):
+    def _check_installer(self, *, windows: bool, checksum: str) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            serve_dir = root / "release"
+            install_dir = root / "bin"
+            version = "0.1.0"
+            expected = f"anvil-rs {version}"
+            if windows:
+                powershell = _find_powershell()
+                if not powershell:
+                    self.skipTest("PowerShell not available")
+                candidate = pathlib.Path(
+                    os.environ.get("ANVIL_RS_TEST_BIN") or REPO_ROOT / "target/debug/anvil-rs.exe"
+                )
+                if checksum == "valid":
+                    if not candidate.is_file():
+                        self.skipTest(f"Set ANVIL_RS_TEST_BIN or build {candidate} to execute install.ps1")
+                    expected = self._version(candidate)
+                    version = expected.split()[-1].removeprefix("v")
+                elif not candidate.is_file():
+                    # Bad checksums must be rejected before the binary can run.
+                    candidate = pathlib.Path(sys.executable)
+                target, extension = "x86_64-pc-windows-msvc", "zip"
+                installed = install_dir / "anvil-rs.exe"
+            else:
+                try:
+                    target, extension = install_smoke.detect_target()
+                except install_smoke.SmokeError as error:
+                    self.skipTest(str(error))
+                if extension != "tar.gz":
+                    self.skipTest(f"Unsupported platform for install.sh: {target}")
+                installed = install_dir / "anvil-rs"
+                candidate = root / "anvil-rs"
+                candidate.write_text(f'#!/bin/sh\necho "{expected}"\n', encoding="utf-8")
+
+            archive, digest = install_smoke.package_release_archive(candidate, serve_dir, version, target, extension)
+            entries = {
+                "valid": (f"{digest}  {archive}", None),
+                "mismatch": (f"{'0' * 64}  {archive}", "checksum mismatch"),
+                "missing": (f"{'a' * 64}  anvil-rs-{version}-other-target.{extension}", "not found in sha256sums.txt"),
+            }
+            entry, error_message = entries[checksum]
+            (serve_dir / "SHA256SUMS.txt").write_text(entry + "\n", encoding="utf-8")
+
+            with install_smoke.local_release_server(serve_dir) as base_url:
+                if windows:
+                    cmd = [
+                        powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", str(INSTALL_PS1), "-Version", f"v{version}",
+                        "-BaseUrl", base_url, "-InstallDir", str(install_dir),
+                    ]
+                else:
+                    cmd = [
+                        "sh", str(INSTALL_SH), "--version", f"v{version}",
+                        "--base-url", base_url, "--install-dir", str(install_dir),
+                    ]
+                result = subprocess.run(cmd, capture_output=True, text=True)
+
+            output = f"{result.stdout}\n{result.stderr}"
+            if error_message is not None:
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn(error_message, (output if windows else result.stderr).lower())
+                self.assertFalse(installed.exists())
+            else:
+                self.assertEqual(result.returncode, 0, output)
+                self.assertTrue(installed.is_file())
+                self.assertEqual(self._version(installed), expected)
+
+    @staticmethod
+    def _version(binary: pathlib.Path) -> str:
+        return subprocess.run(
+            [str(binary), "--version"], capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
     def test_install_sh_syntax(self) -> None:
         res = subprocess.run(["sh", "-n", str(INSTALL_SH)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, msg=res.stderr)
@@ -103,100 +112,13 @@ class InstallScriptsTest(unittest.TestCase):
         self.assertIn("releases/tag/", sh_text)
 
     def test_install_sh_happy_path_verifies_checksum_and_installs(self) -> None:
-        target = detect_host_target()
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            serve_dir = root / "release"
-            serve_dir.mkdir()
-            install_dir = root / "bin"
-
-            archive_name, digest = _build_fake_release(serve_dir, "0.1.0", target)
-            (serve_dir / "SHA256SUMS.txt").write_text(f"{digest}  {archive_name}\n", encoding="utf-8")
-
-            with _LocalReleaseServer(serve_dir) as base_url:
-                res = subprocess.run(
-                    [
-                        "sh",
-                        str(INSTALL_SH),
-                        "--version",
-                        "v0.1.0",
-                        "--base-url",
-                        base_url,
-                        "--install-dir",
-                        str(install_dir),
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-            self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
-            installed = install_dir / "anvil-rs"
-            self.assertTrue(installed.is_file())
-            ver = subprocess.run([str(installed), "--version"], capture_output=True, text=True, check=True)
-            self.assertEqual(ver.stdout.strip(), "anvil-rs 0.1.0")
+        self._check_installer(windows=False, checksum="valid")
 
     def test_install_sh_fails_closed_on_checksum_mismatch(self) -> None:
-        target = detect_host_target()
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            serve_dir = root / "release"
-            serve_dir.mkdir()
-            install_dir = root / "bin"
-
-            archive_name, _digest = _build_fake_release(serve_dir, "0.1.0", target)
-            bad_digest = "0" * 64
-            (serve_dir / "SHA256SUMS.txt").write_text(f"{bad_digest}  {archive_name}\n", encoding="utf-8")
-
-            with _LocalReleaseServer(serve_dir) as base_url:
-                res = subprocess.run(
-                    [
-                        "sh",
-                        str(INSTALL_SH),
-                        "--version",
-                        "v0.1.0",
-                        "--base-url",
-                        base_url,
-                        "--install-dir",
-                        str(install_dir),
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("checksum mismatch", res.stderr.lower())
-            self.assertFalse((install_dir / "anvil-rs").exists())
+        self._check_installer(windows=False, checksum="mismatch")
 
     def test_install_sh_fails_closed_on_missing_checksum_entry(self) -> None:
-        target = detect_host_target()
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            serve_dir = root / "release"
-            serve_dir.mkdir()
-            install_dir = root / "bin"
-
-            _archive_name, _digest = _build_fake_release(serve_dir, "0.1.0", target)
-            (serve_dir / "SHA256SUMS.txt").write_text(
-                f"{'a' * 64}  anvil-rs-0.1.0-other-target.tar.gz\n",
-                encoding="utf-8",
-            )
-
-            with _LocalReleaseServer(serve_dir) as base_url:
-                res = subprocess.run(
-                    [
-                        "sh",
-                        str(INSTALL_SH),
-                        "--version",
-                        "v0.1.0",
-                        "--base-url",
-                        base_url,
-                        "--install-dir",
-                        str(install_dir),
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("not found in sha256sums.txt", res.stderr.lower())
-            self.assertFalse((install_dir / "anvil-rs").exists())
+        self._check_installer(windows=False, checksum="missing")
 
     def test_install_ps1_contract_and_syntax(self) -> None:
         text = INSTALL_PS1.read_text(encoding="utf-8")
@@ -228,137 +150,15 @@ class InstallScriptsTest(unittest.TestCase):
 
     @unittest.skipUnless(platform.system() == "Windows", "Windows-only install.ps1 execution test")
     def test_install_ps1_happy_path_verifies_checksum_and_installs(self) -> None:
-        ps = _find_powershell()
-        if not ps:
-            self.skipTest("PowerShell not available")
-        test_bin_env = os.environ.get("ANVIL_RS_TEST_BIN")
-        candidate = pathlib.Path(test_bin_env) if test_bin_env else REPO_ROOT / "target" / "debug" / "anvil-rs.exe"
-        if not candidate.is_file():
-            self.skipTest(f"Set ANVIL_RS_TEST_BIN or build {candidate} to execute Windows install.ps1 happy-path test")
-        ver_proc = subprocess.run([str(candidate), "--version"], capture_output=True, text=True, check=True)
-        expected_version_line = ver_proc.stdout.strip()
-        version_no_v = expected_version_line.split()[-1].removeprefix("v")
-
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            serve_dir = root / "release"
-            serve_dir.mkdir()
-            install_dir = root / "bin"
-            archive_name, digest = _build_windows_release_zip(serve_dir, version_no_v, candidate)
-            (serve_dir / "SHA256SUMS.txt").write_text(f"{digest}  {archive_name}\n", encoding="utf-8")
-
-            with _LocalReleaseServer(serve_dir) as base_url:
-                res = subprocess.run(
-                    [
-                        ps,
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-File",
-                        str(INSTALL_PS1),
-                        "-Version",
-                        f"v{version_no_v}",
-                        "-BaseUrl",
-                        base_url,
-                        "-InstallDir",
-                        str(install_dir),
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-            self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
-            installed = install_dir / "anvil-rs.exe"
-            self.assertTrue(installed.is_file())
-            ver = subprocess.run([str(installed), "--version"], capture_output=True, text=True, check=True)
-            self.assertEqual(ver.stdout.strip(), expected_version_line)
+        self._check_installer(windows=True, checksum="valid")
 
     @unittest.skipUnless(platform.system() == "Windows", "Windows-only install.ps1 execution test")
     def test_install_ps1_fails_closed_on_checksum_mismatch(self) -> None:
-        ps = _find_powershell()
-        if not ps:
-            self.skipTest("PowerShell not available")
-        test_bin_env = os.environ.get("ANVIL_RS_TEST_BIN")
-        candidate = pathlib.Path(test_bin_env) if test_bin_env else REPO_ROOT / "target" / "debug" / "anvil-rs.exe"
-        if not candidate.is_file():
-            candidate = pathlib.Path(os.sys.executable)
-
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            serve_dir = root / "release"
-            serve_dir.mkdir()
-            install_dir = root / "bin"
-            archive_name, _digest = _build_windows_release_zip(serve_dir, "0.1.0", candidate)
-            (serve_dir / "SHA256SUMS.txt").write_text(f"{'0' * 64}  {archive_name}\n", encoding="utf-8")
-
-            with _LocalReleaseServer(serve_dir) as base_url:
-                res = subprocess.run(
-                    [
-                        ps,
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-File",
-                        str(INSTALL_PS1),
-                        "-Version",
-                        "v0.1.0",
-                        "-BaseUrl",
-                        base_url,
-                        "-InstallDir",
-                        str(install_dir),
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("checksum mismatch", f"{res.stdout}\n{res.stderr}".lower())
-            self.assertFalse((install_dir / "anvil-rs.exe").exists())
+        self._check_installer(windows=True, checksum="mismatch")
 
     @unittest.skipUnless(platform.system() == "Windows", "Windows-only install.ps1 execution test")
     def test_install_ps1_fails_closed_on_missing_checksum_entry(self) -> None:
-        ps = _find_powershell()
-        if not ps:
-            self.skipTest("PowerShell not available")
-        test_bin_env = os.environ.get("ANVIL_RS_TEST_BIN")
-        candidate = pathlib.Path(test_bin_env) if test_bin_env else REPO_ROOT / "target" / "debug" / "anvil-rs.exe"
-        if not candidate.is_file():
-            candidate = pathlib.Path(os.sys.executable)
-
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            serve_dir = root / "release"
-            serve_dir.mkdir()
-            install_dir = root / "bin"
-            _build_windows_release_zip(serve_dir, "0.1.0", candidate)
-            (serve_dir / "SHA256SUMS.txt").write_text(
-                f"{'a' * 64}  anvil-rs-0.1.0-other-target.zip\n",
-                encoding="utf-8",
-            )
-
-            with _LocalReleaseServer(serve_dir) as base_url:
-                res = subprocess.run(
-                    [
-                        ps,
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-File",
-                        str(INSTALL_PS1),
-                        "-Version",
-                        "v0.1.0",
-                        "-BaseUrl",
-                        base_url,
-                        "-InstallDir",
-                        str(install_dir),
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("not found in sha256sums.txt", f"{res.stdout}\n{res.stderr}".lower())
-            self.assertFalse((install_dir / "anvil-rs.exe").exists())
+        self._check_installer(windows=True, checksum="missing")
 
 
 if __name__ == "__main__":

@@ -329,8 +329,9 @@ def verify_bundle(
         if not isinstance(routes_checked, int) or routes_checked < 20:
             errors.append(f"browser_signoff.routes_checked must be >= 20 (got {routes_checked!r})")
         for zero_field in ("failures", "broken_images", "horizontal_overflow_px"):
-            if browser.get(zero_field) != 0:
-                errors.append(f"browser_signoff.{zero_field} must be 0 (got {browser.get(zero_field)!r})")
+            value = browser.get(zero_field)
+            if isinstance(value, bool) or value != 0:
+                errors.append(f"browser_signoff.{zero_field} must be 0 (got {value!r})")
 
     # 6. Verify readiness schema is present and default staging state is unapproved.
     readiness_template = manifest.get("readiness_gate_template")
@@ -378,9 +379,7 @@ def main(argv: list[str] | None = None) -> int:
     resolved_manifest = args.manifest.resolve()
     errors = verify_bundle(REPO_ROOT, manifest_path=resolved_manifest)
 
-    readiness_checked = False
     if args.readiness is not None:
-        readiness_checked = True
         readiness_path = args.readiness.resolve()
         if not readiness_path.is_file():
             errors.append(f"missing readiness file: {readiness_path}")
@@ -410,7 +409,7 @@ def main(argv: list[str] | None = None) -> int:
                 "manifest": _format_manifest_display_path(resolved_manifest, REPO_ROOT),
                 "manifest_sha256": sha256_file(resolved_manifest),
                 "site_tree_sha256": compute_site_tree_sha256(REPO_ROOT),
-                "readiness_checked": readiness_checked,
+                "readiness_checked": args.readiness is not None,
                 "human_approval_required": True,
                 "live_mutations_executed": False,
             },

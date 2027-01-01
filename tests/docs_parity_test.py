@@ -205,25 +205,15 @@ class DocsParityTests(unittest.TestCase):
         # If a built binary is present, verify live --help exposes timeline flags.
         anvil_bin = _anvil_rs_binary()
         if anvil_bin:
-            show_help = subprocess.run(
-                [anvil_bin, "show", "--help"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(show_help.returncode, 0, show_help.stderr)
-            for flag in ("--timeline", "--generation", "--claim", "--limit", "--cursor"):
-                self.assertIn(flag, show_help.stdout, f"`anvil-rs show --help` missing {flag}")
-
-            stats_help = subprocess.run(
-                [anvil_bin, "stats", "--help"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(stats_help.returncode, 0, stats_help.stderr)
-            for flag in ("--timeline", "--observations", "--days", "--since", "--until"):
-                self.assertIn(flag, stats_help.stdout, f"`anvil-rs stats --help` missing {flag}")
+            for command, flags in [
+                ("show", ("--timeline", "--generation", "--claim", "--limit", "--cursor")),
+                ("stats", ("--timeline", "--observations", "--days", "--since", "--until")),
+            ]:
+                with self.subTest(command=command):
+                    help_text = subprocess.run([anvil_bin, command, "--help"], capture_output=True, text=True)
+                    self.assertEqual(help_text.returncode, 0, help_text.stderr)
+                    for flag in flags:
+                        self.assertIn(flag, help_text.stdout, f"`anvil-rs {command} --help` missing {flag}")
 
     def test_no_retired_python_commands_in_reference_docs(self) -> None:
         # Negative fixture: retired Python command must be caught.

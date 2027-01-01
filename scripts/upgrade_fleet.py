@@ -488,89 +488,57 @@ def build_upgrade_plan(
     }
 
 
-def execute_upgrade_plan(plan: dict[str, Any], *, timeout_seconds: int = 120) -> dict[str, Any]:
-    """Execute a validated upgrade plan sequentially per host, failing closed on any step error."""
-    results: list[dict[str, Any]] = []
-    overall_ok = True
-
-    for host_plan in plan["hosts"]:
-        host_result: dict[str, Any] = {
-            "name": host_plan["name"],
-            "os": host_plan["os"],
-            "status": "passed",
-            "steps": [],
+def _execute_step(step: dict[str, Any], *, local: bool, timeout_seconds: int) -> dict[str, Any]:
+    if local and step["kind"] == "healthcheck":
+        url = step["url"]
+        try:
+            with urllib.request.urlopen(url, timeout=5) as response:
+                status = getattr(response, "status", 200)
+                body = response.read(512).decode("utf-8", errors="replace")
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            # HTTP errors own a response even when urlopen raises before entering the context.
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            return {"kind": "healthcheck", "url": url, "exit_code": 1, "stderr": str(exc)}
+        return {
+            "kind": "healthcheck",
+            "url": url,
+            "exit_code": 0 if status == 200 else 1,
+            "status_code": status,
+            "stdout": body,
         }
-        for step in host_plan["steps"]:
-            if step["kind"] == "healthcheck" and host_plan["transport"] == "local":
-                url = step["url"]
-                try:
-                    with urllib.request.urlopen(url, timeout=5) as resp:
-                        status_code = getattr(resp, "status", 200)
-                        body = resp.read(512).decode("utf-8", errors="replace")
-                    ok = status_code == 200
-                    host_result["steps"].append(
-                        {
-                            "kind": "healthcheck",
-                            "url": url,
-                            "exit_code": 0 if ok else 1,
-                            "status_code": status_code,
-                            "stdout": body,
-                        }
-                    )
-                    if not ok:
-                        host_result["status"] = "failed"
-                        overall_ok = False
-                        break
-                except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                    host_result["steps"].append(
-                        {"kind": "healthcheck", "url": url, "exit_code": 1, "stderr": str(exc)}
-                    )
-                    host_result["status"] = "failed"
-                    overall_ok = False
-                    break
-                continue
 
-            try:
-                proc = subprocess.run(
-                    step["argv"],
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                    check=False,
-                )
-            except (subprocess.TimeoutExpired, OSError) as exc:
-                host_result["steps"].append(
-                    {
-                        "kind": step["kind"],
-                        "argv": step["argv"],
-                        "exit_code": 1,
-                        "stderr": str(exc),
-                    }
-                )
-                host_result["status"] = "failed"
-                overall_ok = False
+    command = {"kind": step["kind"], "argv": step["argv"]}
+    try:
+        proc = subprocess.run(step["argv"], capture_output=True, text=True, timeout=timeout_seconds)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {**command, "exit_code": 1, "stderr": str(exc)}
+    return {
+        **command,
+        "exit_code": proc.returncode,
+        "stdout": proc.stdout.strip(),
+        "stderr": proc.stderr.strip(),
+    }
+
+
+def execute_upgrade_plan(plan: dict[str, Any], *, timeout_seconds: int = 120) -> dict[str, Any]:
+    """Stop each host on its first failed step and continue with the remaining hosts."""
+    results: list[dict[str, Any]] = []
+    for host in plan["hosts"]:
+        steps = []
+        status = "passed"
+        for step in host["steps"]:
+            result = _execute_step(step, local=host["transport"] == "local", timeout_seconds=timeout_seconds)
+            steps.append(result)
+            if result["exit_code"] != 0:
+                status = "failed"
                 break
-
-            host_result["steps"].append(
-                {
-                    "kind": step["kind"],
-                    "argv": step["argv"],
-                    "exit_code": proc.returncode,
-                    "stdout": proc.stdout.strip(),
-                    "stderr": proc.stderr.strip(),
-                }
-            )
-            if proc.returncode != 0:
-                host_result["status"] = "failed"
-                overall_ok = False
-                break
-
-        results.append(host_result)
+        results.append({"name": host["name"], "os": host["os"], "status": status, "steps": steps})
 
     return {
         "schema_version": 1,
         "mode": "apply",
-        "ok": overall_ok,
+        "ok": all(host["status"] == "passed" for host in results),
         "version": plan["version"],
         "repo": plan["repo"],
         "hosts": results,

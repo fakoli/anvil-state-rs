@@ -211,21 +211,19 @@ def _run_anvil_json(anvil_bin: Path, args: list[str], *, cwd: Path, env: dict[st
     return data
 
 
-def _changed_files_for_commit(repo_dir: Path, commit_sha: str, env: dict[str, str]) -> list[str]:
-    proc = subprocess.run(
-        ["git", "-C", str(repo_dir), "diff-tree", "--no-commit-id", "--name-only", "-r", commit_sha],
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=30,
+def _git(repo: Path, env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], env=env, text=True, capture_output=True, timeout=30,
     )
+
+
+def _changed_files_for_commit(repo_dir: Path, commit_sha: str, env: dict[str, str]) -> list[str]:
+    proc = _git(repo_dir, env, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", commit_sha)
     if proc.returncode != 0:
         raise GuideError(
             f"could not inspect commit {commit_sha}: {(proc.stderr or proc.stdout).strip()}"
         )
-    files = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-    return files
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
 def _verify_task_file_and_test(
@@ -253,19 +251,16 @@ def _verify_task_file_and_test(
     if not isinstance(check_results, list) or not check_results:
         raise GuideError(f"task `{task_id}` has no executed check_results recorded")
 
-    passing_checks: list[dict[str, Any]] = []
-    for check in check_results:
-        if not isinstance(check, dict):
-            continue
-        if (
-            check.get("exit_code") == 0
-            and check.get("outcome") == "passed"
-            and check.get("reused") is False
-            and isinstance(check.get("command"), str)
-            and check["command"].strip()
-        ):
-            passing_checks.append(check)
-
+    passing_checks = [
+        {"command": check["command"], "duration_ms": check.get("duration_ms"), "exit_code": check["exit_code"]}
+        for check in check_results
+        if isinstance(check, dict)
+        and check.get("exit_code") == 0
+        and check.get("outcome") == "passed"
+        and check.get("reused") is False
+        and isinstance(check.get("command"), str)
+        and check["command"].strip()
+    ]
     if not passing_checks:
         raise GuideError(
             f"task `{task_id}` has no freshly executed passing check in check_results: {check_results}"
@@ -277,30 +272,26 @@ def _verify_task_file_and_test(
         "status": status,
         "checked_commit": checked_commit,
         "changed_files": changed_files,
-        "checks": [
-            {
-                "command": c["command"],
-                "duration_ms": c.get("duration_ms"),
-                "exit_code": c["exit_code"],
-            }
-            for c in passing_checks
-        ],
+        "checks": passing_checks,
     }
 
 
+def _test_count(output: str, zero_error: str, *, line: int | None = None) -> int:
+    """A command can run multiple suites. Any explicit zero-test run is a failure."""
+    counts = [int(match.group(1)) for match in UNITTEST_RAN_RE.finditer(output)]
+    if 0 in counts:
+        raise GuideError(zero_error, line=line)
+    return sum(counts)
+
+
 def _verify_test_output_executed(block_outputs: list[tuple[CommandBlock, str, str]]) -> None:
-    """Confirm at least one unittest run actually executed tests (>= 1 test)."""
-    # We also run the committed checks directly inside the disposable repo when checking files;
-    # keep this helper focused on rejecting obvious zero-test outputs if present.
+    # Committed-tree verification below requires positive evidence for each task.
     for block, stdout, stderr in block_outputs:
-        combined = f"{stdout}\n{stderr}"
-        for match in UNITTEST_RAN_RE.finditer(combined):
-            count = int(match.group(1))
-            if count < 1:
-                raise GuideError(
-                    f"test output reported 0 executed tests in command block {block.index}",
-                    line=block.start_line,
-                )
+        _test_count(
+            f"{stdout}\n{stderr}",
+            f"test output reported 0 executed tests in command block {block.index}",
+            line=block.start_line,
+        )
 
 
 def _verify_completed_project(
@@ -345,14 +336,7 @@ def _verify_tests_in_committed_trees(
         task_id = item["task_id"]
         with tempfile.TemporaryDirectory(prefix="anvil-guide-verify-") as verify_root:
             checkout_dir = Path(verify_root) / "tree"
-            add_proc = subprocess.run(
-                ["git", "-C", str(proj_dir), "worktree", "add", "--detach", str(checkout_dir), commit_sha],
-                env=env,
-                text=True,
-                capture_output=True,
-                check=False,
-                timeout=30,
-            )
+            add_proc = _git(proj_dir, env, "worktree", "add", "--detach", str(checkout_dir), commit_sha)
             if add_proc.returncode != 0:
                 raise GuideError(
                     f"could not check out `{commit_sha}` for `{task_id}`: "
@@ -378,28 +362,16 @@ def _verify_tests_in_committed_trees(
                             f"check `{cmd}` failed when verifying `{task_id}` at `{commit_sha}`: "
                             f"{combined.strip()}"
                         )
-                    ran_match = UNITTEST_RAN_RE.search(combined)
-                    if ran_match:
-                        n_tests = int(ran_match.group(1))
-                        if n_tests < 1:
-                            raise GuideError(
-                                f"check `{cmd}` for `{task_id}` executed 0 tests"
-                            )
-                        executed_count += n_tests
+                    executed_count += _test_count(
+                        combined, f"check `{cmd}` for `{task_id}` executed 0 tests"
+                    )
                 if executed_count < 1:
                     raise GuideError(
                         f"task `{task_id}` produced no recognized positive test-execution evidence"
                     )
                 item["executed_tests"] = executed_count
             finally:
-                subprocess.run(
-                    ["git", "-C", str(proj_dir), "worktree", "remove", "--force", str(checkout_dir)],
-                    env=env,
-                    text=True,
-                    capture_output=True,
-                    check=False,
-                    timeout=30,
-                )
+                _git(proj_dir, env, "worktree", "remove", "--force", str(checkout_dir))
 
 
 def run_guide(
