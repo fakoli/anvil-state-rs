@@ -416,16 +416,14 @@ def load_rollback_observations(
 ) -> tuple[list[dict[str, Any]], str]:
     """Load rollback.control and rollback.main from summary.json."""
     doc = parse_json_strict(summary_path.read_text(encoding="utf-8"))
-    if "rollback" not in doc or not isinstance(doc["rollback"], dict):
-        raise ValueError("summary.json missing rollback section")
+    rollback = doc.get("rollback") if isinstance(doc, dict) else None
+    build_run.verify_rollback(rollback)
     refs = reference_inventories or {}
     source_sha = build_run.fingerprint(doc)
     observations: list[dict[str, Any]] = []
 
     for role in ("control", "main"):
-        entry = doc["rollback"].get(role)
-        if not isinstance(entry, dict):
-            continue
+        entry = rollback[role]
         source_label = f"benchmarks/build_verification/summary.json:rollback.{role}"
         run_id = int(entry["run_id"])
         head_sha = str(entry["head_sha"])

@@ -65,6 +65,17 @@ def _observations(records):
 
 
 class DefaultOfflineReportTests(unittest.TestCase):
+    def test_changed_rollback_cannot_turn_a_failed_first_attempt_into_a_pass(self) -> None:
+        summary = json.loads(ci_reliability.DEFAULT_SUMMARY.read_text(encoding="utf-8"))
+        job = summary["rollback"]["main"]["jobs"]["macos-test"]
+        self.assertEqual(job["conclusion"], "failure")
+        job["conclusion"] = "success"
+        with tempfile.TemporaryDirectory() as directory:
+            changed = Path(directory) / "summary.json"
+            changed.write_text(json.dumps(summary), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "rollback evidence"):
+                ci_reliability.build_default_report(summary_path=changed)
+
     def test_default_report_reproduces_offline_and_preserves_original_failures(self) -> None:
         with (
             patch("subprocess.Popen", side_effect=AssertionError("offline check must not spawn processes")),
