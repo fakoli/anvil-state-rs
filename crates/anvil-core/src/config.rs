@@ -662,13 +662,15 @@ impl AnvilConfig {
                 });
             }
             let lower = trimmed.to_ascii_lowercase();
-            let valid_scheme = lower.starts_with("https://")
-                || lower == "http://127.0.0.1"
-                || lower.starts_with("http://127.0.0.1:");
-            if !valid_scheme {
+            let loopback = lower == "http://127.0.0.1"
+                || lower.strip_prefix("http://127.0.0.1:").is_some_and(|port| {
+                    port.parse::<std::num::NonZeroU16>()
+                        .is_ok_and(|number| number.to_string() == port)
+                });
+            if lower.contains('@') || !(loopback || lower.starts_with("https://")) {
                 return Err(ConfigError::InvalidValue {
                     field: "server",
-                    reason: "non-loopback hub URLs must use https://; plaintext http:// is allowed strictly for 127.0.0.1"
+                    reason: "use an HTTPS origin or http://127.0.0.1 with an optional port, without embedded credentials"
                         .to_owned(),
                 });
             }
