@@ -3168,35 +3168,35 @@ async fn security_hardening_settings_redaction_symlinks_and_config_validation() 
     let t1 = TaskId::new("T001").expect("T001");
     ready_drafted_task(&store, &t1, &h.actor, now);
     let cid = anvil_core::ClaimId::new("CLM-REDACT1").expect("cid");
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: t1.clone(),
-            claim_id: cid.clone(),
-            holder: h.actor.clone(),
-            lease_ttl_secs: 3600,
-            max_claim_age_secs: 14_400,
-            identity: ClaimIdentity {
-                harness_name: Some("test".to_owned()),
-                session_id: Some(format!("sess-{}", h.repo_root.display())),
-                session_tag: None,
-                worktree_kind: None,
-            },
-            now,
-        })
-        .expect("claim");
+    let session = "redaction-test";
+    let mut claim = local_claim(t1.clone(), cid.clone(), h.actor.clone(), now);
+    claim.identity.harness_name = Some("test".to_owned());
+    claim.identity.session_id = Some(session.to_owned());
+    store.claim_task(claim).expect("claim");
     store
         .record_progress(RecordProgressInput {
             claim_id: cid.clone(),
             task_id: t1.clone(),
             actor: h.actor.clone(),
             expected_generation: None,
-            session_id: Some(format!("sess-{}", h.repo_root.display())),
-            phase: "implementation".to_owned(),
+            session_id: Some(session.to_owned()),
+            phase: format!("implementation {}", h.repo_root.display()),
             summary: "Progress recorded".to_owned(),
-            files_touched: Vec::new(),
+            files_touched: vec!["lib.rs".to_owned()],
             now,
         })
         .expect("progress");
+
+    // Inspect the live claim before submission. The temporary path belongs in
+    // progress, since session identifiers are limited to 128 bytes.
+    let snapshot: Value = get_json(&router, &h.url("snapshot")).await;
+    let active = &snapshot["snapshot"]["payload"]["active_claims"][0];
+    assert_eq!(active["session_id"], session);
+    assert_eq!(active["latest_progress_phase"], "implementation [path]");
+    let root = serde_json::to_string(&h.repo_root).unwrap();
+    let escaped_root = root.trim_matches('"');
+    assert!(!snapshot.to_string().contains(escaped_root));
+
     let secret_cmd = format!(
         "TOKEN=sk-proj-leakproof9999999999999999999 cat {}",
         h.repo_root.display()
@@ -3218,35 +3218,21 @@ async fn security_hardening_settings_redaction_symlinks_and_config_validation() 
         )
         .expect("submit evidence");
 
-    let snap_resp = send(&router, get_req(&h.url("snapshot"))).await;
-    let snap_bytes = snap_resp
-        .into_body()
-        .collect()
-        .await
-        .expect("bytes")
-        .to_bytes();
-    let snap_text = String::from_utf8(snap_bytes.to_vec()).expect("utf8");
+    let inspection: Value = get_json(&router, &h.url("tasks/default/T001/inspection")).await;
+    let records = inspection["evidence"]["records"].as_array().unwrap();
+    let proof = records
+        .iter()
+        .find(|r| r["proof_id"] == "PRF-RED1")
+        .unwrap();
     assert!(
-        !snap_text.contains(&h.repo_root.display().to_string()),
-        "snapshot active_claims must scrub repo_root"
+        proof["payload"]["command"]
+            .as_str()
+            .unwrap()
+            .contains("[path]")
     );
-
-    let insp_resp = send(&router, get_req(&h.url("tasks/default/T001/inspection"))).await;
-    let insp_bytes = insp_resp
-        .into_body()
-        .collect()
-        .await
-        .expect("bytes")
-        .to_bytes();
-    let insp_text = String::from_utf8(insp_bytes.to_vec()).expect("utf8");
-    assert!(
-        !insp_text.contains("sk-proj-leakproof"),
-        "task_inspection evidence records must redact secrets"
-    );
-    assert!(
-        !insp_text.contains(&h.repo_root.display().to_string()),
-        "task_inspection evidence records must scrub repo_root"
-    );
+    let inspection = inspection.to_string();
+    assert!(!inspection.contains("sk-proj-leakproof"));
+    assert!(!inspection.contains(escaped_root));
 
     // 5. Unix symlinked missing-parent ancestor on load_global_settings & symlinked state_dir in ReadOnlyPool + frontier scan.
     #[cfg(unix)]
