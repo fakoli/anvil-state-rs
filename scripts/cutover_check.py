@@ -981,9 +981,7 @@ def kept_dependencies(
     return list(dict.fromkeys(dependencies)), cross_prd
 
 
-def _starts_paragraph(text: str) -> bool:
-    # Examine the content of nested quotes, not their markers.
-    content = text.lstrip("> ")
+def _starts_paragraph(content: str) -> bool:
     return bool(content and not (
         BLOCK_START_RE.match(content) or THEMATIC_BREAK_RE.fullmatch(content) or FENCE_RE.match(content)
     ))
@@ -996,6 +994,22 @@ class _CarryList:
         self.indent = 0
         self.empty = False
         self.paragraph = False
+        self.raw_end = ""
+
+    def _item_line(self, text: str) -> None:
+        # Each list marker consumes one required space. Four more begin
+        # indented code, even inside nested quotes or list items.
+        if not self.raw_end:
+            text = re.sub(r"^(?: {0,3}(?:> ?|(?:[-+*]|[0-9]{1,9}[.)])(?: |$)))+", "", text)
+            if text.startswith("    "):
+                self.paragraph = False
+                return
+            text = text.lstrip(" ")
+            if tag := RAW_BLOCK_RE.match(text):
+                self.raw_end = f"</{tag[1].lower()}>"
+        self.paragraph = not self.raw_end and _starts_paragraph(text)
+        if self.raw_end and self.raw_end in text.lower():
+            self.raw_end = ""
 
     def contains(self, line: str, indent: int) -> bool:
         text = line[indent:]
@@ -1008,9 +1022,10 @@ class _CarryList:
         # start a new block or interrupt an existing paragraph.
         if self.indent and indent >= self.indent:
             self.empty = False
-            if indent - self.indent < 4:
-                self.paragraph = _starts_paragraph(text)
+            if self.raw_end or indent - self.indent < 4:
+                self._item_line(text)
             return True
+        self.raw_end = ""
         if indent >= 4:
             if not self.paragraph:
                 self.indent = 0
@@ -1024,13 +1039,14 @@ class _CarryList:
             return False
         if marker := LIST_ITEM_RE.match(line):
             empty = marker.end() == len(line)
+            # A sibling marker sets a new content column even when numbered above one.
             # Only nonempty bullets or an ordered item numbered one can interrupt prose.
             if self.paragraph and not self.indent and (empty or int(marker[2] or 1) != 1):
                 return False
             padding = len(marker[3])
             self.indent = len(marker[1]) + (padding if not empty and 1 <= padding <= 4 else 1)
             self.empty = empty
-            self.paragraph = _starts_paragraph(line[marker.end():])
+            self._item_line(text)
             return True
         # An unindented paragraph continuation can still have indented children.
         if not self.paragraph:

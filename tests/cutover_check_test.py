@@ -706,7 +706,7 @@ continued
 Keep the explanation before the next task.
 """
         middle = task_block("T004: Middle", "medium", "Ready.", " T001, T002").replace(
-            "**Dependencies:**", "1. Prior work\n  **Dependencies:**",
+            "**Dependencies:**", "- Example\n2. Prior work\n   **Dependencies:** T001\n  **Dependencies:**",
         )
         last = task_block("T005: Last", "low", "Ready.", " T004")
         source = self.tmp / "example.md"
@@ -741,6 +741,8 @@ Keep the explanation before the next task.
             "-\n", "- - -", "* * *", "2. Item\n   ### T001: Example\nEnd.\n",
             "- Sample\n<?test?>", "- Sample\n<!DOCTYPE html>", "- Sample\n<![CDATA[text]]>",
             "- Sample\n> Quote", "- Sample\n<div>\nNote\n</div>\n",
+            "-     code\nText", "1.     code\nText", "-     code\n      second\nText",
+            "- Outer\n  - # Title\nText", "- Outer\n  -\nText", "- >     code\nText", "- -     code\nText", "- <pre>\n  text</pre>\nEnd.",
             "Paragraph\n    # text\n2. More", "Paragraph\n\t> text\n2. More",
             "Paragraph\n    <pre>\n2. More",
             "- Sample\n  <pre>\n  text\n  </PRE>\n**Dependencies:** none",
