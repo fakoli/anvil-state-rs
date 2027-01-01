@@ -1,6 +1,8 @@
 # Build and verification decisions
 
-Keep the existing six CI jobs and local Cargo commands. Windows partitions
+This report covers the original six CI jobs. For current platforms, see
+[installation](installation.md) and [local validation](ci-reliability.md).
+In the original trials, Windows partitions
 finished earlier but used more runner time. Local compiler caching missed the
 10% threshold once cache management was included. No candidate has a matched
 comparison through the last required CI result at equal or lower runner cost.
@@ -96,8 +98,8 @@ the Linux release limit below 20 ms.
   queue, setup, archive transfer and teardown. The 339,689,747-byte artifact
   was downloaded once per worker. Adding the common build once per arm
   projects 2,000 → 1,761 s elapsed and 1,994 → 2,044 s runner time. The first
-  attempt failed and cost 33 of 169.333 total hosted minutes. Remove the
-  producer and consumer jobs. Retain the original single Windows Cargo job.
+  attempt failed and cost 33 of 169.333 total hosted minutes. The trial
+  favored the original single Windows Cargo job.
 - **T007** measured local Linux amd64 builds and smoke checks. Cold, warm
   and lockfile changes missed the speed threshold. Warm control startup p95
   exceeded 250 ms on pair 1. Both arms were excluded and repeated. Cold
