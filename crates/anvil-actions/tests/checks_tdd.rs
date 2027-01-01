@@ -1181,6 +1181,93 @@ fn r4_f001_f003_fresh_multicommand_bypasses_reuse_for_cmd2_and_os_includes_arch(
 }
 
 #[test]
+fn approved_checks_respect_closing_read_only_mode() {
+    use anvil_actions::CLOSING_GUARD_ENV_VAR;
+    use anvil_actions::checks::{ApprovedChecksRequest, CheckError, run_approved_checks_for_task};
+    use std::process::Command;
+
+    // Exercise both modes without changing the environment of parallel tests.
+    const CHILD: &str = "ANVIL_TEST_APPROVED_CHECKS_CHILD";
+    let Ok(mode) = std::env::var(CHILD) else {
+        for closing in ["0", "1"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "approved_checks_respect_closing_read_only_mode"])
+                .env(CHILD, closing)
+                .env(CLOSING_GUARD_ENV_VAR, closing)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+                "closing={closing}: {output:?}"
+            );
+        }
+        return;
+    };
+
+    let fixture = CheckFixture::new(0);
+    let store = &fixture.store;
+    let marker = fixture.repo.join("executed");
+    let (command, script) = if cfg!(windows) {
+        (
+            "scripts\\check.cmd",
+            "@echo off\r\necho ran > \"%ANVIL_MAIN_REPO_DIR%\\executed\"\r\n",
+        )
+    } else {
+        (
+            "./scripts/check",
+            "#!/bin/sh\necho ran > \"$ANVIL_MAIN_REPO_DIR/executed\"\n",
+        )
+    };
+    fs::create_dir(fixture.repo.join("scripts")).unwrap();
+    let path = fixture.repo.join(command);
+    fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let task_id = store
+        .add_small_task(
+            "Check the closing guard",
+            command,
+            &[],
+            fixture.actor.clone(),
+            fixture.now,
+        )
+        .unwrap();
+    let (commit_sha, tree_sha) = commit_all(&fixture.repo, "fixture");
+    let request = ApprovedChecksRequest {
+        task_id,
+        claim_id: None,
+        commit_sha,
+        tree_sha,
+        source_repo_dir: fixture.repo,
+        actor: fixture.actor,
+        now: fixture.now,
+    };
+    let events = fs::read(store.events_log_path()).unwrap();
+    let result = run_approved_checks_for_task(store, &request, &shell_runner());
+    if mode == "1" {
+        assert!(!marker.exists(), "closing reviewer ran an approved command");
+        assert!(matches!(result, Err(CheckError::ClosingReviewReadOnly(_))));
+        assert!(
+            !RunnerPaths::for_state_dir(store.state_dir())
+                .root_dir
+                .exists()
+        );
+        assert!(store.list_check_results(None).unwrap().is_empty());
+        assert_eq!(fs::read(store.events_log_path()).unwrap(), events);
+    } else {
+        let outcomes = result.unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].result.outcome, CheckOutcomeKind::Passed);
+        assert!(marker.is_file());
+        assert_eq!(
+            store.list_check_results(None).unwrap(),
+            [outcomes[0].result.clone()]
+        );
+    }
+}
+
+#[test]
 fn t104_approved_checks_execute_only_approved_commands_and_fail_closed_when_approved_snapshot_missing()
  {
     use anvil_actions::checks::{
