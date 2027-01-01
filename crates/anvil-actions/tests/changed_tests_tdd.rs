@@ -211,6 +211,50 @@ fn removed_inline_tests_and_diff_content_are_distinct_from_production_edits() {
 }
 
 #[test]
+fn only_rust_tokens_define_inline_test_boundaries() {
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path();
+    init_repo_with_test_script(repo);
+    let cases = [
+        ("braces.rs", "#[cfg(test)]"),
+        ("comment.rs", "/* regression */ #[cfg(test)]"),
+        ("doc.rs", r#"#[doc = "https://example.test"] #[cfg(test)]"#),
+        ("split.rs", "#[cfg(\n /* condition */ test )]"),
+    ];
+    for (name, attribute) in cases {
+        let body = if name == "braces.rs" {
+            r#"let _ = "}}";"#
+        } else {
+            ""
+        };
+        let source = format!(
+            "{attribute}\nmod tests {{\n    #[test] fn check() {{\n        {body}\n        assert_eq!(1, 1);\n    }}\n}}\n"
+        );
+        fs::write(repo.join(name), source).unwrap();
+    }
+    fs::write(
+        repo.join("examples.rs"),
+        "/* nested /* comment */\n#[cfg(test)]\nmod ignored {}\n*/\nconst TEXT: &str = r#\"\n#[cfg(test)]\nmod example {}\n\"#;\n",
+    )
+    .unwrap();
+    let base = commit(repo, "-A", "inline tests and documentation");
+    for (name, _) in cases {
+        let path = repo.join(name);
+        let original = fs::read_to_string(&path).unwrap();
+        fs::write(path, original.replace("        assert_eq!(1, 1);\n", "")).unwrap();
+    }
+    fs::remove_file(repo.join("examples.rs")).unwrap();
+    let head = commit(repo, "-A", "remove assertions and examples");
+    let report = detect_changed_tests(repo, &base, &head).unwrap();
+    assert_eq!(
+        report.modified_test_files,
+        cases.map(|(name, _)| name),
+        "{report:?}"
+    );
+    assert!(report.deleted_test_files.is_empty(), "{report:?}");
+}
+
+#[test]
 fn t004_replace_check_records_check_replaced_label_and_both_commands() {
     let tmp = TempDir::new().unwrap();
     let (store, tid, actor, ts) = init_store_and_task(tmp.path().join("state").as_path());
