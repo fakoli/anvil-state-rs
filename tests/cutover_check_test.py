@@ -728,6 +728,9 @@ Keep the explanation before the next task.
         for index, prose in enumerate((
             "Later items:\n2. Prior work", "Prior tasks\n-", "Text\n*", "Text\n1.",
             "-\n", "- - -", "* * *", "2. Item\n   ### T001: Example\nEnd.\n",
+            "- Sample\n> Quote", "- Sample\n<div>\nNote\n</div>\n",
+            "- Sample\n  <pre>\n  text\n  </PRE>\n**Dependencies:** none",
+            "- <pre>Sample</pre>\nEnd.", "- > Quote\nEnd.",
         )):
             with self.subTest(prose=prose):
                 source.write_text(CARRY_HEADER + completed + "\n" + prose + "\n" + kept)
