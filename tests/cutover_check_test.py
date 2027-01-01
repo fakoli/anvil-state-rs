@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 import hashlib
 import json
@@ -36,16 +37,16 @@ ANVIL_RS_BIN = _resolve_anvil_rs_bin()
 
 def snapshot_tree(root: Path) -> dict[str, str]:
     """Return a deterministic `{rel_path: sha256}` snapshot of every regular file under `root`."""
-    out: dict[str, str] = {}
-    if not root.exists():
-        return out
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for fname in sorted(filenames):
-            fpath = Path(dirpath) / fname
-            if fpath.is_file() and not fpath.is_symlink():
-                rel = str(fpath.relative_to(root))
-                out[rel] = hashlib.sha256(fpath.read_bytes()).hexdigest()
-    return out
+    return {
+        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and not path.is_symlink()
+    }
+
+
+def write_json(path: Path, data: object) -> Path:
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
 
 
 def make_executable_py(path: Path, body: str) -> Path:
@@ -58,10 +59,10 @@ def make_executable_py(path: Path, body: str) -> Path:
 def create_sqlite_state(
     db_path: Path,
     *,
-    tasks: list[tuple[str, str, str]],
-    claims: list[tuple[str, str, str, str]],
+    claim: tuple[str, str, str, str] | None = None,
+    **statuses: str,
 ) -> None:
-    """Create a minimal SQLite state DB with `tasks` and `claims` tables for fixtures."""
+    """Seed the temporary default PRD with the given task IDs and optional claim."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(db_path)) as conn:
         conn.execute(
@@ -70,10 +71,9 @@ def create_sqlite_state(
         conn.execute(
             "CREATE TABLE claims (claim_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, holder TEXT NOT NULL, status TEXT NOT NULL)"
         )
-        conn.executemany("INSERT INTO tasks (task_id, prd_id, status) VALUES (?, ?, ?)", tasks)
-        conn.executemany(
-            "INSERT INTO claims (claim_id, task_id, holder, status) VALUES (?, ?, ?, ?)", claims
-        )
+        conn.executemany("INSERT INTO tasks VALUES (?, 'PRD-default', ?)", statuses.items())
+        if claim:
+            conn.execute("INSERT INTO claims VALUES (?, ?, ?, ?)", claim)
         conn.commit()
 
 
@@ -270,21 +270,14 @@ sys.exit(0)
             failing_filters={"gap_chk_2_"},
         )
         checklist = self.tmp / "gaps.md"
-        checklist.write_text(
-            "\n".join(
-                [
-                    "| ID | Answer | Timing | Ref |",
-                    "| --- | --- | --- | --- |",
-                    "| OPEN-1 | TBD | before cutover | v0.5-plan-fidelity:T008 |",
-                    "| UNFIN-1 | before cutover | | v0.5-plan-fidelity:T005 |",
-                    "| BARE-1 | before cutover | | T005 |",
-                    "| PLAN-1 | fix | | |",
-                    "| CHK-2 | fix | | |",
-                ]
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        checklist.write_text("""| ID | Answer | Timing | Ref |
+| --- | --- | --- | --- |
+| OPEN-1 | TBD | before cutover | v0.5-plan-fidelity:T008 |
+| UNFIN-1 | before cutover | | v0.5-plan-fidelity:T005 |
+| BARE-1 | before cutover | | T005 |
+| PLAN-1 | fix | | |
+| CHK-2 | fix | | |
+""", encoding="utf-8")
         before = snapshot_tree(self.tmp)
         payload = self._gaps(checklist, tracker, cargo, rejected=True)
         reasons = "\n".join(entry["reason"] for entry in payload["errors"])
@@ -296,17 +289,10 @@ sys.exit(0)
         tracker = self._make_fake_tracker(task_records("v0.5-plan-fidelity", T005="done"))
         cargo_empty = self._make_fake_cargo(["regular_unit_test"])
         checklist = self.tmp / "gaps-ok.md"
-        checklist.write_text(
-            "\n".join(
-                [
-                    "| ID | Answer | Timing | Ref |",
-                    "| --- | --- | --- | --- |",
-                    "| PLAN-1 | fix | before cutover | v0.5-plan-fidelity:T005 |",
-                ]
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        checklist.write_text("""| ID | Answer | Timing | Ref |
+| --- | --- | --- | --- |
+| PLAN-1 | fix | before cutover | v0.5-plan-fidelity:T005 |
+""", encoding="utf-8")
         empty = self._gaps(checklist, tracker, cargo_empty, rejected=True)
         self.assertIn("zero `gap_` tests", "\n".join(entry["reason"] for entry in empty["errors"]))
 
@@ -317,54 +303,40 @@ sys.exit(0)
         tracker = self._make_fake_tracker(task_records("v0.5-plan-fidelity", T001="done", T009="ready"))
         cargo = self._make_fake_cargo(["gap_plan_1_wrapped_bullets"])
         checklist = self.tmp / "gaps-6col.md"
-        checklist.write_text(
-            "\n".join(
-                [
-                    "# Gap checklist",
-                    "",
-                    "| Answer | Lines | Meaning |",
-                    "|---|---:|---|",
-                    "| Fix | 1 | Needs a passing `gap_` test |",
-                    "| Already fixed | 1 | No fault in Rust |",
-                    "",
-                    "## Planning",
-                    "",
-                    "| ID | Finding | Answer | Where | When | Note |",
-                    "|---|---|---|---|---|---|",
-                    "| STATE-1 | Something already fixed in finding prose | Already fixed |  |  | Rust fixed it |",
-                    "| STATE-4 | Prose mentioning fix and before cutover | Won't do |  |  | Not a fix |",
-                    "| PLAN-1 | Wrapped bullets truncated | Fix | `v0.5-plan-fidelity` T001 | Before cutover |  |",
-                    "| PLAN-10 | Deferred quality check | Fix | `v0.5-plan-fidelity` T009 | After cutover |  |",
-                    "",
-                    "| ID | Answer/Timing | Ref |",
-                    "|---|---|---|",
-                    "| PLAN-11 | fix after cutover | v0.5-plan-fidelity:T009 |",
-                    "",
-                    "- PLAN-12: fix after cutover",
-                ]
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        checklist.write_text("""# Gap checklist
+
+| Answer | Lines | Meaning |
+|---|---:|---|
+| Fix | 1 | Needs a passing `gap_` test |
+| Already fixed | 1 | No fault in Rust |
+
+## Planning
+
+| ID | Finding | Answer | Where | When | Note |
+|---|---|---|---|---|---|
+| STATE-1 | Something already fixed in finding prose | Already fixed |  |  | Rust fixed it |
+| STATE-4 | Prose mentioning fix and before cutover | Won't do |  |  | Not a fix |
+| PLAN-1 | Wrapped bullets truncated | Fix | `v0.5-plan-fidelity` T001 | Before cutover |  |
+| PLAN-10 | Deferred quality check | Fix | `v0.5-plan-fidelity` T009 | After cutover |  |
+
+| ID | Answer/Timing | Ref |
+|---|---|---|
+| PLAN-11 | fix after cutover | v0.5-plan-fidelity:T009 |
+
+- PLAN-12: fix after cutover
+""", encoding="utf-8")
         payload = self._gaps(checklist, tracker, cargo)
         self.assertEqual(payload["errors"], [])
         self.assertEqual(payload["total_findings"], 6)
 
         # Negative 6-column cases: unfinished before-cutover task, bare task ID, and missing gap_ test.
         bad_6col = self.tmp / "gaps-6col-bad.md"
-        bad_6col.write_text(
-            "\n".join(
-                [
-                    "| ID | Finding | Answer | Where | When | Note |",
-                    "|---|---|---|---|---|---|",
-                    "| PLAN-2 | Unfinished task | Fix | `v0.5-plan-fidelity` T009 | Before cutover |  |",
-                    "| PLAN-3 | Bare task ref | Remove | T001 | Before cutover |  |",
-                    "| PLAN-8 | Missing gap test | Fix | `v0.5-plan-fidelity` T001 | Before cutover |  |",
-                ]
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        bad_6col.write_text("""| ID | Finding | Answer | Where | When | Note |
+|---|---|---|---|---|---|
+| PLAN-2 | Unfinished task | Fix | `v0.5-plan-fidelity` T009 | Before cutover |  |
+| PLAN-3 | Bare task ref | Remove | T001 | Before cutover |  |
+| PLAN-8 | Missing gap test | Fix | `v0.5-plan-fidelity` T001 | Before cutover |  |
+""", encoding="utf-8")
         bad = self._gaps(bad_6col, tracker, cargo, rejected=True)
         reasons = "\n".join(entry["reason"] for entry in bad["errors"])
         for expected in ("PLAN-2", "unfinished", "PLAN-3", "not PRD-qualified", "PLAN-8", "gap_plan_8_"):
@@ -377,47 +349,22 @@ sys.exit(0)
         (home / ".claude").mkdir(parents=True)
         (home / ".claude" / "settings.json").write_text('{"mcp":"anvil-rs"}\n', encoding="utf-8")
 
-        services_file = self.tmp / "services.json"
-        services_file.write_text(
-            json.dumps(
-                {
-                    "listening": True,
-                    "host": "127.0.0.1",
-                    "port": 8780,
-                    "kind": "python-anvil",
-                    "healthz_status": 200,
-                }
-            ),
-            encoding="utf-8",
-        )
+        services_file = write_json(self.tmp / "services.json", {
+            "listening": True, "host": "127.0.0.1", "port": 8780,
+            "kind": "python-anvil", "healthz_status": 200,
+        })
 
-        # 1. Project with active claim -> non-zero, reports claim, status incomplete.
         proj_claimed = self.tmp / "proj-claimed"
-        create_sqlite_state(
-            proj_claimed / ".anvil" / "state.db",
-            tasks=[("T001", "PRD-default", "claimed")],
-            claims=[("CLM-ACTIVE-1", "T001", "worker-a", "active")],
-        )
-        # 2. Ready project -> zero active claims, legacy only.
         proj_ready = self.tmp / "proj-ready"
-        create_sqlite_state(
-            proj_ready / ".anvil" / "state.db",
-            tasks=[("T001", "PRD-default", "ready")],
-            claims=[],
-        )
-        # 3. Moved project -> locked legacy state with MOVED.md + Rust state.
         proj_moved = self.tmp / "proj-moved"
         create_sqlite_state(
-            proj_moved / ".anvil" / "state.db",
-            tasks=[("T001", "PRD-default", "done")],
-            claims=[],
+            proj_claimed / ".anvil" / "state.db", T001="claimed",
+            claim=("CLM-ACTIVE-1", "T001", "worker-a", "active"),
         )
+        create_sqlite_state(proj_ready / ".anvil" / "state.db", T001="ready")
+        create_sqlite_state(proj_moved / ".anvil" / "state.db", T001="done")
+        create_sqlite_state(proj_moved / ".anvil-rs" / "state.db", T001="ready")
         (proj_moved / ".anvil" / "MOVED.md").write_text("Moved to anvil-rs\n", encoding="utf-8")
-        create_sqlite_state(
-            proj_moved / ".anvil-rs" / "state.db",
-            tasks=[("T001", "PRD-default", "ready")],
-            claims=[],
-        )
         self.enterContext(self._read_only(proj_moved / ".anvil"))
 
         before = snapshot_tree(self.tmp)
@@ -474,9 +421,8 @@ sys.exit(0)
             ),
         ]
         source_prd.write_text(CARRY_HEADER + "\n".join(tasks), encoding="utf-8")
-        tasks_file = self.tmp / "tasks.json"
         records = task_records("feature-x", T001="done", T002="ready", T003="closed", T004="drafted", T005="ready")
-        tasks_file.write_text(json.dumps(records), encoding="utf-8")
+        tasks_file = write_json(self.tmp / "tasks.json", records)
         out_dir = self.tmp / "carried"
         source_before = source_prd.read_bytes()
 
@@ -548,13 +494,12 @@ sys.exit(0)
 """,
             encoding="utf-8",
         )
-        tasks_file = self.tmp / "cross-tasks.json"
         records = [
             *task_records("feature-x", T001="done", T003="ready", T004="ready"),
             *task_records("other-prd", T001="ready", T002="done", T003="done"),
             {"task_id": "T004", "status": "done"},
         ]
-        tasks_file.write_text(json.dumps(records), encoding="utf-8")
+        tasks_file = write_json(self.tmp / "cross-tasks.json", records)
         # Omitting --prd on multi-PRD task list must fail closed (F005).
         out_missing_prd = self.tmp / "cross-out-no-prd"
         self._carry(source_prd, tasks_file, out_missing_prd, rejected=True)
@@ -581,9 +526,8 @@ sys.exit(0)
 
     def test_carry_checks_annotated_dependency_bullets_before_writing(self) -> None:
         source = self.tmp / "local.md"
-        tasks = self.tmp / "tasks.json"
         output = self.tmp / "out"
-        tasks.write_text(json.dumps(task_records("local", T001="done", T002="ready")))
+        tasks = write_json(self.tmp / "tasks.json", task_records("local", T001="done", T002="ready"))
         source.write_text(
             "## Tasks\n### T002: Keep\n**Dependencies:**\n"
             "- T001\n- `other:T003` <!-- still needed -->\n- T004\n"
@@ -616,9 +560,8 @@ sys.exit(0)
             ),
         ]
         source_prd.write_text(CARRY_HEADER + "\n".join(tasks), encoding="utf-8")
-        tasks_file = self.tmp / "norm-tasks.json"
         records = task_records("norm-prd", T001="done", T002="ready", T004="ready", T005="ready")
-        tasks_file.write_text(json.dumps(records), encoding="utf-8")
+        tasks_file = write_json(self.tmp / "norm-tasks.json", records)
         out_dir = self.tmp / "norm-out"
         self._carry(source_prd, tasks_file, out_dir, "--prd", "norm-prd")
         dest = out_dir / "norm-prd.md"
@@ -718,8 +661,8 @@ Keep the explanation before the next task.
         parsed = self._anvil(repo, self.tmp / "source-home", "prd", "parse", "--id", "example", "--file", source)
         self.assertEqual(parsed["task_count"], 4)
 
-        tasks = self.tmp / "tasks.json"
-        tasks.write_text(json.dumps(task_records("example", T001="done", T002="ready", T004="ready", T005="ready")))
+        records = task_records("example", T001="done", T002="ready", T004="ready", T005="ready")
+        tasks = write_json(self.tmp / "tasks.json", records)
         output = self.tmp / "out"
         result = self._carry(source, tasks, output)
         self.assertEqual((result["kept_tasks"], result["dropped_tasks"]), (3, 1))
@@ -731,12 +674,10 @@ Keep the explanation before the next task.
         self._check_carried_plan(dest, "example")
 
     def test_carry_does_not_hide_a_root_heading_after_list_like_prose(self) -> None:
-        source = self.tmp / "sample.md"
-        tasks = self.tmp / "tasks.json"
-        tasks.write_text(json.dumps(task_records("sample", T001="done", T002="ready")))
+        tasks = write_json(self.tmp / "tasks.json", task_records("sample", T001="done", T002="ready"))
         completed = task_block("T001: Completed", "high", "Done.")
         kept = "   " + task_block("T002: Keep", "low", "Ready.")
-        for index, prose in enumerate((
+        examples = (
             "Later items:\n2. Prior work", "Prior tasks\n-", "Text\n*", "Text\n1.",
             "-\n", "- - -", "* * *", "2. Item\n   ### T001: Example\nEnd.\n",
             "- Sample\n<?test?>", "- Sample\n<!DOCTYPE html>", "- Sample\n<![CDATA[text]]>",
@@ -747,18 +688,27 @@ Keep the explanation before the next task.
             "Paragraph\n    <pre>\n2. More",
             "- Sample\n  <pre>\n  text\n  </PRE>\n**Dependencies:** none",
             "- <pre>Sample</pre>\nEnd.", "- > Quote\n\nEnd.", "- > # Title\nEnd.", "- >\nEnd.",
-        )):
-            with self.subTest(prose=prose):
+        )
+        # Preserve a real CLI invocation and independent files for every example.
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            runs = []
+            for index, prose in enumerate(examples):
+                directory = self.tmp / str(index)
+                directory.mkdir()
+                source = directory / "sample.md"
                 source.write_text(CARRY_HEADER + completed + "\n" + prose + "\n" + kept)
-                output = self.tmp / str(index)
-                result = self._carry(source, tasks, output)
-                self.assertEqual((result["kept_tasks"], result["dropped_tasks"]), (1, 1))
-                self.assertEqual((output / source.name).read_text(), CARRY_HEADER + kept)
+                output = directory / "out"
+                runs.append((prose, output / source.name, workers.submit(self._carry, source, tasks, output)))
+
+            for prose, destination, run in runs:
+                with self.subTest(prose=prose):
+                    result = run.result()
+                    self.assertEqual((result["kept_tasks"], result["dropped_tasks"]), (1, 1))
+                    self.assertEqual(destination.read_text(), CARRY_HEADER + kept)
 
     def test_carry_preserves_line_endings_fences_preamble_and_trailing_sections(self) -> None:
         source = self.tmp / "mixed.md"
-        tasks = self.tmp / "tasks.json"
-        tasks.write_text(json.dumps(task_records("mixed", T001="done", T002="ready")), encoding="utf-8")
+        tasks = write_json(self.tmp / "tasks.json", task_records("mixed", T001="done", T002="ready"))
         output = self.tmp / "out"
         preamble = b"~~~md\r\n## Tasks\r\n### T001: Example\r\n~~~\r\n## Tasks\r\nIntro\n"
         done = b"### T001: Done\r\nExample: `<!--` or ``` <!-- ` ```.\r\n\r\n"
@@ -811,10 +761,9 @@ Keep the explanation before the next task.
 """,
             encoding="utf-8",
         )
-        envelope_file = self.tmp / "anvil-list-envelope.json"
         records = task_records("env-prd", T001="done", T002="ready")
         envelope = {"ok": True, "command": "list", "data": {"tasks": records}}
-        envelope_file.write_text(json.dumps(envelope), encoding="utf-8")
+        envelope_file = write_json(self.tmp / "anvil-list-envelope.json", envelope)
         res = self._carry(source_prd, envelope_file, self.tmp / "env-out", "--prd", "env-prd")
         self.assertEqual(res["dropped_tasks"], 1)
         self.assertEqual(res["kept_tasks"], 1)
@@ -828,8 +777,8 @@ Keep the explanation before the next task.
     def test_project_fails_nonzero_on_incomplete_and_resolves_canonical_rust_home_keys(self) -> None:
         # 1. Incomplete project (legacy + Rust both exist, legacy NOT locked) must exit non-zero (F003).
         proj_inc = self.tmp / "proj-incomplete"
-        create_sqlite_state(proj_inc / ".anvil" / "state.db", tasks=[], claims=[])
-        create_sqlite_state(proj_inc / ".anvil-rs" / "state.db", tasks=[], claims=[])
+        create_sqlite_state(proj_inc / ".anvil" / "state.db")
+        create_sqlite_state(proj_inc / ".anvil-rs" / "state.db")
         payload_inc = self._project(proj_inc, rejected=True)
         self.assertEqual(payload_inc["status"], "incomplete")
 
@@ -901,7 +850,7 @@ Keep the explanation before the next task.
         proj = self.tmp / "proj-uncheckpointed-wal"
         legacy_dir = proj / ".anvil"
         db_path = legacy_dir / "state.db"
-        create_sqlite_state(db_path, tasks=[("T001", "PRD-default", "ready")], claims=[])
+        create_sqlite_state(db_path, T001="ready")
 
         # Write an active claim into `-wal` without checkpointing it into `state.db`.
         with closing(sqlite3.connect(db_path)) as conn:
@@ -948,11 +897,7 @@ Keep the explanation before the next task.
         proj = self.tmp / "proj#wal%check"
         legacy_dir = proj / ".anvil"
         db_path = legacy_dir / "state.db"
-        create_sqlite_state(
-            db_path,
-            tasks=[("T001", "PRD-default", "done"), ("T002", "PRD-default", "ready")],
-            claims=[],
-        )
+        create_sqlite_state(db_path, T001="done", T002="ready")
         # Switch DB into WAL mode, checkpoint, and remove `-shm`/`-wal` before `chmod -R a-w`.
         with closing(sqlite3.connect(db_path)) as conn:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -961,8 +906,7 @@ Keep the explanation before the next task.
         for suffix in ("-shm", "-wal"):
             (legacy_dir / f"state.db{suffix}").unlink(missing_ok=True)
         (legacy_dir / "MOVED.md").write_text("Moved to anvil-rs\n", encoding="utf-8")
-        (proj / ".anvil-rs").mkdir(parents=True, exist_ok=True)
-        create_sqlite_state(proj / ".anvil-rs" / "state.db", tasks=[], claims=[])
+        create_sqlite_state(proj / ".anvil-rs" / "state.db")
 
         with self._read_only(legacy_dir):
             payload = self._project(proj)
@@ -988,11 +932,7 @@ Keep the explanation before the next task.
         start = time.monotonic()
         proj = self.tmp / "drill-proj"
         legacy_dir = proj / ".anvil"
-        create_sqlite_state(
-            legacy_dir / "state.db",
-            tasks=[("T001", "PRD-default", "done"), ("T002", "PRD-default", "ready")],
-            claims=[],
-        )
+        create_sqlite_state(legacy_dir / "state.db", T001="done", T002="ready")
         db_before = (legacy_dir / "state.db").read_bytes()
 
         # Lock legacy state + write move note (simulating Step E)
@@ -1016,24 +956,12 @@ Keep the explanation before the next task.
             'command = "/opt/anvil-state-rs/bin/anvil-rs"\n',
             encoding="utf-8",
         )
-        (home / ".gemini" / "config" / "mcp_config.json").write_text(
-            json.dumps(
-                {
-                    "mcpServers": {
-                        "anvil-rs": {
-                            "command": "/opt/anvil-state-rs/bin/anvil-rs",
-                            "args": ["mcp"],
-                        }
-                    }
-                }
-            ),
-            encoding="utf-8",
-        )
-        services_file = self.tmp / "rs-only-services.json"
-        services_file.write_text(
-            json.dumps({"listening": True, "host": "127.0.0.1", "port": 8780, "kind": "anvil-rs"}),
-            encoding="utf-8",
-        )
+        write_json(home / ".gemini" / "config" / "mcp_config.json", {
+            "mcpServers": {"anvil-rs": {"command": "/opt/anvil-state-rs/bin/anvil-rs", "args": ["mcp"]}}
+        })
+        services_file = write_json(self.tmp / "rs-only-services.json", {
+            "listening": True, "host": "127.0.0.1", "port": 8780, "kind": "anvil-rs",
+        })
         missing_tracker = str(self.tmp / "nonexistent-anvil-bin")
 
         # --machine reports rust_anvil_present=True and python_anvil_present=False for both agents.
