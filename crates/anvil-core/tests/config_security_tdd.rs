@@ -1369,6 +1369,12 @@ capture_evidence: false
             "http://hub.example.test:8780",
             "http://localhost:8780",
             "http://127.0.0.1.evil.test:8780",
+            "http://127.0.0.1:",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:65536",
+            "http://127.0.0.1:port",
+            "http://worker@127.0.0.1:8780",
+            "https://worker@hub.example.test",
         ] {
             assert!(
                 matches!(
@@ -1381,7 +1387,12 @@ capture_evidence: false
                 "{server}"
             );
         }
-        for server in ["https://hub.example.test", "http://127.0.0.1:8780"] {
+        for server in [
+            "https://hub.example.test",
+            "http://127.0.0.1",
+            "http://127.0.0.1:8780",
+            "http://127.0.0.1:65535",
+        ] {
             assert_eq!(load_server(server).unwrap().server.as_deref(), Some(server));
         }
     }
