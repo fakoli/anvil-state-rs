@@ -102,6 +102,15 @@ pub struct LiveHub {
 
 impl LiveHub {
     pub fn start(hub_project_key: &str, repo: HubRepo<'_>) -> Self {
+        Self::start_with_auth(hub_project_key, repo, WebAuthMode::ApiKey, true)
+    }
+
+    pub fn start_with_auth(
+        hub_project_key: &str,
+        repo: HubRepo<'_>,
+        auth: WebAuthMode,
+        allow_writes: bool,
+    ) -> Self {
         let tmp = tempfile::tempdir().expect("create hub tempdir");
         let hub_repo = tmp.path().join("hub-repo");
         let hub_state = tmp.path().join("hub-state");
@@ -148,10 +157,12 @@ impl LiveHub {
             EnrolledRepository::new("Hub Demo Project", hub_repo.clone(), hub_state, "hub-demo");
         let settings_path = tmp.path().join("hub-global-settings.yaml");
         let mut cfg = ServerConfig::loopback(settings_path);
-        cfg.auth_mode = WebAuthMode::ApiKey;
-        cfg.api_key = Some(ApiKeySecret::new(HUB_API_KEY).expect("valid api key"));
-        cfg.allow_writes = true;
-        cfg.actor = Some(ActorId::new("hub-operator").unwrap());
+        cfg.auth_mode = auth;
+        if auth == WebAuthMode::ApiKey {
+            cfg.api_key = Some(ApiKeySecret::new(HUB_API_KEY).expect("valid api key"));
+        }
+        cfg.allow_writes = allow_writes;
+        cfg.actor = allow_writes.then(|| ActorId::new("hub-operator").unwrap());
         cfg.repositories = vec![enrolled];
         cfg.enable_fs_watcher = false;
 
