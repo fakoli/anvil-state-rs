@@ -1916,6 +1916,56 @@ fn worktree_rollback_removes_newly_created_worktree_and_branch_even_from_non_hea
 }
 
 #[test]
+fn rollback_of_a_dependent_checkout_requires_the_original_prerequisite_tip() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = checkout_in(&root, "repo");
+    let default = git_head(&checkout);
+    git_fixture(&checkout, &["checkout", "-b", "prerequisite"]);
+    commit_file(&checkout, "prerequisite", "ready", "unlanded prerequisite");
+    let prerequisite = git_head(&checkout);
+    git_fixture(&checkout, &["checkout", "main"]);
+
+    let repo = GitRepo::discover(&checkout).unwrap();
+    let mut request = ordinary_claim("T602");
+    request.start_commit = Some(prerequisite.clone());
+    let created = prepare_claim_worktree(&repo, &request).unwrap();
+    assert_eq!(created.base_sha, default);
+    assert_eq!(created.start_sha, prerequisite);
+    let path = &created.worktree_root;
+    let branch = created.branch.as_deref().unwrap();
+    let rollback = |prepared| rollback_created_claim_worktree(&repo, prepared, &request.git_config);
+
+    // Even a clean ancestor would pass the orphan merge check. Require the exact tip.
+    git_fixture(path, &["reset", "--keep", &default]);
+    assert!(rollback(&created).is_err());
+    assert_eq!(git_head(path), default);
+    git_fixture(path, &["merge", "--ff-only", &prerequisite]);
+
+    let draft = path.join("draft");
+    fs::write(&draft, "unfinished").unwrap();
+    assert!(rollback(&created).is_err());
+    assert_eq!(fs::read_to_string(&draft).unwrap(), "unfinished");
+    fs::rename(draft, root.path().join("saved")).unwrap();
+
+    rollback(&created).unwrap();
+    assert!(!path.exists());
+    assert!(repo.list_linked_worktrees().unwrap().is_empty());
+    assert!(git_fixture(&checkout, &["branch", "--list", branch]).is_empty());
+    assert_eq!(
+        git_fixture(&checkout, &["rev-parse", "prerequisite"]),
+        prerequisite
+    );
+    assert_eq!(git_head(&checkout), default);
+
+    let retry = prepare_claim_worktree(&repo, &request).unwrap();
+    commit_file(&retry.worktree_root, "later", "keep", "later work");
+    let later = git_head(&retry.worktree_root);
+    assert!(rollback(&retry).is_err());
+    assert_eq!(git_head(&retry.worktree_root), later);
+    assert_eq!(git_fixture(&checkout, &["rev-parse", branch]), later);
+}
+
+#[test]
 fn worktree_t013_diagnoses_unreachable_host_absolute_git_pointers_without_leaking_host_paths() {
     let root = tempfile::tempdir().unwrap();
 
