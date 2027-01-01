@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use anvil_core::{
     AcceptanceDecision, CheckOutcomeKind, ClaimId, MAX_TIMELINE_LIMIT, PrdId, ProjectId, TaskId,
-    TaskStatus, TimelineEvidenceKind, TimelineField, TimelineItem, TimelineItemKind, Timestamp,
+    TaskStatus, TimelineEvidenceKind, TimelineItem, TimelineItemKind, Timestamp,
 };
 use anvil_store::{CheckResultView, ReadOnlyStore, StoreError, TimelinePageQuery};
 use serde::{Deserialize, Serialize};
@@ -845,7 +845,7 @@ fn deduplicate_selected_tasks(task_ids: &[TaskId]) -> Result<Vec<TaskId>, Delive
     let mut seen = BTreeSet::new();
     let mut deduped = Vec::with_capacity(task_ids.len());
     for tid in task_ids {
-        if seen.insert(tid.clone()) {
+        if seen.insert(tid) {
             deduped.push(tid.clone());
             if deduped.len() > MAX_REPORT_TASKS {
                 return Err(DeliveryRunError::InvalidSelection {
@@ -865,23 +865,19 @@ fn derive_current_candidate_head(
     checks: &[CheckResultView],
     landed_commit: Option<&str>,
 ) -> Option<String> {
-    if let Some(sha) = items.iter().rev().find_map(|item| {
-        if let TimelineField::Known { ref value } = item.candidate.candidate_sha {
-            Some(value.clone())
-        } else {
-            None
-        }
-    }) {
-        return Some(sha);
-    }
-    if let Some(sha) = checks
+    items
         .iter()
         .rev()
-        .find_map(|chk| chk.commit_sha.as_ref().cloned())
-    {
-        return Some(sha);
-    }
-    landed_commit.map(str::to_owned)
+        .find_map(|item| item.candidate.candidate_sha.value())
+        .or_else(|| {
+            checks
+                .iter()
+                .rev()
+                .find_map(|check| check.commit_sha.as_ref())
+        })
+        .map(String::as_str)
+        .or(landed_commit)
+        .map(str::to_owned)
 }
 
 fn extract_native_review_decisions(
@@ -891,38 +887,27 @@ fn extract_native_review_decisions(
 ) -> Vec<NativeReviewDecision> {
     let mut out = Vec::new();
     for item in items {
-        let decision = match item.kind {
-            TimelineItemKind::Accepted => AcceptanceDecision::Approved,
-            TimelineItemKind::Refused
-                if item
-                    .evidence
-                    .iter()
-                    .any(|e| e.kind == TimelineEvidenceKind::AcceptanceProof) =>
-            {
-                AcceptanceDecision::Rejected
-            }
-            _ => continue,
-        };
-        let proof_id = item
+        let proof = item
             .evidence
             .iter()
-            .find(|e| e.kind == TimelineEvidenceKind::AcceptanceProof)
-            .map(|e| e.id.clone());
-        let candidate_sha = match item.candidate.candidate_sha {
-            TimelineField::Known { ref value } => Some(value.clone()),
-            TimelineField::Unknown { .. } => None,
+            .find(|ev| ev.kind == TimelineEvidenceKind::AcceptanceProof);
+        let decision = match item.kind {
+            TimelineItemKind::Accepted => AcceptanceDecision::Approved,
+            TimelineItemKind::Refused if proof.is_some() => AcceptanceDecision::Rejected,
+            _ => continue,
         };
+        let candidate_sha = item.candidate.candidate_sha.value().cloned();
         let approves_current_candidate = decision == AcceptanceDecision::Approved
-            && match (candidate_sha.as_deref(), current_candidate_head) {
-                (Some(rev_sha), Some(cur_sha)) => rev_sha == cur_sha,
-                _ => true,
-            };
+            && candidate_sha
+                .as_deref()
+                .zip(current_candidate_head)
+                .is_none_or(|(reviewed, current)| reviewed == current);
         out.push(NativeReviewDecision {
             provenance: RunProvenance::Native,
             task_id: task_id.clone(),
             claim_id: item.attempt.as_ref().map(|a| a.claim_id.clone()),
             generation: item.attempt.as_ref().map(|a| a.generation),
-            proof_id,
+            proof_id: proof.map(|ev| ev.id.clone()),
             decision,
             candidate_sha,
             recorded_at: item.recorded_at,
@@ -950,60 +935,45 @@ fn correlate_native_proofs(
 
     let mut seen_result_ids: BTreeSet<String> = BTreeSet::new();
     let mut records: Vec<NativeProofRecord> = Vec::with_capacity(raw_checks.len());
-    let mut distinct_executions: usize = 0;
-    let mut verified_reuses: usize = 0;
-    let mut failed_executions: usize = 0;
-
-    struct GroupAcc {
-        origin_result_id: String,
-        reuse_key: String,
-        tree_sha: String,
-        origin_in_selection: bool,
-        execution_count: usize,
-        reuse_count: usize,
-        linked_tasks: Vec<NativeProofTaskLink>,
-    }
-    let mut groups: BTreeMap<String, GroupAcc> = BTreeMap::new();
+    let mut verified_reuses = 0;
+    let mut failed_executions = 0;
+    let mut groups = BTreeMap::new();
 
     for chk in raw_checks {
         if !seen_result_ids.insert(chk.result_id.clone()) {
             continue;
         }
         let is_reuse = chk.reused_from_result_id.is_some();
-        if is_reuse {
-            verified_reuses = verified_reuses.saturating_add(1);
-        } else {
-            distinct_executions = distinct_executions.saturating_add(1);
-            if !chk.outcome.is_reusable_pass() {
-                failed_executions = failed_executions.saturating_add(1);
-            }
-        }
-        let stale_for_current_head = match (
-            chk.commit_sha.as_deref(),
-            current_head_by_task.get(&chk.task_id).map(String::as_str),
-        ) {
-            (Some(checked_sha), Some(cur_sha)) => checked_sha != cur_sha,
-            _ => false,
-        };
+        let stale_for_current_head = chk
+            .commit_sha
+            .as_ref()
+            .zip(current_head_by_task.get(&chk.task_id))
+            .is_some_and(|(checked, current)| checked != current);
 
         let origin_id = chk
             .reused_from_result_id
             .clone()
             .unwrap_or_else(|| chk.result_id.clone());
-        let group = groups.entry(origin_id.clone()).or_insert_with(|| GroupAcc {
-            origin_result_id: origin_id,
-            reuse_key: chk.reuse_key.clone(),
-            tree_sha: chk.tree_sha.clone(),
-            origin_in_selection: false,
-            execution_count: 0,
-            reuse_count: 0,
-            linked_tasks: Vec::new(),
-        });
+        let group = groups
+            .entry(origin_id.clone())
+            .or_insert_with(|| SharedProofGroup {
+                origin_result_id: origin_id,
+                reuse_key: chk.reuse_key.clone(),
+                tree_sha: chk.tree_sha.clone(),
+                origin_in_selection: false,
+                execution_count: 0,
+                reuse_count: 0,
+                linked_tasks: Vec::new(),
+            });
         if is_reuse {
-            group.reuse_count = group.reuse_count.saturating_add(1);
+            verified_reuses += 1;
+            group.reuse_count += 1;
         } else {
             group.origin_in_selection = true;
-            group.execution_count = group.execution_count.saturating_add(1);
+            group.execution_count += 1;
+            if !chk.outcome.is_reusable_pass() {
+                failed_executions += 1;
+            }
         }
         group.linked_tasks.push(NativeProofTaskLink {
             task_id: chk.task_id.clone(),
@@ -1035,27 +1005,18 @@ fn correlate_native_proofs(
         });
     }
 
-    let shared_groups: Vec<SharedProofGroup> = groups
-        .into_values()
-        .map(|mut acc| {
-            acc.linked_tasks.sort_by(|a, b| {
-                a.is_reuse
-                    .cmp(&b.is_reuse)
-                    .then_with(|| a.recorded_at.cmp(&b.recorded_at))
-                    .then_with(|| a.task_id.cmp(&b.task_id))
-                    .then_with(|| a.result_id.cmp(&b.result_id))
-            });
-            SharedProofGroup {
-                origin_result_id: acc.origin_result_id,
-                reuse_key: acc.reuse_key,
-                tree_sha: acc.tree_sha,
-                origin_in_selection: acc.origin_in_selection,
-                execution_count: acc.execution_count,
-                reuse_count: acc.reuse_count,
-                linked_tasks: acc.linked_tasks,
-            }
-        })
-        .collect();
+    let distinct_executions = records.len() - verified_reuses;
+    let mut shared_groups: Vec<_> = groups.into_values().collect();
+    for group in &mut shared_groups {
+        group.linked_tasks.sort_by(|a, b| {
+            (a.is_reuse, a.recorded_at, &a.task_id, &a.result_id).cmp(&(
+                b.is_reuse,
+                b.recorded_at,
+                &b.task_id,
+                &b.result_id,
+            ))
+        });
+    }
 
     (
         records,

@@ -402,45 +402,30 @@ fn reviewer_timeout_retry_old_head_approval_and_changes_requested_stay_distinct_
         Some(new_head.as_str())
     );
 
-    // AC #1: Timeout attempt AND old-head retry approval BOTH stay visible, neither approves new_head.
-    assert_eq!(corr.review_attempts.len(), 4);
-    let timeout = corr
-        .review_attempts
-        .iter()
-        .find(|r| r.run_id == "run-rev-old-1")
-        .unwrap();
-    assert_eq!(timeout.provenance, RunProvenance::Reported);
-    assert_eq!(timeout.outcome, ObservationOutcome::ExecutionFailed);
-    assert_eq!(timeout.recovery_ref.as_deref(), Some("retry-rev-old-2"));
-    assert!(timeout.stale_for_current_head);
-    assert!(!timeout.applies_to_current_candidate);
-    assert!(!timeout.grants_native_approval);
-
-    let old_approved = corr
-        .review_attempts
-        .iter()
-        .find(|r| r.run_id == "run-rev-old-2")
-        .unwrap();
-    assert_eq!(old_approved.provenance, RunProvenance::Reported);
-    assert_eq!(old_approved.outcome, ObservationOutcome::Approved);
-    assert!(old_approved.stale_for_current_head);
-    assert!(
-        !old_approved.applies_to_current_candidate,
-        "old-head approval must NOT apply to new candidate"
+    // Each reported run remains visible in chronological order, including retries and
+    // cancellations. The old approval cannot apply to the new candidate.
+    let expected = [
+        ("run-rev-old-1", ObservationOutcome::ExecutionFailed, true),
+        ("run-rev-old-2", ObservationOutcome::Approved, true),
+        ("run-rev-cancel-1", ObservationOutcome::Cancelled, true),
+        ("run-rev-new-1", ObservationOutcome::ChangesRequested, false),
+    ];
+    assert_eq!(corr.review_attempts.len(), expected.len());
+    for (review, (id, outcome, stale)) in corr.review_attempts.iter().zip(expected) {
+        assert_eq!(review.run_id, id);
+        assert_eq!(review.provenance, RunProvenance::Reported);
+        assert_eq!(review.outcome, outcome, "{id}");
+        assert_eq!(review.stale_for_current_head, stale, "{id}");
+        assert_eq!(review.applies_to_current_candidate, !stale, "{id}");
+        assert!(!review.grants_native_approval, "{id}");
+    }
+    assert_eq!(
+        corr.review_attempts[0].recovery_ref.as_deref(),
+        Some("retry-rev-old-2")
     );
-    assert!(!old_approved.grants_native_approval);
 
-    // Reported `changes_requested` stays distinct from `execution_failed` and links closing follow-up.
-    let changes_req = corr
-        .review_attempts
-        .iter()
-        .find(|r| r.run_id == "run-rev-new-1")
-        .unwrap();
-    assert_eq!(changes_req.outcome, ObservationOutcome::ChangesRequested);
+    let changes_req = &corr.review_attempts[3];
     assert_ne!(changes_req.outcome, ObservationOutcome::ExecutionFailed);
-    assert!(!changes_req.stale_for_current_head);
-    assert!(changes_req.applies_to_current_candidate);
-    assert!(!changes_req.grants_native_approval);
     assert_eq!(
         changes_req.closing_disposition_ref.as_deref(),
         Some("CRV-runs-1")
@@ -453,12 +438,6 @@ fn reviewer_timeout_retry_old_head_approval_and_changes_requested_stay_distinct_
     assert!(changes_req.followup_ids.contains(&"FUP-001".to_owned()));
     assert!(changes_req.followup_ids.contains(&t_followup.to_string()));
 
-    // Canceled review attempt and superseded CI run are both retained!
-    assert!(
-        corr.review_attempts
-            .iter()
-            .any(|r| r.run_id == "run-rev-cancel-1" && r.outcome == ObservationOutcome::Cancelled)
-    );
     assert_eq!(corr.ci_attempts.len(), 1);
     assert_eq!(corr.ci_attempts[0].outcome, ObservationOutcome::Superseded);
     assert!(corr.ci_attempts[0].stale_for_current_head);
@@ -622,6 +601,22 @@ fn shared_native_proof_with_verified_reuse_shows_both_task_links_one_execution_o
     assert_eq!(review.finding_ids, ["F001", "finding-a", "finding-b"]);
     assert_eq!(review.followup_ids, ["followup-a", "followup-b"]);
     assert!(review.applies_to_current_candidate);
+
+    // A reuse can reference an execution outside the requested tasks.
+    let reuse = correlate_read_only(
+        &state_dir,
+        vec![t2],
+        t0.checked_add_secs(90).unwrap(),
+        &observations,
+    );
+    assert_eq!(reuse.distinct_native_executions, 0);
+    assert_eq!(reuse.verified_native_reuses, 1);
+    assert_eq!(reuse.matched_observations, 1);
+    let external = &reuse.shared_proof_groups[0];
+    assert_eq!(external.origin_result_id, "chkres-origin-1");
+    assert!(!external.origin_in_selection);
+    assert_eq!(external.execution_count, 0);
+    assert_eq!(external.reuse_count, 1);
 }
 
 #[test]

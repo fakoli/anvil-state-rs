@@ -815,37 +815,27 @@ fn evaluate_task_eligibility_readonly(
 /// Group observed claim attempts strictly by `(generation, claim_id)`, preserving every
 /// distinct attempt and all corresponding safe proof/check IDs (`R001`, `R002`).
 fn summarize_attempts(items: &[TimelineItem]) -> Vec<TimelineAttemptSummary> {
-    struct Acc {
-        claim_id: ClaimId,
-        generation: u64,
-        holder: ActorId,
-        started_at: Timestamp,
-        ended_at: Option<Timestamp>,
-        outcome: AttemptTimelineOutcome,
-        proof_ids: Vec<String>,
-        proof_seen: BTreeSet<String>,
-        base_sha: TimelineField<String>,
-        candidate_sha: TimelineField<String>,
-    }
-
-    let mut by_key: BTreeMap<(u64, ClaimId), Acc> = BTreeMap::new();
-
+    let mut by_key = BTreeMap::new();
     for item in items {
         let Some(ref attempt) = item.attempt else {
             continue;
         };
-        let key = (attempt.generation, attempt.claim_id.clone());
-        let entry = by_key.entry(key).or_insert_with(|| Acc {
-            claim_id: attempt.claim_id.clone(),
-            generation: attempt.generation,
-            holder: attempt.holder.clone(),
-            started_at: item.recorded_at,
-            ended_at: None,
-            outcome: AttemptTimelineOutcome::Active,
-            proof_ids: Vec::new(),
-            proof_seen: BTreeSet::new(),
-            base_sha: item.candidate.base_sha.clone(),
-            candidate_sha: item.candidate.candidate_sha.clone(),
+        let key = (attempt.generation, &attempt.claim_id);
+        let (entry, proof_seen) = by_key.entry(key).or_insert_with(|| {
+            (
+                TimelineAttemptSummary {
+                    claim_id: attempt.claim_id.clone(),
+                    generation: attempt.generation,
+                    holder: attempt.holder.clone(),
+                    started_at: item.recorded_at,
+                    ended_at: None,
+                    outcome: AttemptTimelineOutcome::Active,
+                    proof_ids: Vec::new(),
+                    base_sha: item.candidate.base_sha.clone(),
+                    candidate_sha: item.candidate.candidate_sha.clone(),
+                },
+                BTreeSet::new(),
+            )
         });
 
         if item.recorded_at > entry.started_at {
@@ -866,7 +856,7 @@ fn summarize_attempts(items: &[TimelineItem]) -> Vec<TimelineAttemptSummary> {
                     | TimelineEvidenceKind::CheckResult
                     | TimelineEvidenceKind::ReusedCheckResult
                     | TimelineEvidenceKind::AcceptanceProof
-            ) && entry.proof_seen.insert(ev.id.clone())
+            ) && proof_seen.insert(&ev.id)
             {
                 entry.proof_ids.push(ev.id.clone());
             }
@@ -877,20 +867,7 @@ fn summarize_attempts(items: &[TimelineItem]) -> Vec<TimelineAttemptSummary> {
         }
     }
 
-    by_key
-        .into_values()
-        .map(|acc| TimelineAttemptSummary {
-            claim_id: acc.claim_id,
-            generation: acc.generation,
-            holder: acc.holder,
-            started_at: acc.started_at,
-            ended_at: acc.ended_at,
-            outcome: acc.outcome,
-            proof_ids: acc.proof_ids,
-            base_sha: acc.base_sha,
-            candidate_sha: acc.candidate_sha,
-        })
-        .collect()
+    by_key.into_values().map(|(summary, _)| summary).collect()
 }
 
 /// Build a non-negative completion/landing reconciliation summary (`R002`).
