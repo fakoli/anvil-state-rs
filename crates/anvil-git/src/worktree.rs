@@ -1776,10 +1776,9 @@ fn prepare_existing_checkout(
 /// Safety invariants:
 /// - No-op when `prepared.created` is `false` (never touches pre-existing shared trees,
 ///   `linked_harness` worktrees, or reused worktrees).
-/// - Uses non-force [`remove_orphan_worktree`] (`git worktree remove -- <path>`) so dirty,
-///   locked, unmerged, or non-Anvil-managed worktrees are never destructively deleted.
-/// - Atomically deletes `refs/heads/<branch>` via `git update-ref -d <ref> <base_sha>`
-///   compare-and-delete ONLY if the branch still points at `prepared.base_sha`.
+/// - A dependent claim can start at an unlanded prerequisite (`R020`). Check for later
+///   work against that exact starting commit before non-force [`remove_orphan_worktree`].
+/// - Atomically delete the branch only if it still points at `prepared.start_sha`.
 pub fn rollback_created_claim_worktree(
     repo: &GitRepo,
     prepared: &PreparedClaimWorktree,
@@ -1796,6 +1795,7 @@ pub fn rollback_created_claim_worktree(
     }
     git_config.validate()?;
     validate_commit_sha_hex(&prepared.base_sha)?;
+    validate_commit_sha_hex(&prepared.start_sha)?;
 
     let previous = PriorClaimWorktree {
         branch: prepared.branch.clone().ok_or_else(custody_error)?,
@@ -1803,9 +1803,7 @@ pub fn rollback_created_claim_worktree(
         repository_id: prepared.repository_id.clone(),
     };
     let linked = verified_managed_checkout(repo, &previous, &prepared.task_id)?;
-    if prepared.start_sha != prepared.base_sha
-        || verified_branch_tip(&linked, &previous.branch)? != prepared.base_sha
-    {
+    if verified_branch_tip(&linked, &previous.branch)? != prepared.start_sha {
         return Err(GitError::DestructiveRemovalRefused {
             name: previous.branch,
             worktree_root: previous.worktree_root,
@@ -1817,7 +1815,7 @@ pub fn rollback_created_claim_worktree(
         repo,
         claim_path(&prepared.worktree_root)?,
         &[],
-        &prepared.base_sha,
+        &prepared.start_sha,
         None,
         git_config,
     )?;
@@ -1826,7 +1824,7 @@ pub fn rollback_created_claim_worktree(
         "--no-deref",
         "-d",
         &format!("refs/heads/{}", previous.branch),
-        &prepared.base_sha,
+        &prepared.start_sha,
     ];
     run_git_with_timeout(repo.canonical_repo_root(), &args, git_config)?;
     Ok(())
