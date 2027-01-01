@@ -880,18 +880,23 @@ pub fn open_readonly_connection(db_path: &Path) -> Result<Connection, StoreError
     conn.pragma_update(None, "query_only", "ON")?;
 
     retry_on_busy(|| {
-        let version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
-        if version != SCHEMA_VERSION {
-            return Err(StoreError::UnsupportedSchemaVersion {
-                found: version,
-                expected: SCHEMA_VERSION,
-            });
-        }
-        verify_required_tables_with_options(&conn, true)?;
-        Ok(())
+        verify_schema_version(&conn)?;
+        verify_required_tables_readonly(&conn)
     })?;
 
     Ok(conn)
+}
+
+/// Check the projection version in the caller's current SQLite snapshot.
+pub fn verify_schema_version(conn: &Connection) -> Result<(), StoreError> {
+    let found: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if found != SCHEMA_VERSION {
+        return Err(StoreError::UnsupportedSchemaVersion {
+            found,
+            expected: SCHEMA_VERSION,
+        });
+    }
+    Ok(())
 }
 
 /// Inspect `PRAGMA user_version` strictly read-only (`SQLITE_OPEN_READ_ONLY`) without
