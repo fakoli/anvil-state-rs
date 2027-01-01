@@ -912,6 +912,31 @@ esac
             self.cli().json(args)["data"].take()
         }
 
+        fn concurrent_calls(&self, args: &[&str]) -> [Value; 3] {
+            // On macOS a detached worker can inherit a sibling's response pipe.
+            // Read each reply when its CLI exits, independent of the worker's lifetime.
+            std::thread::scope(|scope| {
+                let calls = std::array::from_fn(|_| {
+                    scope.spawn(|| {
+                        let reply = tempfile::NamedTempFile::new_in(&self.root).unwrap();
+                        let status = self
+                            .cli()
+                            .arg("--json")
+                            .args(args)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(reply.reopen().unwrap())
+                            .status()
+                            .unwrap();
+                        assert!(status.success(), "{args:?}: {status}");
+                        let mut result: Value = serde_json::from_reader(reply).unwrap();
+                        assert_eq!(result["ok"], true, "{result}");
+                        result["data"].take()
+                    })
+                });
+                calls.map(|call| call.join().unwrap())
+            })
+        }
+
         fn plan(&self, slug: &str) {
             self.plan_path(slug, "README.md");
         }
@@ -1424,14 +1449,9 @@ esac
         let first = p.submit("bad", false);
         p.land("bad", &first);
         eventually(|| p.home.join("active").exists());
-        std::thread::scope(|scope| {
-            for _ in 0..3 {
-                scope.spawn(|| {
-                    let close = p.call(&["prd", "close", "bad"]);
-                    assert_eq!(close["created"], false);
-                });
-            }
-        });
+        for close in p.concurrent_calls(&["prd", "close", "bad"]) {
+            assert_eq!(close["created"], false);
+        }
         let second = p.submit("retry", true);
         p.land("retry", &second);
         let state = p.call(&["status"]);
@@ -1493,11 +1513,7 @@ esac
                 .is_ok_and(|pid| pid.trim() == p.waiter().pid.unwrap().to_string())
         });
         interrupt();
-        std::thread::scope(|scope| {
-            for _ in 0..3 {
-                scope.spawn(|| p.call(&["list"]));
-            }
-        });
+        p.concurrent_calls(&["list"]);
         assert!(p.waiter().running);
         fs::remove_file(&pause).unwrap();
         p.settled();
