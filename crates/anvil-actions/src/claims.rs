@@ -21,6 +21,7 @@ use anvil_store::{
     claims::ForcedRelease, validate_lease_window, verify_claim_discriminator,
 };
 
+use crate::closing::{git_command, resolve_ref_oid};
 use crate::{Refusal, RefusalKind};
 
 #[derive(Debug)]
@@ -953,9 +954,6 @@ pub fn resolve_dependency_start_plan(
     task_id: &TaskId,
 ) -> Result<DependencyStartPlan, Refusal> {
     let task = store.get_task(task_id)?;
-    if task.depends_on.is_empty() {
-        return Ok(DependencyStartPlan::FromMain);
-    }
 
     let mut unlanded: Vec<(TaskId, Option<String>)> = Vec::new();
     for dep_id in &task.depends_on {
@@ -971,21 +969,19 @@ pub fn resolve_dependency_start_plan(
         }
     }
 
-    match unlanded.len() {
-        0 => Ok(DependencyStartPlan::FromMain),
-        1 => {
-            if let Some((prereq_task_id, Some(checked_commit))) = unlanded.into_iter().next() {
-                Ok(DependencyStartPlan::FromUnlandedPrerequisite {
-                    prereq_task_id,
-                    checked_commit,
-                })
-            } else {
-                Ok(DependencyStartPlan::FromMain)
-            }
-        }
-        _ => Ok(DependencyStartPlan::WithheldMultipleUnlanded {
+    Ok(dependency_start_plan(unlanded))
+}
+
+fn dependency_start_plan(unlanded: Vec<(TaskId, Option<String>)>) -> DependencyStartPlan {
+    match unlanded.as_slice() {
+        [] | [(_, None)] => DependencyStartPlan::FromMain,
+        [(task, Some(commit))] => DependencyStartPlan::FromUnlandedPrerequisite {
+            prereq_task_id: task.clone(),
+            checked_commit: commit.clone(),
+        },
+        _ => DependencyStartPlan::WithheldMultipleUnlanded {
             unlanded_prerequisites: unlanded.into_iter().map(|(id, _)| id).collect(),
-        }),
+        },
     }
 }
 
@@ -998,7 +994,7 @@ pub fn verify_branch_contains_prerequisite(
 ) -> Result<(), Refusal> {
     let prereq_oid = validate_git_oid(prereq_checked_commit, "prereq_checked_commit")?;
     let head_oid = validate_git_oid(head_commit, "head_commit")?;
-    let out = clean_git_command(repo_dir)
+    let out = git_command(repo_dir)
         .args([
             "merge-base",
             "--is-ancestor",
@@ -1072,7 +1068,7 @@ pub fn create_dependent_worktree_branch(
         return Err(Refusal::new(RefusalKind::InvalidInput)
             .with_detail("branch_name, worktree_dir, and start_commit_or_ref must be safe non-empty git operands"));
     }
-    let out = clean_git_command(repo_dir)
+    let out = git_command(repo_dir)
         .args([
             "worktree",
             "add",
@@ -1177,7 +1173,7 @@ pub fn cleanup_landed_worktrees(
         // Verify the worktree's current HEAD has itself landed on `main_ref` (no newer unmerged
         // commits beyond the checked commit) before deleting (`F02`). Also never auto-delete a
         // zero-ahead worktree whose HEAD is still the original `start_sha` unless manually marked landed.
-        let Some(wt_head) = resolve_worktree_head_oid(&wt_path) else {
+        let Some(wt_head) = resolve_ref_oid(&wt_path, "HEAD") else {
             continue;
         };
         if !landing.manual && wt_head == git_ctx.start_sha {
@@ -1202,7 +1198,7 @@ pub fn cleanup_landed_worktrees(
         }
 
         // Check whether the linked worktree has uncommitted changes. Fail closed on git status error!
-        let status_out = clean_git_command(&wt_path)
+        let status_out = git_command(&wt_path)
             .args(["status", "--porcelain=v1", "--untracked-files=all"])
             .output()
             .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
@@ -1233,7 +1229,7 @@ pub fn cleanup_landed_worktrees(
         }
 
         // Clean worktree: delete worktree and local branch.
-        let rm_wt = clean_git_command(repo_dir)
+        let rm_wt = git_command(repo_dir)
             .args(["worktree", "remove", "--", wt_str.as_ref()])
             .output()
             .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
@@ -1249,7 +1245,7 @@ pub fn cleanup_landed_worktrees(
                 // before deleting the local branch (`R2-12`).
                 let branch_ref = format!("refs/heads/{}", branch.trim());
                 let safe_to_delete =
-                    resolve_local_ref_oid(repo_dir, &branch_ref).is_some_and(|branch_oid| {
+                    resolve_ref_oid(repo_dir, branch_ref.trim()).is_some_and(|branch_oid| {
                         branch_oid == wt_head
                             || anvil_git::detect_task_landing(
                                 repo_dir,
@@ -1268,7 +1264,7 @@ pub fn cleanup_landed_worktrees(
                         clippy::let_underscore_must_use,
                         reason = "best-effort branch deletion after worktree removal; branch may already be absent or checked out elsewhere"
                     )]
-                    let _ = clean_git_command(repo_dir)
+                    let _ = git_command(repo_dir)
                         .args(["branch", "-D", "--", branch.trim()])
                         .output();
                 }
@@ -1282,22 +1278,6 @@ pub fn cleanup_landed_worktrees(
     }
 
     Ok(report)
-}
-
-fn clean_git_command(dir: &Path) -> std::process::Command {
-    let mut cmd = std::process::Command::new("git");
-    cmd.current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
-    cmd
 }
 
 fn validate_git_oid(raw: &str, label: &str) -> Result<String, Refusal> {
@@ -1314,9 +1294,9 @@ fn validate_git_oid(raw: &str, label: &str) -> Result<String, Refusal> {
     }
 }
 
-fn detect_local_main_ref(repo_dir: &Path) -> Option<&'static str> {
+pub(crate) fn detect_local_main_ref(repo_dir: &Path) -> Option<&'static str> {
     for candidate in ["main", "master"] {
-        let ok = clean_git_command(repo_dir)
+        let ok = git_command(repo_dir)
             .args(["rev-parse", "--verify", "--quiet", candidate])
             .output()
             .is_ok_and(|o| o.status.success());
@@ -1327,45 +1307,11 @@ fn detect_local_main_ref(repo_dir: &Path) -> Option<&'static str> {
     None
 }
 
-fn resolve_local_ref_oid(repo_dir: &Path, ref_name: &str) -> Option<String> {
-    let trimmed = ref_name.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') {
-        return None;
-    }
-    let out = clean_git_command(repo_dir)
-        .args(["rev-parse", "--verify", "--end-of-options", trimmed])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    ((s.len() == 40 || s.len() == 64)
-        && s.bytes().all(|b| b.is_ascii_hexdigit())
-        && s.bytes().any(|b| b != b'0'))
-    .then_some(s)
-}
-
-fn resolve_worktree_head_oid(wt_path: &Path) -> Option<String> {
-    let out = clean_git_command(wt_path)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    ((s.len() == 40 || s.len() == 64)
-        && s.bytes().all(|b| b.is_ascii_hexdigit())
-        && s.bytes().any(|b| b != b'0'))
-    .then_some(s)
-}
-
 fn list_registered_linked_worktrees(
     repo_dir: &Path,
     canonical_primary: &Path,
 ) -> Result<std::collections::BTreeSet<std::path::PathBuf>, Refusal> {
-    let out = clean_git_command(repo_dir)
+    let out = git_command(repo_dir)
         .args(["worktree", "list", "--porcelain"])
         .output()
         .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
@@ -1393,9 +1339,6 @@ fn resolve_dependency_start_plan_readonly(
     task_id: &TaskId,
 ) -> Result<DependencyStartPlan, Refusal> {
     let task = reader.get_task(task_id)?;
-    if task.depends_on.is_empty() {
-        return Ok(DependencyStartPlan::FromMain);
-    }
     let mut unlanded: Vec<(TaskId, Option<String>)> = Vec::new();
     for dep_id in &task.depends_on {
         let dep_task = reader.get_task(dep_id)?;
@@ -1412,47 +1355,19 @@ fn resolve_dependency_start_plan_readonly(
             unlanded.push((dep_id.clone(), None));
             continue;
         };
-        // Pass `claim_start_commit` and `branch_head_commit` matching `inspect_task_landing` (`R2-04`).
         let latest_claim = reader.latest_git_claim_for_task(dep_id)?;
-        let claim_start = latest_claim
-            .as_ref()
-            .and_then(|c| c.git_context.as_ref())
-            .map(|g| g.start_sha.as_str());
-        let branch_head = latest_claim
-            .as_ref()
-            .and_then(|c| c.branch.as_deref())
-            .and_then(|branch| resolve_local_ref_oid(repo_dir, branch));
-        let landed = anvil_git::detect_task_landing(
+        let landed = crate::apply::detect_claim_landing(
             repo_dir,
-            &anvil_git::LandingCheckRequest {
-                main_ref,
-                checked_commit: commit_sha,
-                claim_start_commit: claim_start,
-                branch_head_commit: branch_head.as_deref(),
-                max_main_commits: anvil_git::DEFAULT_MAX_LANDING_SCAN_COMMITS,
-            },
+            main_ref,
+            commit_sha,
+            latest_claim.as_ref(),
         )
-        .is_ok_and(|s| s.is_landed());
+        .is_ok_and(|status| status.is_landed());
         if !landed {
             unlanded.push((dep_id.clone(), checked_commit));
         }
     }
-    match unlanded.len() {
-        0 => Ok(DependencyStartPlan::FromMain),
-        1 => {
-            if let Some((prereq_task_id, Some(checked_commit))) = unlanded.into_iter().next() {
-                Ok(DependencyStartPlan::FromUnlandedPrerequisite {
-                    prereq_task_id,
-                    checked_commit,
-                })
-            } else {
-                Ok(DependencyStartPlan::FromMain)
-            }
-        }
-        _ => Ok(DependencyStartPlan::WithheldMultipleUnlanded {
-            unlanded_prerequisites: unlanded.into_iter().map(|(id, _)| id).collect(),
-        }),
-    }
+    Ok(dependency_start_plan(unlanded))
 }
 
 /// Collect earlier refusals (review rejections + failing automatic check outputs) for `task_id`
@@ -1600,10 +1515,7 @@ fn collect_task_questions(
 fn build_work_packet_from_loaded(
     task: &TaskView,
     approved: Option<&anvil_store::ApprovedPrdRevision>,
-    all_tasks: &[TaskView],
-    active_claim: Option<&ClaimView>,
-    prior_refusals: Vec<PacketRefusalRef>,
-    questions: Vec<PacketQuestionRef>,
+    document: &anvil_store::CanonicalStateDocument,
     variant: PacketVariant,
 ) -> Result<WorkPacket, Refusal> {
     let parsed_prd = approved.map(|a| &a.parsed);
@@ -1617,16 +1529,41 @@ fn build_work_packet_from_loaded(
         p.features.iter().find(|f| f.id == fid).cloned()
     });
 
-    let task_map: BTreeMap<&TaskId, &TaskView> =
-        all_tasks.iter().map(|t| (&t.task_id, t)).collect();
+    // The canonical projection already sorts tasks and claims by ID.
+    let active_claim = task
+        .active_claim_id
+        .as_ref()
+        .map(|id| {
+            document
+                .claims
+                .binary_search_by(|claim| claim.claim_id.cmp(id))
+                .map(|index| &document.claims[index])
+                .map_err(|_insertion_point| StoreError::NotFound {
+                    kind: "Claim",
+                    id: id.to_string(),
+                })
+        })
+        .transpose()?;
+    let prior_refusals = collect_task_prior_refusals(
+        &document.evidence_records,
+        &document.check_results,
+        &task.task_id,
+    );
+    let questions = collect_task_questions(&document.task_questions, &task.task_id);
     let dependencies: Vec<PacketDependencyRef> = task
         .depends_on
         .iter()
         .map(|dep_id| {
-            let (title, status) = task_map.get(dep_id).map_or_else(
-                || ("(unknown)".to_owned(), TaskStatus::Drafted),
-                |t| (t.title.clone(), t.status),
-            );
+            let (title, status) = document
+                .tasks
+                .binary_search_by(|task| task.task_id.cmp(dep_id))
+                .map_or_else(
+                    |_| ("(unknown)".to_owned(), TaskStatus::Drafted),
+                    |index| {
+                        let dependency = &document.tasks[index];
+                        (dependency.title.clone(), dependency.status)
+                    },
+                );
             PacketDependencyRef {
                 id: dep_id.clone(),
                 title,
@@ -1731,25 +1668,10 @@ pub fn build_approved_work_packet(
     } else {
         Some(store.load_approved_prd(&task.prd_id)?)
     };
-    let snap = store.canonical_snapshot()?;
-    let active_claim = task
-        .active_claim_id
-        .as_ref()
-        .map(|cid| store.get_claim(cid))
-        .transpose()?;
-    let prior_refusals = collect_task_prior_refusals(
-        &snap.document.evidence_records,
-        &snap.document.check_results,
-        task_id,
-    );
-    let questions = collect_task_questions(&snap.document.task_questions, task_id);
     build_work_packet_from_loaded(
         &task,
         approved.as_ref(),
-        &snap.document.tasks,
-        active_claim.as_ref(),
-        prior_refusals,
-        questions,
+        &store.canonical_snapshot()?.document,
         variant,
     )
 }
@@ -1768,25 +1690,10 @@ pub fn build_work_packet(
     } else {
         Some(store.load_approved_prd(&task.prd_id)?)
     };
-    let snap = store.canonical_snapshot()?;
-    let active_claim = task
-        .active_claim_id
-        .as_ref()
-        .map(|cid| store.get_claim(cid))
-        .transpose()?;
-    let prior_refusals = collect_task_prior_refusals(
-        &snap.document.evidence_records,
-        &snap.document.check_results,
-        task_id,
-    );
-    let questions = collect_task_questions(&snap.document.task_questions, task_id);
     build_work_packet_from_loaded(
         &task,
         approved.as_ref(),
-        &snap.document.tasks,
-        active_claim.as_ref(),
-        prior_refusals,
-        questions,
+        &store.canonical_snapshot()?.document,
         variant,
     )
 }
@@ -1803,25 +1710,10 @@ pub fn build_approved_work_packet_readonly(
     } else {
         Some(store.load_approved_prd(&task.prd_id)?)
     };
-    let snap = store.canonical_snapshot()?;
-    let active_claim = task
-        .active_claim_id
-        .as_ref()
-        .map(|cid| store.get_claim(cid))
-        .transpose()?;
-    let prior_refusals = collect_task_prior_refusals(
-        &snap.document.evidence_records,
-        &snap.document.check_results,
-        task_id,
-    );
-    let questions = collect_task_questions(&snap.document.task_questions, task_id);
     build_work_packet_from_loaded(
         &task,
         approved.as_ref(),
-        &snap.document.tasks,
-        active_claim.as_ref(),
-        prior_refusals,
-        questions,
+        &store.canonical_snapshot()?.document,
         variant,
     )
 }

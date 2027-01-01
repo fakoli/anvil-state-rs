@@ -2,6 +2,8 @@
 
 #[path = "support/project.rs"]
 mod project;
+#[path = "support/repo.rs"]
+mod repo;
 
 use anvil_actions::{
     RefusalKind,
@@ -22,9 +24,7 @@ fn prepare_tasks(store: &Store, second_path: &str) -> Vec<TaskId> {
         ("T003", "tests/other.rs"),
         ("T004", "src/other.rs"),
     ] {
-        source.push_str(&format!(
-            "\n### {id}: Check {path}\n**Feature:** F001\n**Priority:** high\n**Likely files:** {path}\n**Acceptance criteria:**\n- Check the code.\n**Verification:**\n- `cargo test`\n"
-        ));
+        source.push_str(&format!("\n### {id}: Check {path}\n**Feature:** F001\n**Priority:** high\n**Likely files:** {path}\n**Acceptance criteria:**\n- Check the code.\n**Verification:**\n- `cargo test`\n"));
     }
     let draft = reviewed(store, &source);
     let now = Timestamp::now();
@@ -421,42 +421,13 @@ fn lean_next_orders_by_priority_then_age_skipping_unmet_dependencies_and_draft_o
 fn lean_next_skips_a_leased_linked_checkout_until_it_expires() {
     let (dir, store) = fixture();
     let tasks = prepare_tasks(&store, "docs/guide.md");
-    let git = |args: &[&str]| {
-        let result = std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir.path())
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-    };
-    git(&["init", "-b", "main", "repo"]);
-    git(&[
-        "-C",
-        "repo",
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.test",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "--allow-empty",
-        "-m",
-        "Start",
-    ]);
-    git(&[
-        "-C",
-        "repo",
-        "worktree",
-        "add",
-        "-b",
-        "tool/session",
-        "../linked",
-    ]);
+    let repo = dir.path().join("repo");
+    repo::init(&repo);
+    repo::git(&repo, &["commit", "--allow-empty", "-m", "Start"]);
+    repo::git(
+        &repo,
+        &["worktree", "add", "-b", "tool/session", "../linked"],
+    );
     let linked = dir.path().join("linked");
     let config = AnvilConfig::default();
     let request = |index: usize, now| ClaimRequest {

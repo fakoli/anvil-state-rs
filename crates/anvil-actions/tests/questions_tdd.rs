@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "support/task.rs"]
+mod task;
+
 #[allow(dead_code)]
 #[path = "support/project.rs"]
 mod project;
@@ -17,6 +20,45 @@ use project::fixture;
 
 fn actor(name: &str) -> ActorId {
     ActorId::new(name).unwrap()
+}
+
+fn at(seconds: i64) -> Timestamp {
+    Timestamp::parse_rfc3339_z("2026-12-20T12:00:00Z")
+        .unwrap()
+        .checked_add_secs(seconds)
+        .unwrap()
+}
+
+fn question(
+    task_id: &TaskId,
+    holder: &str,
+    text: impl Into<String>,
+    assumption: Option<&str>,
+    now: Timestamp,
+) -> AskRequest {
+    AskRequest {
+        task_id: task_id.clone(),
+        actor: actor(holder),
+        question: text.into(),
+        assumption: assumption.map(str::to_owned),
+        session_id: None,
+        now,
+    }
+}
+
+fn reply(
+    question_id: &str,
+    text: impl Into<String>,
+    disagrees: bool,
+    now: Timestamp,
+) -> AnswerRequest {
+    AnswerRequest {
+        question_id: question_id.to_owned(),
+        answer: text.into(),
+        disagrees,
+        actor: actor("human:owner"),
+        now,
+    }
 }
 
 fn claim_task(
@@ -64,24 +106,22 @@ fn add_small(store: &Store, title: &str, now: Timestamp) -> TaskId {
 #[test]
 fn t104_ask_without_assume_blocks_frees_claim_keeps_branch_and_answer_reopens() {
     let (dir, store) = fixture();
-    let t0 = Timestamp::parse_rfc3339_z("2026-12-20T12:00:00Z").unwrap();
-    let tid = add_small(&store, "Implement login flow", t0);
-    let other_tid = add_small(&store, "Unrelated task", t0);
+    let tid = add_small(&store, "Implement login flow", at(0));
+    let other_tid = add_small(&store, "Unrelated task", at(0));
 
-    let cid = claim_task(&store, &tid, "CLM-qa-block", "agent:dev", t0);
+    let cid = claim_task(&store, &tid, "CLM-qa-block", "agent:dev", at(0));
     // Attach a branch via direct claim metadata (simulates --worktree claim).
     assert_eq!(store.get_task(&tid).unwrap().status, TaskStatus::Claimed);
 
     let asked = ask(
         &store,
-        AskRequest {
-            task_id: tid.clone(),
-            question: "Should sessions expire after 1 hour or 24 hours?".to_owned(),
-            assumption: None,
-            actor: actor("agent:dev"),
-            session_id: None,
-            now: t0.checked_add_secs(1).unwrap(),
-        },
+        question(
+            &tid,
+            "agent:dev",
+            "Should sessions expire after 1 hour or 24 hours?",
+            None,
+            at(1),
+        ),
     )
     .unwrap();
     assert!(asked.blocked_task);
@@ -104,13 +144,7 @@ fn t104_ask_without_assume_blocks_frees_claim_keeps_branch_and_answer_reopens() 
     // Owner answers -> task returns to Ready!
     let answered = answer(
         &store,
-        AnswerRequest {
-            question_id: asked.question_id.clone(),
-            answer: "Expire after 24 hours.".to_owned(),
-            disagrees: false,
-            actor: actor("human:owner"),
-            now: t0.checked_add_secs(2).unwrap(),
-        },
+        reply(&asked.question_id, "Expire after 24 hours.", false, at(2)),
     )
     .unwrap();
     assert!(answered.reopened_to_ready);
@@ -130,37 +164,34 @@ fn t104_ask_without_assume_blocks_frees_claim_keeps_branch_and_answer_reopens() 
 #[test]
 fn t104_non_holder_rejected_with_holder_name_and_assume_keeps_lease() {
     let (_dir, store) = fixture();
-    let t0 = Timestamp::parse_rfc3339_z("2026-12-20T12:00:00Z").unwrap();
-    let tid = add_small(&store, "Cache layer", t0);
+    let tid = add_small(&store, "Cache layer", at(0));
 
     // Asking on an unclaimed task fails with ClaimNotActive.
     let err = ask(
         &store,
-        AskRequest {
-            task_id: tid.clone(),
-            question: "Which eviction policy?".to_owned(),
-            assumption: Some("LRU".to_owned()),
-            actor: actor("agent:stranger"),
-            session_id: None,
-            now: t0,
-        },
+        question(
+            &tid,
+            "agent:stranger",
+            "Which eviction policy?",
+            Some("LRU"),
+            at(0),
+        ),
     )
     .unwrap_err();
     assert_eq!(err.kind, RefusalKind::ClaimNotActive);
 
-    let cid = claim_task(&store, &tid, "CLM-qa-hold", "agent:alice", t0);
+    let cid = claim_task(&store, &tid, "CLM-qa-hold", "agent:alice", at(0));
 
     // Non-holder rejected with holder name in detail!
     let err = ask(
         &store,
-        AskRequest {
-            task_id: tid.clone(),
-            question: "Which eviction policy?".to_owned(),
-            assumption: Some("LRU".to_owned()),
-            actor: actor("agent:bob"),
-            session_id: None,
-            now: t0.checked_add_secs(1).unwrap(),
-        },
+        question(
+            &tid,
+            "agent:bob",
+            "Which eviction policy?",
+            Some("LRU"),
+            at(1),
+        ),
     )
     .unwrap_err();
     assert_eq!(err.kind, RefusalKind::ClaimNotHolder);
@@ -174,14 +205,13 @@ fn t104_non_holder_rejected_with_holder_name_and_assume_keeps_lease() {
     // Holder asks WITH assumption -> claim stays active & task stays Claimed.
     let asked = ask(
         &store,
-        AskRequest {
-            task_id: tid.clone(),
-            question: "Which eviction policy?".to_owned(),
-            assumption: Some("LRU with max 1024 entries".to_owned()),
-            actor: actor("agent:alice"),
-            session_id: None,
-            now: t0.checked_add_secs(2).unwrap(),
-        },
+        question(
+            &tid,
+            "agent:alice",
+            "Which eviction policy?",
+            Some("LRU with max 1024 entries"),
+            at(2),
+        ),
     )
     .unwrap();
     assert!(!asked.blocked_task);
@@ -196,11 +226,8 @@ fn t104_non_holder_rejected_with_holder_name_and_assume_keeps_lease() {
     let self_err = answer(
         &store,
         AnswerRequest {
-            question_id: asked.question_id.clone(),
-            answer: "Confirmed LRU".to_owned(),
-            disagrees: false,
             actor: actor("agent:alice"),
-            now: t0.checked_add_secs(3).unwrap(),
+            ..reply(&asked.question_id, "Confirmed LRU", false, at(3))
         },
     )
     .unwrap_err();
@@ -210,124 +237,93 @@ fn t104_non_holder_rejected_with_holder_name_and_assume_keeps_lease() {
 #[test]
 fn t104_disagree_notifies_held_agent_on_next_command_and_creates_one_followup_for_done_task() {
     let (dir, store) = fixture();
-    let t0 = Timestamp::parse_rfc3339_z("2026-12-20T12:00:00Z").unwrap();
 
     // Part 1: Held task with disagreement -> notice queued strictly for holder.
-    let held_tid = add_small(&store, "Retry backoff", t0);
-    let _held_cid = claim_task(&store, &held_tid, "CLM-qa-held", "agent:alice", t0);
+    let held_tid = add_small(&store, "Retry backoff", at(0));
+    let _held_cid = claim_task(&store, &held_tid, "CLM-qa-held", "agent:alice", at(0));
     let q1 = ask(
         &store,
-        AskRequest {
-            task_id: held_tid.clone(),
-            question: "Retry on HTTP 429?".to_owned(),
-            assumption: Some("No retries".to_owned()),
-            actor: actor("agent:alice"),
-            session_id: None,
-            now: t0.checked_add_secs(1).unwrap(),
-        },
+        question(
+            &held_tid,
+            "agent:alice",
+            "Retry on HTTP 429?",
+            Some("No retries"),
+            at(1),
+        ),
     )
     .unwrap();
 
     let a1 = answer(
         &store,
-        AnswerRequest {
-            question_id: q1.question_id.clone(),
-            answer: "Yes, honor Retry-After".to_owned(),
-            disagrees: true,
-            actor: actor("human:owner"),
-            now: t0.checked_add_secs(2).unwrap(),
-        },
+        reply(&q1.question_id, "Yes, honor Retry-After", true, at(2)),
     )
     .unwrap();
     assert!(a1.notified_holder);
     assert!(a1.follow_up_task_id.is_none());
 
     // Another actor does NOT receive alice's notice.
-    let other_notices =
-        consume_notices_for_actor(dir.path(), "agent:bob", t0.checked_add_secs(3).unwrap())
-            .unwrap();
+    let other_notices = consume_notices_for_actor(dir.path(), "agent:bob", at(3)).unwrap();
     assert!(other_notices.is_empty());
 
     // Holder receives notice ONCE on next command.
-    let alice_notices =
-        consume_notices_for_actor(dir.path(), "agent:alice", t0.checked_add_secs(3).unwrap())
-            .unwrap();
+    let alice_notices = consume_notices_for_actor(dir.path(), "agent:alice", at(3)).unwrap();
     assert_eq!(alice_notices.len(), 1);
     assert!(alice_notices[0].loss.contains("Q-1"));
     assert!(alice_notices[0].loss.contains(held_tid.as_str()));
     assert!(
-        consume_notices_for_actor(dir.path(), "agent:alice", t0.checked_add_secs(4).unwrap())
+        consume_notices_for_actor(dir.path(), "agent:alice", at(4))
             .unwrap()
             .is_empty()
     );
 
     // Part 2: Finished (done) task -> disagreeing answer creates EXACTLY ONE follow-up small task;
     // agreeing answer creates NONE.
-    let done_tid = add_small_with_file(&store, "Webhook formatter", "src/webhook.rs", t0);
-    let done_cid = claim_task(&store, &done_tid, "CLM-qa-done", "agent:dev", t0);
+    let done_tid = add_small_with_file(&store, "Webhook formatter", "src/webhook.rs", at(0));
+    let done_cid = claim_task(&store, &done_tid, "CLM-qa-done", "agent:dev", at(0));
     let q_agree = ask(
         &store,
-        AskRequest {
-            task_id: done_tid.clone(),
-            question: "Use ISO timestamps?".to_owned(),
-            assumption: Some("Yes, UTC RFC 3339".to_owned()),
-            actor: actor("agent:dev"),
-            session_id: None,
-            now: t0.checked_add_secs(5).unwrap(),
-        },
+        question(
+            &done_tid,
+            "agent:dev",
+            "Use ISO timestamps?",
+            Some("Yes, UTC RFC 3339"),
+            at(5),
+        ),
     )
     .unwrap();
     let q_disagree = ask(
         &store,
-        AskRequest {
-            task_id: done_tid.clone(),
-            question: "Include null fields in JSON?".to_owned(),
-            assumption: Some("Omit nulls".to_owned()),
-            actor: actor("agent:dev"),
-            session_id: None,
-            now: t0.checked_add_secs(6).unwrap(),
-        },
+        question(
+            &done_tid,
+            "agent:dev",
+            "Include null fields in JSON?",
+            Some("Omit nulls"),
+            at(6),
+        ),
     )
     .unwrap();
 
     // Mark done_tid as Done via commit_automatic_submit_pass.
-    use anvil_core::{CheckCompletedData, CheckOutcomeKind, CheckReuseInputs};
-    let reuse_inputs = CheckReuseInputs {
-        tree: "b".repeat(40),
-        command: "cargo test".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "cargo 1.89".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: Default::default(),
-    };
-    let reuse_key = reuse_inputs.reuse_key().unwrap();
+    use anvil_core::{CheckCompletedData, CheckOutcomeKind};
+    let reuse_inputs = task::inputs("b".repeat(40), "cargo test", "cargo 1.89");
     let _ = store
         .commit_automatic_submit_pass(
             &done_tid,
             Some(&done_cid),
             vec![CheckCompletedData {
-                result_id: "RES-qa-done-0".to_owned(),
-                check_id: None,
-                task_id: done_tid.clone(),
-                claim_id: Some(done_cid.clone()),
-                commit_sha: Some("a".repeat(40)),
-                reuse_inputs,
-                reuse_key,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
-                test_count: Some(1),
                 output_extract: "1 passed".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
                 duration_ms: 10,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..task::check_result(
+                    "RES-qa-done-0",
+                    &done_tid,
+                    Some(&done_cid),
+                    "a".repeat(40),
+                    reuse_inputs,
+                    CheckOutcomeKind::Passed,
+                )
             }],
             actor("agent:dev"),
-            t0.checked_add_secs(7).unwrap(),
+            at(7),
         )
         .unwrap();
     assert_eq!(store.get_task(&done_tid).unwrap().status, TaskStatus::Done);
@@ -337,13 +333,12 @@ fn t104_disagree_notifies_held_agent_on_next_command_and_creates_one_followup_fo
     // Agreeing answer creates NO follow-up task.
     let agree_out = answer(
         &store,
-        AnswerRequest {
-            question_id: q_agree.question_id.clone(),
-            answer: "Yes, UTC RFC 3339 is right.".to_owned(),
-            disagrees: false,
-            actor: actor("human:owner"),
-            now: t0.checked_add_secs(11).unwrap(),
-        },
+        reply(
+            &q_agree.question_id,
+            "Yes, UTC RFC 3339 is right.",
+            false,
+            at(11),
+        ),
     )
     .unwrap();
     assert!(agree_out.follow_up_task_id.is_none());
@@ -352,13 +347,12 @@ fn t104_disagree_notifies_held_agent_on_next_command_and_creates_one_followup_fo
     // Disagreeing answer creates EXACTLY ONE follow-up small task naming task and question.
     let disagree_out = answer(
         &store,
-        AnswerRequest {
-            question_id: q_disagree.question_id.clone(),
-            answer: "Always include explicit nulls.".to_owned(),
-            disagrees: true,
-            actor: actor("human:owner"),
-            now: t0.checked_add_secs(12).unwrap(),
-        },
+        reply(
+            &q_disagree.question_id,
+            "Always include explicit nulls.",
+            true,
+            at(12),
+        ),
     )
     .unwrap();
     let follow_up_id = disagree_out.follow_up_task_id.expect("follow-up created");
@@ -373,13 +367,7 @@ fn t104_disagree_notifies_held_agent_on_next_command_and_creates_one_followup_fo
     // Double-answering cannot create a second follow-up.
     let dup = answer(
         &store,
-        AnswerRequest {
-            question_id: q_disagree.question_id,
-            answer: "Changed my mind".to_owned(),
-            disagrees: true,
-            actor: actor("human:owner"),
-            now: t0.checked_add_secs(13).unwrap(),
-        },
+        reply(&q_disagree.question_id, "Changed my mind", true, at(13)),
     )
     .unwrap_err();
     assert_eq!(dup.kind, RefusalKind::InvalidInput);
@@ -392,22 +380,14 @@ fn t104_f001_f002_f003_f004_f005_atomicity_session_utf8_and_concurrent_ids() {
     use std::thread;
 
     let (dir, store) = fixture();
-    let t0 = Timestamp::parse_rfc3339_z("2026-12-20T12:00:00Z").unwrap();
 
     // F001: Oversized question (>4096 bytes) without --assume leaves task Claimed and claim Active.
-    let t_atomic = add_small_with_file(&store, "Atomic ask guard", "src/atomic.rs", t0);
-    let c_atomic = claim_task(&store, &t_atomic, "CLM-qa-atomic", "agent:alice", t0);
+    let t_atomic = add_small_with_file(&store, "Atomic ask guard", "src/atomic.rs", at(0));
+    let c_atomic = claim_task(&store, &t_atomic, "CLM-qa-atomic", "agent:alice", at(0));
     let too_long_q = "x".repeat(4097);
     let err = ask(
         &store,
-        AskRequest {
-            task_id: t_atomic.clone(),
-            question: too_long_q,
-            assumption: None,
-            actor: actor("agent:alice"),
-            session_id: None,
-            now: t0.checked_add_secs(1).unwrap(),
-        },
+        question(&t_atomic, "agent:alice", too_long_q, None, at(1)),
     )
     .unwrap_err();
     assert_eq!(err.kind, RefusalKind::InvalidInput);
@@ -427,14 +407,7 @@ fn t104_f001_f002_f003_f004_f005_atomicity_session_utf8_and_concurrent_ids() {
     assert_eq!(utf8_q.len(), 3000);
     let asked_utf8 = ask(
         &store,
-        AskRequest {
-            task_id: t_atomic.clone(),
-            question: utf8_q.clone(),
-            assumption: None,
-            actor: actor("agent:alice"),
-            session_id: None,
-            now: t0.checked_add_secs(2).unwrap(),
-        },
+        question(&t_atomic, "agent:alice", utf8_q.clone(), None, at(2)),
     )
     .unwrap();
     assert!(asked_utf8.blocked_task);
@@ -446,13 +419,7 @@ fn t104_f001_f002_f003_f004_f005_atomicity_session_utf8_and_concurrent_ids() {
     let too_long_a = "y".repeat(4097);
     let err_a = answer(
         &store,
-        AnswerRequest {
-            question_id: asked_utf8.question_id.clone(),
-            answer: too_long_a,
-            disagrees: false,
-            actor: actor("human:owner"),
-            now: t0.checked_add_secs(3).unwrap(),
-        },
+        reply(&asked_utf8.question_id, too_long_a, false, at(3)),
     )
     .unwrap_err();
     assert_eq!(err_a.kind, RefusalKind::InvalidInput);
@@ -472,27 +439,21 @@ fn t104_f001_f002_f003_f004_f005_atomicity_session_utf8_and_concurrent_ids() {
     // Now valid 3000-byte UTF-8 answer reopens task cleanly.
     let ok_a = answer(
         &store,
-        AnswerRequest {
-            question_id: asked_utf8.question_id.clone(),
-            answer: "€".repeat(1000),
-            disagrees: false,
-            actor: actor("human:owner"),
-            now: t0.checked_add_secs(4).unwrap(),
-        },
+        reply(&asked_utf8.question_id, "€".repeat(1000), false, at(4)),
     )
     .unwrap();
     assert!(ok_a.reopened_to_ready);
     assert_eq!(store.get_task(&t_atomic).unwrap().status, TaskStatus::Ready);
 
     // F003: Session-bound claim rejects missing/wrong session_id on BOTH --assume and blocking ask.
-    let t_sess = add_small_with_file(&store, "Session guard", "src/session.rs", t0);
+    let t_sess = add_small_with_file(&store, "Session guard", "src/session.rs", at(0));
     let c_sess = ClaimId::new("CLM-qa-sess").unwrap();
     store
         .claim_task(ClaimTaskInput {
             claim_id: c_sess.clone(),
             task_id: t_sess.clone(),
             holder: actor("agent:alice"),
-            now: t0.checked_add_secs(5).unwrap(),
+            now: at(5),
             lease_ttl_secs: 3600,
             max_claim_age_secs: 7200,
             identity: ClaimIdentity {
@@ -502,66 +463,32 @@ fn t104_f001_f002_f003_f004_f005_atomicity_session_utf8_and_concurrent_ids() {
         })
         .unwrap();
 
-    // Missing session_id on --assume refused.
-    assert!(
+    let ask_session = |session: Option<&str>, assumption: Option<&str>, now| {
         ask(
             &store,
             AskRequest {
-                task_id: t_sess.clone(),
-                question: "Assume without session?".to_owned(),
-                assumption: Some("No".to_owned()),
-                actor: actor("agent:alice"),
-                session_id: None,
-                now: t0.checked_add_secs(6).unwrap(),
+                session_id: session.map(str::to_owned),
+                ..question(&t_sess, "agent:alice", "Continue?", assumption, now)
             },
         )
-        .is_err()
-    );
-    // Wrong session_id on --assume refused.
-    assert!(
-        ask(
-            &store,
-            AskRequest {
-                task_id: t_sess.clone(),
-                question: "Wrong session?".to_owned(),
-                assumption: Some("No".to_owned()),
-                actor: actor("agent:alice"),
-                session_id: Some("sess-wrong".to_owned()),
-                now: t0.checked_add_secs(6).unwrap(),
-            },
-        )
-        .is_err()
-    );
-    // Matching session_id on --assume succeeds.
-    assert!(
-        ask(
-            &store,
-            AskRequest {
-                task_id: t_sess.clone(),
-                question: "Correct session?".to_owned(),
-                assumption: Some("Yes".to_owned()),
-                actor: actor("agent:alice"),
-                session_id: Some("sess-expected".to_owned()),
-                now: t0.checked_add_secs(7).unwrap(),
-            },
-        )
-        .is_ok()
-    );
-    // Wrong session_id on blocking ask refused & claim stays Active.
-    assert!(
-        ask(
-            &store,
-            AskRequest {
-                task_id: t_sess.clone(),
-                question: "Block with wrong session?".to_owned(),
-                assumption: None,
-                actor: actor("agent:alice"),
-                session_id: Some("sess-wrong".to_owned()),
-                now: t0.checked_add_secs(8).unwrap(),
-            },
-        )
-        .is_err()
-    );
+    };
+    for session in [None, Some("sess-wrong")] {
+        let before = store.canonical_snapshot().unwrap();
+        assert_eq!(
+            ask_session(session, Some("No"), at(6)).unwrap_err().kind,
+            RefusalKind::StaleClaim
+        );
+        assert_eq!(store.canonical_snapshot().unwrap(), before);
+    }
+    ask_session(Some("sess-expected"), Some("Yes"), at(7)).unwrap();
+    for session in [None, Some("sess-wrong")] {
+        let before = store.canonical_snapshot().unwrap();
+        assert_eq!(
+            ask_session(session, None, at(8)).unwrap_err().kind,
+            RefusalKind::StaleClaim
+        );
+        assert_eq!(store.canonical_snapshot().unwrap(), before);
+    }
     assert_eq!(
         store.get_claim(&c_sess).unwrap().status,
         ClaimStatus::Active
@@ -577,12 +504,14 @@ fn t104_f001_f002_f003_f004_f005_atomicity_session_utf8_and_concurrent_ids() {
             ask(
                 &s,
                 AskRequest {
-                    task_id: tid,
-                    question: format!("Concurrent question {i}?"),
-                    assumption: Some("Proceed".to_owned()),
-                    actor: actor("agent:alice"),
                     session_id: Some("sess-expected".to_owned()),
-                    now: t0.checked_add_secs(10 + i).unwrap(),
+                    ..question(
+                        &tid,
+                        "agent:alice",
+                        format!("Concurrent question {i}?"),
+                        Some("Proceed"),
+                        at(10 + i),
+                    )
                 },
             )
             .unwrap()

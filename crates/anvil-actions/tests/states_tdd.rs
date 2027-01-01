@@ -2,7 +2,11 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+#[path = "support/repo.rs"]
+mod repo;
+#[path = "support/task.rs"]
+mod task;
+use repo::git;
 
 use anvil_actions::apply::{
     apply_landed, apply_reject, apply_reopen, inspect_task_landing, refuse_accept_failed_checks,
@@ -12,34 +16,12 @@ use anvil_actions::release::{
     consecutive_refusal_count, maybe_block_after_check_refusal, release_blocked,
 };
 use anvil_core::{
-    ActorId, CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId, EvidenceGatePolicy,
-    ProjectId, TaskId, TaskStatus, Timestamp,
+    ActorId, CheckCompletedData, CheckOutcomeKind, ClaimId, EvidenceGatePolicy, ProjectId, TaskId,
+    TaskStatus, Timestamp,
 };
 use anvil_git::snapshot_clean_checkout;
 use anvil_store::{ClaimIdentity, ClaimTaskInput, Store};
 use tempfile::TempDir;
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env("GIT_AUTHOR_NAME", "Anvil Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.test")
-        .env("GIT_COMMITTER_NAME", "Anvil Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.test")
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
-}
 
 fn setup(state_dir: &Path, count: usize) -> (Store, Vec<TaskId>, ActorId, Timestamp) {
     let ts = Timestamp::parse_rfc3339_z("2026-12-14T00:00:00Z").unwrap();
@@ -164,45 +146,25 @@ fn t112_walk_every_legal_and_illegal_row_in_shared_state_table() {
 
     // Move Ready -> Claimed -> Done via automatic check pass.
     let repo = tmp.path().join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-b", "main"]);
-    git(&repo, &["config", "user.name", "Anvil Test"]);
-    git(&repo, &["config", "user.email", "test@example.test"]);
+    repo::init(&repo);
     fs::write(repo.join("ok.txt"), "ok\n").unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-m", "ok"]);
     let snap = snapshot_clean_checkout(&repo).unwrap();
 
     let cid2 = claim_one(&store, tid, "CLM-st-002", &actor, ts);
-    let reuse_inputs = CheckReuseInputs {
-        tree: snap.tree.clone(),
-        command: "cargo test".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "cargo 1.98".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: Default::default(),
-    };
-    let reuse_key = reuse_inputs.reuse_key().unwrap();
+    let reuse_inputs = task::inputs(snap.tree.clone(), "cargo test", "cargo 1.98");
     let pass_data = CheckCompletedData {
-        result_id: "chkres-done-1".to_owned(),
-        check_id: None,
-        task_id: tid.clone(),
-        claim_id: Some(cid2.clone()),
-        commit_sha: Some(snap.commit.clone()),
-        reuse_inputs,
-        reuse_key,
-        outcome: CheckOutcomeKind::Passed,
-        exit_code: Some(0),
-        attempt_count: 1,
-        test_count: Some(1),
         output_extract: "1 passed".to_owned(),
-        next_step: None,
-        reused_from_result_id: None,
         duration_ms: 10,
-        host_id: None,
-        os: None,
-        arch: None,
+        ..task::check_result(
+            "chkres-done-1",
+            tid,
+            Some(&cid2),
+            snap.commit.clone(),
+            reuse_inputs,
+            CheckOutcomeKind::Passed,
+        )
     };
     store
         .commit_automatic_submit_pass(tid, Some(&cid2), vec![pass_data], actor.clone(), ts)
@@ -239,10 +201,7 @@ fn t112_walk_every_legal_and_illegal_row_in_shared_state_table() {
 fn gap_chk_25_three_refusal_rule_blocks_task_releases_lease_and_ignores_could_not_run() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-b", "main"]);
-    git(&repo, &["config", "user.name", "Anvil Test"]);
-    git(&repo, &["config", "user.email", "test@example.test"]);
+    repo::init(&repo);
     fs::write(repo.join("bad.txt"), "fail\n").unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-m", "failing"]);
@@ -288,37 +247,19 @@ fn gap_chk_25_three_refusal_rule_blocks_task_releases_lease_and_ignores_could_no
 
     // Two `CouldNotRun` infrastructure failures must NOT count toward the 3-refusal rule.
     for infra_i in 1..=2 {
-        let reuse_inputs = CheckReuseInputs {
-            tree: snap.tree.clone(),
-            command: fail_cmd.to_owned(),
-            working_dir_rel: ".".to_owned(),
-            os: "linux-x86_64".to_owned(),
-            program_version: "sh-1.0".to_owned(),
-            setup_commands: Vec::new(),
-            check_env: Default::default(),
-        };
-        let reuse_key = reuse_inputs.reuse_key().unwrap();
+        let reuse_inputs = task::inputs(snap.tree.clone(), fail_cmd, "sh-1.0");
         store
             .record_check_completed(
                 CheckCompletedData {
-                    result_id: format!("chkres-infra-{infra_i}"),
-                    check_id: None,
-                    task_id: t1.clone(),
-                    claim_id: Some(cid.clone()),
-                    commit_sha: Some(snap.commit.clone()),
-                    reuse_inputs,
-                    reuse_key,
-                    outcome: CheckOutcomeKind::CouldNotRun,
-                    exit_code: None,
-                    attempt_count: 1,
-                    test_count: None,
-                    output_extract: "disk full".to_owned(),
                     next_step: Some("anvil-rs submit --wait".to_owned()),
-                    reused_from_result_id: None,
-                    duration_ms: 1,
-                    host_id: None,
-                    os: None,
-                    arch: None,
+                    ..task::check_result(
+                        format!("chkres-infra-{infra_i}"),
+                        t1,
+                        Some(&cid),
+                        snap.commit.clone(),
+                        reuse_inputs,
+                        CheckOutcomeKind::CouldNotRun,
+                    )
                 },
                 actor.clone(),
                 ts,
@@ -381,10 +322,7 @@ fn gap_chk_25_three_refusal_rule_blocks_task_releases_lease_and_ignores_could_no
 fn gap_trust_4_refuse_accept_failed_checks_and_apply_landed_manual_fallback() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-b", "main"]);
-    git(&repo, &["config", "user.name", "Anvil Test"]);
-    git(&repo, &["config", "user.email", "test@example.test"]);
+    repo::init(&repo);
     fs::write(repo.join("a.txt"), "v1\n").unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-m", "base"]);
@@ -411,35 +349,18 @@ fn gap_trust_4_refuse_accept_failed_checks_and_apply_landed_manual_fallback() {
     let snap = snapshot_clean_checkout(&repo).unwrap();
 
     let cid = claim_one(&store, tid, "CLM-land-1", &actor, ts);
-    let reuse_inputs = CheckReuseInputs {
-        tree: snap.tree.clone(),
-        command: "cargo test".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "cargo 1.98".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: Default::default(),
-    };
-    let reuse_key = reuse_inputs.reuse_key().unwrap();
+    let reuse_inputs = task::inputs(snap.tree.clone(), "cargo test", "cargo 1.98");
     let mut check = CheckCompletedData {
-        result_id: "chkres-land-1".to_owned(),
-        check_id: None,
-        task_id: tid.clone(),
-        claim_id: Some(cid.clone()),
-        commit_sha: Some(snap.commit.clone()),
-        reuse_inputs,
-        reuse_key,
-        outcome: CheckOutcomeKind::Passed,
-        exit_code: Some(0),
-        attempt_count: 1,
-        test_count: Some(1),
         output_extract: "1 passed".to_owned(),
-        next_step: None,
-        reused_from_result_id: None,
         duration_ms: 5,
-        host_id: None,
-        os: None,
-        arch: None,
+        ..task::check_result(
+            "chkres-land-1",
+            tid,
+            Some(&cid),
+            snap.commit.clone(),
+            reuse_inputs,
+            CheckOutcomeKind::Passed,
+        )
     };
     store
         .commit_automatic_submit_pass(tid, Some(&cid), vec![check.clone()], actor.clone(), ts)
@@ -572,35 +493,18 @@ fn f07_f08_f09_atomic_block_streak_reset_on_reopen_display_next_and_session_cust
     // and reopening resets the streak under the new claim (fresh 3-attempt budget!).
     let cid_a = claim_one(&store, tid, "CLM-f07-a", &actor, ts);
     let make_fail = |res_id: &str, cid: &ClaimId| -> CheckCompletedData {
-        let ri = CheckReuseInputs {
-            tree: "a".repeat(40),
-            command: "cargo test".to_owned(),
-            working_dir_rel: ".".to_owned(),
-            os: "linux-x86_64".to_owned(),
-            program_version: "cargo 1.98".to_owned(),
-            setup_commands: Vec::new(),
-            check_env: Default::default(),
-        };
-        let rk = ri.reuse_key().unwrap();
+        let ri = task::inputs("a".repeat(40), "cargo test", "cargo 1.98");
         CheckCompletedData {
-            result_id: res_id.to_owned(),
-            check_id: None,
-            task_id: tid.clone(),
-            claim_id: Some(cid.clone()),
-            commit_sha: Some("b".repeat(40)),
-            reuse_inputs: ri,
-            reuse_key: rk,
-            outcome: CheckOutcomeKind::CheckFailed,
-            exit_code: Some(1),
-            attempt_count: 1,
-            test_count: Some(1),
             output_extract: "failed".to_owned(),
-            next_step: None,
-            reused_from_result_id: None,
             duration_ms: 10,
-            host_id: None,
-            os: None,
-            arch: None,
+            ..task::check_result(
+                res_id,
+                tid,
+                Some(cid),
+                "b".repeat(40),
+                ri,
+                CheckOutcomeKind::CheckFailed,
+            )
         }
     };
     store
@@ -763,7 +667,7 @@ fn t102_withdrawn_state_replay_and_claim_rejection() {
                 identity: ClaimIdentity::default(),
                 lease_ttl_secs: 600,
                 max_claim_age_secs: 2400,
-                now: ts.checked_add_secs(3).unwrap(),
+                now: ts.checked_add_secs(3).unwrap()
             })
             .is_err(),
         "claim on withdrawn task must be rejected"
