@@ -31,7 +31,9 @@ use anvil_server::workspaces::{
     ServeCatalogFile, load_serve_catalog, save_serve_catalog,
 };
 use anvil_server::{AnvilServer, EnrolledRepository, ServerConfig};
-use anvil_store::{ANVIL_STATE_DIRNAME, CreateTaskInput, Store, resolve_workspace_paths};
+use anvil_store::{
+    ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, CreateTaskInput, Store, resolve_workspace_paths,
+};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
@@ -57,6 +59,42 @@ use http::{
 
 fn actor() -> ActorId {
     ActorId::new("human-operator").expect("valid actor")
+}
+
+// A process override wins over ServerConfig::home_dir. Run just this test
+// without the override, leaving other tests and the caller's home untouched.
+fn workspace_fixture(folder: &str) -> Option<(TempDir, PathBuf, PathBuf)> {
+    if std::env::var_os(ANVIL_RS_HOME_ENV).is_some() {
+        let current = std::thread::current();
+        let test = current.name().expect("named test thread");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env_remove(ANVIL_RS_HOME_ENV)
+            .output()
+            .expect("run isolated workspace test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{test}: {stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return None;
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let projects = tmp.path().join(folder);
+    fs::create_dir_all(home.join(ANVIL_STATE_DIRNAME)).expect("mkdir Rust home");
+    fs::create_dir_all(&projects).expect("mkdir projects");
+    Some((tmp, home, projects))
+}
+
+fn writable_config(home: &Path) -> ServerConfig {
+    let mut cfg = ServerConfig::loopback(home.join(ANVIL_STATE_DIRNAME).join("web-settings.yaml"));
+    cfg.allow_writes = true;
+    cfg.actor = Some(actor());
+    cfg.home_dir = Some(home.to_path_buf());
+    cfg
 }
 
 fn sample_prd_md(label: &str) -> String {
@@ -156,11 +194,9 @@ fn percent_encode_path(path: &Path) -> String {
 #[tokio::test]
 async fn workspaces_tdd_serve_catalog_v2_reads_v1_seamlessly_enforces_0600_and_static_config_precedence()
  {
-    let tmp = TempDir::new().expect("tempdir");
-    let home = tmp.path().join("home");
-    let workspaces_root = tmp.path().join("projects");
-    fs::create_dir_all(home.join(ANVIL_STATE_DIRNAME)).expect("mkdir Rust home");
-    fs::create_dir_all(&workspaces_root).expect("mkdir projects");
+    let Some((_tmp, home, workspaces_root)) = workspace_fixture("projects") else {
+        return;
+    };
 
     // Seed bogus Python ~/.anvil/web/{config,workspaces}.json to prove zero coupling!
     let legacy_web_dir = home.join(".anvil").join("web");
@@ -247,11 +283,8 @@ async fn workspaces_tdd_serve_catalog_v2_reads_v1_seamlessly_enforces_0600_and_s
     }
 
     // Start server with static `config` entry for r1 (colliding with v2 `web_ui` r1!).
-    let mut cfg = ServerConfig::loopback(home.join(ANVIL_STATE_DIRNAME).join("web-settings.yaml"));
-    cfg.allow_writes = true;
-    cfg.actor = Some(actor());
+    let mut cfg = writable_config(&home);
     cfg.catalog_path = Some(catalog_path.clone());
-    cfg.home_dir = Some(home.clone());
     cfg.repositories = vec![EnrolledRepository::new(
         "Static Config Alpha",
         r1_root.clone(),
@@ -348,11 +381,9 @@ async fn workspaces_tdd_serve_catalog_v2_reads_v1_seamlessly_enforces_0600_and_s
 
 #[tokio::test]
 async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_without_restart() {
-    let tmp = TempDir::new().expect("tempdir");
-    let home = tmp.path().join("home");
-    let projects = tmp.path().join("projects");
-    fs::create_dir_all(home.join(ANVIL_STATE_DIRNAME)).expect("mkdir Rust home");
-    fs::create_dir_all(&projects).expect("mkdir projects");
+    let Some((_tmp, home, projects)) = workspace_fixture("projects") else {
+        return;
+    };
     fs::create_dir_all(projects.join("plain-folder")).expect("mkdir plain");
     fs::create_dir_all(projects.join(".hidden-dir")).expect("mkdir hidden");
     fs::create_dir_all(projects.join("node_modules")).expect("mkdir node_modules");
@@ -384,11 +415,8 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
 
     // 2. Start live writable loopback server with `notify` enabled and persistent catalog_path.
     let catalog_path = home.join(ANVIL_STATE_DIRNAME).join("serve-catalog.json");
-    let mut cfg = ServerConfig::loopback(home.join(ANVIL_STATE_DIRNAME).join("web-settings.yaml"));
-    cfg.allow_writes = true;
-    cfg.actor = Some(actor());
+    let mut cfg = writable_config(&home);
     cfg.catalog_path = Some(catalog_path.clone());
-    cfg.home_dir = Some(home.clone());
     cfg.enable_fs_watcher = true;
     cfg.frontier_rescan_interval = Duration::from_millis(200);
     cfg.watcher_debounce = Duration::from_millis(20);
@@ -626,11 +654,9 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
 
 #[tokio::test]
 async fn workspaces_tdd_security_guards_max_64_cap_symlinks_traversal_and_external_reload() {
-    let tmp = TempDir::new().expect("tempdir");
-    let home = tmp.path().join("home");
-    let projects = tmp.path().join("projects");
-    fs::create_dir_all(home.join(ANVIL_STATE_DIRNAME)).expect("mkdir Rust home");
-    fs::create_dir_all(&projects).expect("mkdir projects");
+    let Some((_tmp, home, projects)) = workspace_fixture("projects") else {
+        return;
+    };
 
     let (real_root, real_state, real_id) =
         seed_local_repo(&projects, "real-repo", "real-proj", "Real Repo");
@@ -640,11 +666,8 @@ async fn workspaces_tdd_security_guards_max_64_cap_symlinks_traversal_and_extern
     fs::write(&plain_file, "hello").expect("write file");
 
     let catalog_path = home.join(ANVIL_STATE_DIRNAME).join("serve-catalog.json");
-    let mut cfg = ServerConfig::loopback(home.join(ANVIL_STATE_DIRNAME).join("web-settings.yaml"));
-    cfg.allow_writes = true;
-    cfg.actor = Some(actor());
+    let mut cfg = writable_config(&home);
     cfg.catalog_path = Some(catalog_path.clone());
-    cfg.home_dir = Some(home.clone());
     cfg.enable_fs_watcher = true;
     cfg.frontier_rescan_interval = Duration::from_millis(120);
     cfg.watcher_debounce = Duration::from_millis(15);
@@ -724,9 +747,8 @@ async fn workspaces_tdd_security_guards_max_64_cap_symlinks_traversal_and_extern
         assert_eq!(err_sym.error.code, "symlink_refused");
 
         // Symlinked `~/.anvil-rs/workspaces` ancestor must also fail closed with `symlink_refused`!
-        fs::create_dir_all(home.join(ANVIL_STATE_DIRNAME)).expect("mkdir .anvil-rs");
         let sym_home_ws = home.join(ANVIL_STATE_DIRNAME).join("workspaces");
-        let evil_dir = tmp.path().join("evil-ws-target");
+        let evil_dir = home.with_file_name("evil-ws-target");
         fs::create_dir_all(&evil_dir).expect("mkdir evil");
         std::os::unix::fs::symlink(&evil_dir, &sym_home_ws).expect("symlink workspaces");
         let err_sym_ws: ApiV2ErrorEnvelope = expect_json(
@@ -836,21 +858,16 @@ async fn workspaces_tdd_security_guards_max_64_cap_symlinks_traversal_and_extern
 
 #[tokio::test]
 async fn workspaces_tdd_zero_initial_repos_hot_notify_watcher_starts_cleanly() {
-    let tmp = TempDir::new().expect("tempdir");
-    let home = tmp.path().join("home");
-    let projects = tmp.path().join("projects");
-    fs::create_dir_all(home.join(ANVIL_STATE_DIRNAME)).expect("mkdir Rust home");
-    fs::create_dir_all(&projects).expect("mkdir projects");
+    let Some((_tmp, home, projects)) = workspace_fixture("projects") else {
+        return;
+    };
 
     let (repo_root, state_dir, repo_id) =
         seed_local_repo(&projects, "late-open", "late-proj", "Late Open");
 
     let catalog_path = home.join(ANVIL_STATE_DIRNAME).join("serve-catalog.json");
-    let mut cfg = ServerConfig::loopback(home.join(ANVIL_STATE_DIRNAME).join("web-settings.yaml"));
-    cfg.allow_writes = true;
-    cfg.actor = Some(actor());
+    let mut cfg = writable_config(&home);
     cfg.catalog_path = Some(catalog_path);
-    cfg.home_dir = Some(home);
     cfg.repositories = Vec::new(); // Start with ZERO repos!
     cfg.enable_fs_watcher = true;
     // Long periodic rescan proves live `notify` watch (not periodic rescan!) delivers the mutation.
@@ -914,11 +931,9 @@ async fn workspaces_tdd_zero_initial_repos_hot_notify_watcher_starts_cleanly() {
 
 #[tokio::test]
 async fn workspaces_tdd_nonzero_wal_advances_state_revision_tag_and_browse_truncates_at_200() {
-    let tmp = TempDir::new().expect("tempdir");
-    let home = tmp.path().join("home");
-    let many_dir = tmp.path().join("many-dirs");
-    fs::create_dir_all(home.join(ANVIL_STATE_DIRNAME)).expect("mkdir Rust home");
-    fs::create_dir_all(&many_dir).expect("mkdir many-dirs");
+    let Some((tmp, home, many_dir)) = workspace_fixture("many-dirs") else {
+        return;
+    };
     for i in 0..215 {
         fs::create_dir_all(many_dir.join(format!("dir-{i:03}"))).expect("mkdir sub");
     }
@@ -926,10 +941,7 @@ async fn workspaces_tdd_nonzero_wal_advances_state_revision_tag_and_browse_trunc
     let (repo_root, state_dir, repo_id) =
         seed_local_repo(tmp.path(), "wal-repo", "wal-proj", "WAL Repo");
 
-    let mut cfg = ServerConfig::loopback(home.join(ANVIL_STATE_DIRNAME).join("web-settings.yaml"));
-    cfg.allow_writes = true;
-    cfg.actor = Some(actor());
-    cfg.home_dir = Some(home.clone());
+    let mut cfg = writable_config(&home);
     cfg.repositories = vec![EnrolledRepository::new(
         "WAL Repo",
         repo_root,
@@ -1101,12 +1113,10 @@ fn init_real_git_repo_and_worktree(repo: &Path, wt: &Path) {
 
 #[tokio::test]
 async fn workspaces_tdd_v04_t003_browse_root_confinement_and_non_loopback_startup_guard() {
-    let tmp = TempDir::new().expect("tempdir");
-    let home = tmp.path().join("home");
-    let workspaces_root = tmp.path().join("workspaces");
+    let Some((tmp, home, workspaces_root)) = workspace_fixture("workspaces") else {
+        return;
+    };
     let outside_dir = tmp.path().join("outside-secret-area");
-    fs::create_dir_all(&home).expect("mkdir home");
-    fs::create_dir_all(&workspaces_root).expect("mkdir workspaces");
     fs::create_dir_all(&outside_dir).expect("mkdir outside");
 
     // Seed sensitive credential/signing-key dirs & files inside `workspaces_root` to verify
@@ -1154,10 +1164,7 @@ async fn workspaces_tdd_v04_t003_browse_root_confinement_and_non_loopback_startu
     );
 
     // AC1: Confined server with `--browse-root <workspaces_root>`.
-    let mut cfg = ServerConfig::loopback(home.join(".anvil-rs").join("web-settings.yaml"));
-    cfg.allow_writes = true;
-    cfg.actor = Some(actor());
-    cfg.home_dir = Some(home.clone());
+    let mut cfg = writable_config(&home);
     cfg.browse_root = Some(workspaces_root.clone());
     cfg.enable_fs_watcher = false;
 
@@ -1452,12 +1459,10 @@ fn registration_ignores_python_home_when_rust_home_is_missing() {
 async fn workspaces_tdd_v04_t003_explicit_mapping_fresh_init_worktree_reuse_and_diagnostics() {
     use anvil_server::workspaces::{WorkspaceRegistry, WorkspaceStateStatus};
 
-    let tmp = TempDir::new().expect("tempdir");
-    let home = tmp.path().join("home");
-    let workspaces_root = tmp.path().join("workspaces");
+    let Some((tmp, home, workspaces_root)) = workspace_fixture("workspaces") else {
+        return;
+    };
     let outside_dir = tmp.path().join("outside");
-    fs::create_dir_all(&home).expect("mkdir home");
-    fs::create_dir_all(&workspaces_root).expect("mkdir workspaces");
     fs::create_dir_all(&outside_dir).expect("mkdir outside");
 
     let canon_ws = anvil_core::canonicalize_local_path(&workspaces_root).expect("canon workspaces");
@@ -1555,10 +1560,7 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_fresh_init_worktree_reuse_and_
     fs::write(stray_db_repo.join("anvil.db"), b"legacy-db").expect("write anvil.db");
 
     // Build confined writable server.
-    let mut cfg = ServerConfig::loopback(home.join(".anvil-rs").join("web-settings.yaml"));
-    cfg.allow_writes = true;
-    cfg.actor = Some(actor());
-    cfg.home_dir = Some(home.clone());
+    let mut cfg = writable_config(&home);
     cfg.browse_root = Some(workspaces_root.clone());
     cfg.enable_fs_watcher = false;
     let server = AnvilServer::new(cfg).expect("server");

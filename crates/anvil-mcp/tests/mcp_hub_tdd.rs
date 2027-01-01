@@ -17,7 +17,7 @@ use anvil_core::{ActorId, EvidenceGatePolicy, ProjectId, TaskStatus, Timestamp};
 use anvil_mcp::{AnvilMcpServer, McpServerConfig, TOTAL_TOOL_COUNT};
 use anvil_server::{AnvilServer, ApiKeySecret, EnrolledRepository, ServerConfig, WebAuthMode};
 use anvil_store::Store;
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 pub mod support;
@@ -212,6 +212,27 @@ fn sample_prd() -> &'static str {
      - `test -f README.md`\n"
 }
 
+async fn add_ready_task(mcp: &mut LiveMcpClient, title: &str, file: &str) -> String {
+    let task = mcp
+        .call_ok(
+            "add_task",
+            json!({ "title": title, "check": "test -f README.md", "files": [file] }),
+        )
+        .await;
+    task["task_id"].as_str().unwrap().to_owned()
+}
+
+async fn assert_task_list(mcp: &mut LiveMcpClient, filter: Value, expected: &[(&str, &str)]) {
+    let page = mcp.call_ok("list_tasks", filter.clone()).await;
+    assert_eq!(page["total"], expected.len(), "{filter}");
+    let tasks = page["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), expected.len(), "{filter}");
+    for (task, &(id, status)) in tasks.iter().zip(expected) {
+        assert_eq!(task["id"], id, "{filter}");
+        assert_eq!(task["status"], status, "{filter}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_hub_mode_forwards_all_12_tools_cleanly_with_zero_local_state() {
     let hub = LiveHub::start("mcp-hub-project").await;
@@ -247,49 +268,22 @@ async fn mcp_hub_mode_forwards_all_12_tools_cleanly_with_zero_local_state() {
     );
 
     // 4. add_task (creates ready unplanned task #1 and #2)
-    let added1 = mcp
-        .call_ok(
-            "add_task",
-            json!({
-                "title": "MCP remote task 1",
-                "check": "test -f README.md",
-                "files": ["src/one.txt"]
-            }),
-        )
-        .await;
-    let t1 = added1["task_id"].as_str().unwrap().to_owned();
-
-    let added2 = mcp
-        .call_ok(
-            "add_task",
-            json!({
-                "title": "MCP remote task 2",
-                "check": "test -f README.md",
-                "files": ["src/two.txt"]
-            }),
-        )
-        .await;
-    let t2 = added2["task_id"].as_str().unwrap().to_owned();
+    let t1 = add_ready_task(&mut mcp, "MCP remote task 1", "src/one.txt").await;
+    let t2 = add_ready_task(&mut mcp, "MCP remote task 2", "src/two.txt").await;
 
     // 5. list_tasks + 6. get_task
-    let listed = mcp.call_ok("list_tasks", json!({ "open": true })).await;
-    assert!(listed["total"].as_u64().unwrap() >= 2);
-
-    for status in TaskStatus::ALL {
-        let filtered = mcp.call_ok("list_tasks", json!({ "status": status })).await;
-        let tasks = filtered["tasks"].as_array().unwrap();
-        assert!(
-            tasks
-                .iter()
-                .all(|task| task["status"] == status.to_string())
-        );
-        if status == TaskStatus::Ready {
-            assert!(tasks.len() >= 2);
-        }
-    }
-    for alias in [" IN-PROGRESS ", "needs-review"] {
-        mcp.call_ok("list_tasks", json!({ "status": alias })).await;
-    }
+    let listed = mcp
+        .call_ok("list_tasks", json!({ "open": true, "limit": 1 }))
+        .await;
+    assert_eq!(listed["total"], 2);
+    assert_eq!(listed["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["tasks"][0]["id"], t1);
+    assert_task_list(
+        &mut mcp,
+        json!({ "status": "ready" }),
+        &[(&t1, "ready"), (&t2, "ready")],
+    )
+    .await;
     let invalid = mcp
         .call_tool_err("list_tasks", json!({ "status": "stale" }))
         .await;
@@ -304,13 +298,19 @@ async fn mcp_hub_mode_forwards_all_12_tools_cleanly_with_zero_local_state() {
     let wt_root = PathBuf::from(claimed["worktree_root"].as_str().unwrap());
     assert!(wt_root.is_dir());
 
+    for status in TaskStatus::ALL {
+        let expected: &[(&str, &str)] = match status {
+            TaskStatus::Claimed => &[(&t1, "claimed")],
+            TaskStatus::Ready => &[(&t2, "ready")],
+            _ => &[],
+        };
+        assert_task_list(&mut mcp, json!({ "status": status }), expected).await;
+    }
+    assert_task_list(&mut mcp, json!({ "status": " IN-PROGRESS " }), &[]).await;
+
     // 8. get_packet
-    let pkt = mcp
-        .call_ok(
-            "get_packet",
-            json!({ "task_id": t1, "cwd": wt_root.to_str().unwrap() }),
-        )
-        .await;
+    let scope = json!({ "task_id": t1, "cwd": wt_root });
+    let pkt = mcp.call_ok("get_packet", scope.clone()).await;
     assert!(
         pkt["markdown"]
             .as_str()
@@ -326,7 +326,7 @@ async fn mcp_hub_mode_forwards_all_12_tools_cleanly_with_zero_local_state() {
                 "task_id": t1,
                 "question": "Proceed with Hub mode?",
                 "assume": "Yes",
-                "cwd": wt_root.to_str().unwrap()
+                "cwd": wt_root
             }),
         )
         .await;
@@ -338,17 +338,16 @@ async fn mcp_hub_mode_forwards_all_12_tools_cleanly_with_zero_local_state() {
     run_git(&wt_root, &sat_home, &["add", "src/one.txt"]);
     run_git(&wt_root, &sat_home, &["commit", "-m", "mcp hub task 1"]);
 
-    let submitted = mcp
-        .call_ok(
-            "submit",
-            json!({
-                "task_id": t1,
-                "cwd": wt_root.to_str().unwrap()
-            }),
-        )
-        .await;
+    let submitted = mcp.call_ok("submit", scope).await;
     assert_eq!(submitted["status"], "needs_review");
     assert_eq!(submitted["host_id"], "mcp-host-1");
+
+    assert_task_list(
+        &mut mcp,
+        json!({ "status": "needs-review" }),
+        &[(&t1, "needs_review")],
+    )
+    .await;
 
     // 11. apply (independent reviewer bob approves)
     let applied = mcp
@@ -362,6 +361,14 @@ async fn mcp_hub_mode_forwards_all_12_tools_cleanly_with_zero_local_state() {
         )
         .await;
     assert_eq!(applied["status"], "done");
+
+    assert_task_list(&mut mcp, json!({ "status": "done" }), &[(&t1, "done")]).await;
+    assert_task_list(
+        &mut mcp,
+        json!({ "open": true, "limit": 1 }),
+        &[(&t2, "ready")],
+    )
+    .await;
 
     // 12. claim + release on task 2
     let claimed2 = mcp.call_ok("claim", json!({ "task_id": t2 })).await;
