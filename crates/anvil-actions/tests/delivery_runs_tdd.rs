@@ -759,3 +759,52 @@ fn shared_native_proof_with_verified_reuse_shows_both_task_links_one_execution_o
     );
     assert!(!state_dir.join(AUDIT_LOG_FILENAME).exists());
 }
+
+#[test]
+fn invalid_scoped_associations_keep_the_real_source_line_after_sorting() {
+    use anvil_actions::delivery_runs::DeliveryRunError;
+    use anvil_actions::observations::ObservationError;
+
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let observation_file = tmp.path().join("observations.jsonl");
+    let start = ts("2026-12-20T10:00:00Z");
+    let (_store, project, _, tasks, _) = seed_prd_and_tasks(
+        &state,
+        "prj-observations",
+        "PRD-runs",
+        &["runs:T001"],
+        start,
+    );
+    let request = DeliveryRunsRequest::new(tasks, start.checked_add_secs(90).unwrap())
+        .with_observations_path(&observation_file);
+    let line = |id: &str, association| {
+        json!({
+            "schema_version": 1, "project_id": project, "observation_id": id,
+            "kind": "dispatch", "source": "test", "run_id": "run-1",
+            "task_attempts": [association], "outcome": "passed",
+        })
+    };
+    let valid = line("later", json!({"task_id":"runs:T001"}));
+    for (association, reason) in [
+        (json!({"task_id":"runs:T002"}), "unknown task_id"),
+        (
+            json!({"task_id":"runs:T001", "prd_id": "PRD-other"}),
+            "belongs to",
+        ),
+        (
+            json!({"task_id":"runs:T001", "claim_id":"CLM-absent"}),
+            "unknown claim_id",
+        ),
+    ] {
+        let invalid = line("earlier", association);
+        fs::write(&observation_file, format!("{valid}\n\n{invalid}\n")).unwrap();
+        let error = correlate_delivery_runs(&state, &request).unwrap_err();
+        assert!(
+            matches!(&error, DeliveryRunError::Observations(ObservationError::ImpossibleAssociation {
+            line: 3, observation_id, detail
+        }) if observation_id == "earlier" && detail.contains(reason)),
+            "{error}"
+        );
+    }
+}

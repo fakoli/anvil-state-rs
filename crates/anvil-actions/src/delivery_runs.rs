@@ -13,15 +13,13 @@
 //! - Bounded fail-closed limits: `1..=32` selected tasks and at most `10_000` native timeline
 //!   items per report. Exceeding any bound fails closed without returning partial totals.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
     AcceptanceDecision, CheckOutcomeKind, ClaimId, MAX_TIMELINE_LIMIT, PrdId, ProjectId, TaskId,
     TaskStatus, TimelineEvidenceKind, TimelineField, TimelineItem, TimelineItemKind, Timestamp,
-    redact_text,
 };
 use anvil_store::{
     CheckResultView, ReadOnlyStore, StoreError, TimelinePageQuery, map_store_error_to_unavailable,
@@ -30,11 +28,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::observations::{
-    ChangeReason, HarnessObservation, MAX_OBSERVATION_FILE_BYTES, MAX_OBSERVATION_TASKS,
-    ObservationDiagnostic, ObservationError, ObservationKind, ObservationLoadReport,
-    ObservationOutcome, ObservationSourceStatus, ObservationTaskAttempt,
-    ObservationValidationContext, ResourceWaitReason, SlotCapacity, TokenDelta,
-    ValidatedObservation, parse_observations_jsonl,
+    ChangeReason, HarnessObservation, MAX_OBSERVATION_TASKS, ObservationDiagnostic,
+    ObservationError, ObservationKind, ObservationLoadReport, ObservationOutcome,
+    ObservationSourceStatus, ObservationTaskAttempt, ObservationValidationContext,
+    ResourceWaitReason, SlotCapacity, TokenDelta, ValidatedObservation,
+    load_observations_with_lines, validate_associations,
 };
 use crate::timeline::{
     CurrentEligibilityExplanation, TaskClosingReviewExplanation, TaskReconciliationSummary,
@@ -1184,149 +1182,61 @@ fn load_and_validate_scoped_observations(
     project_id: &ProjectId,
     current_head_by_task: &BTreeMap<TaskId, String>,
 ) -> Result<ObservationLoadReport, DeliveryRunError> {
-    let Some(path) = observations_path else {
-        return Ok(ObservationLoadReport::not_provided());
-    };
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ObservationLoadReport::unavailable_not_found());
-        }
-        Err(err) => {
-            return Err(DeliveryRunError::Observations(ObservationError::Io(
-                redact_text(&err.to_string()),
-            )));
-        }
-    };
-    let metadata = file.metadata().map_err(|err| {
-        DeliveryRunError::Observations(ObservationError::Io(redact_text(&err.to_string())))
-    })?;
-    if !metadata.is_file() {
-        return Err(DeliveryRunError::Observations(ObservationError::Io(
-            "observation source must be a regular file".to_owned(),
-        )));
-    }
-    let mut bytes = Vec::new();
-    let max_read = (MAX_OBSERVATION_FILE_BYTES as u64).saturating_add(1);
-    file.take(max_read).read_to_end(&mut bytes).map_err(|err| {
-        DeliveryRunError::Observations(ObservationError::Io(redact_text(&err.to_string())))
-    })?;
-
-    // Pass 1: validate file/line bounds, UTF-8, schema, project_id, duplicate IDs, <=32 distinct
-    // tasks, and <=10,000 observations before touching SQLite.
-    let base_ctx = ObservationValidationContext::for_project(project_id.clone());
-    let preliminary = parse_observations_jsonl(&bytes, &base_ctx)?;
-
-    // Pass 2: build strictly O(1) scoped PK validation context for only the <=32 tasks and claims
-    // referenced in the validated observations (plus current candidate heads).
     let mut ctx = ObservationValidationContext::for_project(project_id.clone());
     ctx.current_head_by_task = current_head_by_task.clone();
 
-    let mut checked_tasks: BTreeMap<TaskId, Option<PrdId>> = BTreeMap::new();
-    let mut checked_claims: BTreeSet<ClaimId> = BTreeSet::new();
-
-    for v in &preliminary.observations {
-        for assoc in &v.observation.task_attempts {
-            if !checked_tasks.contains_key(&assoc.task_id) {
-                match reader.get_task(&assoc.task_id) {
-                    Ok(tv) => {
-                        ctx.known_tasks.insert(tv.task_id.clone());
-                        checked_tasks.insert(tv.task_id, Some(tv.prd_id));
-                    }
-                    Err(StoreError::NotFound { .. }) => {
-                        checked_tasks.insert(assoc.task_id.clone(), None);
-                    }
-                    Err(err) => {
-                        return Err(DeliveryRunError::Timeline(TimelineActionError::Timeline(
-                            map_store_error_to_unavailable(
-                                err,
-                                "validate observation task association",
-                            ),
-                        )));
-                    }
-                }
-            }
-            if let Some(Some(actual_prd)) = checked_tasks.get(&assoc.task_id)
-                && let Some(ref obs_prd) = assoc.prd_id
-                && obs_prd != actual_prd
-            {
-                return Err(DeliveryRunError::Observations(
-                    ObservationError::ImpossibleAssociation {
-                        line: 0,
-                        observation_id: v.observation.observation_id.clone(),
-                        detail: format!(
-                            "task {} belongs to {actual_prd}, not {obs_prd}",
-                            assoc.task_id
-                        ),
-                    },
-                ));
-            }
-            if let Some(ref cid) = assoc.claim_id
-                && checked_claims.insert(cid.clone())
-            {
-                match reader.get_claim(cid) {
-                    Ok(cv) => {
-                        ctx.known_claims
-                            .insert(cv.claim_id, (cv.task_id, cv.generation));
-                    }
-                    Err(StoreError::NotFound { .. }) => {}
-                    Err(err) => {
-                        return Err(DeliveryRunError::Timeline(TimelineActionError::Timeline(
-                            map_store_error_to_unavailable(
-                                err,
-                                "validate observation claim association",
-                            ),
-                        )));
-                    }
-                }
-            }
-        }
-    }
-
-    // Ensure non-empty `known_tasks`/`known_claims` checks trigger even when EVERY referenced task
-    // or claim was missing from the store.
-    if let Some((missing_tid, _)) = checked_tasks.iter().find(|(_, prd)| prd.is_none()) {
-        let obs_id = preliminary
-            .observations
-            .iter()
-            .find(|v| {
-                v.observation
-                    .task_attempts
-                    .iter()
-                    .any(|a| &a.task_id == missing_tid)
+    // Validate the complete file and its bounds before making any association lookups.
+    let (report, lines) = load_observations_with_lines(observations_path, &ctx)?;
+    let mut task_prds = BTreeMap::new();
+    for (row, line) in report.observations.iter().zip(lines) {
+        let obs = &row.observation;
+        let invalid = |detail| {
+            DeliveryRunError::Observations(ObservationError::ImpossibleAssociation {
+                line,
+                observation_id: obs.observation_id.clone(),
+                detail,
             })
-            .map_or_else(String::new, |v| v.observation.observation_id.clone());
-        return Err(DeliveryRunError::Observations(
-            ObservationError::ImpossibleAssociation {
-                line: 0,
-                observation_id: obs_id,
-                detail: format!("unknown task_id {missing_tid}"),
-            },
-        ));
-    }
-    for cid in &checked_claims {
-        if !ctx.known_claims.contains_key(cid) {
-            let obs_id = preliminary
-                .observations
-                .iter()
-                .find(|v| {
-                    v.observation
-                        .task_attempts
-                        .iter()
-                        .any(|a| a.claim_id.as_ref() == Some(cid))
-                })
-                .map_or_else(String::new, |v| v.observation.observation_id.clone());
-            return Err(DeliveryRunError::Observations(
-                ObservationError::ImpossibleAssociation {
-                    line: 0,
-                    observation_id: obs_id,
-                    detail: format!("unknown claim_id {cid}"),
-                },
-            ));
-        }
-    }
+        };
+        let lookup_error = |err, kind: &str, id: &str| match err {
+            StoreError::NotFound { .. } => invalid(format!("unknown {kind}_id {id}")),
+            other => DeliveryRunError::Timeline(TimelineActionError::Timeline(
+                map_store_error_to_unavailable(
+                    other,
+                    &format!("validate observation {kind} association"),
+                ),
+            )),
+        };
 
-    Ok(parse_observations_jsonl(&bytes, &ctx)?)
+        for assoc in &obs.task_attempts {
+            let task = &assoc.task_id;
+            let actual_prd = match task_prds.entry(task) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let view = reader
+                        .get_task(task)
+                        .map_err(|err| lookup_error(err, "task", task.as_str()))?;
+                    entry.insert(view.prd_id)
+                }
+            };
+            if let Some(prd) = &assoc.prd_id
+                && prd != actual_prd
+            {
+                return Err(invalid(format!(
+                    "task {task} belongs to {actual_prd}, not {prd}"
+                )));
+            }
+            if let Some(id) = &assoc.claim_id
+                && let Entry::Vacant(entry) = ctx.known_claims.entry(id.clone())
+            {
+                let claim = reader
+                    .get_claim(id)
+                    .map_err(|err| lookup_error(err, "claim", id.as_str()))?;
+                entry.insert((claim.task_id, claim.generation));
+            }
+        }
+        validate_associations(obs, line, &ctx)?;
+    }
+    Ok(report)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

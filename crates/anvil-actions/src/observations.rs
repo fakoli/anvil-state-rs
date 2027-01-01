@@ -764,18 +764,11 @@ impl ObservationLoadReport {
     #[must_use]
     pub fn unavailable_not_found() -> Self {
         Self {
-            schema_id: OBSERVATION_SCHEMA_ID.to_owned(),
-            schema_version: OBSERVATION_SCHEMA_VERSION,
             source_status: ObservationSourceStatus::UnavailableNotFound,
-            provenance: ObservationProvenance::Reported,
-            creates_native_records: false,
-            observations: Vec::new(),
-            distinct_task_count: 0,
-            duplicate_exact_skipped: 0,
-            reported_token_totals: ReportedTokenTotals::default(),
             diagnostics: vec![ObservationDiagnostic::UnavailableSource {
                 reason: "observation_file_not_found".to_owned(),
             }],
+            ..Self::not_provided()
         }
     }
 }
@@ -876,23 +869,28 @@ pub fn load_optional_observations_from_path(
     path: Option<&Path>,
     context: &ObservationValidationContext,
 ) -> Result<ObservationLoadReport, ObservationError> {
+    load_observations_with_lines(path, context).map(|(report, _)| report)
+}
+
+/// Keep JSONL line numbers alongside the sorted rows for scoped store validation, without
+/// adding filesystem metadata to the serialized report or parsing an untrusted file twice.
+pub(crate) fn load_observations_with_lines(
+    path: Option<&Path>,
+    context: &ObservationValidationContext,
+) -> Result<(ObservationLoadReport, Vec<usize>), ObservationError> {
     let Some(path) = path else {
-        return Ok(ObservationLoadReport::not_provided());
+        return Ok((ObservationLoadReport::not_provided(), Vec::new()));
     };
+    let io_error =
+        |err: std::io::Error| ObservationError::Io(anvil_core::redact_text(&err.to_string()));
     let file = match File::open(path) {
-        Ok(f) => f,
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ObservationLoadReport::unavailable_not_found());
+            return Ok((ObservationLoadReport::unavailable_not_found(), Vec::new()));
         }
-        Err(err) => {
-            return Err(ObservationError::Io(anvil_core::redact_text(
-                &err.to_string(),
-            )));
-        }
+        Err(err) => return Err(io_error(err)),
     };
-    let metadata = file
-        .metadata()
-        .map_err(|err| ObservationError::Io(anvil_core::redact_text(&err.to_string())))?;
+    let metadata = file.metadata().map_err(io_error)?;
     if !metadata.is_file() {
         return Err(ObservationError::Io(
             "observation source must be a regular file".to_owned(),
@@ -902,8 +900,8 @@ pub fn load_optional_observations_from_path(
     let max_read = (MAX_OBSERVATION_FILE_BYTES as u64).saturating_add(1);
     file.take(max_read)
         .read_to_end(&mut bytes)
-        .map_err(|err| ObservationError::Io(anvil_core::redact_text(&err.to_string())))?;
-    parse_observations_jsonl(&bytes, context)
+        .map_err(io_error)?;
+    parse_observations_with_lines(&bytes, context)
 }
 
 /// Strictly parse and validate UTF-8 JSON Lines observation bytes without side effects.
@@ -911,6 +909,13 @@ pub fn parse_observations_jsonl(
     bytes: &[u8],
     context: &ObservationValidationContext,
 ) -> Result<ObservationLoadReport, ObservationError> {
+    parse_observations_with_lines(bytes, context).map(|(report, _)| report)
+}
+
+fn parse_observations_with_lines(
+    bytes: &[u8],
+    context: &ObservationValidationContext,
+) -> Result<(ObservationLoadReport, Vec<usize>), ObservationError> {
     if bytes.len() > MAX_OBSERVATION_FILE_BYTES {
         return Err(ObservationError::FileTooLarge {
             limit_bytes: MAX_OBSERVATION_FILE_BYTES,
@@ -919,7 +924,7 @@ pub fn parse_observations_jsonl(
     let text =
         std::str::from_utf8(bytes).map_err(|err| ObservationError::InvalidUtf8(err.to_string()))?;
 
-    let mut seen_by_id: BTreeMap<String, HarnessObservation> = BTreeMap::new();
+    let mut seen_by_id = BTreeMap::new();
     let mut distinct_tasks: BTreeSet<TaskId> = BTreeSet::new();
     let mut duplicate_exact_skipped: usize = 0;
 
@@ -953,7 +958,7 @@ pub fn parse_observations_jsonl(
 
         validate_associations(&obs, line_no, context)?;
 
-        if let Some(existing) = seen_by_id.get(&obs.observation_id) {
+        if let Some((_, existing)) = seen_by_id.get(&obs.observation_id) {
             if existing == &obs {
                 duplicate_exact_skipped = duplicate_exact_skipped.saturating_add(1);
                 continue;
@@ -979,62 +984,59 @@ pub fn parse_observations_jsonl(
             }
         }
 
-        seen_by_id.insert(obs.observation_id.clone(), obs);
+        seen_by_id.insert(obs.observation_id.clone(), (line_no, obs));
     }
 
-    let mut validated: Vec<ValidatedObservation> = Vec::with_capacity(seen_by_id.len());
+    let mut validated = Vec::with_capacity(seen_by_id.len());
     let mut diagnostics: Vec<ObservationDiagnostic> = Vec::new();
     let mut totals = ReportedTokenTotals::default();
 
-    for obs in seen_by_id.into_values() {
+    for (line, obs) in seen_by_id.into_values() {
         let (queue_wait_ms, execution_ms) = inspect_timings(&obs, &mut diagnostics);
         let stale = inspect_staleness(&obs, context, &mut diagnostics);
 
         if let Some(delta) = obs.token_delta {
-            totals.input_tokens = totals
-                .input_tokens
-                .checked_add(delta.input_tokens)
-                .ok_or_else(|| {
-                    ObservationError::InvalidCounter("input_tokens sum overflows u64".to_owned())
+            for (counter, value, name) in [
+                (&mut totals.input_tokens, delta.input_tokens, "input_tokens"),
+                (
+                    &mut totals.cached_input_tokens,
+                    delta.cached_input_tokens,
+                    "cached_input_tokens",
+                ),
+                (
+                    &mut totals.uncached_input_tokens,
+                    delta.uncached_input_tokens(),
+                    "uncached_input_tokens",
+                ),
+                (
+                    &mut totals.output_tokens,
+                    delta.output_tokens,
+                    "output_tokens",
+                ),
+            ] {
+                *counter = counter.checked_add(value).ok_or_else(|| {
+                    ObservationError::InvalidCounter(format!("{name} sum overflows u64"))
                 })?;
-            totals.cached_input_tokens = totals
-                .cached_input_tokens
-                .checked_add(delta.cached_input_tokens)
-                .ok_or_else(|| {
-                    ObservationError::InvalidCounter(
-                        "cached_input_tokens sum overflows u64".to_owned(),
-                    )
-                })?;
-            totals.uncached_input_tokens = totals
-                .uncached_input_tokens
-                .checked_add(delta.uncached_input_tokens())
-                .ok_or_else(|| {
-                    ObservationError::InvalidCounter(
-                        "uncached_input_tokens sum overflows u64".to_owned(),
-                    )
-                })?;
-            totals.output_tokens = totals
-                .output_tokens
-                .checked_add(delta.output_tokens)
-                .ok_or_else(|| {
-                    ObservationError::InvalidCounter("output_tokens sum overflows u64".to_owned())
-                })?;
+            }
             totals.observations_with_tokens = totals.observations_with_tokens.saturating_add(1);
         } else {
             totals.observations_missing_tokens =
                 totals.observations_missing_tokens.saturating_add(1);
         }
 
-        validated.push(ValidatedObservation {
-            observation: obs,
-            stale_for_current_head: stale,
-            queue_wait_ms,
-            execution_ms,
-        });
+        validated.push((
+            ValidatedObservation {
+                observation: obs,
+                stale_for_current_head: stale,
+                queue_wait_ms,
+                execution_ms,
+            },
+            line,
+        ));
     }
 
     // Deterministic order: earliest observed timestamp, then observation_id.
-    validated.sort_by(|a, b| {
+    validated.sort_by(|(a, _), (b, _)| {
         let ts_a = earliest_timestamp(&a.observation);
         let ts_b = earliest_timestamp(&b.observation);
         ts_a.cmp(&ts_b).then_with(|| {
@@ -1044,68 +1046,54 @@ pub fn parse_observations_jsonl(
         })
     });
 
-    Ok(ObservationLoadReport {
-        schema_id: OBSERVATION_SCHEMA_ID.to_owned(),
-        schema_version: OBSERVATION_SCHEMA_VERSION,
+    let (observations, lines) = validated.into_iter().unzip();
+    let report = ObservationLoadReport {
         source_status: ObservationSourceStatus::Loaded,
-        provenance: ObservationProvenance::Reported,
-        creates_native_records: false,
-        observations: validated,
+        observations,
         distinct_task_count: distinct_tasks.len(),
         duplicate_exact_skipped,
         reported_token_totals: totals,
         diagnostics,
-    })
+        ..ObservationLoadReport::not_provided()
+    };
+    Ok((report, lines))
 }
 
-fn validate_associations(
+pub(crate) fn validate_associations(
     obs: &HarnessObservation,
     line: usize,
     context: &ObservationValidationContext,
 ) -> Result<(), ObservationError> {
+    let invalid = |detail| ObservationError::ImpossibleAssociation {
+        line,
+        observation_id: obs.observation_id.clone(),
+        detail,
+    };
     for assoc in &obs.task_attempts {
         if !context.known_tasks.is_empty() && !context.known_tasks.contains(&assoc.task_id) {
-            return Err(ObservationError::ImpossibleAssociation {
-                line,
-                observation_id: obs.observation_id.clone(),
-                detail: format!("unknown task_id {}", assoc.task_id),
-            });
+            return Err(invalid(format!("unknown task_id {}", assoc.task_id)));
         }
-        if let Some(ref claim_id) = assoc.claim_id
-            && !context.known_claims.is_empty()
+        let Some(claim_id) = &assoc.claim_id else {
+            continue;
+        };
+        if context.known_claims.is_empty() {
+            continue;
+        }
+        let Some((task, generation)) = context.known_claims.get(claim_id) else {
+            return Err(invalid(format!("unknown claim_id {claim_id}")));
+        };
+        if task != &assoc.task_id {
+            return Err(invalid(format!(
+                "claim {claim_id} belongs to {task}, not {}",
+                assoc.task_id
+            )));
+        }
+        if let Some(given) = assoc.generation
+            && given != *generation
         {
-            match context.known_claims.get(claim_id) {
-                None => {
-                    return Err(ObservationError::ImpossibleAssociation {
-                        line,
-                        observation_id: obs.observation_id.clone(),
-                        detail: format!("unknown claim_id {claim_id}"),
-                    });
-                }
-                Some((expected_task, expected_gen)) => {
-                    if expected_task != &assoc.task_id {
-                        return Err(ObservationError::ImpossibleAssociation {
-                            line,
-                            observation_id: obs.observation_id.clone(),
-                            detail: format!(
-                                "claim {claim_id} belongs to {expected_task}, not {}",
-                                assoc.task_id
-                            ),
-                        });
-                    }
-                    if let Some(gen_num) = assoc.generation
-                        && gen_num != *expected_gen
-                    {
-                        return Err(ObservationError::ImpossibleAssociation {
-                            line,
-                            observation_id: obs.observation_id.clone(),
-                            detail: format!(
-                                "claim {claim_id} generation {gen_num} disagrees with recorded generation {expected_gen}"
-                            ),
-                        });
-                    }
-                }
-            }
+            return Err(invalid(format!(
+                "claim {claim_id} generation {given} disagrees with recorded generation {generation}"
+            )));
         }
     }
     Ok(())
