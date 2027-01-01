@@ -237,6 +237,31 @@ class UpgradeFleetTest(unittest.TestCase):
         self.assertEqual(res_to["hosts"][0]["steps"][0]["exit_code"], 1)
         self.assertIn("timed out", res_to["hosts"][0]["steps"][0]["stderr"].lower())
 
+    def test_loopback_healthchecks_ignore_ambient_http_proxy(self) -> None:
+        with (
+            install_smoke.local_release_server(self.tmp, _ReleaseAndHealthHandler) as server,
+            install_smoke.local_release_server(self.tmp) as proxy,
+            mock.patch.dict(os.environ, {
+                "HTTP_PROXY": proxy, "http_proxy": proxy, "HOME": str(self.tmp), "PATH": os.environ["PATH"],
+            }, clear=True),
+            mock.patch("urllib.request._opener", None),
+        ):
+            manifest = _synthetic_fleet_manifest()
+            manifest["hosts"][0]["transport"] = "local"
+            for host in manifest["hosts"]:
+                host["healthz_port"] = urlsplit(server).port
+            plan = upgrade_fleet.build_upgrade_plan(manifest, version="v0.2.0")
+            local, remote = [host["steps"][-1] for host in plan["hosts"]]
+            with self.subTest(transport="local"):
+                result = upgrade_fleet._execute_step(local, local=True, timeout_seconds=5)
+                self.assertEqual(result["exit_code"], 0, result)
+                self.assertTrue(json.loads(result["stdout"])["ok"])
+            with self.subTest(transport="ssh"):
+                # Run only the remote health probe against the local fixture.
+                probe = subprocess.run(["sh", "-c", remote["argv"][-1]], capture_output=True, text=True, timeout=10)
+                self.assertEqual(probe.returncode, 0, probe.stderr)
+                self.assertTrue(json.loads(probe.stdout)["ok"])
+
     def test_failed_healthcheck_closes_error_response(self) -> None:
         url = "http://127.0.0.1:8780/api/v2/healthz"
         body = io.BytesIO(b"unavailable")
@@ -246,7 +271,7 @@ class UpgradeFleetTest(unittest.TestCase):
             "name": "maintenance", "os": "linux", "transport": "local",
             "steps": [{"kind": "healthcheck", "url": url}],
         }
-        with mock.patch("urllib.request.urlopen", side_effect=failure):
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=failure):
             report = upgrade_fleet.execute_upgrade_plan({"version": "v0.2.0", "repo": "example/tool", "hosts": [host]})
         result = report["hosts"][0]["steps"][0]
         self.assertEqual(result["exit_code"], 1)

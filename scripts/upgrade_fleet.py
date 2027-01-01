@@ -271,7 +271,7 @@ def _build_host_plan(
         if local:
             steps.append({"kind": "healthcheck", "method": "GET", "url": healthz_url})
         else:
-            check = shell(f"curl -fsS --max-time 5 {shlex.quote(healthz_url)}")
+            check = shell(f"curl -fsS --noproxy 127.0.0.1 --max-time 5 {shlex.quote(healthz_url)}")
             steps.append({"kind": "healthcheck", "url": healthz_url, "argv": check})
 
     return {
@@ -330,11 +330,12 @@ def _execute_step(step: dict[str, Any], *, local: bool, timeout_seconds: int) ->
     if local and step["kind"] == "healthcheck":
         url = step["url"]
         try:
-            with urllib.request.urlopen(url, timeout=5) as response:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(url, timeout=5) as response:
                 status = getattr(response, "status", 200)
                 body = response.read(512).decode("utf-8", errors="replace")
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            # HTTP errors own a response even when urlopen raises before entering the context.
+            # HTTP errors own a response even when open raises before entering the context.
             if isinstance(exc, urllib.error.HTTPError):
                 exc.close()
             return {"kind": "healthcheck", "url": url, "exit_code": 1, "stderr": str(exc)}
