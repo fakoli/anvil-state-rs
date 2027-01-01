@@ -167,7 +167,7 @@ impl ParsedDecimal {
         let explicit_exp: i64 = match exp_part {
             Some(e) => {
                 let parsed: i64 = e.parse().ok()?;
-                if parsed.abs() > MAX_DECIMAL_EXP {
+                if parsed.checked_abs()? > MAX_DECIMAL_EXP {
                     return None;
                 }
                 parsed
@@ -188,7 +188,7 @@ impl ParsedDecimal {
 
         let frac_len = i64::try_from(frac_part.len()).ok()?;
         let exp10 = explicit_exp.checked_sub(frac_len)?;
-        if exp10.abs() > MAX_DECIMAL_EXP.saturating_mul(2) {
+        if exp10.checked_abs()? > MAX_DECIMAL_EXP.saturating_mul(2) {
             return None;
         }
 
@@ -469,9 +469,9 @@ fn check_resolved(
 
     match op {
         PredicateOp::Exists => {
-            if partial_missing {
+            if !complete {
                 return failure(format!(
-                    "path '{path}' missing on one or more list elements"
+                    "path '{path}' missing on one or more list elements or resolved to zero values"
                 ));
             }
         }
