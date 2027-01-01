@@ -176,6 +176,38 @@ fn cargo_repair(mode: &str) {
     );
 }
 
+#[test]
+fn naming_a_node_file_does_not_authorize_a_reviewer_to_edit_it() {
+    let (dir, store) = fixture();
+    let repo = dir.path().join("repo");
+    let task = prepare(&store, &repo, false).remove(0);
+    fs::write(repo.join("probe.mjs"), "export const ready = true;").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "publish probe"]);
+    let (review, workspace) = prepare_review(&store, &repo, &task);
+    let copy = &workspace.copy_dir;
+    fs::write(copy.join("probe.mjs"), "export const ready = false;").unwrap();
+    git(copy, &["commit", "-qam", "modify production probe"]);
+    let report = serde_json::json!({
+        "requirements":[{"req_id":"R001","status":"could_not_tell"}],
+        "findings":[{"title":"Not ready","user_impact":"Unavailable","test_command":"node --test probe.mjs",
+            "test_commit":git(copy, &["rev-parse", "HEAD"])}]
+    });
+    let result = verify_closing_report(
+        &store,
+        &repo,
+        &workspace,
+        &review,
+        &report.to_string(),
+        &Default::default(),
+        &actor(),
+        Timestamp::now(),
+    )
+    .unwrap();
+    assert_eq!(result.findings[0].rejected_non_test_paths, ["probe.mjs"]);
+    assert!(result.findings[0].runs.is_empty());
+}
+
 // The stubs emit runner diagnostics only. The checkout, task, evidence, routing and replay are real.
 #[cfg(unix)]
 #[test]
@@ -199,10 +231,10 @@ fn assertion_identity_survives_confirmation_routing_and_repair() {
             "✓ tests/rows.test.mjs > test_rows 1ms\n Tests 1 passed (1)",
         ),
         (
-            "node --test tests/rows.test.mjs",
-            "tests/rows.test.mjs",
+            "node --test ./probe.mjs",
+            "probe.mjs",
             "test('test_rows', () => {\n  assert.ok(ready())\n  assert.ok(complete())\n})\n",
-            "✖ test_rows (1ms)\nℹ tests 1\nℹ suites 0\nℹ pass 0\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1\n✖ failing tests:\n✖ test_rows (1ms)\n  AssertionError [ERR_ASSERTION]: expected\n    at TestContext.<anonymous> (tests/rows.test.mjs:2:3)",
+            "✖ test_rows (1ms)\nℹ tests 1\nℹ suites 0\nℹ pass 0\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1\n✖ failing tests:\n✖ test_rows (1ms)\n  AssertionError [ERR_ASSERTION]: expected\n    at TestContext.<anonymous> (probe.mjs:2:3)",
             "✔ test_rows (1ms)\nℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1",
         ),
         (
@@ -238,6 +270,10 @@ fn assertion_identity_survives_confirmation_routing_and_repair() {
             fs::write(repo.join(path), source).unwrap();
             git(&repo, &["add", "."]);
             git(&repo, &["commit", "-qm", "test inputs"]);
+            if path == "probe.mjs" {
+                // Both comparison trees must use the exact test delivered with the change.
+                fs::write(repo.join(path), format!("{source}// delivered probe\n")).unwrap();
+            }
             fs::write(repo.join("broken"), "").unwrap();
             git(&repo, &["add", "."]);
             git(&repo, &["commit", "-qm", "break readiness"]);

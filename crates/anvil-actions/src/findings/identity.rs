@@ -1,6 +1,6 @@
 //! Identify a single assertion from the runner's own diagnostics. A summary
 //! counts tests but does not identify which one failed or later passed.
-use super::{CountedFailure, ParsedCountedTestCommand, TestRunnerKind, test_source};
+use super::{CountedFailure, ParsedCountedTestCommand, TestRunnerKind, read_test_source};
 use TestRunnerKind::{CargoNextest, CargoTest, GoTest, NodeTest, Pytest, Vitest};
 use anvil_core::sha256_hex;
 use std::collections::BTreeMap;
@@ -54,7 +54,7 @@ impl Proof {
     pub(super) fn source_unchanged(&self, root: &Path, before: &BTreeMap<String, String>) -> bool {
         before.iter().any(|(path, digest)| {
             self.source == source_key(path, digest)
-                && test_source(root, path).is_some_and(|bytes| sha256_hex(&bytes) == *digest)
+                && read_test_source(root, path).is_some_and(|bytes| sha256_hex(&bytes) == *digest)
         })
     }
 }
@@ -416,7 +416,9 @@ pub(super) fn assertion(
         }
         _ => &file,
     };
-    let bytes = test_source(root, path)?;
+    // A diagnostic cannot nominate a file outside the inputs pinned before execution.
+    sources.get(path)?;
+    let bytes = read_test_source(root, path)?;
     let row = std::str::from_utf8(&bytes)
         .ok()?
         .lines()
@@ -494,11 +496,14 @@ mod tests {
         let file = dir.path().join("test_history.py");
         let report =
             "test_history.py:2: AssertionError\nFAILED test_history.py::probe - assert False";
-        let parse = || assertion(dir.path(), Pytest, report, &BTreeMap::new());
-        std::fs::write(&file, "def probe():\n    assert\tx\n")?;
-        assert!(parse().is_some());
-        std::fs::write(&file, "def probe():\n    assert x; assert\ty\n")?;
-        assert!(parse().is_none());
+        let parse = |source: &str| -> std::io::Result<_> {
+            std::fs::write(&file, source)?;
+            let sources =
+                BTreeMap::from([("test_history.py".into(), sha256_hex(source.as_bytes()))]);
+            Ok(assertion(dir.path(), Pytest, report, &sources))
+        };
+        assert!(parse("def probe():\n    assert\tx\n")?.is_some());
+        assert!(parse("def probe():\n    assert x; assert\ty\n")?.is_none());
         Ok(())
     }
 

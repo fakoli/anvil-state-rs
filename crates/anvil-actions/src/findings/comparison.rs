@@ -161,7 +161,7 @@ impl FindingVerification<'_> {
         .map_err(|_error| "inconclusive, integrated commit unavailable")?;
 
         let (tree, original, baseline) =
-            comparison_tree(self.repo_dir, &control, scope, target, command.runner)?;
+            comparison_tree(self.repo_dir, &control, scope, target, command)?;
         // Use identical metadata and identical paths, with a fresh checkout and
         // empty cache each time. A stale artifact or a property of the original
         // Git history cannot be the only reason the reported test failed.
@@ -241,7 +241,7 @@ fn comparison_tree(
     control: &ClosingReviewWorkspace,
     scope: &ReviewScope,
     target: &str,
-    runner: TestRunnerKind,
+    command: &ParsedCountedTestCommand,
 ) -> Result<(String, String, String), String> {
     let root = &control.copy_dir;
     let git = |args: &[&str]| {
@@ -340,12 +340,12 @@ fn comparison_tree(
         if path.contains(char::REPLACEMENT_CHARACTER) {
             return Err("inconclusive, unsupported test path".into());
         }
-        if runner_setting(runner, path) {
+        if runner_setting(command.runner, path) {
             return Err(format!(
                 "inconclusive, runner settings or harness changed at {path}"
             ));
         }
-        if is_closing_test_path(path) {
+        if is_closing_test_path(path) || command.node_test_files().any(|file| file == path) {
             tests.extend_from_slice(path.as_bytes());
             tests.push(0);
         }
@@ -513,7 +513,8 @@ pub(super) fn check_repair_inputs(
     )?;
     for path in paths.split_terminator('\0') {
         let extension = path.rsplit_once('.').map(|(_, ext)| ext);
-        let helper = is_closing_test_path(path)
+        let selected = command.node_test_files().any(|file| file == path);
+        let helper = (selected || is_closing_test_path(path))
             && match runner {
                 TestRunnerKind::CargoTest | TestRunnerKind::CargoNextest => extension == Some("rs"),
                 TestRunnerKind::Pytest => extension == Some("py"),
@@ -530,10 +531,7 @@ pub(super) fn check_repair_inputs(
             && !path.contains(char::REPLACEMENT_CHARACTER)
             && runner == TestRunnerKind::NodeTest
             && path.contains(".test.")
-            && !command
-                .args
-                .iter()
-                .any(|arg| arg.trim_start_matches("./") == path)
+            && !selected
             && run_closing_git(
                 repo,
                 &[
