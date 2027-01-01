@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -315,11 +316,27 @@ def verify(document):
     return report
 
 
-def unique_fields(pairs):
+def unique_fields(pairs, *, message="Duplicate JSON key"):
     fields = dict(pairs)
     if len(fields) != len(pairs):
-        raise ValueError("Duplicate JSON key")
+        raise ValueError(message)
     return fields
+
+
+def parse_json(text, *, object_pairs_hook=unique_fields, nonfinite="Nonfinite number"):
+    """Reject duplicate fields and all nonfinite values, including exponent overflow."""
+    def finite_number(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(f"{nonfinite} {value}")
+        return number
+
+    return json.loads(text, object_pairs_hook=object_pairs_hook,
+                      parse_float=finite_number, parse_constant=finite_number)
+
+
+def read_json(path, *, object_pairs_hook=unique_fields):
+    return parse_json(path.read_text(encoding="utf-8"), object_pairs_hook=object_pairs_hook)
 
 
 def main():
@@ -335,7 +352,7 @@ def main():
         collect_local(directory)
         result = local_report(load_local(directory))
     else:
-        document = json.loads((args.check or BASELINE).read_text(), object_pairs_hook=unique_fields)
+        document = read_json(args.check or BASELINE)
         result = dict(baseline_id=BASELINE_ID, **verify(document))
         if args.jobs:
             result = {job["job_id"]: job_report(job) for job in document["evidence"]["jobs"]}

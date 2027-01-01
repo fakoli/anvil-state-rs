@@ -61,7 +61,7 @@ def schedule():
 
 
 def reference():
-    document = json.loads(worktrees.REPORT.read_text(), object_pairs_hook=run.unique_fields)
+    document = run.read_json(worktrees.REPORT)
     worktrees.verify(document)
     checks = document["evidence"]["samples"][0]["checks"]
     return document["evidence"]["settings"], {row["kind"]: row for row in checks}
@@ -359,7 +359,7 @@ def main():
     if args.collect:
         summary = summarize(collect(args.collect.resolve()))
     else:
-        summary = verify(json.loads(args.check.read_text(), object_pairs_hook=run.unique_fields))
+        summary = verify(run.read_json(args.check))
     print(json.dumps(summary, indent=2))
 
 

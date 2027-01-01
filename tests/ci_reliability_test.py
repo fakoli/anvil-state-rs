@@ -19,58 +19,49 @@ if str(SCRIPTS_DIR) not in sys.path:
 import ci_reliability  # noqa: E402
 
 
-def _make_job(
-    *,
-    run_id: int = 1000,
-    attempt: int = 1,
-    job_id: int = 1,
-    job_name: str = "macos-test",
-    os_name: str = "macos",
-    head_sha: str = "a" * 40,
-    conclusion: str = "success",
-    started_at: str = "2026-12-20T10:00:00Z",
-    completed_at: str = "2026-12-20T10:05:00Z",
-    queued_at: str = "2026-12-20T09:59:55Z",
-    source_kind: str = "ci",
-    checked_tests: list[str] | None = None,
-    skipped_tests: list[str] | None = None,
-    inventory_count: int | None = 949,
-    inventory_sha256: str | None = "28c1e30068b5f576732ca4b484a01c123cc109dbf0749cfe5dad670e915b0360",
-    log_sha256: str | None = None,
-    attempt_created_at: str | None = None,
-    steps: list[dict[str, str]] | None = None,
-    critical_phase: str | None = None,
-) -> dict[str, object]:
-    record: dict[str, object] = {
-        "run_id": run_id,
-        "attempt": attempt,
-        "job_id": job_id,
-        "job_name": job_name,
-        "os": os_name,
-        "head_sha": head_sha,
-        "conclusion": conclusion,
-        "queued_at": queued_at,
-        "started_at": started_at,
-        "completed_at": completed_at,
-        "source_kind": source_kind,
-        "checked_tests": (
-            checked_tests
-            if checked_tests is not None
-            else ["server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling"]
-        ),
-        "skipped_tests": skipped_tests or [],
-        "inventory_count": inventory_count,
-        "inventory_sha256": inventory_sha256,
+AFFECTED_TEST = "server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling"
+
+
+def _make_job(**overrides) -> dict[str, object]:
+    return {
+        "run_id": 1000,
+        "attempt": 1,
+        "job_id": 1,
+        "job_name": "macos-test",
+        "os": "macos",
+        "head_sha": "a" * 40,
+        "conclusion": "success",
+        "queued_at": "2026-12-20T09:59:55Z",
+        "started_at": "2026-12-20T10:00:00Z",
+        "completed_at": "2026-12-20T10:05:00Z",
+        "source_kind": "ci",
+        "checked_tests": [AFFECTED_TEST],
+        "skipped_tests": [],
+        "inventory_count": 949,
+        "inventory_sha256": "28c1e30068b5f576732ca4b484a01c123cc109dbf0749cfe5dad670e915b0360",
+        **overrides,
     }
-    if log_sha256 is not None:
-        record["log_sha256"] = log_sha256
-    if attempt_created_at is not None:
-        record["attempt_created_at"] = attempt_created_at
-    if steps is not None:
-        record["steps"] = steps
-    if critical_phase is not None:
-        record["critical_phase"] = critical_phase
-    return record
+
+
+def _five_clean_jobs(head: str, *, os_name: str = "macos", test: str = AFFECTED_TEST):
+    return [
+        _make_job(
+            run_id=5000 + i,
+            job_id=6000 + i,
+            os=os_name,
+            job_name=f"{os_name}-test",
+            head_sha=head,
+            source_kind="ci" if i == 0 else "local_repeat",
+            checked_tests=[test],
+            started_at=f"2026-12-20T1{i}:00:00Z",
+            completed_at=f"2026-12-20T1{i}:05:00Z",
+        )
+        for i in range(5)
+    ]
+
+
+def _observations(records):
+    return ci_reliability.normalize_custom_observations(records, source_label="synthetic.json")
 
 
 class DefaultOfflineReportTests(unittest.TestCase):
@@ -105,10 +96,7 @@ class DefaultOfflineReportTests(unittest.TestCase):
         self.assertEqual(macos_fail["os"], "macos")
         self.assertEqual(macos_fail["critical_phase"], "command")
         self.assertEqual(macos_fail["failed_step"], "Run workspace tests (debug)")
-        self.assertEqual(
-            macos_fail["checked_tests"]["failed_cases"],
-            ["server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling"],
-        )
+        self.assertEqual(macos_fail["checked_tests"]["failed_cases"], [AFFECTED_TEST])
         self.assertEqual(macos_fail["retry_job_ids"], [155910523388])
         self.assertEqual(macos_fail["retry_outcomes"][0]["conclusion"], "success")
         self.assertEqual(macos_fail["retry_outcomes"][0]["attempt"], 2)
@@ -132,67 +120,26 @@ class DefaultOfflineReportTests(unittest.TestCase):
 class CarriedAndRetryAccountingTests(unittest.TestCase):
     def test_carried_result_counted_once_and_retains_failure_and_retry(self) -> None:
         head = "b" * 40
-        records = [
-            # Attempt 1: linux check passes, macos-test fails.
-            _make_job(
-                run_id=9001,
-                attempt=1,
-                job_id=1001,
-                job_name="check",
-                os_name="linux",
-                head_sha=head,
-                conclusion="success",
-                started_at="2026-12-20T18:52:16Z",
-                completed_at="2026-12-20T18:58:24Z",
-                log_sha256="1" * 64,
-                inventory_count=952,
-            ),
-            _make_job(
-                run_id=9001,
-                attempt=1,
-                job_id=1002,
-                job_name="macos-test",
-                os_name="macos",
-                head_sha=head,
-                conclusion="failure",
-                started_at="2026-12-20T18:51:57Z",
-                completed_at="2026-12-20T18:58:05Z",
-                log_sha256="2" * 64,
-                inventory_count=941,
-                steps=[{"name": "Run workspace tests (debug)", "conclusion": "failure"}],
-            ),
-            # Attempt 2: GitHub carries check with a fresh job_id; macos-test actually reruns.
-            _make_job(
-                run_id=9001,
-                attempt=2,
-                job_id=2001,
-                job_name="check",
-                os_name="linux",
-                head_sha=head,
-                conclusion="success",
-                started_at="2026-12-20T18:52:16Z",
-                completed_at="2026-12-20T18:58:24Z",
-                attempt_created_at="2026-12-20T19:18:17Z",
-                log_sha256="1" * 64,
-                inventory_count=952,
-            ),
-            _make_job(
-                run_id=9001,
-                attempt=2,
-                job_id=2002,
-                job_name="macos-test",
-                os_name="macos",
-                head_sha=head,
-                conclusion="success",
-                started_at="2026-12-20T19:18:20Z",
-                completed_at="2026-12-20T19:26:38Z",
-                attempt_created_at="2026-12-20T19:18:17Z",
-                log_sha256="3" * 64,
-                inventory_count=949,
-            ),
-        ]
-        obs = ci_reliability.normalize_custom_observations(records, source_label="synthetic.json")
-        report = ci_reliability.summarize_observations(obs)
+        linux = _make_job(
+            run_id=9001, head_sha=head, job_id=1001, job_name="check", os="linux",
+            started_at="2026-12-20T18:52:16Z", completed_at="2026-12-20T18:58:24Z",
+            log_sha256="1" * 64, inventory_count=952,
+        )
+        failed = _make_job(
+            run_id=9001, head_sha=head, job_id=1002, conclusion="failure",
+            started_at="2026-12-20T18:51:57Z", completed_at="2026-12-20T18:58:05Z",
+            log_sha256="2" * 64, inventory_count=941,
+            steps=[{"name": "Run workspace tests (debug)", "conclusion": "failure"}],
+        )
+        # GitHub assigns new IDs to both jobs but reruns only the failed macOS job.
+        second = dict(attempt=2, attempt_created_at="2026-12-20T19:18:17Z")
+        carried = dict(linux, **second, job_id=2001)
+        retry = _make_job(
+            run_id=9001, head_sha=head, job_id=2002, **second,
+            started_at="2026-12-20T19:18:20Z", completed_at="2026-12-20T19:26:38Z",
+            log_sha256="3" * 64,
+        )
+        report = ci_reliability.summarize_observations(_observations([linux, failed, carried, retry]))
 
         linux_group = report["by_head_os"][f"{head}:linux"]
         self.assertEqual(linux_group["first_attempt_passes"], 1)
@@ -218,63 +165,69 @@ class CarriedAndRetryAccountingTests(unittest.TestCase):
         self.assertEqual(report["original_failures"][0]["retry_job_ids"], [2002])
 
     def test_overlapping_non_carried_retry_fails_closed(self) -> None:
-        head = "c" * 40
-        records = [
-            _make_job(
-                run_id=9002,
-                attempt=1,
-                job_id=3001,
-                head_sha=head,
-                conclusion="failure",
-                started_at="2026-12-20T18:51:57Z",
-                completed_at="2026-12-20T18:58:05Z",
-                log_sha256="a" * 64,
-            ),
-            _make_job(
-                run_id=9002,
-                attempt=2,
-                job_id=3002,
-                head_sha=head,
-                conclusion="success",
-                started_at="2026-12-20T18:55:00Z",
-                completed_at="2026-12-20T19:00:00Z",
-                log_sha256="b" * 64,
-            ),
-        ]
-        obs = ci_reliability.normalize_custom_observations(records, source_label="bad-retry.json")
+        original = _make_job(
+            run_id=9002, job_id=3001, head_sha="c" * 40, conclusion="failure",
+            started_at="2026-12-20T18:51:57Z", completed_at="2026-12-20T18:58:05Z",
+            log_sha256="a" * 64,
+        )
+        retry = dict(
+            original, job_id=3002, attempt=2, conclusion="success",
+            started_at="2026-12-20T18:55:00Z", completed_at="2026-12-20T19:00:00Z",
+            log_sha256="b" * 64,
+        )
         with self.assertRaisesRegex(ValueError, "started before previous attempt"):
-            ci_reliability.reconcile_attempts(obs)
+            ci_reliability.reconcile_attempts(_observations([original, retry]))
 
     def test_unknown_carried_from_job_id_fails_closed(self) -> None:
-        head = "c" * 40
-        records = [
-            _make_job(
-                run_id=9003,
-                attempt=1,
-                job_id=4001,
-                head_sha=head,
-                conclusion="success",
-                started_at="2026-12-20T18:51:57Z",
-                completed_at="2026-12-20T18:58:05Z",
-                log_sha256="a" * 64,
-            ),
-            {
-                **_make_job(
-                    run_id=9003,
-                    attempt=2,
-                    job_id=4002,
-                    head_sha=head,
-                    conclusion="success",
-                    started_at="2026-12-20T18:51:57Z",
-                    completed_at="2026-12-20T18:58:05Z",
-                    log_sha256="a" * 64,
-                ),
-                "carried_from_job_id": 999999,
-            },
-        ]
-        obs = ci_reliability.normalize_custom_observations(records, source_label="bad-carried.json")
-        with self.assertRaisesRegex(ValueError, "unknown carried_from_job_id=999999"):
-            ci_reliability.reconcile_attempts(obs)
+        original = _make_job(
+            run_id=9003, job_id=4001, head_sha="c" * 40,
+            started_at="2026-12-20T18:51:57Z", completed_at="2026-12-20T18:58:05Z",
+            log_sha256="a" * 64,
+        )
+        claimed = dict(original, job_id=4002, attempt=2, carried_from_job_id=999999)
+        for prior in ([original], []):
+            with self.subTest(prior=bool(prior)):
+                with self.assertRaisesRegex(ValueError, "unknown carried_from_job_id=999999"):
+                    ci_reliability.reconcile_attempts(_observations([*prior, claimed]))
+
+    def test_carried_results_match_each_documented_source_of_evidence(self) -> None:
+        original = _make_job(log_sha256="b" * 64)
+        retry = _make_job(
+            job_id=2, attempt=2,
+            started_at="2026-12-20T11:00:00Z", completed_at="2026-12-20T11:05:00Z",
+        )
+        for evidence in (
+            {"carried": True},
+            {"carried_from_job_id": 1},
+            {"log_sha256": original["log_sha256"]},
+            {"started_at": original["started_at"], "completed_at": original["completed_at"]},
+            {"attempt_created_at": "2026-12-20T12:00:00Z"},
+        ):
+            with self.subTest(evidence=evidence):
+                observations = _observations([original, {**retry, **evidence}])
+                first, carried = ci_reliability.reconcile_attempts(observations)
+                self.assertEqual(first["retry_job_ids"], [])
+                self.assertEqual(carried["carried_from_job_id"], 1)
+                self.assertEqual(carried["counted_elapsed_ms"], 0)
+
+    def test_carried_result_needs_an_earlier_attempt_on_the_same_head(self) -> None:
+        original = _make_job(job_id=1)
+        for changes in (
+            {"attempt": 1, "carried": True},
+            {"attempt": 2, "carried": True, "run_id": 1010},
+            {"attempt": 2, "carried_from_job_id": 1, "head_sha": "f" * 40},
+        ):
+            with self.subTest(**changes), self.assertRaisesRegex(ValueError, "carried"):
+                claimed = _make_job(job_id=2, **changes)
+                ci_reliability.reconcile_attempts(_observations([original, claimed]))
+
+    def test_log_match_on_another_head_cannot_remove_executed_cost(self) -> None:
+        original = _make_job(job_id=1, log_sha256="a" * 64)
+        other = dict(original, job_id=2, head_sha="f" * 40, attempt=2)
+        _, executed = ci_reliability.reconcile_attempts(_observations([original, other]))
+        self.assertFalse(executed["carried"])
+        self.assertIsNone(executed["retry_of_job_id"])
+        self.assertEqual(executed["counted_elapsed_ms"], 300000)
 
 
 class FailurePhaseClassificationTests(unittest.TestCase):
@@ -316,187 +269,94 @@ class FailurePhaseClassificationTests(unittest.TestCase):
 
 
 class CleanWindowQualificationTests(unittest.TestCase):
-    def _five_clean_jobs(self, head: str, os_name: str = "macos") -> list[dict[str, object]]:
-        return [
-            _make_job(
-                run_id=5000 + i,
-                attempt=1,
-                job_id=6000 + i,
-                os_name=os_name,
-                head_sha=head,
-                source_kind="ci" if i == 0 else "local_repeat",
-                started_at=f"2026-12-20T1{i}:00:00Z",
-                completed_at=f"2026-12-20T1{i}:05:00Z",
-            )
-            for i in range(5)
-        ]
+    def _window(self, head, jobs, **options):
+        return ci_reliability.evaluate_clean_window(
+            _observations(jobs), target_head_sha=head, target_os="macos",
+            required_tests=[AFFECTED_TEST], **options,
+        )
 
     def test_clean_five_run_window_with_ordinary_ci_still_never_proves_fix(self) -> None:
         head = "d" * 40
-        obs = ci_reliability.normalize_custom_observations(self._five_clean_jobs(head), source_label="window.json")
-        res = ci_reliability.evaluate_clean_window(
-            obs,
-            target_head_sha=head,
-            target_os="macos",
-            required_tests=["server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling"],
-            min_consecutive=5,
-            require_ordinary_ci=True,
-        )
-        self.assertEqual(res["status"], "clean")
-        self.assertFalse(res["proves_fix"])
-        self.assertEqual(res["regression_status"], "unresolved_observation")
-        self.assertEqual(res["disqualifiers"], [])
-        self.assertEqual(res["eligible_first_attempt_count"], 5)
-
-        res_reproduced = ci_reliability.evaluate_clean_window(
-            obs,
-            target_head_sha=head,
-            target_os="macos",
-            required_tests=["server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling"],
-            regression_reproduced=True,
-        )
-        self.assertEqual(res_reproduced["regression_status"], "reproduced_before_fix")
-        self.assertFalse(res_reproduced["proves_fix"])
+        jobs = _five_clean_jobs(head)
+        for reproduced, expected in ((False, "unresolved_observation"), (True, "reproduced_before_fix")):
+            with self.subTest(reproduced=reproduced):
+                window = self._window(
+                    head, jobs, min_consecutive=5, require_ordinary_ci=True,
+                    regression_reproduced=reproduced,
+                )
+                self.assertEqual(window["status"], "clean")
+                self.assertFalse(window["proves_fix"])
+                self.assertEqual(window["regression_status"], expected)
+                self.assertEqual(window["disqualifiers"], [])
+                self.assertEqual(window["eligible_first_attempt_count"], 5)
 
     def test_all_disqualifiers_block_clean_window(self) -> None:
         head = "e" * 40
-        other_head = "f" * 40
-        target_test = "server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling"
 
-        # 1. Empty input
-        empty_res = ci_reliability.evaluate_clean_window([], target_head_sha=head, target_os="macos")
-        self.assertEqual(empty_res["status"], "not_clean")
-        self.assertIn("empty", empty_res["disqualifiers"])
+        def rejected(jobs, *reasons, **options):
+            window = self._window(head, jobs, **options)
+            self.assertEqual(window["status"], "not_clean")
+            for reason in reasons:
+                self.assertIn(reason, window["disqualifiers"])
+            return window
 
-        # 2. Shorter than proposed window (4 < 5)
-        short_jobs = self._five_clean_jobs(head)[:4]
-        short_res = ci_reliability.evaluate_clean_window(
-            ci_reliability.normalize_custom_observations(short_jobs, source_label="short.json"),
-            target_head_sha=head,
-            target_os="macos",
-            required_tests=[target_test],
-        )
-        self.assertEqual(short_res["status"], "not_clean")
-        self.assertIn("shorter_than_window", short_res["disqualifiers"])
+        rejected([], "empty")
+        rejected(_five_clean_jobs(head)[:4], "shorter_than_window")
+        for index, change, reason in (
+            (2, {"conclusion": "cancelled"}, "cancelled"),
+            (1, {"conclusion": "skipped"}, "skipped"),
+            (3, {"checked_tests": [], "inventory_count": 0}, "empty"),
+            (4, {"head_sha": "f" * 40}, "other_revision"),
+            (4, {"os": "linux"}, "other_os"),
+            (0, {"checked_tests": ["some_other_test"]}, "missing_affected_test"),
+            (1, {"skipped_tests": [AFFECTED_TEST]}, "skipped"),
+        ):
+            with self.subTest(change=change):
+                jobs = _five_clean_jobs(head)
+                jobs[index].update(change)
+                rejected(jobs, reason, "shorter_than_window")
 
-        # 3. Cancelled job
-        cancelled = self._five_clean_jobs(head)
-        cancelled[2]["conclusion"] = "cancelled"
-        cancel_res = ci_reliability.evaluate_clean_window(
-            ci_reliability.normalize_custom_observations(cancelled, source_label="cancel.json"),
-            target_head_sha=head,
-            target_os="macos",
-            required_tests=[target_test],
-        )
-        self.assertEqual(cancel_res["status"], "not_clean")
-        self.assertIn("cancelled", cancel_res["disqualifiers"])
+        for expected in ({"expected_inventory_count": 950}, {"expected_inventory_sha256": "0" * 64}):
+            with self.subTest(**expected):
+                rejected(_five_clean_jobs(head), "missing_affected_test", **expected)
 
-        # 4. Skipped job and skipped required test
-        skipped = self._five_clean_jobs(head)
-        skipped[1]["conclusion"] = "skipped"
-        skip_res = ci_reliability.evaluate_clean_window(
-            ci_reliability.normalize_custom_observations(skipped, source_label="skip.json"),
-            target_head_sha=head,
-            target_os="macos",
-            required_tests=[target_test],
-        )
-        self.assertEqual(skip_res["status"], "not_clean")
-        self.assertIn("skipped", skip_res["disqualifiers"])
+        local_only = [dict(job, source_kind="local_repeat") for job in _five_clean_jobs(head)]
+        rejected(local_only, "missing_ordinary_ci", require_ordinary_ci=True)
 
-        # 5. Empty job (zero tests ran)
-        zero_tests = self._five_clean_jobs(head)
-        zero_tests[3]["checked_tests"] = []
-        zero_tests[3]["inventory_count"] = 0
-        zero_res = ci_reliability.evaluate_clean_window(
-            ci_reliability.normalize_custom_observations(zero_tests, source_label="zero.json"),
-            target_head_sha=head,
-            target_os="macos",
-            required_tests=[target_test],
-        )
-        self.assertEqual(zero_res["status"], "not_clean")
-        self.assertIn("empty", zero_res["disqualifiers"])
-
-        # 6. Another revision cannot fill the window
-        mixed_rev = self._five_clean_jobs(head)
-        mixed_rev[4]["head_sha"] = other_head
-        rev_res = ci_reliability.evaluate_clean_window(
-            ci_reliability.normalize_custom_observations(mixed_rev, source_label="rev.json"),
-            target_head_sha=head,
-            target_os="macos",
-            required_tests=[target_test],
-        )
-        self.assertEqual(rev_res["status"], "not_clean")
-        self.assertIn("other_revision", rev_res["disqualifiers"])
-        self.assertIn("shorter_than_window", rev_res["disqualifiers"])
-
-        # 7. Another OS cannot fill the window
-        mixed_os = self._five_clean_jobs(head)
-        mixed_os[4]["os"] = "linux"
-        os_res = ci_reliability.evaluate_clean_window(
-            ci_reliability.normalize_custom_observations(mixed_os, source_label="os.json"),
-            target_head_sha=head,
-            target_os="macos",
-            required_tests=[target_test],
-        )
-        self.assertEqual(os_res["status"], "not_clean")
-        self.assertIn("other_os", os_res["disqualifiers"])
-        self.assertIn("shorter_than_window", os_res["disqualifiers"])
-
-        # 8. Missing affected test
-        missing_test = self._five_clean_jobs(head)
-        missing_test[0]["checked_tests"] = ["some_other_test"]
-        miss_res = ci_reliability.evaluate_clean_window(
-            ci_reliability.normalize_custom_observations(missing_test, source_label="miss.json"),
-            target_head_sha=head,
-            target_os="macos",
-            required_tests=[target_test],
-        )
-        self.assertEqual(miss_res["status"], "not_clean")
-        self.assertIn("missing_affected_test", miss_res["disqualifiers"])
-
-        # 9. Successful retry NEVER replaces a failed first attempt
-        retried = self._five_clean_jobs(head)
+        # A successful retry cannot replace a failed first attempt.
+        retried = _five_clean_jobs(head)
         retried[2]["conclusion"] = "failure"
-        retried.append(
-            _make_job(
-                run_id=5002,
-                attempt=2,
-                job_id=7002,
-                os_name="macos",
-                head_sha=head,
-                conclusion="success",
-                started_at="2026-12-20T12:10:00Z",
-                completed_at="2026-12-20T12:15:00Z",
-                log_sha256="9" * 64,
-            )
-        )
-        retry_res = ci_reliability.evaluate_clean_window(
-            ci_reliability.normalize_custom_observations(retried, source_label="retry.json"),
-            target_head_sha=head,
-            target_os="macos",
-            required_tests=[target_test],
-        )
-        self.assertEqual(retry_res["status"], "not_clean")
-        self.assertIn("first_attempt_failure", retry_res["disqualifiers"])
-        self.assertEqual(retry_res["first_attempt_failure_count"], 1)
-        self.assertEqual(retry_res["retry_count"], 1)
-
-        # 10. Missing ordinary CI job
-        local_only = self._five_clean_jobs(head)
-        for job in local_only:
-            job["source_kind"] = "local_repeat"
-        no_ci_res = ci_reliability.evaluate_clean_window(
-            ci_reliability.normalize_custom_observations(local_only, source_label="local.json"),
-            target_head_sha=head,
-            target_os="macos",
-            required_tests=[target_test],
-            require_ordinary_ci=True,
-        )
-        self.assertEqual(no_ci_res["status"], "not_clean")
-        self.assertIn("missing_ordinary_ci", no_ci_res["disqualifiers"])
+        retried.append(_make_job(
+            run_id=5002, attempt=2, job_id=7002, head_sha=head,
+            started_at="2026-12-20T12:10:00Z", completed_at="2026-12-20T12:15:00Z",
+            log_sha256="9" * 64,
+        ))
+        window = rejected(retried, "first_attempt_failure")
+        self.assertEqual(window["first_attempt_failure_count"], 1)
+        self.assertEqual(window["retry_count"], 1)
 
 
 class InventoryRedactionAndCliTests(unittest.TestCase):
+    def test_scalar_list_and_nested_inventory_fields_keep_their_precedence(self) -> None:
+        job = _make_job(failed_cases=["failed"], skipped_tests=["skip"])
+        nested = {
+            "checked_test_names": [AFFECTED_TEST, AFFECTED_TEST],
+            "inventory_count": 949,
+            "inventory_sha256": job["inventory_sha256"],
+        }
+        overrides = dict(job, inventory_count=0, inventory_sha256="different", checked_tests=nested)
+        flat, wrapped = _observations([job, overrides])
+        self.assertEqual(flat["checked_tests"], wrapped["checked_tests"])
+        self.assertEqual(wrapped["checked_tests"]["failed_cases"], ["failed"])
+        self.assertEqual(wrapped["checked_tests"]["skipped_test_names"], ["skip"])
+
+        del job["inventory_count"]
+        del job["inventory_sha256"]
+        implicit, aliased = _observations([job, dict(job, result_lines=42, result_sha256="alias")])
+        self.assertEqual(implicit["checked_tests"]["inventory_count"], 1)
+        self.assertEqual(aliased["checked_tests"]["inventory_count"], 42)
+        self.assertEqual(aliased["checked_tests"]["inventory_sha256"], "alias")
+
     def test_inventory_extraction_matches_t001_rules(self) -> None:
         sample_log = "\n".join(
             [
@@ -526,63 +386,34 @@ class InventoryRedactionAndCliTests(unittest.TestCase):
         self.assertIn("example.test", scrubbed)
 
     def test_strict_json_rejects_duplicate_keys_and_nonfinite_numbers(self) -> None:
-        for bad in ('{"a": 1, "a": 2}', '{"x": NaN}', '{"x": Infinity}'):
-            with self.assertRaises(ValueError):
+        for bad in ('{"a": 1, "a": 2}', '{"x": NaN}', '{"x": Infinity}', '{"x": 1e999}', '{"x": -1e999}'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
                 ci_reliability.parse_json_strict(bad)
 
     def test_cli_parse_log_and_custom_input_window(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            log_file = tmp_path / "private.log"
-            log_file.write_text("2026-12-20T10:00:01Z test demo::case ... ok\n", encoding="utf-8")
+        def run(*args):
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(ci_reliability.main(list(args)), 0)
+            return json.loads(stdout.getvalue())
 
-            stdout = io.StringIO()
-            with contextlib.redirect_stdout(stdout):
-                rc = ci_reliability.main(["--parse-log", str(log_file)])
-            self.assertEqual(rc, 0)
-            parsed = json.loads(stdout.getvalue())
-            self.assertEqual(parsed["inventory_count"], 1)
-            self.assertNotIn("2026-12-20T10:00:01Z", stdout.getvalue())
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log_file = directory / "private.log"
+        log_file.write_text("2026-12-20T10:00:01Z test demo::case ... ok\n", encoding="utf-8")
+        parsed = run("--parse-log", str(log_file))
+        self.assertEqual(parsed["inventory_count"], 1)
+        self.assertNotIn("2026-12-20T10:00:01Z", json.dumps(parsed))
 
-            head = "1" * 40
-            jobs_file = tmp_path / "jobs.json"
-            jobs_file.write_text(
-                json.dumps(
-                    {
-                        "jobs": [
-                            _make_job(
-                                run_id=8000 + i,
-                                attempt=1,
-                                job_id=8100 + i,
-                                os_name="windows",
-                                head_sha=head,
-                                source_kind="ci" if i == 0 else "local_repeat",
-                                checked_tests=["win_proc_cleanup"],
-                            )
-                            for i in range(5)
-                        ]
-                    }
-                ),
-                encoding="utf-8",
-            )
-            stdout = io.StringIO()
-            with contextlib.redirect_stdout(stdout):
-                rc = ci_reliability.main(
-                    [
-                        "--input",
-                        str(jobs_file),
-                        "--window-head",
-                        head,
-                        "--window-os",
-                        "windows",
-                        "--require-test",
-                        "win_proc_cleanup",
-                    ]
-                )
-            self.assertEqual(rc, 0)
-            window = json.loads(stdout.getvalue())
-            self.assertEqual(window["status"], "clean")
-            self.assertFalse(window["proves_fix"])
+        head = "1" * 40
+        jobs_file = directory / "jobs.json"
+        jobs = _five_clean_jobs(head, os_name="windows", test="win_proc_cleanup")
+        jobs_file.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+        options = ["--window-head", head, "--window-os", "windows", "--require-test", "win_proc_cleanup"]
+        window = run("--input", str(jobs_file), *options)
+        self.assertEqual(window["status"], "clean")
+        self.assertFalse(window["proves_fix"])
+        self.assertEqual(run(*options)["status"], "not_clean")
+        with self.assertRaisesRegex(ValueError, "must be provided together"):
+            run("--input", str(jobs_file), "--window-head", head)
 
 
 class LinuxReleaseSloRunnerTests(unittest.TestCase):

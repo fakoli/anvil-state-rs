@@ -12,11 +12,12 @@ BASE = Path(__file__).resolve().parents[1] / "benchmarks" / "build_verification"
 sys.path.insert(0, str(BASE))
 sys.dont_write_bytecode = True
 import worktrees
+from run import read_json
 
 
 class WorktreeTests(unittest.TestCase):
     def setUp(self):
-        self.document = json.loads((BASE / "worktrees.json").read_text())
+        self.document = read_json(worktrees.REPORT)
         self.evidence = self.document["evidence"]
         self.rows = self.evidence["samples"][0]["checks"]
 
