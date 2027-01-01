@@ -1880,17 +1880,17 @@ fn serve_cli_tdd_t009_deploy_templates_and_web_setup_docs_hygiene_and_cli_parity
         .and_then(Path::parent)
         .expect("workspace root");
 
-    let systemd_path = repo_root.join("deploy/systemd/anvil-web.service");
-    let launchd_path = repo_root.join("deploy/launchd/dev.anvil.web.plist");
-    let windows_path = repo_root.join("deploy/windows/anvil-web-task.xml");
-    let doc_path = repo_root.join("docs/web-setup.md");
+    let systemd_path = "deploy/systemd/anvil-web.service";
+    let launchd_path = "deploy/launchd/dev.anvil.web.plist";
+    let doc_path = "docs/web-setup.md";
+    let read = |path: &str| {
+        fs::read_to_string(repo_root.join(path)).unwrap_or_else(|err| panic!("read {path}: {err}"))
+    };
+    let systemd = read(systemd_path);
+    let launchd = read(launchd_path);
+    let doc = read(doc_path);
 
-    let systemd = fs::read_to_string(&systemd_path).expect("read systemd template");
-    let launchd = fs::read_to_string(&launchd_path).expect("read launchd plist template");
-    let windows = fs::read_to_string(&windows_path).expect("read windows task XML template");
-    let doc = fs::read_to_string(&doc_path).expect("read docs/web-setup.md");
-
-    // 1. Strict public-safe hygiene across all four T009 artifacts.
+    // 1. Keep both native services and their setup guide public-safe.
     let forbidden_markers = [
         "/home/",
         "/Users/",
@@ -1909,10 +1909,9 @@ fn serve_cli_tdd_t009_deploy_templates_and_web_setup_docs_hygiene_and_cli_parity
         "/tmp/",
     ];
     for (name, content) in [
-        ("deploy/systemd/anvil-web.service", systemd.as_str()),
-        ("deploy/launchd/dev.anvil.web.plist", launchd.as_str()),
-        ("deploy/windows/anvil-web-task.xml", windows.as_str()),
-        ("docs/web-setup.md", doc.as_str()),
+        (systemd_path, &systemd),
+        (launchd_path, &launchd),
+        (doc_path, &doc),
     ] {
         for bad in forbidden_markers {
             assert!(
@@ -1930,16 +1929,18 @@ fn serve_cli_tdd_t009_deploy_templates_and_web_setup_docs_hygiene_and_cli_parity
         "MemoryMax=512M",
         "TasksMax=64",
         "KillSignal=SIGTERM",
-        "anvil-rs web --host 127.0.0.1 --port 8780",
+        "TimeoutStopSec=15",
+        "ExecStart=%h/.local/bin/anvil-rs web --host 127.0.0.1 --port 8780",
     ] {
         assert!(
-            systemd.contains(required),
+            systemd.lines().any(|line| line == required),
             "systemd template missing required directive {required:?}"
         );
     }
 
     for required in [
         "<string>dev.anvil.web</string>",
+        "<string>/usr/local/bin/anvil-rs</string>",
         "<string>web</string>",
         "<string>--host</string>",
         "<string>127.0.0.1</string>",
@@ -1956,17 +1957,23 @@ fn serve_cli_tdd_t009_deploy_templates_and_web_setup_docs_hygiene_and_cli_parity
         );
     }
 
+    assert!(!launchd.contains("<string>--allow-writes</string>"));
+
     for required in [
-        "xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"",
-        "anvil-rs.exe",
-        "<Arguments>web --host 127.0.0.1 --port 8780</Arguments>",
-        "<WorkingDirectory>%SystemDrive%\\</WorkingDirectory>",
-        "<RunLevel>LeastPrivilege</RunLevel>",
-        "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+        systemd_path,
+        "systemctl --user enable --now anvil-web.service",
+        launchd_path,
+        "launchctl bootstrap",
+        "### Windows (Linux container)",
+        "docker compose -f deploy/compose.yml ps",
+        "](container-deployment.md)",
     ] {
+        assert!(doc.contains(required), "{doc_path} missing {required:?}");
+    }
+    for obsolete in ["schtasks", "anvil-rs.exe", "deploy/windows/"] {
         assert!(
-            windows.contains(required),
-            "windows task XML missing required element {required:?}"
+            !doc.contains(obsolete),
+            "{doc_path} still lists {obsolete:?}"
         );
     }
 
