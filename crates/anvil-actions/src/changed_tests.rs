@@ -652,9 +652,10 @@ fn find_cfg_test_spans(source: &str) -> Vec<(usize, usize)> {
         for (line, token) in tokens.by_ref() {
             end = line;
             match token {
-                "{" => depth += 1,
-                "}" if depth > 1 => depth -= 1,
-                "}" => break,
+                // A semicolon in an array type is part of the signature.
+                "{" | "[" | "(" => depth += 1,
+                "}" if depth <= 1 => break,
+                "}" | "]" | ")" if depth > 0 => depth -= 1,
                 ";" if depth == 0 => break,
                 _ => {}
             }

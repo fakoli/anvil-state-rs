@@ -180,6 +180,10 @@ fn removed_inline_tests_and_diff_content_are_distinct_from_production_edits() {
     for name in ["removed.rs", "prod.rs", "skip.rs"] {
         fs::write(repo.join(name), inline).unwrap();
     }
+    let helper = "#[cfg(test)]\nfn check(actual: [u8; 2]) {\n    assert_eq!(actual, [1, 2]);\n}\nfn production() {}\n";
+    for name in ["array.rs", "after.rs"] {
+        fs::write(repo.join(name), helper).unwrap();
+    }
     fs::write(
         repo.join("description.rs"),
         "// #[cfg(test)] appears in examples\nconst EXAMPLE: &str = \"#[cfg(test)]\";\n",
@@ -191,6 +195,12 @@ fn removed_inline_tests_and_diff_content_are_distinct_from_production_edits() {
     let base = commit(repo, "-A", "mixed sources and test fixtures");
     fs::remove_file(repo.join("removed.rs")).unwrap();
     fs::remove_file(repo.join("description.rs")).unwrap();
+    fs::write(repo.join("array.rs"), helper.replace("[1, 2]", "actual")).unwrap();
+    fs::write(
+        repo.join("after.rs"),
+        helper.replace("production", "renamed"),
+    )
+    .unwrap();
     fs::write(repo.join("prod.rs"), inline.replace("value", "other")).unwrap();
     fs::write(
         repo.join("skip.rs"),
@@ -205,7 +215,7 @@ fn removed_inline_tests_and_diff_content_are_distinct_from_production_edits() {
     assert_eq!(report.skipped_test_files, ["skip.rs"]);
     assert_eq!(
         report.modified_test_files,
-        ["tests/[v].txt", "tests/options.txt"]
+        ["array.rs", "tests/[v].txt", "tests/options.txt"]
     );
     assert!(report.added_only_test_files.is_empty());
 }
