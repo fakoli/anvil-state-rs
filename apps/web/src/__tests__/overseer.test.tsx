@@ -14,7 +14,7 @@ import {
 } from "./fixtures";
 
 describe("Overseer controls", () => {
-  it("ignores a late plan preview after selecting a task", async () => {
+  it.each(["task", "rail", "palette"])("ignores a late plan preview after navigation via %s", async (path) => {
     const plan = pendingRequest<Response>();
     const { fetchMock } = renderWorkbench({
       snapshot: () => makeSnapshot({
@@ -32,8 +32,18 @@ describe("Overseer controls", () => {
     });
     fireEvent.click(await screen.findByRole("button", { name: "Plan" }));
     expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/plan/preview"))).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: /T001/ }));
-    await screen.findByLabelText("Title");
+    if (path === "task") {
+      fireEvent.click(screen.getByRole("button", { name: /T001/ }));
+      await screen.findByLabelText("Title");
+    } else {
+      if (path === "palette") {
+        fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+        fireEvent.click(screen.getByRole("option", { name: /Open Event Frontier/ }));
+      } else {
+        fireEvent.click(screen.getByRole("button", { name: "Event Frontier" }));
+      }
+      expect(screen.getByRole("region", { name: "Event Frontier" })).toBeTruthy();
+    }
     await act(async () => plan.resolve(jsonResponse({
       preview_id: "p".repeat(43),
       title: "Late plan",

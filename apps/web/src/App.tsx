@@ -247,8 +247,12 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     (activeLens === "claims" ? errors.conflicts : null) ?? null;
 
   const selectEditor = useCallback((target: EditorTarget | null) => {
-    rightSeqRef.current += 1;
     previewSeqRef.current += 1;
+    const repoId = selectedRepoIdRef.current;
+    if (target && repoId && savingRevisionRef.current && loadedRightKeyRef.current === editorKey(repoId, target)) {
+      return;
+    }
+    rightSeqRef.current += 1;
     saveSeqRef.current += 1;
     casEpochRef.current += 1;
     savingRevisionRef.current = false;
@@ -850,6 +854,13 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     [client, refreshCatalog, resetRepoContext, refreshInbox],
   );
 
+  const handleSelectLens = useCallback((lens: WorkbenchLens) => {
+    previewSeqRef.current += 1;
+    setNoticeBanner(null);
+    if (lens !== "workbench") setBoardExpanded(false);
+    setActiveLens(lens);
+  }, []);
+
   const handleSelectPrd = useCallback((prdId: string) => {
     pendingJumpRef.current = null;
     setNoticeBanner(null);
@@ -858,6 +869,8 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   }, [selectEditor]);
 
   const handleOpenPrdEditor = useCallback((prdId: string) => {
+    pendingJumpRef.current = null;
+    setSelectedPrdId(prdId);
     setBoardExpanded(false);
     setNoticeBanner(null);
     selectEditor({ kind: "prd", prdId });
@@ -1374,31 +1387,17 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   ]);
 
   const paletteItems: CommandPaletteItem[] = useMemo(() => {
+    const lensItem = (lens: WorkbenchLens, label: string): CommandPaletteItem => ({
+      id: `lens-${lens}`,
+      label,
+      category: "Lens",
+      onSelect: () => handleSelectLens(lens),
+    });
     const items: CommandPaletteItem[] = [
-      {
-        id: "lens-workbench",
-        label: "Open Workspace",
-        category: "Lens",
-        onSelect: () => setActiveLens("workbench"),
-      },
-      {
-        id: "lens-inbox",
-        label: "Open Cross-Repo Review Inbox",
-        category: "Lens",
-        onSelect: () => setActiveLens("inbox"),
-      },
-      {
-        id: "lens-claims",
-        label: "Open Active Claims & Conflicts",
-        category: "Lens",
-        onSelect: () => setActiveLens("claims"),
-      },
-      {
-        id: "lens-events",
-        label: "Open Event Frontier",
-        category: "Lens",
-        onSelect: () => setActiveLens("events"),
-      },
+      lensItem("workbench", "Open Workspace"),
+      lensItem("inbox", "Open Cross-Repo Review Inbox"),
+      lensItem("claims", "Open Active Claims & Conflicts"),
+      lensItem("events", "Open Event Frontier"),
       ...(catalog?.workflow.enabled
         ? [
             {
@@ -1467,7 +1466,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         label: `Edit PRD: ${prd.title} (${prd.prd_id})`,
         category: "PRD",
         onSelect: () => {
-          handleSelectPrd(prd.prd_id);
           handleOpenPrdEditor(prd.prd_id);
           setActiveLens("workbench");
         },
@@ -1496,7 +1494,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     repositories,
     parsedSnapshot,
     handleSelectRepository,
-    handleSelectPrd,
+    handleSelectLens,
     handleOpenPrdEditor,
     handleSelectTask,
   ]);
@@ -1684,20 +1682,9 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         onOpenHostDiagnostics={() => setHostDiagnosticsOpen(true)}
         onOpenWorkspaceModal={() => setOpenRepoModalOpen(true)}
         onCloseRepository={handleCloseRepository}
-        onSelectInbox={() => {
-          previewSeqRef.current += 1;
-          setBoardExpanded(false);
-          setActiveLens("inbox");
-        }}
+        onSelectInbox={() => handleSelectLens("inbox")}
         onSelectRepository={handleSelectRepository}
-        onSelectLens={(lens) => {
-          previewSeqRef.current += 1;
-          setNoticeBanner(null);
-          if (lens !== "workbench") {
-            setBoardExpanded(false);
-          }
-          setActiveLens(lens);
-        }}
+        onSelectLens={handleSelectLens}
         onToggleTheme={toggleTheme}
         onOpenSettings={() => setSettingsOpen(true)}
       />
