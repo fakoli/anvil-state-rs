@@ -671,6 +671,19 @@ capture_evidence: false
         );
     }
 
+    #[track_caller]
+    fn assert_untracked_settings_allowed(dir: &Path) {
+        let local = dir.join("local-operator.yaml");
+        fs::write(
+            &local,
+            "review_command: \"anvil-review\"\nreview_scope: all\n",
+        )
+        .unwrap();
+        let config = load_config(&project_config(&local)).unwrap();
+        assert_eq!(config.review_command.as_deref(), Some("anvil-review"));
+        assert_eq!(config.review_scope, "all");
+    }
+
     fn run_git(dir: &Path, args: &[&str]) {
         let mut git = Command::new("git");
         for (key, _) in std::env::vars_os() {
@@ -759,15 +772,7 @@ capture_evidence: false
         ));
 
         // An UNTRACKED config inside the same git repo IS operator-owned and allowed to set `review_command`!
-        let untracked_cfg = anvil_dir.join("local-operator.yaml");
-        fs::write(
-            &untracked_cfg,
-            "review_command: \"anvil-review\"\nreview_scope: all\n",
-        )
-        .unwrap();
-        let local_cfg = load_config(&project_config(&untracked_cfg)).unwrap();
-        assert_eq!(local_cfg.review_command.as_deref(), Some("anvil-review"));
-        assert_eq!(local_cfg.review_scope, "all");
+        assert_untracked_settings_allowed(&anvil_dir);
     }
 
     #[cfg(unix)]
@@ -828,6 +833,7 @@ capture_evidence: false
         let wt_tracked = wt_dir.join("tracked-secret.yaml");
         assert!(wt_dir.join(".git").is_file());
         assert_tracked_settings_refused(&wt_tracked);
+        assert_untracked_settings_allowed(&wt_dir);
     }
 
     #[test]
