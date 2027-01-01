@@ -1,6 +1,5 @@
 """Verify and summarize the scoped, read-only CI cache comparison offline."""
 import hashlib
-import json
 import os
 from pathlib import Path
 import sys
@@ -16,8 +15,7 @@ from ci_cache import LANES, required_jobs, summarize, verify
 
 class Trial(unittest.TestCase):
     def setUp(self):
-        self.report = json.loads((BASE / "ci_cache.json").read_text(encoding="utf-8"),
-                                 object_pairs_hook=baseline.unique_fields)
+        self.report = baseline.read_json(BASE / "ci_cache.json")
         self.evidence = self.report["evidence"]
         self.job = self.evidence["jobs"][0]
 
@@ -143,15 +141,13 @@ class FallbackFixture(unittest.TestCase):
     """Offline dispatch only. Never evaluate shell text or contact a cache service."""
 
     def test_hosted_fallback_preserves_all_required_steps(self):
-        report = json.loads((BASE / "ci_cache.json").read_text(encoding="utf-8"),
-                            object_pairs_hook=baseline.unique_fields)
+        report = baseline.read_json(BASE / "ci_cache.json")
         fallback = report["fallback_qualification"]
         self.assertEqual(baseline.fingerprint(fallback),
                          "0c0179afa6277756e96b9df11bcddabde439705fe3b0908aeeb1bb93c7107e8d")
         self.assertEqual(fallback["control_workflow_blob"], report["evidence"]["control_workflow_blob"])
         jobs = required_jobs()
-        original = json.loads((BASE / "baseline.json").read_text(encoding="utf-8"),
-                              object_pairs_hook=baseline.unique_fields)
+        original = baseline.read_json(BASE / "baseline.json")
         baseline.verify(original)
         platforms = {"check": "linux", "macos-test": "macos", "windows-test": "windows"}
         passed = set()

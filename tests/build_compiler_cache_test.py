@@ -1,6 +1,5 @@
 """Offline validation of the isolated compiler cache experiment."""
 import copy
-import json
 import os
 from pathlib import Path
 import sys
@@ -12,6 +11,7 @@ BASE = Path(__file__).resolve().parents[1] / "benchmarks" / "build_verification"
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(BASE))
 import compiler_cache as trial
+from run import read_json
 
 
 class CacheTests(unittest.TestCase):
@@ -127,7 +127,7 @@ class CacheTests(unittest.TestCase):
 
 class EvidenceTests(unittest.TestCase):
     def setUp(self):
-        self.document = json.loads(trial.REPORT.read_text())
+        self.document = read_json(trial.REPORT)
         self.evidence = self.document["evidence"]
         self.rows = {row["id"]: row for row in self.evidence["samples"]}
 

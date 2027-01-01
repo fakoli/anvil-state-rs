@@ -13,7 +13,6 @@ import argparse
 from collections import Counter, defaultdict
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -148,17 +147,7 @@ SCHEDULING_STEP_KEYWORDS = (
 
 def parse_json_strict(text: str) -> Any:
     """Parse JSON while rejecting duplicate keys and non-finite floats."""
-
-    def finite_number(value: str) -> float:
-        number = float(value)
-        if not math.isfinite(number):
-            raise ValueError(f"Nonfinite JSON number: {value}")
-        return number
-
-    return json.loads(
-        text, object_pairs_hook=build_run.unique_fields,
-        parse_constant=finite_number, parse_float=finite_number,
-    )
+    return build_run.parse_json(text, nonfinite="Nonfinite JSON number:")
 
 
 def redact_diagnostic_text(text: str) -> str:

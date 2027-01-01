@@ -107,8 +107,8 @@ class ReplayTests(unittest.TestCase):
                 report.verify(self.document)
 
     def test_json_rejects_duplicate_keys_and_nonfinite_numbers(self):
-        for text in ('{"id":1,"id":2}', '{"elapsed":NaN}'):
-            with self.assertRaises(ValueError):
+        for text in ('{"id":1,"id":2}', '{"elapsed":NaN}', '{"elapsed":1e999}'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
                 report.parse(text)
 
 

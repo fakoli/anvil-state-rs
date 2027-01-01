@@ -48,14 +48,18 @@ import argparse
 import json
 from pathlib import Path
 import re
-import runpy
 import statistics
 import subprocess
-from types import SimpleNamespace
+import sys
+
+sys.dont_write_bytecode = True
+if __package__:
+    from . import run as baseline, test_runner as runner
+else:
+    import run as baseline
+    import test_runner as runner
 
 BASE = Path(__file__).resolve().parent
-runner = SimpleNamespace(**runpy.run_path(str(BASE / "test_runner.py")))
-baseline = SimpleNamespace(**runpy.run_path(str(BASE / "run.py")))
 SOURCE = "898a86394df5a7c50c80331ae9d554bc291710d5"
 FIRST_HEAD = "98fab9adc3a4698bdb45142cbca56ed1664ae76f"
 TRIAL_HEAD = "56e1d6674cb240229e96e3a256c994fa75acdc2f"
@@ -64,7 +68,7 @@ WIDTHS = (1, 2, 2, 1, 1, 2, 2, 1, 1, 2)
 
 
 def prerequisite():
-    document = json.loads(runner.REPORT.read_text(encoding="utf-8"), object_pairs_hook=runner.unique_fields)
+    document = runner.load()
     if not runner.verify(document)["Windows"]["parity"]:
         raise ValueError("T004 Windows parity prerequisite failed")
     return next(row for row in document["evidence"] if row["system"] == "Windows")
@@ -258,7 +262,7 @@ def verify(document):
 
 
 def load():
-    return json.loads((BASE / "windows.json").read_text(encoding="utf-8"), object_pairs_hook=runner.unique_fields)
+    return baseline.read_json(BASE / "windows.json", object_pairs_hook=runner.unique_fields)
 
 
 def historical_files():

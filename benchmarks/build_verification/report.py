@@ -8,6 +8,7 @@ import ci_cache
 import compiler_cache
 import container
 import run
+from run import parse_json as parse
 import test_runner
 import windows
 import worktrees
@@ -24,13 +25,6 @@ RUNS = {
              "5dd37c6b828330fb7468df1065e10e6b34b1cb78"),
 }
 ROLLBACK_ID = "7d464a8daf233a5a30249e47fd302d480843b11c683ecce1e88c72b52cbc3975"
-
-
-def parse(text):
-    def invalid(value):
-        raise ValueError(f"Nonfinite number {value}")
-
-    return json.loads(text, object_pairs_hook=run.unique_fields, parse_constant=invalid)
 
 
 def read(name):
