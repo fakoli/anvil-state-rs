@@ -818,7 +818,9 @@ impl BlockingHubClient {
 
     blocking_method!(status() -> HubStatusResponseV2);
     blocking_method!(next(prd_id: Option<&str>) -> HubNextResponseV2);
-    blocking_method!(list_tasks(prd_id: Option<&str>, status: Option<TaskStatus>) -> HubTaskListResponseV2);
+    blocking_method!(
+        list_tasks(prd_id: Option<&str>, status: Option<TaskStatus>) -> HubTaskListResponseV2
+    );
     blocking_method!(show_task(task_id: &str) -> HubTaskShowResponseV2);
     blocking_method!(get_packet(task_id: &str) -> HubPacketResponseV2);
     blocking_method!(list_prds() -> HubPrdListResponseV2);
@@ -831,8 +833,7 @@ impl BlockingHubClient {
 macro_rules! project_action {
     ($method:ident, $collection:literal, $id:ident, $action:literal, $request:ty => $response:ty) => {
         impl HubClient {
-            #[doc = concat!("`POST /api/v2/hub/projects/{project_key}/", $collection,
-                            "/{", stringify!($id), "}/", $action, "`")]
+            #[doc = concat!("`POST /api/v2/hub/projects/{project_key}/", $collection, "/{", stringify!($id), "}/", $action, "`")]
             pub async fn $method(
                 &self,
                 project_key: &str,
@@ -841,7 +842,10 @@ macro_rules! project_action {
             ) -> Result<$response, RemoteError> {
                 let project = encode_path_segment("project_key", project_key)?;
                 let resource = encode_path_segment(stringify!($id), $id)?;
-                let path = format!("/api/v2/hub/projects/{project}/{}/{resource}/{}", $collection, $action);
+                let path = format!(
+                    "/api/v2/hub/projects/{project}/{}/{resource}/{}",
+                    $collection, $action
+                );
                 self.post_json(&path, request).await
             }
         }
