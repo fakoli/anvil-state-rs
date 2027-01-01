@@ -2987,7 +2987,8 @@ pub(crate) fn load_policy(conn: &Connection) -> Result<EvidenceGatePolicy, Store
     }
 }
 
-pub(crate) fn load_status(conn: &Connection) -> Result<ProjectStatus, StoreError> {
+/// Read project metadata and counts from the current projection.
+pub fn load_status(conn: &Connection) -> Result<ProjectStatus, StoreError> {
     let project_id_raw: String = conn
         .query_row("SELECT value FROM meta WHERE key = 'project_id'", [], |r| {
             r.get(0)
@@ -3143,7 +3144,8 @@ fn parse_prd_row(r: &Row<'_>) -> Result<PrdView, StoreError> {
     })
 }
 
-pub(crate) fn load_prd(conn: &Connection, prd_id: &PrdId) -> Result<PrdView, StoreError> {
+/// Load a PRD by ID, excluding the reserved unplanned task owner.
+pub fn load_prd(conn: &Connection, prd_id: &PrdId) -> Result<PrdView, StoreError> {
     if small_list_owner(conn)?.as_ref() == Some(prd_id) {
         // A distinct kind prevents sync_prd_bytes from treating the owner as
         // an available PRD ID and appending a conflicting PRD creation event.
@@ -3166,7 +3168,8 @@ pub(crate) fn load_task_owner(conn: &Connection, prd_id: &PrdId) -> Result<PrdVi
     })
 }
 
-pub(crate) fn list_prds(conn: &Connection) -> Result<Vec<PrdView>, StoreError> {
+/// List PRDs in ID order, excluding the reserved unplanned task owner.
+pub fn list_prds(conn: &Connection) -> Result<Vec<PrdView>, StoreError> {
     let cols = prd_select_columns(conn)?;
     let sql = format!(
         "SELECT {cols} FROM prds WHERE prd_id NOT IN ({SMALL_OWNER_QUERY}) ORDER BY prd_id ASC"
@@ -3474,15 +3477,15 @@ fn parse_prd_requirement_row(row: &Row<'_>) -> Result<PrdRequirementView, StoreE
     })
 }
 
-pub(crate) fn list_tasks_for_prd(
-    conn: &Connection,
-    prd_id: &PrdId,
-) -> Result<Vec<TaskView>, StoreError> {
+/// List tasks for one PRD in task ID order.
+pub fn list_tasks_for_prd(conn: &Connection, prd_id: &PrdId) -> Result<Vec<TaskView>, StoreError> {
     let cols = task_select_columns(conn)?;
     let sql = format!("SELECT {cols} FROM tasks WHERE prd_id = ?1 ORDER BY task_id ASC");
     collect_rows(conn, &sql, [prd_id.as_str()], parse_task_row)
 }
-pub(crate) fn load_task(conn: &Connection, task_id: &TaskId) -> Result<TaskView, StoreError> {
+
+/// Load a single task by stored ID.
+pub fn load_task(conn: &Connection, task_id: &TaskId) -> Result<TaskView, StoreError> {
     let cols = task_select_columns(conn)?;
     let sql = format!("SELECT {cols} FROM tasks WHERE task_id = ?1");
     optional_row(conn, &sql, [task_id.as_str()], parse_task_row)?.ok_or_else(|| {
@@ -3493,7 +3496,8 @@ pub(crate) fn load_task(conn: &Connection, task_id: &TaskId) -> Result<TaskView,
     })
 }
 
-pub(crate) fn list_tasks(conn: &Connection) -> Result<Vec<TaskView>, StoreError> {
+/// List all tasks in task ID order.
+pub fn list_tasks(conn: &Connection) -> Result<Vec<TaskView>, StoreError> {
     let cols = task_select_columns(conn)?;
     let sql = format!("SELECT {cols} FROM tasks ORDER BY task_id ASC");
     collect_rows(conn, &sql, [], parse_task_row)
@@ -3738,7 +3742,8 @@ pub(crate) fn check_checkout_available(
     Ok(())
 }
 
-pub(crate) fn list_claims(conn: &Connection) -> Result<Vec<ClaimView>, StoreError> {
+/// List claims, including inactive leases, in claim ID order.
+pub fn list_claims(conn: &Connection) -> Result<Vec<ClaimView>, StoreError> {
     let cols = claim_select_columns(&schema::table_column_names(conn, "claims")?);
     let sql = format!("SELECT {cols} FROM claims c ORDER BY claim_id ASC");
     collect_rows(conn, &sql, [], parse_claim_row)
@@ -4050,7 +4055,8 @@ pub(crate) fn load_submitted_command_proofs(
     Ok(out)
 }
 
-pub(crate) fn load_evidence_bundle(
+/// Load the latest submitted evidence bundle for a task and claim.
+pub fn load_evidence_bundle(
     conn: &Connection,
     task_id: &TaskId,
     claim_id: &ClaimId,
@@ -4118,7 +4124,8 @@ pub(crate) fn find_stale_active_claims(
     filter_active_claims(conn, now, true)
 }
 
-pub(crate) fn list_blocking_claims(
+/// List active claims that still reserve work at the given time.
+pub fn list_blocking_claims(
     conn: &Connection,
     now: Timestamp,
 ) -> Result<Vec<ClaimView>, StoreError> {
@@ -4650,7 +4657,7 @@ pub(crate) fn get_task_question(
 }
 
 /// List recorded task questions (optionally filtered to `task_id`), ordered by `(event_seq, question_id)`.
-pub(crate) fn list_task_questions(
+pub fn list_task_questions(
     conn: &Connection,
     task_id: Option<&TaskId>,
 ) -> Result<Vec<TaskQuestionView>, StoreError> {
@@ -4667,9 +4674,7 @@ pub(crate) fn list_task_questions(
 }
 
 /// List unanswered task questions ordered by `(event_seq, question_id)`.
-pub(crate) fn list_unanswered_questions(
-    conn: &Connection,
-) -> Result<Vec<TaskQuestionView>, StoreError> {
+pub fn list_unanswered_questions(conn: &Connection) -> Result<Vec<TaskQuestionView>, StoreError> {
     if !table_exists(conn, "task_questions")? {
         return Ok(Vec::new());
     }

@@ -16,6 +16,16 @@ pub mod snapshot;
 pub mod store;
 pub mod timeline;
 
+/// Typed projection queries for callers managing a read-only SQLite transaction.
+/// Each query uses the supplied connection and leaves the transaction open.
+pub mod read_projection {
+    pub use crate::projection::{
+        list_blocking_claims, list_claims, list_prds, list_task_questions, list_tasks,
+        list_tasks_for_prd, list_unanswered_questions, load_evidence_bundle, load_prd, load_status,
+        load_task,
+    };
+}
+
 pub use anvil_core::claim_paths_overlap;
 pub use backend::{
     ClaimTx, ClaimTxOutcome, PrdStoreBackend, ProjectionQuery, ProjectionResult,
