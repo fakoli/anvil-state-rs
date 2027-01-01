@@ -236,6 +236,42 @@ mod tests {
         },
     };
 
+    fn append_ready_tasks(
+        backend: &dyn StoreBackend,
+        prd: &PrdId,
+        lead: ActorId,
+        now: Timestamp,
+        tasks: &[(&TaskId, &str, &str, &str)],
+    ) {
+        let (head, _) = super::query_head_parity(backend).unwrap();
+        let mut mutations = Vec::new();
+        for &(task_id, title, file, command) in tasks {
+            mutations.push(BatchMutation::CreateTask(CreateTaskInput {
+                task_id: task_id.clone(),
+                prd_id: prd.clone(),
+                title: title.to_owned(),
+                acceptance_criteria: vec!["ok".to_owned()],
+                conflict_files: vec![file.to_owned()],
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec![command.to_owned()],
+                    ..VerificationContract::default()
+                },
+            }));
+            for to in [TaskStatus::Reviewed, TaskStatus::Ready] {
+                mutations.push(BatchMutation::TransitionTask(TransitionTaskInput {
+                    task_id: task_id.clone(),
+                    to,
+                    reason: None,
+                }));
+            }
+        }
+        backend
+            .append_events_cas(head, mutations, lead, now)
+            .unwrap();
+    }
+
     #[test]
     fn actions_route_timeline_stats_claims_and_sequence_conflict_cleanly_through_store_backend() {
         // 1. SequenceConflict maps to RefusalKind::StaleState.
@@ -299,39 +335,13 @@ mod tests {
             .unwrap();
 
         let tid = TaskId::new("T001").unwrap();
-        let (head, _) = super::query_head_parity(backend.as_ref()).unwrap();
-        backend
-            .append_events_cas(
-                head,
-                vec![
-                    BatchMutation::CreateTask(CreateTaskInput {
-                        task_id: tid.clone(),
-                        prd_id: prd_id.clone(),
-                        title: "Backend-routed task".to_owned(),
-                        acceptance_criteria: vec!["ok".to_owned()],
-                        conflict_files: vec!["src/a.rs".to_owned()],
-                        conflict_groups: Vec::new(),
-                        depends_on: Vec::new(),
-                        verification_contract: VerificationContract {
-                            required_commands: vec!["cargo test".to_owned()],
-                            ..VerificationContract::default()
-                        },
-                    }),
-                    BatchMutation::TransitionTask(TransitionTaskInput {
-                        task_id: tid.clone(),
-                        to: TaskStatus::Reviewed,
-                        reason: None,
-                    }),
-                    BatchMutation::TransitionTask(TransitionTaskInput {
-                        task_id: tid.clone(),
-                        to: TaskStatus::Ready,
-                        reason: None,
-                    }),
-                ],
-                lead,
-                ts(10),
-            )
-            .unwrap();
+        append_ready_tasks(
+            backend.as_ref(),
+            &prd_id,
+            lead,
+            ts(10),
+            &[(&tid, "Backend-routed task", "src/a.rs", "cargo test")],
+        );
 
         let cid = ClaimId::new("CLM-act-1").unwrap();
         backend
@@ -374,14 +384,7 @@ mod tests {
         let req = TaskTimelineRequest::for_task(tid, ts(40)).with_prd_id(prd_id);
         let direct_tl = explain_task_timeline(tmp.path(), &req).unwrap();
         let backend_tl = explain_task_timeline_with_backend(backend.as_ref(), &req).unwrap();
-        assert_eq!(backend_tl.page, direct_tl.page);
-        assert_eq!(backend_tl.attempts, direct_tl.attempts);
-        assert_eq!(backend_tl.reconciliation, direct_tl.reconciliation);
-        assert_eq!(
-            backend_tl.current_eligibility,
-            direct_tl.current_eligibility
-        );
-        assert_eq!(backend_tl.closing_reviews, direct_tl.closing_reviews);
+        assert_eq!(backend_tl, direct_tl);
 
         // Stats via StoreBackend matches state-dir reader identically.
         let period = StatsPeriod {
@@ -421,7 +424,6 @@ mod tests {
         let prd_id = PrdId::new("PRD-host-prop").unwrap();
         let prd_md = "# PRD-host-prop\n\n## Summary\n\nHost propagation check.\n\n## Goals\n\n- Verify host_id.\n\n## Requirements\n\n- **R001:** Propagate host_id on claim and submit.\n\n## Acceptance Criteria\n\n- `echo ok` passes.\n";
         let parsed = anvil_core::parse_prd(prd_md).unwrap();
-        let sha = sha256_hex(prd_md.as_bytes());
         let _ = store
             .sync_prd_bytes_if_base(
                 prd_id.clone(),
@@ -455,168 +457,105 @@ mod tests {
 
         let t1 = TaskId::new("T001").unwrap();
         let t2 = TaskId::new("T002").unwrap();
-        let (head, _) = super::query_head_parity(&store).unwrap();
-        store
-            .append_events_cas(
-                head,
-                vec![
-                    BatchMutation::CreateTask(CreateTaskInput {
-                        task_id: t1.clone(),
-                        prd_id: prd_id.clone(),
-                        title: "With host_id".to_owned(),
-                        acceptance_criteria: vec!["ok".to_owned()],
-                        conflict_files: vec!["src/with_host.rs".to_owned()],
-                        conflict_groups: Vec::new(),
-                        depends_on: Vec::new(),
-                        verification_contract: VerificationContract {
-                            required_commands: vec!["echo ok".to_owned()],
-                            ..VerificationContract::default()
-                        },
-                    }),
-                    BatchMutation::TransitionTask(TransitionTaskInput {
-                        task_id: t1.clone(),
-                        to: TaskStatus::Reviewed,
-                        reason: None,
-                    }),
-                    BatchMutation::TransitionTask(TransitionTaskInput {
-                        task_id: t1.clone(),
-                        to: TaskStatus::Ready,
-                        reason: None,
-                    }),
-                    BatchMutation::CreateTask(CreateTaskInput {
-                        task_id: t2.clone(),
-                        prd_id: prd_id.clone(),
-                        title: "Without host_id".to_owned(),
-                        acceptance_criteria: vec!["ok".to_owned()],
-                        conflict_files: vec!["src/no_host.rs".to_owned()],
-                        conflict_groups: Vec::new(),
-                        depends_on: Vec::new(),
-                        verification_contract: VerificationContract {
-                            required_commands: vec!["echo ok".to_owned()],
-                            ..VerificationContract::default()
-                        },
-                    }),
-                    BatchMutation::TransitionTask(TransitionTaskInput {
-                        task_id: t2.clone(),
-                        to: TaskStatus::Reviewed,
-                        reason: None,
-                    }),
-                    BatchMutation::TransitionTask(TransitionTaskInput {
-                        task_id: t2.clone(),
-                        to: TaskStatus::Ready,
-                        reason: None,
-                    }),
-                ],
-                lead,
-                ts(10),
+        append_ready_tasks(
+            &store,
+            &prd_id,
+            lead,
+            ts(10),
+            &[
+                (&t1, "With host_id", "src/with_host.rs", "echo ok"),
+                (&t2, "Without host_id", "src/no_host.rs", "echo ok"),
+            ],
+        );
+
+        for (task, claim, host_id, start) in [
+            (
+                t1,
+                "CLM-prop-host",
+                Some(HostId::new("sat-build-01").unwrap()),
+                20,
+            ),
+            (t2, "CLM-prop-plain", None, 30),
+        ] {
+            let config = AnvilConfig {
+                host_id: host_id.clone(),
+                ..Default::default()
+            };
+            let host = config.host_attribution().unwrap();
+            assert_eq!(host.is_empty(), host_id.is_none());
+            let os = host_id
+                .as_ref()
+                .map(|_| std::env::consts::OS.to_ascii_lowercase());
+            let arch = host_id
+                .as_ref()
+                .map(|_| std::env::consts::ARCH.to_ascii_lowercase());
+            let claimed = claims::claim(
+                &store,
+                claims::ClaimRequest {
+                    task_id: task.clone(),
+                    holder: worker.clone(),
+                    claim_id: Some(ClaimId::new(claim).unwrap()),
+                    acknowledge_release: None,
+                    identity: ClaimIdentity::default(),
+                    ttl_secs: Some(600),
+                    max_age_secs: Some(2400),
+                    config: &config,
+                    now: ts(start),
+                    working_dir: &work_dir,
+                    mode: ClaimIsolationMode::Auto,
+                    worktree_path: None,
+                    base_ref: None,
+                    worktree_kind: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(claimed.claim.host_id, host_id);
+            assert_eq!(claimed.claim.os, os);
+            assert_eq!(claimed.claim.arch, arch);
+            if host_id.is_none() {
+                let json = serde_json::to_string(&claimed.event).unwrap();
+                assert!(!json.contains("host_id"));
+            }
+
+            crate::submit::submit_with_host(
+                &store,
+                crate::submit::Submission {
+                    task_id: &task,
+                    claim: Some(claimed.claim.claim_id.as_str()),
+                    actor: worker.clone(),
+                    session_id: None,
+                    commands: vec!["echo ok".to_owned()],
+                    diff_files: Vec::new(),
+                    category: EvidenceCategory::Completion,
+                    timeout_secs: 30,
+                    working_dir: &work_dir,
+                    checkout_root: &work_dir,
+                    parsed_prd: Some(&parsed),
+                },
+                host,
+                ts(start + 5),
             )
             .unwrap();
 
-        // 1. Configured host_id propagates through claims::claim AND submit::submit_with_host.
-        let expected_host = HostId::new("sat-build-01").unwrap();
-        let cfg_with_host = AnvilConfig {
-            host_id: Some(expected_host.clone()),
-            ..AnvilConfig::default()
-        };
-        let claimed = claims::claim(
-            &store,
-            claims::ClaimRequest {
-                task_id: t1.clone(),
-                holder: worker.clone(),
-                claim_id: Some(ClaimId::new("CLM-prop-host").unwrap()),
-                acknowledge_release: None,
-                identity: ClaimIdentity::default(),
-                ttl_secs: Some(600),
-                max_age_secs: Some(2400),
-                config: &cfg_with_host,
-                now: ts(20),
-                working_dir: &work_dir,
-                mode: ClaimIsolationMode::Auto,
-                worktree_path: None,
-                base_ref: None,
-                worktree_kind: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(claimed.claim.host_id.as_ref(), Some(&expected_host));
-        assert_eq!(
-            claimed.claim.os.as_deref(),
-            Some(std::env::consts::OS.to_ascii_lowercase().as_str())
-        );
-        assert_eq!(
-            claimed.claim.arch.as_deref(),
-            Some(std::env::consts::ARCH.to_ascii_lowercase().as_str())
-        );
+            let attempts = store
+                .list_evidence_attempts(&task, Some(&claimed.claim.claim_id))
+                .unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].host_id, host_id);
+            assert_eq!(attempts[0].os, os);
+            assert_eq!(attempts[0].arch, arch);
 
-        let host_attr = cfg_with_host.host_attribution().unwrap();
-        let _submitted = crate::submit::submit_with_host(
-            &store,
-            crate::submit::Submission {
-                task_id: &t1,
-                claim: Some(claimed.claim.claim_id.as_str()),
-                actor: worker.clone(),
-                session_id: None,
-                commands: vec!["echo ok".to_owned()],
-                diff_files: Vec::new(),
-                category: EvidenceCategory::Completion,
-                timeout_secs: 30,
-                working_dir: &work_dir,
-                checkout_root: &work_dir,
-                parsed_prd: Some(&parsed),
-            },
-            host_attr,
-            ts(25),
-        )
-        .unwrap();
-
-        let attempts = store
-            .list_evidence_attempts(&t1, Some(&claimed.claim.claim_id))
-            .unwrap();
-        assert_eq!(attempts.len(), 1);
-        assert_eq!(attempts[0].host_id.as_ref(), Some(&expected_host));
-
-        let snap = store.canonical_snapshot().unwrap();
-        let t1_evidence: Vec<_> = snap
-            .document
-            .evidence_records
-            .iter()
-            .filter(|row| row.task_id == t1)
-            .collect();
-        assert_eq!(t1_evidence.len(), 1);
-        assert_eq!(t1_evidence[0].host_id.as_ref(), Some(&expected_host));
-        assert_eq!(
-            t1_evidence[0].os.as_deref(),
-            Some(std::env::consts::OS.to_ascii_lowercase().as_str())
-        );
-
-        // 2. Unconfigured host_id leaves attribution empty and omitted from serialized events.
-        let cfg_without_host = AnvilConfig::default();
-        assert!(cfg_without_host.host_attribution().unwrap().is_empty());
-        let claimed_plain = claims::claim(
-            &store,
-            claims::ClaimRequest {
-                task_id: t2.clone(),
-                holder: worker.clone(),
-                claim_id: Some(ClaimId::new("CLM-prop-plain").unwrap()),
-                acknowledge_release: None,
-                identity: ClaimIdentity::default(),
-                ttl_secs: Some(600),
-                max_age_secs: Some(2400),
-                config: &cfg_without_host,
-                now: ts(30),
-                working_dir: &work_dir,
-                mode: ClaimIsolationMode::Auto,
-                worktree_path: None,
-                base_ref: None,
-                worktree_kind: None,
-            },
-        )
-        .unwrap();
-        assert!(claimed_plain.claim.host_id.is_none());
-        assert!(claimed_plain.claim.os.is_none());
-        assert!(claimed_plain.claim.arch.is_none());
-        let plain_json = serde_json::to_string(&claimed_plain.event).unwrap();
-        assert!(!plain_json.contains("host_id"));
-        let _ = sha;
+            let snapshot = store.canonical_snapshot().unwrap();
+            let evidence: Vec<_> = snapshot
+                .document
+                .evidence_records
+                .iter()
+                .filter(|row| row.task_id == task)
+                .collect();
+            assert_eq!(evidence.len(), 1);
+            assert_eq!(evidence[0].host_id, host_id);
+            assert_eq!(evidence[0].os, os);
+            assert_eq!(evidence[0].arch, arch);
+        }
     }
 }

@@ -13,6 +13,7 @@ use anvil_actions::observations::{
     parse_observations_jsonl,
 };
 use anvil_core::{ClaimId, ProjectId, TaskId};
+use serde_json::{Value, json};
 
 const HEAD_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const HEAD_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -23,34 +24,39 @@ fn sample_context() -> ObservationValidationContext {
     let t2 = TaskId::new("T002").unwrap();
     let c1 = ClaimId::new("CLM-000000000001").unwrap();
 
-    let mut known_tasks = BTreeSet::new();
-    known_tasks.insert(t1.clone());
-    known_tasks.insert(t2.clone());
-
-    let mut known_claims = BTreeMap::new();
-    known_claims.insert(c1, (t1.clone(), 1));
-
-    let mut current_head_by_task = BTreeMap::new();
-    current_head_by_task.insert(t1, HEAD_B.to_owned());
-
     ObservationValidationContext {
         project_id,
-        known_tasks,
-        known_claims,
-        current_head_by_task,
+        known_tasks: BTreeSet::from([t1.clone(), t2]),
+        known_claims: BTreeMap::from([(c1, (t1.clone(), 1))]),
+        current_head_by_task: BTreeMap::from([(t1, HEAD_B.to_owned())]),
     }
 }
 
-fn dispatch_line(obs_id: &str, task_id: &str, head_sha: &str) -> String {
-    format!(
-        r#"{{"schema_version":1,"observation_id":"{obs_id}","project_id":"prj-demo-timeline","kind":"dispatch","source":"codex-harness","run_id":"run-01","task_attempts":[{{"task_id":"{task_id}","claim_id":"CLM-000000000001","generation":1}}],"head_sha":"{head_sha}","queued_at":"2026-12-20T10:00:00Z","started_at":"2026-12-20T10:00:05Z","finished_at":"2026-12-20T10:01:05Z","outcome":"passed","agent_role":"implementer","harness":"codex","slot_capacity":{{"used_slots":2,"max_slots":4}},"token_delta":{{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":250}}}}"#
-    )
+fn dispatch(id: &str, task: &str) -> Value {
+    json!({
+        "schema_version":1, "observation_id":id, "project_id":"prj-demo-timeline",
+        "kind":"dispatch", "source":"codex-harness", "run_id":"run-01",
+        "task_attempts":[{"task_id":task,"claim_id":"CLM-000000000001","generation":1}],
+        "head_sha":HEAD_B, "queued_at":"2026-12-20T10:00:00Z",
+        "started_at":"2026-12-20T10:00:05Z", "finished_at":"2026-12-20T10:01:05Z",
+        "outcome":"passed", "agent_role":"implementer", "harness":"codex",
+        "slot_capacity":{"used_slots":2,"max_slots":4},
+        "token_delta":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":250}
+    })
+}
+
+fn assert_invalid(line: &str, ctx: &ObservationValidationContext) {
+    let error = parse_observations_jsonl(line.as_bytes(), ctx).unwrap_err();
+    assert!(
+        matches!(error, ObservationError::InvalidRecord { line: 1, .. }),
+        "{error:?}"
+    );
 }
 
 #[test]
 fn t006_deduplicates_exact_duplicates_and_rejects_conflicting_duplicates_without_partial_totals() {
     let ctx = sample_context();
-    let line = dispatch_line("obs-001", "T001", HEAD_B);
+    let line = dispatch("obs-001", "T001");
 
     // 1. Identical ID + identical payload -> returns one observation.
     let dup_jsonl = format!("{line}\n{line}\n");
@@ -71,7 +77,8 @@ fn t006_deduplicates_exact_duplicates_and_rejects_conflicting_duplicates_without
     assert_eq!(report.reported_token_totals.output_tokens, 250);
 
     // 2. Conflicting duplicate ID -> fails closed with zero partial totals.
-    let conflicting = line.replace(r#""output_tokens":250"#, r#""output_tokens":251"#);
+    let mut conflicting = line.clone();
+    conflicting["token_delta"]["output_tokens"] = json!(251);
     let conflict_jsonl = format!("{line}\n{conflicting}\n");
     let err = parse_observations_jsonl(conflict_jsonl.as_bytes(), &ctx).unwrap_err();
     assert!(
@@ -83,26 +90,27 @@ fn t006_deduplicates_exact_duplicates_and_rejects_conflicting_duplicates_without
 #[test]
 fn t006_rejects_unknown_keys_raw_transcripts_paths_urls_emails_and_invalid_counters() {
     let ctx = sample_context();
-    let base = dispatch_line("obs-002", "T001", HEAD_B);
-
-    // Unknown key / raw transcript / command / URL / path fields rejected by deny_unknown_fields.
-    for extra in [
-        r#","transcript":"user: hello""#,
-        r#","raw_message":"secret chat""#,
-        r#","command":"rm -rf /tmp/x""#,
-        r#","url":"https://example.test/pr/1""#,
-        r#","unknown_field":true"#,
+    for (field, bad_value) in [
+        ("transcript", json!("user: hello")),
+        ("raw_message", json!("secret chat")),
+        ("command", json!("rm -rf /tmp/x")),
+        ("url", json!("https://example.test/pr/1")),
+        ("unknown_field", json!(true)),
+        ("review_round", json!(0)),
+        ("ci_attempt", json!(0)),
+        ("pr_number", json!(0)),
+        (
+            "token_delta",
+            json!({"input_tokens":400, "cached_input_tokens":500, "output_tokens":250}),
+        ),
+        ("slot_capacity", json!({"used_slots":5,"max_slots":4})),
     ] {
-        let injected = format!("{}{extra}}}", &base[..base.len() - 1]);
-        let err = parse_observations_jsonl(injected.as_bytes(), &ctx).unwrap_err();
-        assert!(
-            matches!(err, ObservationError::InvalidRecord { line: 1, .. }),
-            "expected InvalidRecord for {extra}, got {err:?}"
-        );
+        let mut row = dispatch("obs-002", "T001");
+        row[field] = bad_value;
+        assert_invalid(&row.to_string(), &ctx);
     }
 
-    // Safe ref IDs reject ~, \, Windows drives, paths, URLs, emails, and tailnet names.
-    for bad_id in [
+    for id in [
         "/etc/passwd",
         "~/private",
         "a\\b",
@@ -111,67 +119,37 @@ fn t006_rejects_unknown_keys_raw_transcripts_paths_urls_emails_and_invalid_count
         "alice@example.test",
         "node.example.ts.net",
     ] {
-        let bad = base.replace(r#""obs-002""#, &format!("{bad_id:?}"));
-        let err = parse_observations_jsonl(bad.as_bytes(), &ctx).unwrap_err();
-        assert!(
-            matches!(err, ObservationError::InvalidRecord { line: 1, .. }),
-            "expected InvalidRecord for bad id {bad_id:?}, got {err:?}"
-        );
+        assert_invalid(&dispatch(id, "T001").to_string(), &ctx);
     }
-
-    // Invalid token delta: cached_input_tokens > inclusive input_tokens.
-    let bad_tokens = base.replace(
-        r#""input_tokens":1000,"cached_input_tokens":400"#,
-        r#""input_tokens":400,"cached_input_tokens":500"#,
-    );
-    let err = parse_observations_jsonl(bad_tokens.as_bytes(), &ctx).unwrap_err();
-    assert!(
-        matches!(err, ObservationError::InvalidRecord { line: 1, .. }),
-        "expected InvalidRecord for cached > input, got {err:?}"
-    );
-
-    // Invalid slot capacity: used_slots > max_slots.
-    let bad_slots = base.replace(
-        r#""used_slots":2,"max_slots":4"#,
-        r#""used_slots":5,"max_slots":4"#,
-    );
-    let err = parse_observations_jsonl(bad_slots.as_bytes(), &ctx).unwrap_err();
-    assert!(
-        matches!(err, ObservationError::InvalidRecord { line: 1, .. }),
-        "expected InvalidRecord for used > max slots, got {err:?}"
-    );
 }
 
 #[test]
 fn t006_rejects_unrelated_projects_impossible_associations_and_size_count_limits() {
     let ctx = sample_context();
 
-    // Unrelated project rejected.
-    let other_proj =
-        dispatch_line("obs-003", "T001", HEAD_B).replace("prj-demo-timeline", "prj-other-project");
-    let err = parse_observations_jsonl(other_proj.as_bytes(), &ctx).unwrap_err();
+    let mut other = dispatch("obs-003", "T001");
+    other["project_id"] = json!("prj-other-project");
+    let err = parse_observations_jsonl(other.to_string().as_bytes(), &ctx).unwrap_err();
     assert!(matches!(err, ObservationError::UnrelatedProject { .. }));
 
-    // Unknown task rejected.
-    let bad_task = dispatch_line("obs-004", "T999", HEAD_B);
-    let err = parse_observations_jsonl(bad_task.as_bytes(), &ctx).unwrap_err();
-    assert!(matches!(
-        err,
-        ObservationError::ImpossibleAssociation { .. }
-    ));
+    for (task, generation, reason) in [
+        ("T999", 1, "unknown task_id"),
+        ("T002", 1, "belongs to"),
+        ("T001", 2, "generation"),
+    ] {
+        let mut line = dispatch("obs-link", task);
+        line["task_attempts"][0]["generation"] = json!(generation);
+        let err = parse_observations_jsonl(line.to_string().as_bytes(), &ctx).unwrap_err();
+        assert!(
+            matches!(&err, ObservationError::ImpossibleAssociation {line:1, detail, ..} if detail.contains(reason)),
+            "{err:?}"
+        );
+    }
 
-    // Claim bound to T001 cannot associate with T002.
-    let wrong_claim = dispatch_line("obs-005", "T002", HEAD_B);
-    let err = parse_observations_jsonl(wrong_claim.as_bytes(), &ctx).unwrap_err();
-    assert!(matches!(
-        err,
-        ObservationError::ImpossibleAssociation { .. }
-    ));
-
-    // Oversized single line (> 16 KiB) rejected.
-    let oversized_line = format!("{} ", " ".repeat(MAX_OBSERVATION_RECORD_BYTES + 10));
-    let mut padded = dispatch_line("obs-006", "T001", HEAD_B);
-    padded.push_str(&oversized_line);
+    let line = dispatch("obs-006", "T001").to_string();
+    let mut padded = format!("{line:<width$}", width = MAX_OBSERVATION_RECORD_BYTES);
+    assert!(parse_observations_jsonl(padded.as_bytes(), &ctx).is_ok());
+    padded.push(' ');
     let err = parse_observations_jsonl(padded.as_bytes(), &ctx).unwrap_err();
     assert!(matches!(err, ObservationError::RecordTooLarge { .. }));
 
@@ -180,27 +158,23 @@ fn t006_rejects_unrelated_projects_impossible_associations_and_size_count_limits
     let err = parse_observations_jsonl(&huge, &ctx).unwrap_err();
     assert!(matches!(err, ObservationError::FileTooLarge { .. }));
 
-    // > 32 distinct tasks rejected.
-    let open_ctx = ObservationValidationContext::for_project(ctx.project_id.clone());
-    let mut many_tasks = String::new();
-    for idx in 1..=(MAX_OBSERVATION_TASKS + 1) {
-        let tid = format!("T{idx:03}");
-        many_tasks.push_str(&format!(
-            r#"{{"schema_version":1,"observation_id":"obs-task-{idx}","project_id":"prj-demo-timeline","kind":"ci_attempt","source":"github-actions","run_id":"run-1","task_attempts":[{{"task_id":"{tid}"}}],"outcome":"passed"}}"#
-        ));
-        many_tasks.push('\n');
-    }
+    let open_ctx = ObservationValidationContext::for_project(ctx.project_id);
+    let records = |count, task_count| {
+        (0..count).map(|index| {
+        let task = format!("T{:03}", index % task_count + 1);
+        let row = json!({
+            "schema_version":1, "observation_id":format!("obs-{index}"), "project_id":"prj-demo-timeline",
+            "kind":"ci_attempt", "source":"github-actions", "run_id":"run-1",
+            "task_attempts":[{"task_id":task}], "outcome":"passed"
+        });
+        format!("{row}\n")
+    }).collect::<String>()
+    };
+    let many_tasks = records(MAX_OBSERVATION_TASKS + 1, MAX_OBSERVATION_TASKS + 1);
     let err = parse_observations_jsonl(many_tasks.as_bytes(), &open_ctx).unwrap_err();
     assert!(matches!(err, ObservationError::TooManyTasks { limit: 32 }));
 
-    // > 10,000 observations rejected.
-    let mut too_many = String::with_capacity((MAX_OBSERVATION_RECORDS + 1) * 160);
-    for idx in 0..=MAX_OBSERVATION_RECORDS {
-        too_many.push_str(&format!(
-            r#"{{"schema_version":1,"observation_id":"obs-n-{idx}","project_id":"prj-demo-timeline","kind":"ci_attempt","source":"github-actions","run_id":"run-1","task_attempts":[{{"task_id":"T001"}}],"outcome":"passed"}}"#
-        ));
-        too_many.push('\n');
-    }
+    let too_many = records(MAX_OBSERVATION_RECORDS + 1, 1);
     let err = parse_observations_jsonl(too_many.as_bytes(), &open_ctx).unwrap_err();
     assert!(matches!(
         err,
@@ -236,13 +210,42 @@ fn t006_reported_approval_creates_zero_native_records_preserves_stale_and_clock_
 
     // 2. External approval stays strictly `Reported`, stale head is preserved with original candidate,
     //    distinct review outcomes (execution_failed -> approved) stay visible, and clock inconsistency is reported.
-    let review_failed_stale = format!(
-        r#"{{"schema_version":1,"observation_id":"rev-r1","project_id":"prj-demo-timeline","kind":"review_attempt","source":"anvil-review","run_id":"run-rev-1","task_attempts":[{{"task_id":"T001","claim_id":"CLM-000000000001","generation":1}}],"head_sha":"{HEAD_A}","queued_at":"2026-12-20T10:05:00Z","started_at":"2026-12-20T10:04:00Z","finished_at":"2026-12-20T10:06:00Z","outcome":"execution_failed","review_stage":"verifier_judge","review_round":1,"finding_ids":["F001"],"recovery_ref":"round-02-retry","case_id":"case-pr-221","change_reason":"initial"}}"#
+    let review = |round, head: &str, details: Value| {
+        let mut row = json!({
+            "schema_version":1, "observation_id":format!("rev-r{round}"), "project_id":"prj-demo-timeline",
+            "kind":"review_attempt", "source":"anvil-review", "run_id":format!("run-rev-{round}"),
+            "task_attempts":[{"task_id":"T001","claim_id":"CLM-000000000001","generation":1}],
+            "head_sha":head, "review_stage":"verifier_judge", "review_round":round, "case_id":"case-pr-221"
+        });
+        row.as_object_mut()
+            .unwrap()
+            .extend(details.as_object().unwrap().clone());
+        row
+    };
+    let review_failed_stale = review(
+        1,
+        HEAD_A,
+        json!({
+            "queued_at":"2026-12-20T10:05:00Z", "started_at":"2026-12-20T10:04:00Z",
+            "finished_at":"2026-12-20T10:06:00Z", "outcome":"execution_failed", "finding_ids":["F001"],
+            "recovery_ref":"round-02-retry", "change_reason":"initial"
+        }),
     );
-    let review_approved = format!(
-        r#"{{"schema_version":1,"observation_id":"rev-r2","project_id":"prj-demo-timeline","kind":"review_attempt","source":"anvil-review","run_id":"run-rev-2","task_attempts":[{{"task_id":"T001","claim_id":"CLM-000000000001","generation":1}}],"head_sha":"{HEAD_B}","started_at":"2026-12-20T10:10:00Z","finished_at":"2026-12-20T10:11:00Z","outcome":"approved","review_stage":"verifier_judge","review_round":2,"change_reason":"review_fix","case_id":"case-pr-221","pr_number":221,"closing_disposition_ref":"disp-01","followup_ids":["FU-01"]}}"#
+    let mut review_approved = review(
+        2,
+        HEAD_B,
+        json!({
+            "started_at":"2026-12-20T10:10:00Z", "finished_at":"2026-12-20T10:11:00Z",
+            "outcome":"approved", "change_reason":"review_fix", "pr_number":221,
+            "closing_disposition_ref":"disp-01", "followup_ids":["FU-01"]
+        }),
     );
-    let wait_record = r#"{"schema_version":1,"observation_id":"wait-1","project_id":"prj-demo-timeline","kind":"resource_wait","source":"swarm-coord","run_id":"run-wait-1","task_attempts":[{"task_id":"T001"}],"queued_at":"2026-12-20T10:00:00Z","started_at":"2026-12-20T10:02:00Z","outcome":"blocked","wait_reason":"review_slot"}"#;
+    let wait_record = json!({
+        "schema_version":1, "observation_id":"wait-1", "project_id":"prj-demo-timeline",
+        "kind":"resource_wait", "source":"swarm-coord", "run_id":"run-wait-1",
+        "task_attempts":[{"task_id":"T001"}], "queued_at":"2026-12-20T10:00:00Z",
+        "started_at":"2026-12-20T10:02:00Z", "outcome":"blocked", "wait_reason":"review_slot"
+    });
 
     let file_path = tmp.path().join("observations.jsonl");
     std::fs::write(
@@ -255,13 +258,12 @@ fn t006_reported_approval_creates_zero_native_records_preserves_stale_and_clock_
     assert_eq!(loaded.source_status, ObservationSourceStatus::Loaded);
     assert_eq!(loaded.provenance, ObservationProvenance::Reported);
     assert!(!loaded.creates_native_records);
-    assert_eq!(loaded.observations.len(), 3);
-
-    let r1 = loaded
-        .observations
-        .iter()
-        .find(|v| v.observation.observation_id == "rev-r1")
-        .unwrap();
+    let [w1, r1, r2] = loaded.observations.as_slice() else {
+        panic!("expected three sorted records")
+    };
+    assert_eq!(w1.observation.observation_id, "wait-1");
+    assert_eq!(r1.observation.observation_id, "rev-r1");
+    assert_eq!(r2.observation.observation_id, "rev-r2");
     assert_eq!(r1.observation.kind, ObservationKind::ReviewAttempt);
     assert_eq!(r1.observation.outcome, ObservationOutcome::ExecutionFailed);
     assert_eq!(r1.observation.head_sha.as_deref(), Some(HEAD_A));
@@ -270,20 +272,10 @@ fn t006_reported_approval_creates_zero_native_records_preserves_stale_and_clock_
     assert_eq!(r1.execution_ms, Some(120_000));
     assert_eq!(r1.observation.change_reason, Some(ChangeReason::Initial));
 
-    let r2 = loaded
-        .observations
-        .iter()
-        .find(|v| v.observation.observation_id == "rev-r2")
-        .unwrap();
     assert_eq!(r2.observation.outcome, ObservationOutcome::Approved);
     assert_eq!(r2.observation.provenance, ObservationProvenance::Reported);
     assert!(!r2.stale_for_current_head);
 
-    let w1 = loaded
-        .observations
-        .iter()
-        .find(|v| v.observation.observation_id == "wait-1")
-        .unwrap();
     assert_eq!(
         w1.observation.wait_reason,
         Some(ResourceWaitReason::ReviewSlot)
@@ -303,11 +295,8 @@ fn t006_reported_approval_creates_zero_native_records_preserves_stale_and_clock_
     )));
 
     // Direct deserialization rejects `"provenance": "native"`.
-    let forged_provenance = review_approved.replace(
-        r#""kind":"review_attempt""#,
-        r#""provenance":"native","kind":"review_attempt""#,
-    );
-    assert!(serde_json::from_str::<HarnessObservation>(&forged_provenance).is_err());
+    review_approved["provenance"] = json!("native");
+    assert!(serde_json::from_value::<HarnessObservation>(review_approved).is_err());
 }
 
 #[test]
@@ -321,10 +310,14 @@ fn t006_redacts_secrets_in_invalid_record_errors_and_detects_submillisecond_cloc
         format!(r#"{{"schema_version":1,"unknown_{secret}":true}}"#),
         format!(r#"{{"schema_version":"bad_{secret}"}}"#),
         format!(r#"{{"schema_version":"pre\"{secret}\"post"}}"#),
-        dispatch_line("obs-bad-proj", "T001", HEAD_B)
+        dispatch("obs-bad-proj", "T001")
+            .to_string()
             .replace("prj-demo-timeline", &format!("BAD_{secret}")),
-        dispatch_line("obs-bad-task", "T001", HEAD_B).replace("T001", &format!("BAD_{secret}")),
-        dispatch_line("obs-bad-ts", "T001", HEAD_B)
+        dispatch("obs-bad-task", "T001")
+            .to_string()
+            .replace("T001", &format!("BAD_{secret}")),
+        dispatch("obs-bad-ts", "T001")
+            .to_string()
             .replace("2026-12-20T10:00:00Z", &format!("not-a-ts-{secret}")),
     ];
     for payload in bad_payloads {
@@ -337,12 +330,11 @@ fn t006_redacts_secrets_in_invalid_record_errors_and_detects_submillisecond_cloc
     }
 
     // F2: Rejected untrusted ref values (PEM header / credentialed URL) must never be echoed verbatim.
-    let base = dispatch_line("obs-sec", "T001", HEAD_B);
     for sensitive in [
         "https://user:supersecret@example.test/case",
         "-----BEGIN PRIVATE KEY-----",
     ] {
-        let bad = base.replace(r#""obs-sec""#, &format!("{sensitive:?}"));
+        let bad = dispatch(sensitive, "T001").to_string();
         let err = parse_observations_jsonl(bad.as_bytes(), &ctx).unwrap_err();
         let msg = err.to_string();
         assert!(
@@ -352,7 +344,12 @@ fn t006_redacts_secrets_in_invalid_record_errors_and_detects_submillisecond_cloc
     }
 
     // F3: Sub-millisecond clock inversion (-400us) must report ClockInconsistency, not Some(0).
-    let sub_ms_inverted = r#"{"schema_version":1,"observation_id":"obs-subms","project_id":"prj-demo-timeline","kind":"dispatch","source":"codex-harness","run_id":"run-subms","task_attempts":[{"task_id":"T001"}],"queued_at":"2026-12-20T10:00:00.000500Z","started_at":"2026-12-20T10:00:00.000100Z","finished_at":"2026-12-20T10:00:00.000050Z","outcome":"passed"}"#;
+    let sub_ms_inverted = json!({
+        "schema_version":1, "observation_id":"obs-subms", "project_id":"prj-demo-timeline",
+        "kind":"dispatch", "source":"codex-harness", "run_id":"run-subms", "task_attempts":[{"task_id":"T001"}],
+        "queued_at":"2026-12-20T10:00:00.000500Z", "started_at":"2026-12-20T10:00:00.000100Z",
+        "finished_at":"2026-12-20T10:00:00.000050Z", "outcome":"passed"
+    }).to_string();
     let report = parse_observations_jsonl(sub_ms_inverted.as_bytes(), &ctx).unwrap();
     assert_eq!(report.observations.len(), 1);
     assert_eq!(report.observations[0].queue_wait_ms, None);
@@ -367,4 +364,27 @@ fn t006_redacts_secrets_in_invalid_record_errors_and_detects_submillisecond_cloc
         2,
         "expected both queue and execution sub-millisecond inversions reported, got {clock_diags:?}"
     );
+}
+
+#[test]
+fn observation_records_and_nested_structures_require_json_objects() {
+    let context = sample_context();
+    let valid = dispatch("obs-object", "T001");
+    let array = json!([1, "obs-array", "prj-demo-timeline", "reported", "dispatch", "harness",
+        "run-1", [{"task_id":"T001"}], null, null, null, null, "passed"]);
+    assert_invalid(&array.to_string(), &context);
+    for (field, positional) in [
+        ("task_attempts", json!([["T001"]])),
+        ("slot_capacity", json!([2, 4])),
+        ("token_delta", json!([1000, 400, 250])),
+    ] {
+        let mut row = valid.clone();
+        row[field] = positional;
+        assert_invalid(&row.to_string(), &context);
+    }
+    // Construct duplicate keys on the wire. A Value map would collapse them.
+    let duplicate = valid
+        .to_string()
+        .replacen('{', r#"{"schema_version":1,"#, 1);
+    assert_invalid(&duplicate, &context);
 }

@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anvil_actions::checks::{
-    ApprovedChecksRequest, CheckRequest, CheckRunnerConfig, drain_queued_checks, enqueue_check,
-    run_approved_checks_for_task, run_check,
+    ApprovedChecksRequest, CheckRequest, CheckRunOutcome, CheckRunnerConfig, drain_queued_checks,
+    enqueue_check, run_approved_checks_for_task, run_check,
 };
 use anvil_actions::pr_status::{
     PR_STATUS_POST_FAILED_NOTICE_CODE, PrStatusRequest, PrStatusResult, flush_deferred_pr_statuses,
-    is_commit_pushed, load_pending_pr_statuses, pending_file_path, post_or_defer_pr_status,
+    is_commit_pushed, latest_persisted_seq_for_task_commit, load_pending_pr_statuses,
+    pending_file_path, post_or_defer_pr_status, post_or_defer_pr_status_if_latest,
 };
 use anvil_core::{
     ActorId, AnvilConfig, ConfigError, ConfigLayer, ConfigLoadOptions, EvidenceGatePolicy,
@@ -21,42 +22,21 @@ use anvil_git::snapshot_clean_checkout;
 use anvil_store::Store;
 use tempfile::TempDir;
 
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env("GIT_AUTHOR_NAME", "Anvil Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.test")
-        .env("GIT_COMMITTER_NAME", "Anvil Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.test")
-        .output()
-        .expect("git spawn");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
-}
+#[path = "support/repo.rs"]
+mod repo;
+use repo::git;
 
-fn init_repo_with_bare_remote(base: &Path) -> (PathBuf, PathBuf) {
+fn init_repo_with_bare_remote(base: &Path) -> PathBuf {
     let remote = base.join("remote.git");
     let repo = base.join("repo");
     fs::create_dir_all(&remote).unwrap();
-    fs::create_dir_all(&repo).unwrap();
     git(&remote, &["init", "--bare", "-b", "main"]);
-    git(&repo, &["init", "-b", "main"]);
-    git(&repo, &["config", "user.name", "Anvil Test"]);
-    git(&repo, &["config", "user.email", "test@example.test"]);
+    repo::init(&repo);
     git(
         &repo,
         &["remote", "add", "origin", remote.to_str().unwrap()],
     );
-    (repo, remote)
+    repo
 }
 
 const CHECK_CMD: &str = if cfg!(windows) {
@@ -73,14 +53,14 @@ const CHECK2_CMD: &str = if cfg!(windows) {
 
 const PASS_CMD: &str = "exit 0";
 
-fn write_check_script(repo: &Path, name: &str, body: &str) {
+fn write_check_script(repo: &Path, name: &str) {
     let dir = repo.join("scripts");
     fs::create_dir_all(&dir).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let script = dir.join(name);
-        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
         let mut perms = fs::metadata(&script).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&script, perms).unwrap();
@@ -88,12 +68,7 @@ fn write_check_script(repo: &Path, name: &str, body: &str) {
     #[cfg(windows)]
     {
         let script = dir.join(format!("{name}.cmd"));
-        let win_body = if body.trim() == "exit 0" {
-            "exit /b 0"
-        } else {
-            body
-        };
-        fs::write(&script, format!("@echo off\r\n{win_body}\r\n")).unwrap();
+        fs::write(&script, "@echo off\r\nexit /b 0\r\n").unwrap();
     }
 }
 
@@ -162,7 +137,145 @@ fn read_gh_calls(log_path: &Path) -> Vec<String> {
             .filter(|l| !l.trim().is_empty())
             .map(ToOwned::to_owned)
             .collect(),
-        Err(_) => Vec::new(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => panic!("failed to read fake gh log: {err}"),
+    }
+}
+
+/// A disposable local remote, task store and recording gh stub. Publication stays opt-in.
+struct StatusProject {
+    store: Store,
+    repo: PathBuf,
+    state: PathBuf,
+    log: PathBuf,
+    gh: PathBuf,
+    task_id: TaskId,
+    actor: ActorId,
+    now: Timestamp,
+    _root: TempDir,
+}
+
+impl StatusProject {
+    fn new() -> Self {
+        let root = TempDir::new().unwrap();
+        let repo = init_repo_with_bare_remote(root.path());
+        let state = root.path().join("state");
+        let log = root.path().join("gh.log");
+        let gh = write_fake_gh(root.path(), &log, 0, "");
+        let (store, task_id, actor, now) = setup_store(&state);
+        Self {
+            store,
+            repo,
+            state,
+            log,
+            gh,
+            task_id,
+            actor,
+            now,
+            _root: root,
+        }
+    }
+
+    fn calls(&self) -> Vec<String> {
+        read_gh_calls(&self.log)
+    }
+
+    fn runner(&self) -> CheckRunnerConfig {
+        CheckRunnerConfig {
+            pr_status: true,
+            gh_program_override: Some(self.gh.clone()),
+            ..quiet_runner()
+        }
+    }
+
+    fn commit(&self, file: &str, body: &str, command: &str) -> CheckRequest {
+        let (commit_sha, tree_sha) = commit_file(&self.repo, file, body, file);
+        CheckRequest {
+            task_id: self.task_id.clone(),
+            claim_id: self.store.get_task(&self.task_id).unwrap().active_claim_id,
+            command: command.to_owned(),
+            commit_sha,
+            tree_sha,
+            source_repo_dir: self.repo.clone(),
+            actor: self.actor.clone(),
+            now: self.now,
+        }
+    }
+
+    fn push(&self) {
+        git(&self.repo, &["push", "-u", "origin", "main"]);
+    }
+
+    fn pushed_check(&self, file: &str) -> CheckRequest {
+        write_check_script(&self.repo, "check");
+        let request = self.commit(file, "ok", CHECK_CMD);
+        self.push();
+        request
+    }
+
+    fn status(&self, commit: &str, passed: bool, check_count: usize) -> PrStatusRequest {
+        PrStatusRequest {
+            task_id: self.task_id.clone(),
+            repo_dir: self.repo.clone(),
+            gh_program: Some(self.gh.clone()),
+            commit_sha: commit.to_owned(),
+            passed,
+            check_count,
+            now: self.now,
+        }
+    }
+
+    fn approved_checks(&self, request: &CheckRequest) -> Vec<CheckRunOutcome> {
+        let approved = ApprovedChecksRequest {
+            task_id: request.task_id.clone(),
+            claim_id: request.claim_id.clone(),
+            commit_sha: request.commit_sha.clone(),
+            tree_sha: request.tree_sha.clone(),
+            source_repo_dir: self.repo.clone(),
+            actor: self.actor.clone(),
+            now: self.now,
+        };
+        run_approved_checks_for_task(&self.store, &approved, &self.runner()).unwrap()
+    }
+
+    fn pass_then_fail(&self, request: &CheckRequest) -> (u64, u64) {
+        let pass = run_check(&self.store, request, &quiet_runner())
+            .unwrap()
+            .result;
+        let failing = CheckRequest {
+            command: "exit 1".to_owned(),
+            ..request.clone()
+        };
+        let fail = run_check(&self.store, &failing, &quiet_runner())
+            .unwrap()
+            .result;
+        assert!(pass.outcome.is_reusable_pass());
+        assert!(!fail.outcome.is_reusable_pass());
+        assert!(fail.event_seq > pass.event_seq);
+        (pass.event_seq, fail.event_seq)
+    }
+
+    fn pass_for_second_task(&self, request: &CheckRequest) -> u64 {
+        let task_id = self
+            .store
+            .add_small_task("Task B", CHECK_CMD, &[], self.actor.clone(), self.now)
+            .unwrap();
+        let second = CheckRequest {
+            task_id,
+            ..request.clone()
+        };
+        let pass = run_check(&self.store, &second, &quiet_runner())
+            .unwrap()
+            .result;
+        assert!(pass.outcome.is_reusable_pass());
+        pass.event_seq
+    }
+}
+
+fn quiet_runner() -> CheckRunnerConfig {
+    CheckRunnerConfig {
+        program_version_override: Some("test-1.0".to_owned()),
+        ..Default::default()
     }
 }
 
@@ -177,7 +290,7 @@ fn pr_status_defaults_off_and_is_refused_in_git_tracked_config() {
     assert_eq!(enabled.forbidden_tracked_keys(), vec!["pr_status"]);
 
     let tmp = TempDir::new().unwrap();
-    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
+    let repo = init_repo_with_bare_remote(tmp.path());
     let cfg_dir = repo.join(".anvil-rs");
     fs::create_dir_all(&cfg_dir).unwrap();
     let tracked_cfg = cfg_dir.join("config.yaml");
@@ -203,96 +316,54 @@ fn pr_status_defaults_off_and_is_refused_in_git_tracked_config() {
     );
 }
 
-#[test]
-fn passed_pushed_commit_posts_one_minimal_status_call() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
-    let state = tmp.path().join("state");
-    let log = tmp.path().join("gh.log");
-    let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
-    let (store, task_id, actor, ts) = setup_store(&state);
+fn assert_minimal_pushed_status(command: &str, passed: bool, state: &str, verdict: &str) {
+    let project = StatusProject::new();
+    let request = project.commit("secret.txt", "TOP_SECRET_CODE", command);
+    project.push();
+    assert!(is_commit_pushed(&project.repo, &request.commit_sha));
+    let outcome = run_check(&project.store, &request, &project.runner()).unwrap();
+    assert_eq!(outcome.result.outcome.is_reusable_pass(), passed);
 
-    let (commit, tree) = commit_file(&repo, "secret.txt", "TOP_SECRET_CODE", "initial");
-    git(&repo, &["push", "-u", "origin", "main"]);
-    assert!(is_commit_pushed(&repo, &commit));
-
-    let cfg = CheckRunnerConfig {
-        pr_status: true,
-        gh_program_override: Some(fake_gh),
-        program_version_override: Some("test-1.0".to_owned()),
-        ..Default::default()
-    };
-    let req = CheckRequest {
-        task_id: task_id.clone(),
-        claim_id: None,
-        command: PASS_CMD.to_owned(),
-        commit_sha: commit.clone(),
-        tree_sha: tree,
-        source_repo_dir: repo.clone(),
-        actor,
-        now: ts,
-    };
-    let outcome = run_check(&store, &req, &cfg).expect("run check");
-    assert!(outcome.result.outcome.is_reusable_pass());
-
-    let calls = read_gh_calls(&log);
+    let calls = project.calls();
     assert_eq!(calls.len(), 1, "expected exactly 1 gh call, got {calls:?}");
     let call = &calls[0];
-    assert!(call.contains(&format!("repos/{{owner}}/{{repo}}/statuses/{commit}")));
-    assert!(call.contains("state=success"));
+    let task_id = project.task_id.as_str();
+    assert!(call.contains(&format!(
+        "repos/{{owner}}/{{repo}}/statuses/{}",
+        request.commit_sha
+    )));
+    assert!(call.contains(&format!("state={state}")));
     assert!(call.contains(&format!("context=anvil-rs/{task_id}")));
-    assert!(call.contains(&format!("description={task_id}: pass (1 check)")));
-    assert!(!call.contains("TOP_SECRET_CODE"));
-    assert!(!call.contains("target_url"));
-    assert!(!call.contains("secret.txt"));
-    assert!(inspect_open_notices(&state, None, true).unwrap().is_empty());
+    assert!(call.contains(&format!("description={task_id}: {verdict} (1 check)")));
+    for excluded in [
+        "TOP_SECRET_CODE",
+        "target_url",
+        "secret.txt",
+        "PRIVATE_STDOUT",
+    ] {
+        assert!(!call.contains(excluded));
+    }
+    assert!(
+        inspect_open_notices(&project.state, None, true)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn passed_pushed_commit_posts_one_minimal_status_call() {
+    assert_minimal_pushed_status(PASS_CMD, true, "success", "pass");
 }
 
 #[test]
 fn failed_pushed_commit_posts_failure_status() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
-    let state = tmp.path().join("state");
-    let log = tmp.path().join("gh.log");
-    let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
-    let (store, task_id, actor, ts) = setup_store(&state);
-
-    let (commit, tree) = commit_file(&repo, "work.txt", "data", "failing commit");
-    git(&repo, &["push", "-u", "origin", "main"]);
-
-    let cfg = CheckRunnerConfig {
-        pr_status: true,
-        gh_program_override: Some(fake_gh),
-        program_version_override: Some("test-1.0".to_owned()),
-        ..Default::default()
-    };
-    let req = CheckRequest {
-        task_id: task_id.clone(),
-        claim_id: None,
-        command: "echo PRIVATE_STDOUT && exit 1".to_owned(),
-        commit_sha: commit.clone(),
-        tree_sha: tree,
-        source_repo_dir: repo.clone(),
-        actor,
-        now: ts,
-    };
-    let outcome = run_check(&store, &req, &cfg).expect("run failing check");
-    assert!(!outcome.result.outcome.is_reusable_pass());
-
-    let calls = read_gh_calls(&log);
-    assert_eq!(calls.len(), 1, "expected 1 gh call, got {calls:?}");
-    let call = &calls[0];
-    assert!(call.contains(&format!("repos/{{owner}}/{{repo}}/statuses/{commit}")));
-    assert!(call.contains("state=failure"));
-    assert!(call.contains(&format!("description={task_id}: fail (1 check)")));
-    assert!(!call.contains("PRIVATE_STDOUT"));
-    assert!(inspect_open_notices(&state, None, true).unwrap().is_empty());
+    assert_minimal_pushed_status("echo PRIVATE_STDOUT && exit 1", false, "failure", "fail");
 }
 
 #[test]
 fn missing_or_failing_gh_records_one_notice_and_leaves_task_state_unchanged() {
     let tmp = TempDir::new().unwrap();
-    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
+    let repo = init_repo_with_bare_remote(tmp.path());
     let state_missing = tmp.path().join("state-missing");
     let state_fail = tmp.path().join("state-fail");
     let log = tmp.path().join("gh.log");
@@ -335,7 +406,7 @@ fn missing_or_failing_gh_records_one_notice_and_leaves_task_state_unchanged() {
         1,
         "authentication failed for token ghp_1234567890abcdef",
     );
-    let (store_f, task_f, actor_f, ts_f) = setup_store(&state_fail);
+    let (store_f, task_f, _actor, ts_f) = setup_store(&state_fail);
     let before_f = store_f.get_task(&task_f).unwrap().status;
 
     let res = post_or_defer_pr_status(
@@ -353,7 +424,6 @@ fn missing_or_failing_gh_records_one_notice_and_leaves_task_state_unchanged() {
     );
     assert!(matches!(res, PrStatusResult::FailedWithNotice { .. }));
     assert_eq!(store_f.get_task(&task_f).unwrap().status, before_f);
-    let _ = actor_f;
 
     let notices_f = inspect_open_notices(&state_fail, None, true).unwrap();
     assert_eq!(notices_f.len(), 1);
@@ -364,264 +434,180 @@ fn missing_or_failing_gh_records_one_notice_and_leaves_task_state_unchanged() {
 
 #[test]
 fn unset_pr_status_records_zero_calls_and_no_pending_file() {
+    let project = StatusProject::new();
+    let request = project.commit("a.txt", "hello", PASS_CMD);
+    project.push();
+    let runner = CheckRunnerConfig {
+        gh_program_override: Some(project.gh.clone()),
+        ..quiet_runner()
+    };
+    assert!(!runner.pr_status);
+    run_check(&project.store, &request, &runner).unwrap();
+    assert!(project.calls().is_empty());
+    assert!(!pending_file_path(&project.state).exists());
+}
+
+#[test]
+fn pending_statuses_skip_malformed_or_ambiguous_records_without_rewriting_the_queue() {
     let tmp = TempDir::new().unwrap();
-    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
-    let state = tmp.path().join("state");
-    let log = tmp.path().join("gh.log");
-    let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
-    let (store, task_id, actor, ts) = setup_store(&state);
-
-    let (commit, tree) = commit_file(&repo, "a.txt", "hello", "commit");
-    git(&repo, &["push", "-u", "origin", "main"]);
-
-    let cfg = CheckRunnerConfig {
-        gh_program_override: Some(fake_gh),
-        program_version_override: Some("test-1.0".to_owned()),
-        ..Default::default()
-    };
-    assert!(!cfg.pr_status);
-    let req = CheckRequest {
-        task_id,
-        claim_id: None,
-        command: PASS_CMD.to_owned(),
-        commit_sha: commit,
-        tree_sha: tree,
-        source_repo_dir: repo,
-        actor,
-        now: ts,
-    };
-    let _ = run_check(&store, &req, &cfg).expect("run check");
-    assert!(read_gh_calls(&log).is_empty());
-    assert!(!pending_file_path(&state).exists());
+    let path = pending_file_path(tmp.path());
+    let sha = "AB".repeat(32);
+    let timestamp = "2026-12-20T18:00:00Z";
+    let valid = serde_json::json!({
+        "task_id": "small:T001", "commit_sha": sha, "passed": false,
+        "check_count": 2, "recorded_at": timestamp,
+    })
+    .to_string();
+    let lines = [
+        valid.clone(),
+        valid.replace("false", r#"false,"passed":true"#),
+        valid.replace('}', ",}"),
+        valid.replace("false", r#"false,"unknown":1"#),
+        valid.replace("false", "1"),
+        valid.replace("small:T001", "T00"),
+        valid.replace(&sha, "deadbeef"),
+        valid.replace(timestamp, "invalid"),
+        valid.replace(timestamp, "bad\\nvalue"),
+        valid.replace(timestamp, "bad\u{202e}value"),
+        serde_json::json!(["small:T001", sha, false, 2, timestamp]).to_string(),
+    ]
+    .join("\n");
+    fs::write(&path, &lines).unwrap();
+    let entries = load_pending_pr_statuses(tmp.path()).unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].task_id, "small:T001");
+    assert_eq!(entries[0].commit_sha, sha.to_ascii_lowercase());
+    assert_eq!(entries[0].recorded_at, timestamp);
+    assert_eq!(entries[0].check_count, 2);
+    assert!(!entries[0].passed);
+    assert_eq!(fs::read_to_string(path).unwrap(), lines);
 }
 
 #[test]
 fn unpushed_commit_is_deferred_until_first_anvil_run_after_push() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
-    let state = tmp.path().join("state");
-    let log = tmp.path().join("gh.log");
-    let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
-    let (store, task_id, actor, ts) = setup_store(&state);
-
-    let (commit, tree) = commit_file(&repo, "local.txt", "wip", "unpushed commit");
-    assert!(!is_commit_pushed(&repo, &commit));
-
-    let cfg = CheckRunnerConfig {
-        pr_status: true,
-        gh_program_override: Some(fake_gh.clone()),
-        program_version_override: Some("test-1.0".to_owned()),
-        ..Default::default()
+    let project = StatusProject::new();
+    let state = &project.state;
+    let request = project.commit("local.txt", "wip", "exit 1");
+    let commit = &request.commit_sha;
+    assert!(!is_commit_pushed(&project.repo, commit));
+    let runner = project.runner();
+    let flush =
+        || flush_deferred_pr_statuses(state, &project.repo, true, Some(&project.gh), project.now);
+    let defer = |sha: &str, count| {
+        let status = project.status(sha, true, count);
+        assert_eq!(
+            post_or_defer_pr_status(state, true, &status),
+            PrStatusResult::DeferredUnpushed
+        );
     };
 
-    // First run on unpushed commit: fail -> deferred, 0 gh calls.
-    let fail_req = CheckRequest {
-        task_id: task_id.clone(),
-        claim_id: None,
-        command: "exit 1".to_owned(),
-        commit_sha: commit.clone(),
-        tree_sha: tree.clone(),
-        source_repo_dir: repo.clone(),
-        actor: actor.clone(),
-        now: ts,
-    };
-    let _ = run_check(&store, &fail_req, &cfg).expect("run fail unpushed");
-    assert!(read_gh_calls(&log).is_empty());
-    assert_eq!(load_pending_pr_statuses(&state).unwrap().len(), 1);
-
-    // Second run on same unpushed commit: pass -> replaces pending entry, still 0 gh calls.
-    let pass_res = post_or_defer_pr_status(
-        &state,
-        true,
-        &PrStatusRequest {
-            task_id: task_id.clone(),
-            commit_sha: commit.clone(),
-            passed: true,
-            check_count: 2,
-            repo_dir: repo.clone(),
-            gh_program: Some(fake_gh.clone()),
-            now: ts,
-        },
-    );
-    assert_eq!(pass_res, PrStatusResult::DeferredUnpushed);
-    let pending = load_pending_pr_statuses(&state).unwrap();
+    // A pass supersedes the original failure while the commit is still local.
+    run_check(&project.store, &request, &runner).unwrap();
+    assert!(project.calls().is_empty());
+    let pending = load_pending_pr_statuses(state).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(!pending[0].passed);
+    defer(commit, 2);
+    let pending = load_pending_pr_statuses(state).unwrap();
     assert_eq!(pending.len(), 1);
     assert!(pending[0].passed);
     assert_eq!(pending[0].check_count, 2);
-    assert!(read_gh_calls(&log).is_empty());
-
-    // Flush before push: still deferred, 0 gh calls.
-    let early = flush_deferred_pr_statuses(&state, &repo, true, Some(&fake_gh), ts);
+    assert!(project.calls().is_empty());
+    let early = flush();
     assert_eq!(early.posted, 0);
     assert_eq!(early.still_deferred, 1);
-    assert!(read_gh_calls(&log).is_empty());
+    assert!(project.calls().is_empty());
 
-    // Push the commit and run next Anvil invocation (flush).
-    git(&repo, &["push", "-u", "origin", "main"]);
-    assert!(is_commit_pushed(&repo, &commit));
-
-    let flushed = flush_deferred_pr_statuses(&state, &repo, true, Some(&fake_gh), ts);
+    project.push();
+    assert!(is_commit_pushed(&project.repo, commit));
+    let flushed = flush();
     assert_eq!(flushed.posted, 1);
     assert_eq!(flushed.still_deferred, 0);
     assert_eq!(flushed.failed_with_notice, 0);
-    assert!(!pending_file_path(&state).exists());
+    assert!(!pending_file_path(state).exists());
 
-    let calls = read_gh_calls(&log);
+    let calls = project.calls();
     assert_eq!(calls.len(), 1);
-    assert!(calls[0].contains(&commit));
+    assert!(calls[0].contains(commit));
     assert!(calls[0].contains("state=success"));
-    assert!(calls[0].contains(&format!("description={task_id}: pass (2 checks)")));
+    assert!(calls[0].contains(&format!("description={}: pass (2 checks)", project.task_id)));
+    assert_eq!(flush().posted, 0);
+    assert_eq!(project.calls().len(), 1);
 
-    // Subsequent flush makes zero extra calls.
-    let again = flush_deferred_pr_statuses(&state, &repo, true, Some(&fake_gh), ts);
-    assert_eq!(again.posted, 0);
-    assert_eq!(read_gh_calls(&log).len(), 1);
-
-    // Also verify a deferred commit is flushed automatically by a subsequent `run_check`.
-    let (commit2, tree2) = commit_file(&repo, "local2.txt", "v2", "second commit");
-    let _ = post_or_defer_pr_status(
-        &state,
-        true,
-        &PrStatusRequest {
-            task_id: task_id.clone(),
-            commit_sha: commit2.clone(),
-            passed: true,
-            check_count: 1,
-            repo_dir: repo.clone(),
-            gh_program: Some(fake_gh),
-            now: ts,
-        },
-    );
-    git(&repo, &["push", "origin", "main"]);
-    let (commit3, tree3) = commit_file(&repo, "local3.txt", "v3", "third commit");
-    git(&repo, &["push", "origin", "main"]);
-    let _ = tree2;
-    let req3 = CheckRequest {
-        task_id,
-        claim_id: None,
-        command: PASS_CMD.to_owned(),
-        commit_sha: commit3.clone(),
-        tree_sha: tree3,
-        source_repo_dir: repo,
-        actor,
-        now: ts,
-    };
-    let _ = run_check(&store, &req3, &cfg).expect("run third check");
-    let calls_after = read_gh_calls(&log);
-    assert_eq!(calls_after.len(), 3);
-    assert!(calls_after.iter().any(|c| c.contains(&commit2)));
-    assert!(calls_after.iter().any(|c| c.contains(&commit3)));
+    // The next check flushes a pending commit and publishes the new result.
+    let second = project.commit("local2.txt", "v2", PASS_CMD);
+    defer(&second.commit_sha, 1);
+    project.push();
+    let third = project.commit("local3.txt", "v3", PASS_CMD);
+    project.push();
+    run_check(&project.store, &third, &runner).unwrap();
+    let calls = project.calls();
+    assert_eq!(calls.len(), 3);
+    for sha in [&second.commit_sha, &third.commit_sha] {
+        assert!(calls.iter().any(|call| call.contains(sha)));
+    }
 }
 
 #[test]
 fn approved_batch_and_queued_drain_post_one_status_per_batch_with_check_count() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
-    let state = tmp.path().join("state");
-    let log = tmp.path().join("gh.log");
-    let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
-    let (store, task_id, actor, ts) = setup_store(&state);
-    let _ = store
-        .add_task_check(&task_id, CHECK2_CMD, actor.clone(), ts)
-        .expect("add second check");
-
-    write_check_script(&repo, "check", "exit 0");
-    write_check_script(&repo, "check2", "exit 0");
-    let (commit, tree) = commit_file(&repo, "multi.txt", "ok", "multi check");
-    git(&repo, &["push", "-u", "origin", "main"]);
-
-    let cfg = CheckRunnerConfig {
-        pr_status: true,
-        gh_program_override: Some(fake_gh),
-        program_version_override: Some("test-1.0".to_owned()),
-        ..Default::default()
-    };
-
-    let outcomes = run_approved_checks_for_task(
-        &store,
-        &ApprovedChecksRequest {
-            task_id: task_id.clone(),
-            claim_id: None,
-            commit_sha: commit.clone(),
-            tree_sha: tree.clone(),
-            source_repo_dir: repo.clone(),
-            actor: actor.clone(),
-            now: ts,
-        },
-        &cfg,
-    )
-    .expect("run approved batch");
+    let project = StatusProject::new();
+    let task_id = &project.task_id;
+    project
+        .store
+        .add_task_check(task_id, CHECK2_CMD, project.actor.clone(), project.now)
+        .unwrap();
+    write_check_script(&project.repo, "check2");
+    let first = project.pushed_check("multi.txt");
+    let outcomes = project.approved_checks(&first);
     assert_eq!(outcomes.len(), 2);
-
-    let calls = read_gh_calls(&log);
+    let calls = project.calls();
     assert_eq!(calls.len(), 1, "batch should post once, got {calls:?}");
     assert!(calls[0].contains("state=success"));
     assert!(calls[0].contains(&format!("description={task_id}: pass (2 checks)")));
 
-    // Also verify queued drain posts one status.
-    let (commit2, tree2) = commit_file(&repo, "queued.txt", "q", "queued check");
-    git(&repo, &["push", "origin", "main"]);
-    let _ = enqueue_check(
-        &store,
-        &CheckRequest {
-            task_id: task_id.clone(),
-            claim_id: None,
-            command: PASS_CMD.to_owned(),
-            commit_sha: commit2.clone(),
-            tree_sha: tree2,
-            source_repo_dir: repo.clone(),
-            actor: actor.clone(),
-            now: ts,
-        },
-        false,
+    let queued = project.commit("queued.txt", "q", PASS_CMD);
+    project.push();
+    enqueue_check(&project.store, &queued, false).unwrap();
+    let drained = drain_queued_checks(
+        &project.store,
+        &project.repo,
+        &project.runner(),
+        &project.actor,
+        project.now,
     )
-    .expect("enqueue");
-    let drained = drain_queued_checks(&store, &repo, &cfg, &actor, ts).expect("drain");
+    .unwrap();
     assert_eq!(drained.len(), 1);
-    let calls2 = read_gh_calls(&log);
-    assert_eq!(calls2.len(), 2);
-    assert!(calls2[1].contains(&commit2));
-    assert!(calls2[1].contains("state=success"));
-    assert!(calls2[1].contains(&format!("description={task_id}: pass (1 check)")));
+    let calls = project.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].contains(&queued.commit_sha));
+    assert!(calls[1].contains("state=success"));
+    assert!(calls[1].contains(&format!("description={task_id}: pass (1 check)")));
 }
 
 #[test]
 fn invalid_commit_sha_is_rejected_without_spawning_gh() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
-    let state = tmp.path().join("state");
-    let log = tmp.path().join("gh.log");
-    let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
-    let (_store, task_id, _actor, ts) = setup_store(&state);
-
-    let res = post_or_defer_pr_status(
-        &state,
-        true,
-        &PrStatusRequest {
-            task_id,
-            commit_sha: "--method=DELETE".to_owned(),
-            passed: true,
-            check_count: 1,
-            repo_dir: repo,
-            gh_program: Some(fake_gh),
-            now: ts,
-        },
+    let project = StatusProject::new();
+    let status = project.status("--method=DELETE", true, 1);
+    let result = post_or_defer_pr_status(&project.state, true, &status);
+    assert!(matches!(result, PrStatusResult::FailedWithNotice { .. }));
+    assert!(project.calls().is_empty());
+    assert_eq!(
+        inspect_open_notices(&project.state, None, true)
+            .unwrap()
+            .len(),
+        1
     );
-    assert!(matches!(res, PrStatusResult::FailedWithNotice { .. }));
-    assert!(read_gh_calls(&log).is_empty());
-    assert_eq!(inspect_open_notices(&state, None, true).unwrap().len(), 1);
 }
 
-#[test]
-fn f001_submit_worker_path_posts_pr_status_after_persistence() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
-    let state = tmp.path().join("state");
-    let log = tmp.path().join("gh.log");
-    let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
-    let (store, task_id, actor, ts) = setup_store(&state);
-    let claim_id = anvil_core::ClaimId::new("CLM-t005-worker").unwrap();
-    let _ = store
+fn claim_task(
+    store: &Store,
+    task_id: &TaskId,
+    actor: &ActorId,
+    now: Timestamp,
+    id: &str,
+) -> anvil_core::ClaimId {
+    let claim_id = anvil_core::ClaimId::new(id).unwrap();
+    store
         .claim_task(anvil_store::ClaimTaskInput {
             task_id: task_id.clone(),
             claim_id: claim_id.clone(),
@@ -629,61 +615,48 @@ fn f001_submit_worker_path_posts_pr_status_after_persistence() {
             lease_ttl_secs: 3600,
             max_claim_age_secs: 7200,
             identity: anvil_store::ClaimIdentity::default(),
-            now: ts,
+            now,
         })
-        .expect("claim task");
+        .unwrap();
+    claim_id
+}
 
-    write_check_script(&repo, "check", "exit 0");
-    let (commit, tree) = commit_file(&repo, "worker.txt", "ok", "worker submit");
-    git(&repo, &["push", "-u", "origin", "main"]);
-
-    let task = store.get_task(&task_id).unwrap();
-    let _ = enqueue_check(
-        &store,
-        &CheckRequest {
-            task_id: task_id.clone(),
-            claim_id: task.active_claim_id.clone(),
-            command: CHECK_CMD.to_owned(),
-            commit_sha: commit.clone(),
-            tree_sha: tree,
-            source_repo_dir: repo.clone(),
-            actor: actor.clone(),
-            now: ts,
-        },
-        false,
-    )
-    .expect("enqueue");
-
-    let runner_cfg = CheckRunnerConfig {
-        pr_status: true,
-        gh_program_override: Some(fake_gh),
-        program_version_override: Some("test-1.0".to_owned()),
-        ..Default::default()
-    };
-    let anvil_cfg = AnvilConfig {
+#[test]
+fn f001_submit_worker_path_posts_pr_status_after_persistence() {
+    let project = StatusProject::new();
+    let task_id = &project.task_id;
+    let claim_id = claim_task(
+        &project.store,
+        task_id,
+        &project.actor,
+        project.now,
+        "CLM-t005-worker",
+    );
+    let request = project.pushed_check("worker.txt");
+    assert_eq!(request.claim_id, Some(claim_id));
+    enqueue_check(&project.store, &request, false).unwrap();
+    let config = AnvilConfig {
         pr_status: true,
         ..Default::default()
     };
     anvil_actions::submit::run_queued_check_worker(
-        &store,
-        &repo,
+        &project.store,
+        &project.repo,
         None,
-        &runner_cfg,
-        &anvil_cfg,
-        &actor,
+        &project.runner(),
+        &config,
+        &project.actor,
         None,
-        ts,
+        project.now,
     )
     .expect("run worker");
-
-    assert_eq!(store.get_task(&task_id).unwrap().status, TaskStatus::Done);
-    let calls = read_gh_calls(&log);
     assert_eq!(
-        calls.len(),
-        1,
-        "expected 1 gh call from worker, got {calls:?}"
+        project.store.get_task(task_id).unwrap().status,
+        TaskStatus::Done
     );
-    assert!(calls[0].contains(&commit));
+    let calls = project.calls();
+    assert_eq!(calls.len(), 1, "expected 1 call from worker, got {calls:?}");
+    assert!(calls[0].contains(&request.commit_sha));
     assert!(calls[0].contains("state=success"));
     assert!(calls[0].contains(&format!("description={task_id}: pass (1 check)")));
 }
@@ -691,7 +664,7 @@ fn f001_submit_worker_path_posts_pr_status_after_persistence() {
 #[test]
 fn f001_submit_automatic_sync_and_reused_fast_path_post_pr_status() {
     let tmp = TempDir::new().unwrap();
-    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
+    let repo = init_repo_with_bare_remote(tmp.path());
     let state = tmp.path().join("state");
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
@@ -699,7 +672,7 @@ fn f001_submit_automatic_sync_and_reused_fast_path_post_pr_status() {
     let _fake_gh = write_fake_gh(&bin_dir, &log, 0, "");
     let (store, task_id, actor, _ts) = setup_store(&state);
 
-    write_check_script(&repo, "check", "exit 0");
+    write_check_script(&repo, "check");
     let (commit, _tree) = commit_file(&repo, "sync.txt", "ok", "sync submit");
     git(&repo, &["push", "-u", "origin", "main"]);
 
@@ -758,19 +731,7 @@ fn f001_submit_automatic_sync_child_helper() {
     let actor = ActorId::new(std::env::var("ANVIL_T005_ACTOR").unwrap()).unwrap();
     let ts = Timestamp::parse_rfc3339_z("2026-12-20T18:00:00Z").unwrap();
     let store = Store::open(&state).expect("open store");
-    let claim_id = anvil_core::ClaimId::new("CLM-t005-sync").unwrap();
-    let _ = store
-        .claim_task(anvil_store::ClaimTaskInput {
-            task_id: task_id.clone(),
-            claim_id: claim_id.clone(),
-            holder: actor.clone(),
-            lease_ttl_secs: 3600,
-            max_claim_age_secs: 7200,
-            identity: anvil_store::ClaimIdentity::default(),
-            now: ts,
-        })
-        .expect("claim task");
-
+    let claim_id = claim_task(&store, &task_id, &actor, ts, "CLM-t005-sync");
     let cfg = AnvilConfig {
         pr_status: true,
         ..Default::default()
@@ -791,29 +752,15 @@ fn f001_submit_automatic_sync_child_helper() {
         replace_check: None,
         program_version_override: Some("test-1.0".to_owned()),
     };
-    let out = anvil_actions::submit::submit_automatic_sync(&store, req, ts).expect("sync submit");
+    let out =
+        anvil_actions::submit::submit_automatic_sync(&store, req.clone(), ts).expect("sync submit");
     assert!(matches!(
         out,
         anvil_actions::submit::AutoSubmitOutcome::Done { .. }
     ));
 
     // Reused-result fast path through `submit_automatic` on the now-Done task.
-    let req_reused = anvil_actions::submit::AutoSubmitRequest {
-        task_id: &task_id,
-        working_dir: &repo,
-        claim: None,
-        actor,
-        session_id: None,
-        config: &cfg,
-        timeout_secs: 60,
-        wait_budget: std::time::Duration::from_secs(60),
-        wait: true,
-        fresh: false,
-        check_only: false,
-        add_checks: Vec::new(),
-        replace_check: None,
-        program_version_override: Some("test-1.0".to_owned()),
-    };
+    let req_reused = anvil_actions::submit::AutoSubmitRequest { claim: None, ..req };
     let out2 = anvil_actions::submit::submit_automatic(&store, req_reused, None, ts)
         .expect("reused fast path submit");
     assert!(matches!(
@@ -829,7 +776,7 @@ fn f002_concurrent_flush_and_newer_direct_post_never_overwrite_with_stale_succes
     use std::time::{Duration, Instant};
 
     let tmp = TempDir::new().unwrap();
-    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
+    let repo = init_repo_with_bare_remote(tmp.path());
     let state = tmp.path().join("state");
     let log = tmp.path().join("gh.log");
     let entered = tmp.path().join("entered");
@@ -973,102 +920,25 @@ fn f002_concurrent_flush_and_newer_direct_post_never_overwrite_with_stale_succes
 
 #[test]
 fn f004_superseded_older_event_seq_is_skipped_under_lock() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
-    let state = tmp.path().join("state");
-    let log = tmp.path().join("gh.log");
-    let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
-    let (store, task_id, actor, ts) = setup_store(&state);
-
-    write_check_script(&repo, "check", "exit 0");
-    let (commit, tree) = commit_file(&repo, "seq.txt", "v1", "seq commit");
-    git(&repo, &["push", "-u", "origin", "main"]);
-
-    let quiet_cfg = CheckRunnerConfig {
-        pr_status: false,
-        program_version_override: Some("test-1.0".to_owned()),
-        ..Default::default()
+    let project = StatusProject::new();
+    let request = project.pushed_check("seq.txt");
+    let (older, newer) = project.pass_then_fail(&request);
+    let latest = || {
+        latest_persisted_seq_for_task_commit(&project.store, &project.task_id, &request.commit_sha)
     };
-    let req_pass = CheckRequest {
-        task_id: task_id.clone(),
-        claim_id: None,
-        command: CHECK_CMD.to_owned(),
-        commit_sha: commit.clone(),
-        tree_sha: tree.clone(),
-        source_repo_dir: repo.clone(),
-        actor: actor.clone(),
-        now: ts,
+    assert_eq!(latest(), Some(newer));
+
+    // A delayed worker cannot publish the earlier success over the newer failure.
+    let publish = |passed, seq| {
+        let status = project.status(&request.commit_sha, passed, 1);
+        post_or_defer_pr_status_if_latest(&project.state, true, &status, || {
+            latest().is_some_and(|latest| latest > seq)
+        })
     };
-    let pass_out = run_check(&store, &req_pass, &quiet_cfg).expect("persist pass");
-    let older_seq = pass_out.result.event_seq;
-
-    let req_fail = CheckRequest {
-        task_id: task_id.clone(),
-        claim_id: None,
-        command: "exit 1".to_owned(),
-        commit_sha: commit.clone(),
-        tree_sha: tree,
-        source_repo_dir: repo.clone(),
-        actor,
-        now: ts,
-    };
-    let fail_out = run_check(&store, &req_fail, &quiet_cfg).expect("persist newer fail");
-    let newer_seq = fail_out.result.event_seq;
-    assert!(newer_seq > older_seq);
-
-    assert_eq!(
-        anvil_actions::pr_status::latest_persisted_seq_for_task_commit(&store, &task_id, &commit),
-        Some(newer_seq)
-    );
-
-    // Simulating the delayed worker: attempts to post the older `success` (seq = older_seq).
-    let stale_res = anvil_actions::pr_status::post_or_defer_pr_status_if_latest(
-        &state,
-        true,
-        &PrStatusRequest {
-            task_id: task_id.clone(),
-            commit_sha: commit.clone(),
-            passed: true,
-            check_count: 1,
-            repo_dir: repo.clone(),
-            gh_program: Some(fake_gh.clone()),
-            now: ts,
-        },
-        || {
-            anvil_actions::pr_status::latest_persisted_seq_for_task_commit(
-                &store, &task_id, &commit,
-            )
-            .is_some_and(|latest| latest > older_seq)
-        },
-    );
-    assert_eq!(stale_res, PrStatusResult::Superseded);
-    assert!(
-        read_gh_calls(&log).is_empty(),
-        "stale success must not call gh"
-    );
-
-    // Newer failure with latest_seq IS posted.
-    let fresh_res = anvil_actions::pr_status::post_or_defer_pr_status_if_latest(
-        &state,
-        true,
-        &PrStatusRequest {
-            task_id: task_id.clone(),
-            commit_sha: commit.clone(),
-            passed: false,
-            check_count: 1,
-            repo_dir: repo,
-            gh_program: Some(fake_gh),
-            now: ts,
-        },
-        || {
-            anvil_actions::pr_status::latest_persisted_seq_for_task_commit(
-                &store, &task_id, &commit,
-            )
-            .is_some_and(|latest| latest > newer_seq)
-        },
-    );
-    assert_eq!(fresh_res, PrStatusResult::Posted);
-    let calls = read_gh_calls(&log);
+    assert_eq!(publish(true, older), PrStatusResult::Superseded);
+    assert!(project.calls().is_empty(), "stale success must not call gh");
+    assert_eq!(publish(false, newer), PrStatusResult::Posted);
+    let calls = project.calls();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].contains("state=failure"));
 }
@@ -1076,283 +946,87 @@ fn f004_superseded_older_event_seq_is_skipped_under_lock() {
 #[test]
 fn f001_maybe_flush_deferred_pr_statuses_is_zero_io_when_disabled_or_empty() {
     let tmp = TempDir::new().unwrap();
-    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
+    let repo = init_repo_with_bare_remote(tmp.path());
     let state = tmp.path().join("state");
     fs::create_dir_all(&state).unwrap();
     let ts = Timestamp::parse_rfc3339_z("2026-12-20T18:00:00Z").unwrap();
 
-    let disabled_cfg = AnvilConfig {
-        pr_status: false,
-        ..Default::default()
-    };
-    let r1 = anvil_actions::pr_status::maybe_flush_deferred_pr_statuses(
-        &state,
-        &repo,
-        &disabled_cfg,
-        ts,
-    );
-    assert_eq!(r1.posted, 0);
-    assert!(!state.join("pr-status-pending.lock").exists());
-
-    let enabled_cfg = AnvilConfig {
-        pr_status: true,
-        ..Default::default()
-    };
-    let r2 =
-        anvil_actions::pr_status::maybe_flush_deferred_pr_statuses(&state, &repo, &enabled_cfg, ts);
-    assert_eq!(r2.posted, 0);
-    assert!(!state.join("pr-status-pending.lock").exists());
+    for pr_status in [false, true] {
+        let config = AnvilConfig {
+            pr_status,
+            ..Default::default()
+        };
+        let report =
+            anvil_actions::pr_status::maybe_flush_deferred_pr_statuses(&state, &repo, &config, ts);
+        assert_eq!(report, Default::default());
+        assert!(!state.join("pr-status-pending.lock").exists());
+    }
 }
 
 #[test]
 fn f004_reused_older_pass_does_not_overwrite_newer_failure() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
-    let state = tmp.path().join("state");
-    let log = tmp.path().join("gh.log");
-    let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
-    let (store, task_id, actor, ts) = setup_store(&state);
-
-    write_check_script(&repo, "check", "exit 0");
-    let (commit, tree) = commit_file(&repo, "reuse.txt", "v1", "reuse commit");
-    git(&repo, &["push", "-u", "origin", "main"]);
-
-    let quiet_cfg = CheckRunnerConfig {
-        pr_status: false,
-        program_version_override: Some("test-1.0".to_owned()),
-        ..Default::default()
-    };
-    let req_pass = CheckRequest {
-        task_id: task_id.clone(),
-        claim_id: None,
-        command: CHECK_CMD.to_owned(),
-        commit_sha: commit.clone(),
-        tree_sha: tree.clone(),
-        source_repo_dir: repo.clone(),
-        actor: actor.clone(),
-        now: ts,
-    };
-    let first_pass = run_check(&store, &req_pass, &quiet_cfg).expect("persist pass");
-    assert!(first_pass.result.outcome.is_reusable_pass());
-
-    // Newer failure persisted on the same (task_id, commit_sha).
-    let req_fail = CheckRequest {
-        task_id,
-        claim_id: None,
-        command: "exit 1".to_owned(),
-        commit_sha: commit,
-        tree_sha: tree,
-        source_repo_dir: repo,
-        actor,
-        now: ts,
-    };
-    let fail = run_check(&store, &req_fail, &quiet_cfg).expect("persist newer fail");
-    assert!(!fail.result.outcome.is_reusable_pass());
-    assert!(fail.result.event_seq > first_pass.result.event_seq);
-
-    // Re-running the old passing command hits R004 reuse with the older `event_seq`;
-    // with `pr_status: true`, it must be skipped as superseded (0 gh calls).
-    let pr_cfg = CheckRunnerConfig {
-        pr_status: true,
-        gh_program_override: Some(fake_gh),
-        program_version_override: Some("test-1.0".to_owned()),
-        ..Default::default()
-    };
-    let reused = run_check(&store, &req_pass, &pr_cfg).expect("reused pass");
+    let project = StatusProject::new();
+    let request = project.pushed_check("reuse.txt");
+    project.pass_then_fail(&request);
+    let reused = run_check(&project.store, &request, &project.runner()).unwrap();
     assert!(reused.reused);
     assert!(
-        read_gh_calls(&log).is_empty(),
+        project.calls().is_empty(),
         "reused older pass must not overwrite newer persisted failure"
     );
 }
 
 #[test]
 fn f004_cross_task_reused_pass_does_not_overwrite_task_failure() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
-    let state = tmp.path().join("state");
-    let log = tmp.path().join("gh.log");
-    let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
-    let (store, task_a, actor, ts) = setup_store(&state);
-    let task_b = store
-        .add_small_task("Task B", CHECK_CMD, &[], actor.clone(), ts)
-        .expect("add task B");
-
-    write_check_script(&repo, "check", "exit 0");
-    let (commit, tree) = commit_file(&repo, "cross.txt", "v1", "cross commit");
-    git(&repo, &["push", "-u", "origin", "main"]);
-
-    let quiet_cfg = CheckRunnerConfig {
-        pr_status: false,
-        program_version_override: Some("test-1.0".to_owned()),
-        ..Default::default()
+    let project = StatusProject::new();
+    let request = project.pushed_check("cross.txt");
+    let failing = CheckRequest {
+        command: "exit 1".to_owned(),
+        ..request.clone()
     };
-    // Task A fails at lower event_seq.
-    let fail_a = run_check(
-        &store,
-        &CheckRequest {
-            task_id: task_a.clone(),
-            claim_id: None,
-            command: "exit 1".to_owned(),
-            commit_sha: commit.clone(),
-            tree_sha: tree.clone(),
-            source_repo_dir: repo.clone(),
-            actor: actor.clone(),
-            now: ts,
-        },
-        &quiet_cfg,
-    )
-    .expect("task A fail");
-    assert!(!fail_a.result.outcome.is_reusable_pass());
+    let failure = run_check(&project.store, &failing, &quiet_runner())
+        .unwrap()
+        .result;
+    assert!(!failure.outcome.is_reusable_pass());
+    assert!(project.pass_for_second_task(&request) > failure.event_seq);
 
-    // Task B passes at a HIGHER event_seq for the same tree + command.
-    let pass_b = run_check(
-        &store,
-        &CheckRequest {
-            task_id: task_b,
-            claim_id: None,
-            command: CHECK_CMD.to_owned(),
-            commit_sha: commit.clone(),
-            tree_sha: tree.clone(),
-            source_repo_dir: repo.clone(),
-            actor: actor.clone(),
-            now: ts,
-        },
-        &quiet_cfg,
-    )
-    .expect("task B pass");
-    assert!(pass_b.result.outcome.is_reusable_pass());
-    assert!(pass_b.result.event_seq > fail_a.result.event_seq);
-
-    // Running `CHECK_CMD` for Task A hits Task B's cached pass (higher event_seq).
-    // With `pr_status: true`, this foreign reused pass must NOT be published for Task A.
-    let pr_cfg = CheckRunnerConfig {
-        pr_status: true,
-        gh_program_override: Some(fake_gh.clone()),
-        program_version_override: Some("test-1.0".to_owned()),
-        ..Default::default()
-    };
-    let reused_a = run_check(
-        &store,
-        &CheckRequest {
-            task_id: task_a.clone(),
-            claim_id: None,
-            command: CHECK_CMD.to_owned(),
-            commit_sha: commit.clone(),
-            tree_sha: tree.clone(),
-            source_repo_dir: repo.clone(),
-            actor: actor.clone(),
-            now: ts,
-        },
-        &pr_cfg,
-    )
-    .expect("reused pass for task A");
-    assert!(reused_a.reused);
-    assert_ne!(reused_a.result.task_id, task_a);
-    assert!(
-        read_gh_calls(&log).is_empty(),
-        "foreign reused pass from task B must not post for task A"
-    );
-
-    // Same for `run_approved_checks_for_task`.
-    let approved_a = run_approved_checks_for_task(
-        &store,
-        &ApprovedChecksRequest {
-            task_id: task_a,
-            claim_id: None,
-            commit_sha: commit,
-            tree_sha: tree,
-            source_repo_dir: repo,
-            actor,
-            now: ts,
-        },
-        &pr_cfg,
-    )
-    .expect("approved reused pass for task A");
-    assert_eq!(approved_a.len(), 1);
-    assert!(approved_a[0].reused);
-    assert!(
-        read_gh_calls(&log).is_empty(),
-        "foreign reused pass from task B must not post for task A via approved batch"
-    );
-    let _ = fake_gh;
+    // A later pass for B is reusable for A, but neither route may publish it for A.
+    let reused = run_check(&project.store, &request, &project.runner()).unwrap();
+    assert!(reused.reused);
+    assert_ne!(reused.result.task_id, project.task_id);
+    assert!(project.calls().is_empty());
+    let approved = project.approved_checks(&request);
+    assert_eq!(approved.len(), 1);
+    assert!(approved[0].reused);
+    assert_ne!(approved[0].result.task_id, project.task_id);
+    assert!(project.calls().is_empty());
 }
 
 #[test]
 fn f005_mixed_batch_foreign_reused_pass_plus_fresh_failure_still_posts_failure() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
-    let state = tmp.path().join("state");
-    let log = tmp.path().join("gh.log");
-    let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
-    let (store, task_a, actor, ts) = setup_store(&state);
-    let _ = store
-        .add_task_check(&task_a, "exit 1", actor.clone(), ts)
-        .expect("add failing check to task A");
-    let task_b = store
-        .add_small_task("Task B", CHECK_CMD, &[], actor.clone(), ts)
-        .expect("add task B");
+    let project = StatusProject::new();
+    let task_id = &project.task_id;
+    project
+        .store
+        .add_task_check(task_id, "exit 1", project.actor.clone(), project.now)
+        .unwrap();
+    let request = project.pushed_check("mixed.txt");
+    project.pass_for_second_task(&request);
 
-    write_check_script(&repo, "check", "exit 0");
-    let (commit, tree) = commit_file(&repo, "mixed.txt", "v1", "mixed commit");
-    git(&repo, &["push", "-u", "origin", "main"]);
-
-    let quiet_cfg = CheckRunnerConfig {
-        pr_status: false,
-        program_version_override: Some("test-1.0".to_owned()),
-        ..Default::default()
-    };
-    // Seed a reusable pass under Task B for CHECK_CMD.
-    let pass_b = run_check(
-        &store,
-        &CheckRequest {
-            task_id: task_b,
-            claim_id: None,
-            command: CHECK_CMD.to_owned(),
-            commit_sha: commit.clone(),
-            tree_sha: tree.clone(),
-            source_repo_dir: repo.clone(),
-            actor: actor.clone(),
-            now: ts,
-        },
-        &quiet_cfg,
-    )
-    .expect("task B pass");
-    assert!(pass_b.result.outcome.is_reusable_pass());
-
-    // Now run Task A's approved batch: check 1 is foreign reused pass (from B), check 2 is fresh failure (under A).
-    let pr_cfg = CheckRunnerConfig {
-        pr_status: true,
-        gh_program_override: Some(fake_gh),
-        program_version_override: Some("test-1.0".to_owned()),
-        ..Default::default()
-    };
-    let outcomes = run_approved_checks_for_task(
-        &store,
-        &ApprovedChecksRequest {
-            task_id: task_a.clone(),
-            claim_id: None,
-            commit_sha: commit.clone(),
-            tree_sha: tree,
-            source_repo_dir: repo,
-            actor,
-            now: ts,
-        },
-        &pr_cfg,
-    )
-    .expect("mixed batch");
+    let outcomes = project.approved_checks(&request);
     assert_eq!(outcomes.len(), 2);
     assert!(outcomes[0].reused);
+    assert_ne!(&outcomes[0].result.task_id, task_id);
     assert!(!outcomes[1].reused);
     assert!(!outcomes[1].result.outcome.is_reusable_pass());
-
-    let calls = read_gh_calls(&log);
+    assert_eq!(&outcomes[1].result.task_id, task_id);
+    let calls = project.calls();
     assert_eq!(
         calls.len(),
         1,
         "expected fresh failure to still publish: {calls:?}"
     );
-    assert!(calls[0].contains(&commit));
+    assert!(calls[0].contains(&request.commit_sha));
     assert!(calls[0].contains("state=failure"));
-    assert!(calls[0].contains(&format!("description={task_a}: fail (2 checks)")));
+    assert!(calls[0].contains(&format!("description={task_id}: fail (2 checks)")));
 }

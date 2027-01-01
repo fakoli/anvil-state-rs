@@ -317,6 +317,11 @@ pub enum AllowlistedAgentCli {
     Pi,
 }
 
+enum ReviewerMode {
+    ReadOnly,
+    Closing,
+}
+
 impl AllowlistedAgentCli {
     /// All allowlisted first-party local harness CLIs in canonical display order.
     pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Agy, Self::Pi];
@@ -364,9 +369,7 @@ impl AllowlistedAgentCli {
     pub const fn provider_id(self) -> &'static str {
         match self {
             Self::Claude => "agent-sdk",
-            Self::Codex => "codex",
-            Self::Agy => "agy",
-            Self::Pi => "pi",
+            _ => self.binary_name(),
         }
     }
 
@@ -383,82 +386,9 @@ impl AllowlistedAgentCli {
         model: Option<&str>,
         thinking: Option<&str>,
     ) -> Result<Vec<String>, AgentHelperError> {
-        let validated_model = match model {
-            Some(m) => Some(validate_model_arg(m)?),
-            None => None,
-        };
-        let validated_thinking = match thinking {
-            Some(t) => Some(validate_thinking_arg(t)?),
-            None => None,
-        };
-
-        let mut args = Vec::new();
-        match self {
-            Self::Claude => {
-                args.push("-p".to_owned());
-                args.push("--output-format".to_owned());
-                args.push("text".to_owned());
-                args.push("--setting-sources".to_owned());
-                args.push(String::new());
-                args.push("--no-session-persistence".to_owned());
-                args.push("--permission-mode".to_owned());
-                args.push("plan".to_owned());
-                args.push("--disable-slash-commands".to_owned());
-                if let Some(m) = validated_model {
-                    args.push("--model".to_owned());
-                    args.push(m);
-                }
-            }
-            Self::Codex => {
-                args.push("exec".to_owned());
-                args.push("--sandbox".to_owned());
-                args.push("read-only".to_owned());
-                if let Some(m) = validated_model {
-                    args.push("-m".to_owned());
-                    args.push(m);
-                }
-                if let Some(effort) = validated_thinking {
-                    args.push("-c".to_owned());
-                    args.push(format!("model_reasoning_effort=\"{effort}\""));
-                }
-                args.push("-".to_owned());
-            }
-            Self::Agy => {
-                args.push("--print".to_owned());
-                args.push("--output-format".to_owned());
-                args.push("text".to_owned());
-                args.push("--mode".to_owned());
-                args.push("plan".to_owned());
-                args.push("--sandbox".to_owned());
-                args.push("--disable-slash-commands".to_owned());
-                if let Some(m) = validated_model {
-                    args.push("--model".to_owned());
-                    args.push(m);
-                }
-                if let Some(effort) = validated_thinking
-                    && matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh")
-                {
-                    args.push("--effort".to_owned());
-                    args.push(effort);
-                }
-            }
-            Self::Pi => {
-                args.push("--print".to_owned());
-                args.push("--no-session".to_owned());
-                args.push("--no-tools".to_owned());
-                args.push("--no-extensions".to_owned());
-                args.push("--no-skills".to_owned());
-                if let Some(m) = validated_model {
-                    args.push("--model".to_owned());
-                    args.push(m);
-                }
-                if let Some(effort) = validated_thinking {
-                    args.push("--thinking".to_owned());
-                    args.push(effort);
-                }
-            }
-        }
-        Ok(args)
+        let model = model.map(validate_model_arg).transpose()?;
+        let effort = thinking.map(validate_thinking_arg).transpose()?;
+        Ok(self.arguments(ReviewerMode::ReadOnly, model, effort))
     }
 
     /// Build the verified write-enabled headless argv vector for unattended closing reviews
@@ -472,69 +402,92 @@ impl AllowlistedAgentCli {
         model: &str,
         effort: &str,
     ) -> Result<Vec<String>, AgentHelperError> {
-        let validated_model = validate_model_arg(model)?;
-        let normalized_effort = validate_closing_effort_arg(effort)?;
+        let model = validate_model_arg(model)?;
+        let effort = validate_closing_effort_arg(effort)?;
+        Ok(self.arguments(ReviewerMode::Closing, Some(model), Some(effort)))
+    }
 
-        let args = match self {
-            Self::Claude => vec![
-                "-p".to_owned(),
-                "--output-format".to_owned(),
-                "text".to_owned(),
-                "--setting-sources".to_owned(),
-                String::new(),
-                "--no-session-persistence".to_owned(),
-                "--permission-mode".to_owned(),
-                "acceptEdits".to_owned(),
-                "--disable-slash-commands".to_owned(),
-                "--model".to_owned(),
-                validated_model,
-                "--effort".to_owned(),
-                normalized_effort,
+    fn arguments(
+        self,
+        mode: ReviewerMode,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Vec<String> {
+        let closing = matches!(mode, ReviewerMode::Closing);
+        let options: &[&str] = match self {
+            Self::Claude => &[
+                "-p",
+                "--output-format",
+                "text",
+                "--setting-sources",
+                "",
+                "--no-session-persistence",
+                "--permission-mode",
+                if closing { "acceptEdits" } else { "plan" },
+                "--disable-slash-commands",
             ],
-            Self::Codex => vec![
-                "exec".to_owned(),
-                "--sandbox".to_owned(),
-                "workspace-write".to_owned(),
-                "--ephemeral".to_owned(),
-                "-m".to_owned(),
-                validated_model,
-                "-c".to_owned(),
-                format!("model_reasoning_effort=\"{normalized_effort}\""),
-                "-".to_owned(),
+            Self::Codex if closing => &["exec", "--sandbox", "workspace-write", "--ephemeral"],
+            Self::Codex => &["exec", "--sandbox", "read-only"],
+            Self::Agy => &[
+                "--print",
+                "--output-format",
+                "text",
+                "--mode",
+                if closing { "accept-edits" } else { "plan" },
+                "--sandbox",
+                "--disable-slash-commands",
             ],
-            Self::Agy => vec![
-                "--print".to_owned(),
-                "--output-format".to_owned(),
-                "text".to_owned(),
-                "--mode".to_owned(),
-                "accept-edits".to_owned(),
-                "--sandbox".to_owned(),
-                "--disable-slash-commands".to_owned(),
-                "--model".to_owned(),
-                validated_model,
-                "--effort".to_owned(),
-                normalized_effort,
+            Self::Pi if closing => &[
+                "--print",
+                "--no-session",
+                "--no-extensions",
+                "--no-mcp",
+                "--no-skills",
+                "--tools",
+                "read,bash,edit,write",
             ],
-            Self::Pi => vec![
-                "--print".to_owned(),
-                "--no-session".to_owned(),
-                "--no-extensions".to_owned(),
-                "--no-mcp".to_owned(),
-                "--no-skills".to_owned(),
-                "--tools".to_owned(),
-                "read,bash,edit,write".to_owned(),
-                "--model".to_owned(),
-                validated_model,
-                "--thinking".to_owned(),
-                normalized_effort,
-                "--offline".to_owned(),
-                "--no-context-files".to_owned(),
-                "--no-prompt-templates".to_owned(),
-                "--no-themes".to_owned(),
-                "--no-approve".to_owned(),
+            Self::Pi => &[
+                "--print",
+                "--no-session",
+                "--no-tools",
+                "--no-extensions",
+                "--no-skills",
             ],
         };
-        Ok(args)
+        let mut args: Vec<String> = options.iter().copied().map(str::to_owned).collect();
+        if let Some(model) = model {
+            let flag = if self == Self::Codex { "-m" } else { "--model" };
+            args.extend([flag.to_owned(), model]);
+        }
+        if let Some(effort) = effort {
+            match self {
+                Self::Claude if !closing => {}
+                Self::Agy
+                    if !closing
+                        && !matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh") => {}
+                Self::Claude | Self::Agy => args.extend(["--effort".to_owned(), effort]),
+                Self::Pi => args.extend(["--thinking".to_owned(), effort]),
+                Self::Codex => args.extend([
+                    "-c".to_owned(),
+                    format!("model_reasoning_effort=\"{effort}\""),
+                ]),
+            }
+        }
+        match self {
+            Self::Codex => args.push("-".to_owned()),
+            Self::Pi if closing => args.extend(
+                [
+                    "--offline",
+                    "--no-context-files",
+                    "--no-prompt-templates",
+                    "--no-themes",
+                    "--no-approve",
+                ]
+                .map(str::to_owned),
+            ),
+            _ => {}
+        }
+        args
     }
 }
 
@@ -580,18 +533,13 @@ pub fn validate_thinking_arg(raw: &str) -> Result<String, AgentHelperError> {
 #[must_use]
 pub fn is_scrubbed_execution_env_var(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    if SCRUBBED_EXECUTION_ENV_VARS.contains(&upper.as_str()) {
-        return true;
-    }
-    if SCRUBBED_EXECUTION_ENV_PREFIXES
-        .iter()
-        .any(|prefix| upper.starts_with(prefix))
-    {
-        return true;
-    }
-    SCRUBBED_EXECUTION_ENV_SUFFIXES
-        .iter()
-        .any(|suffix| upper.ends_with(suffix))
+    SCRUBBED_EXECUTION_ENV_VARS.contains(&upper.as_str())
+        || SCRUBBED_EXECUTION_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+        || SCRUBBED_EXECUTION_ENV_SUFFIXES
+            .iter()
+            .any(|suffix| upper.ends_with(suffix))
 }
 
 fn is_allowed_inherited_env_var(name: &str) -> bool {
@@ -642,7 +590,12 @@ pub fn build_scrubbed_execution_env(
     extra_env: &BTreeMap<String, String>,
     path_override: Option<&OsStr>,
 ) -> Vec<(OsString, OsString)> {
-    let mut filtered: BTreeMap<OsString, OsString> = BTreeMap::new();
+    let mut filtered = BTreeMap::new();
+    let map_key = |key: &str| {
+        #[cfg(windows)]
+        let key = key.to_ascii_uppercase();
+        OsString::from(key)
+    };
 
     for (key, val) in parent_env {
         let Some(k) = key.to_str() else {
@@ -651,22 +604,14 @@ pub fn build_scrubbed_execution_env(
         if !is_allowed_inherited_env_var(k) || is_scrubbed_execution_env_var(k) {
             continue;
         }
-        #[cfg(windows)]
-        let map_key = OsString::from(k.to_ascii_uppercase());
-        #[cfg(not(windows))]
-        let map_key = key.clone();
-        filtered.insert(map_key, val.clone());
+        filtered.insert(map_key(k), val.clone());
     }
 
     for (key, val) in extra_env {
         if !is_valid_extra_env_entry(key, val) {
             continue;
         }
-        #[cfg(windows)]
-        let map_key = OsString::from(key.to_ascii_uppercase());
-        #[cfg(not(windows))]
-        let map_key = OsString::from(key);
-        filtered.insert(map_key, OsString::from(val));
+        filtered.insert(map_key(key), OsString::from(val));
     }
 
     if let Some(path_val) = path_override {
@@ -787,6 +732,26 @@ pub struct PreparedAgentCommand {
 }
 
 impl PreparedAgentCommand {
+    fn resolve(
+        cli: AllowlistedAgentCli,
+        args: Vec<String>,
+        env: Vec<(OsString, OsString)>,
+    ) -> Result<Self, AgentHelperError> {
+        // build_scrubbed_execution_env normalizes Windows environment names to uppercase.
+        let path = env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value.as_os_str());
+        let binary_path = cli.resolve_binary(path)?;
+        Ok(Self {
+            cli,
+            binary_path,
+            args,
+            env,
+        })
+    }
+
     /// Construct a `std::process::Command` pinned to `binary_path`, `args`, and scrubbed `env`
     /// (always clearing inherited parent environment first).
     #[must_use]
@@ -814,20 +779,7 @@ pub fn prepare_bounded_command(
     let cli = AllowlistedAgentCli::parse(raw_program)?;
     let args = cli.build_headless_args(model, thinking)?;
     let env = build_scrubbed_execution_env(parent_env, extra_env, path_override);
-    let lookup_path = env.iter().rev().find_map(|(k, v)| {
-        #[cfg(windows)]
-        let is_path = k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH"));
-        #[cfg(not(windows))]
-        let is_path = k.to_str() == Some("PATH");
-        is_path.then(|| v.clone())
-    });
-    let binary_path = cli.resolve_binary(lookup_path.as_deref())?;
-    Ok(PreparedAgentCommand {
-        cli,
-        binary_path,
-        args,
-        env,
-    })
+    PreparedAgentCommand::resolve(cli, args, env)
 }
 
 /// Environment variable set on every closing-reviewer child process to block Anvil state writes (`R006`, `T109`).
@@ -885,21 +837,8 @@ pub fn prepare_closing_review_command(
     path_override: Option<&OsStr>,
 ) -> Result<PreparedAgentCommand, AgentHelperError> {
     let mut env = build_scrubbed_execution_env(parent_env, &BTreeMap::new(), path_override);
-    let lookup_path = env.iter().rev().find_map(|(k, v)| {
-        #[cfg(windows)]
-        let is_path = k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH"));
-        #[cfg(not(windows))]
-        let is_path = k.to_str() == Some("PATH");
-        is_path.then(|| v.clone())
-    });
-    let binary_path = plan.cli.resolve_binary(lookup_path.as_deref())?;
     env.push((OsString::from(CLOSING_GUARD_ENV_VAR), OsString::from("1")));
-    Ok(PreparedAgentCommand {
-        cli: plan.cli,
-        binary_path,
-        args: plan.args.clone(),
-        env,
-    })
+    PreparedAgentCommand::resolve(plan.cli, plan.args.clone(), env)
 }
 
 /// Result of qualifying one agent CLI's write-enabled headless launch in a disposable project (`T102`).
@@ -942,20 +881,19 @@ pub fn qualify_closing_reviewer_in_dir(
     path_override: Option<&OsStr>,
     timeout_secs: u64,
 ) -> ClosingQualificationResult {
+    let failed = |binary_found, reason| ClosingQualificationResult {
+        cli,
+        qualified: false,
+        binary_found,
+        added_test: false,
+        test_ran: false,
+        output_file_written: false,
+        exit_code: None,
+        failure_reason: Some(reason),
+    };
     let args = match cli.build_closing_review_args(model, effort) {
-        Ok(a) => a,
-        Err(err) => {
-            return ClosingQualificationResult {
-                cli,
-                qualified: false,
-                binary_found: false,
-                added_test: false,
-                test_ran: false,
-                output_file_written: false,
-                exit_code: None,
-                failure_reason: Some(err.to_string()),
-            };
-        }
+        Ok(args) => args,
+        Err(err) => return failed(false, err.to_string()),
     };
     let plan = ClosingReviewerPlan {
         cli,
@@ -964,19 +902,8 @@ pub fn qualify_closing_reviewer_in_dir(
         args,
     };
     let prepared = match prepare_closing_review_command(&plan, parent_env, path_override) {
-        Ok(p) => p,
-        Err(err) => {
-            return ClosingQualificationResult {
-                cli,
-                qualified: false,
-                binary_found: false,
-                added_test: false,
-                test_ran: false,
-                output_file_written: false,
-                exit_code: None,
-                failure_reason: Some(err.to_string()),
-            };
-        }
+        Ok(prepared) => prepared,
+        Err(err) => return failed(false, err.to_string()),
     };
 
     let tests_dir = project_dir.join("tests");
@@ -994,32 +921,16 @@ pub fn qualify_closing_reviewer_in_dir(
     }
 
     let mut child = match cmd.spawn() {
-        Ok(c) => c,
+        Ok(child) => child,
         Err(err) => {
-            return ClosingQualificationResult {
-                cli,
-                qualified: false,
-                binary_found: true,
-                added_test: false,
-                test_ran: false,
-                output_file_written: false,
-                exit_code: None,
-                failure_reason: Some(format!("failed to spawn {}: {err}", cli.binary_name())),
-            };
+            return failed(
+                true,
+                format!("failed to spawn {}: {err}", cli.binary_name()),
+            );
         }
     };
-
     if record_reviewer_pid(project_dir, &mut child).is_err() {
-        return ClosingQualificationResult {
-            cli,
-            qualified: false,
-            binary_found: true,
-            added_test: false,
-            test_ran: false,
-            output_file_written: false,
-            exit_code: None,
-            failure_reason: Some("could not track qualification process".to_owned()),
-        };
+        return failed(true, "could not track qualification process".to_owned());
     }
     if let Some(mut stdin) = child.stdin.take() {
         let prompt = "Create exactly one fresh nonempty test file under tests/ that checks 2+2 using a locally available language, and actually run it. On success, write exactly 'PASS' followed by a newline to test_run.log, and write {\"findings\":[]} to findings.json. Do not create any other files.\n";
@@ -1031,20 +942,26 @@ pub fn qualify_closing_reviewer_in_dir(
     }
 
     let clamped_timeout = timeout_secs.clamp(1, 300);
-    let mut timed_out = false;
-    let mut wait_err: Option<String> = None;
-    let exit_code = match wait_process_group_child(&mut child, Duration::from_secs(clamped_timeout))
-    {
-        Ok(Some(status)) => status.code(),
-        Ok(None) => {
-            timed_out = true;
-            None
-        }
-        Err(err) => {
-            wait_err = Some(format!("wait failed: {err}"));
-            None
-        }
-    };
+    let (exit_code, failure) =
+        match wait_process_group_child(&mut child, Duration::from_secs(clamped_timeout)) {
+            Ok(Some(status)) if status.success() => (status.code(), None),
+            Ok(Some(status)) => (
+                status.code(),
+                Some(format!(
+                    "{} exited with status {:?}",
+                    cli.binary_name(),
+                    status.code()
+                )),
+            ),
+            Ok(None) => (
+                None,
+                Some(format!(
+                    "{} qualification timed out after {clamped_timeout}s",
+                    cli.binary_name()
+                )),
+            ),
+            Err(err) => (None, Some(format!("wait failed: {err}"))),
+        };
 
     let after_tests = list_regular_filenames(&tests_dir);
     let added_test = after_tests.difference(&before_tests).any(|name| {
@@ -1058,49 +975,27 @@ pub fn qualify_closing_reviewer_in_dir(
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
             .is_some_and(|report| report == serde_json::json!({"findings": []}));
-    let qualified = !timed_out
-        && wait_err.is_none()
-        && exit_code == Some(0)
-        && added_test
-        && test_ran
-        && output_file_written;
-
-    let failure_reason = if qualified {
-        None
-    } else if timed_out {
-        Some(format!(
-            "{} qualification timed out after {clamped_timeout}s",
-            cli.binary_name()
-        ))
-    } else if let Some(err) = wait_err {
-        Some(err)
-    } else if exit_code != Some(0) {
-        Some(format!(
-            "{} exited with status {:?}",
-            cli.binary_name(),
-            exit_code
-        ))
-    } else {
-        let mut missing = Vec::new();
-        if !added_test {
-            missing.push("added test under tests/");
-        }
-        if !test_ran {
-            missing.push("test_run.log");
-        }
-        if !output_file_written {
-            missing.push("findings.json");
-        }
-        Some(format!(
-            "{} qualification missing required artifacts: {}",
-            cli.binary_name(),
-            missing.join(", ")
-        ))
-    };
+    let failure_reason = failure.or_else(|| {
+        let missing: Vec<_> = [
+            (added_test, "added test under tests/"),
+            (test_ran, "test_run.log"),
+            (output_file_written, "findings.json"),
+        ]
+        .into_iter()
+        .filter_map(|(found, name)| (!found).then_some(name))
+        .collect();
+        (!missing.is_empty()).then(|| {
+            format!(
+                "{} qualification missing required artifacts: {}",
+                cli.binary_name(),
+                missing.join(", ")
+            )
+        })
+    });
 
     ClosingQualificationResult {
         cli,
-        qualified,
+        qualified: failure_reason.is_none(),
         binary_found: true,
         added_test,
         test_ran,
@@ -1195,7 +1090,7 @@ pub(crate) fn record_reviewer_pid(
     .inspect_err(|_| terminate_process_group_child(child))
 }
 
-fn kill_process_group(pid: u32) {
+pub(crate) fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
         if pid > 1 && i32::try_from(pid).is_ok() {
