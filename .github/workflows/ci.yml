@@ -347,6 +347,7 @@ jobs:
         run: |
           set -euo pipefail
           docker compose -f deploy/compose.yml config >/dev/null
+          docker compose -f deploy/compose.client.yml config >/dev/null
           docker compose -f deploy/compose.yml -f deploy/compose.proxy.yml config >/dev/null
 
       - name: Run container qualification unit tests

@@ -2640,6 +2640,10 @@ fn validate_ci_container_smoke_policy(ci_raw: &str) -> Result<(), String> {
         ("release_gate_test.py", None),
         ("docker compose -f deploy/compose.yml config", pull_request),
         (
+            "docker compose -f deploy/compose.client.yml config",
+            pull_request,
+        ),
+        (
             "docker compose -f deploy/compose.yml -f deploy/compose.proxy.yml config",
             pull_request,
         ),
