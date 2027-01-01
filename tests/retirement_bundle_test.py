@@ -23,7 +23,7 @@ MANIFEST = REPO_ROOT / "packaging" / "retirement" / "manifest.json"
 
 def _ready(sha: str) -> dict:
     return {
-        "verified_rust_install_channels": {"install_sh": True, "install_ps1": True},
+        "verified_rust_install_channels": {"install_sh": True, "linux_container": True},
         "clean_operation_days": 14,
         "intervening_rollbacks": 0,
         "backups_preserved": True,
@@ -60,7 +60,12 @@ class RetirementBundleTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             external = Path(td).resolve() / "manifest.json"
-            external.write_bytes(MANIFEST.read_bytes())
+            # Exercise approval binding on a test-only digest, never the staged bytes.
+            fixture = json.loads(MANIFEST.read_bytes())
+            fixture["authority_notice"] = "Synthetic test fixture only. No live authority."
+            external.write_text(json.dumps(fixture), encoding="utf-8")
+            digest = vrb.sha256_file(external)
+            self.assertNotEqual(digest, payload["manifest_sha256"])
             readiness_file = external.with_name("readiness.json")
             readiness_file.write_text(json.dumps(_ready(digest)), encoding="utf-8")
             args = ("--manifest", str(external), "--readiness", str(readiness_file))
@@ -81,7 +86,7 @@ class RetirementBundleTests(unittest.TestCase):
         digest = "a" * 64
         self.assertEqual(vrb.evaluate_readiness(_ready(digest), expected_manifest_sha256=digest), [])
         for field, invalid in [
-            ("install_ps1", False), ("install_sh", False),
+            ("linux_container", False), ("install_sh", False),
             ("clean_operation_days", 13), ("intervening_rollbacks", 1),
             ("intervening_rollbacks", False),
             ("backups_preserved", False), ("owner_payload_approved", False),
@@ -93,6 +98,24 @@ class RetirementBundleTests(unittest.TestCase):
                 target[field] = invalid
                 errors = vrb.evaluate_readiness(record)
                 self.assertTrue(any(field in error for error in errors), errors)
+
+    def test_staging_requires_both_routes_and_cannot_claim_verification_or_approval(self) -> None:
+        for route in ("install_sh", "container_build_guide"):
+            with self.subTest(route=route):
+                manifest = json.loads(MANIFEST.read_bytes())
+                del manifest["replacement_channels"][route]
+                self.assertTrue(any(route in error for error in _verify_copy(manifest)))
+
+        manifest = json.loads(MANIFEST.read_bytes())
+        template = manifest["readiness_gate_template"]
+        self.assertEqual(set(template["verified_rust_install_channels"]), {"install_sh", "linux_container"})
+        self.assertTrue(vrb.evaluate_readiness(template))
+        template["verified_rust_install_channels"]["linux_container"] = True
+        template["owner_payload_approved"] = True
+        template["approved_manifest_sha256"] = "a" * 64
+        errors = _verify_copy(manifest)
+        for field in ("linux_container", "owner_payload_approved", "approved_manifest_sha256"):
+            self.assertTrue(any(field in error for error in errors), errors)
 
     def test_stale_browser_signoff_or_missing_hub_commit_blocks_acceptance(self) -> None:
         for field, invalid, message in [
@@ -115,20 +138,28 @@ class RetirementBundleTests(unittest.TestCase):
         tampered = json.loads(MANIFEST.read_bytes())
         tampered["artifacts"][0]["sha256"] = "f" * 64
         tampered["live_mutations_executed"] = True
-        tampered["replacement_channels"]["container_image_template"] = "ghcr.io/fakoli/anvil-state-rs:vX.Y.Z"
+        tampered["replacement_channels"]["container_image_template"] = "ghcr.io/example-team/anvil-state-rs:vX.Y.Z"
         errors = _verify_copy(tampered)
         self.assertTrue(any("digest mismatch" in error for error in errors), errors)
         self.assertTrue(any("live_mutations_executed" in error for error in errors), errors)
         self.assertEqual(sum("retired GHCR image" in error for error in errors), 1, errors)
 
     def test_hygiene_scanner_rejects_private_paths_repos_hostnames_and_secrets(self) -> None:
-        self.assertTrue(vrb._scan_text_hygiene("sample.md", "deploy to http://localhost:8000"))
-        self.assertTrue(vrb._scan_text_hygiene("sample.md", "host: koli-0"))
-        self.assertTrue(vrb._scan_text_hygiene("sample.md", "source: /data/cache/site"))
-        self.assertTrue(vrb._scan_text_hygiene("sample.md", "repo: fakoli-lab/ai-infra"))
-        self.assertTrue(
-            vrb._scan_text_hygiene("sample.md", "token = ghp_abcdefghijklmnopqrstuvwxyz")
-        )
+        for example in (
+            "http://localhost:8000", "/home/example/site", "/Users/example/site", "/data/cache/site",
+            "host: worker-17", '"hostname": "builder"', "ssh example@builder", "https://worker-42:8443",
+            "example-team/ai-infra", "git@github.com:Example/ops-private.git",
+            *(f"100.{octet}.0.1" for octet in (64, 99, 117, 127)), "build.example.ts.net",
+            "ghp_" + "x" * 32,
+            "install.PS1",
+        ):
+            with self.subTest(example=example):
+                errors = vrb._scan_text_hygiene("sample.md", "Example\n" + example)
+                self.assertTrue(errors)
+                self.assertIn("sample.md:2:", errors[0])
+                self.assertNotIn(example, errors[0])
+        public = "SHA-256, https://docs.example.test, 127.0.0.1, ssh git@example.test, example/public-release"
+        self.assertEqual(vrb._scan_text_hygiene("sample.md", public), [])
 
     def test_both_staged_patches_apply_cleanly_to_synthetic_target_copies(self) -> None:
         with tempfile.TemporaryDirectory() as td:
