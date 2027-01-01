@@ -395,6 +395,73 @@ fn queued_reuse_returns_the_recorded_result_for_the_requesting_task() {
 }
 
 #[test]
+fn queued_and_restarted_checks_report_post_command_build_errors_without_caching_a_pass() {
+    use PendingCheckStatus::{Completed, Queued, Running};
+
+    for status in [Queued, Running] {
+        let fixture = CheckFixture::new(1);
+        let store = &fixture.store;
+        let repo = &fixture.repo;
+        let actor = &fixture.actor;
+        let now = fixture.now;
+        let config = shell_runner();
+        fs::write(repo.join("input.txt"), "fixture").unwrap();
+        let (commit_sha, tree_sha) = commit_all(repo, "build error");
+
+        // Command two succeeds but leaves a file where the size check expects a directory.
+        let build = RunnerPaths::for_state_dir(store.state_dir()).build_dir;
+        let command = format!(r#"rmdir "{0}" && echo replaced > "{0}""#, build.display());
+        let row = CheckQueuedData {
+            check_id: "chk-build-error".to_owned(),
+            task_id: fixture.tasks[0].clone(),
+            claim_id: None,
+            commands: vec!["echo first".to_owned(), command.clone()],
+            commit_sha,
+            tree_sha,
+            status,
+            worker_attempts: u32::from(status == Running),
+            worker_pid: None,
+            fresh: false,
+        };
+        store.record_check_queued(row, actor.clone(), now).unwrap();
+
+        let reported = if status == Running {
+            let mut recoveries =
+                recover_interrupted_checks_with_liveness(store, repo, &config, actor, now, |_| {
+                    false
+                })
+                .unwrap();
+            assert_eq!(recoveries.len(), 1);
+            let RecoveryAction::Restarted(outcome) = recoveries.remove(0).action else {
+                panic!("worker should restart on the first interruption")
+            };
+            outcome.result
+        } else {
+            let mut drained = drain_queued_checks(store, repo, &config, actor, now).unwrap();
+            assert_eq!(drained.len(), 1);
+            drained.remove(0).result
+        };
+        assert!(build.is_file());
+        assert_eq!(reported.command, command);
+        assert_eq!(reported.outcome, CheckOutcomeKind::CouldNotRun);
+        assert!(reported.output_extract.contains("read_dir"));
+        assert!(
+            store
+                .find_reusable_pass(&reported.reuse_key)
+                .unwrap()
+                .is_none()
+        );
+        let results = store.list_check_results(None).unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].outcome, CheckOutcomeKind::Passed);
+        assert_eq!(results[1], reported);
+        let pending = &store.list_pending_checks(None).unwrap()[0];
+        assert_eq!(pending.status, Completed);
+        assert_eq!(pending.last_event_seq, reported.event_seq);
+    }
+}
+
+#[test]
 fn interrupted_check_stops_if_its_worker_is_replaced_or_cancelled_mid_command() {
     use PendingCheckStatus::{Cancelled, Running, Superseded};
     use std::time::{Duration, Instant};

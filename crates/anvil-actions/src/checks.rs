@@ -543,9 +543,6 @@ pub(crate) fn execute_check_locked_no_record(
         pending_check_id,
         wipe_clean_copy,
     )?;
-    if !execution.prepared.reused {
-        enforce_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
-    }
     Ok(execution.prepared)
 }
 
@@ -609,7 +606,7 @@ impl PreparedCheckResult {
     }
 }
 
-// The caller controls persistence and the post-run build directory limit.
+// The caller controls persistence.
 struct LockedCheck {
     prepared: PreparedCheckResult,
     setup_ran: bool,
@@ -640,7 +637,8 @@ fn execute_locked(
         });
     }
     let (reuse_inputs, reuse_key) = lookup.inputs;
-    let build_dir_cleared = enforce_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
+    let mut build_dir_cleared =
+        enforce_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
     ensure_not_symlink(&paths.build_dir)
         .map_err(|err| CheckError::Io(format!("build_dir {}: {err}", paths.build_dir.display())))?;
     if !paths.build_dir.exists() {
@@ -696,6 +694,9 @@ fn execute_locked(
         runner.run_with_env_overrides(&spec, &overrides, &remove_keys)
     });
     let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    // A recorded pass can close the queue entry. Finish all fallible build cleanup first.
+    build_dir_cleared |= enforce_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
 
     let result_id = next_id("chkres", &req.task_id, &req.commit_sha);
     let completed = CheckCompletedData {
@@ -1102,9 +1103,7 @@ fn record_pending_error(
         exit_code: None,
         attempt_count: 1,
         test_count: None,
-        output_extract: redact_text(&format!(
-            "Check could not run before command execution: {error}"
-        )),
+        output_extract: redact_text(&format!("Check could not finish: {error}")),
         next_step: Some("anvil-rs submit --wait".to_owned()),
         reused_from_result_id: None,
         duration_ms: 0,
@@ -1283,7 +1282,7 @@ fn run_check_locked(
     let LockedCheck {
         mut prepared,
         setup_ran,
-        mut build_dir_cleared,
+        build_dir_cleared,
     } = execute_locked(lookup, paths, req, config, None, wipe_clean_copy)?;
     let result_id = prepared.completed.result_id.clone();
     // A failure ends the queue entry even if more commands were planned. Earlier passes
@@ -1299,9 +1298,6 @@ fn run_check_locked(
         req.actor.clone(),
         req.now,
     )?;
-    if !prepared.reused {
-        build_dir_cleared |= enforce_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
-    }
     Ok(CheckRunOutcome {
         result: recorded_result(store, &req.task_id, &result_id)?,
         reused: prepared.reused,
