@@ -1,19 +1,19 @@
 ---
 template: home.html
 title: Anvil State — Durable, evidence-gated state for agent teams
-description: Single-binary Rust project-state engine with isolated Git worktrees, exclusive claim leases, automatic clean-copy proof, and an embedded Web Workbench.
+description: Coordinate tasks and claims through a Central Hub while each agent runs Git and tests locally.
 ---
 
 <section class="hero anvil-ink">
   <div class="wrap">
     <div class="hero__intro">
-      <p class="kicker">Single-Binary Rust State Engine</p>
+      <p class="kicker">Central Hub · Local execution</p>
       <h1 class="hero__title">
         <span>System of record</span>
         <span class="is-accent">for agent teams.</span>
       </h1>
       <p class="hero__lede">
-        Coordinate parallel coding agents with exclusive claim leases, isolated Git worktrees, automatic clean-copy proof, and a hash-chained event log — compiled into one static <code>anvil-rs</code> binary.
+        One Central Hub coordinates tasks, claims and verification results. Each machine runs the CLI and stdio MCP server, creates Git worktrees and runs tests locally. Standalone mode needs no configuration.
       </p>
 
       <div class="install-picker" data-install-picker>
@@ -23,6 +23,8 @@ description: Single-binary Rust project-state engine with isolated Git worktrees
             class="install-tab is-active"
             role="tab"
             aria-selected="true"
+            id="install-macos"
+            aria-controls="install-commands"
             data-install-tab="macos"
             data-install-prompt="$"
             data-install-value="curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh"
@@ -33,6 +35,8 @@ description: Single-binary Rust project-state engine with isolated Git worktrees
             role="tab"
             aria-selected="false"
             tabindex="-1"
+            id="install-linux"
+            aria-controls="install-commands"
             data-install-tab="linux"
             data-install-prompt="$"
             data-install-value="curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh"
@@ -43,12 +47,19 @@ description: Single-binary Rust project-state engine with isolated Git worktrees
             role="tab"
             aria-selected="false"
             tabindex="-1"
+            id="install-windows"
+            aria-controls="install-commands"
             data-install-tab="windows"
-            data-install-prompt="PS>"
-            data-install-value="irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex"
+            data-install-prompt="&gt;"
+            data-install-value="docker build -t anvil-rs:local .&#10;docker run --rm --read-only --network none anvil-rs:local --version"
+            aria-describedby="windows-setup"
           >Windows</button>
         </div>
-        <div class="install" role="group" aria-label="Install anvil-rs">
+        <p class="hero__hint" id="windows-setup" hidden>
+          Set Docker Desktop to Linux container mode. Run these commands from the repository root.
+          <a href="container-deployment/">Container guide</a>
+        </p>
+        <div class="install" id="install-commands" role="tabpanel" aria-labelledby="install-macos">
           <code class="install__cmd" data-install-cmd data-prompt="$">curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh</code>
           <button
             type="button"
@@ -71,8 +82,8 @@ description: Single-binary Rust project-state engine with isolated Git worktrees
       </div>
 
       <div class="hero__actions">
-        <a class="btn btn--primary" href="getting-started/">Get Started</a>
-        <a class="btn btn--ghost" href="installation/">Install &amp; Connect Harness</a>
+        <a class="btn btn--primary" href="hub-mode/">Set up Central Hub</a>
+        <a class="btn btn--ghost" href="installation/">Install &amp; Connect</a>
       </div>
 
       <ul class="hero__facts">
@@ -87,7 +98,7 @@ description: Single-binary Rust project-state engine with isolated Git worktrees
       <div class="stage__head">
         <h2 class="stage__title">Watch a real <code>anvil-rs</code> session</h2>
         <p class="stage__sub">
-          Recorded verbatim against a live repository: initialize state, claim a task, block a competing agent fail-closed, and pass automatic clean-copy proof.
+          Watch a standalone project block a conflicting claim and verify a committed change in a clean copy.
         </p>
       </div>
 
@@ -138,7 +149,7 @@ description: Single-binary Rust project-state engine with isolated Git worktrees
     <ol class="loop pillars">
       <li>
         <h3>Init &amp; Plan</h3>
-        <p>Run <code>anvil-rs init</code> once per repository. Add a focused task with <code>anvil-rs add</code> or parse and approve a Markdown PRD with <code>anvil-rs prd parse</code> and <code>anvil-rs plan</code>.</p>
+        <p>Enroll the repository on the Hub or run <code>anvil-rs init</code> for a standalone project. Add a focused task with <code>anvil-rs add</code> or parse and approve a Markdown PRD with <code>anvil-rs prd parse</code> and <code>anvil-rs plan</code>.</p>
       </li>
       <li>
         <h3>Claim &amp; Isolate</h3>
@@ -162,7 +173,7 @@ description: Single-binary Rust project-state engine with isolated Git worktrees
       <p class="kicker">Built in Rust</p>
       <h2 class="title">One static binary. Zero runtime sprawl.</h2>
       <p class="lede">
-        Anvil State compiles eight focused Rust crates into a single executable with no external database daemon, no language runtime to manage, and zero unsafe code.
+        One Rust executable includes the CLI, MCP server and Hub. SQLite stores project state without a separate database server.
       </p>
     </div>
 
@@ -209,7 +220,7 @@ description: Single-binary Rust project-state engine with isolated Git worktrees
     </div>
 
     <figure class="art">
-      <img src="img/architecture-crates.webp" alt="Architecture diagram of the eight Rust crates in anvil-state-rs and the events.jsonl plus SQLite WAL storage layer" loading="lazy">
+      <img src="img/architecture-crates.webp" alt="Anvil State Rust crates and the events.jsonl and SQLite WAL storage layer" loading="lazy">
     </figure>
 
     <div class="more">
@@ -262,7 +273,7 @@ description: Single-binary Rust project-state engine with isolated Git worktrees
     <p class="kicker">Ready in under a minute</p>
     <h2 class="title">Ship your first verified task</h2>
     <p class="lede">
-      Follow the eight-command Getting Started walkthrough — executed verbatim in CI — or wire your coding-agent harness directly.
+      Follow the eight-command walkthrough in standalone mode or connect your coding agent.
     </p>
     <div class="hero__actions">
       <a class="btn btn--primary" href="getting-started/">Start the Walkthrough</a>

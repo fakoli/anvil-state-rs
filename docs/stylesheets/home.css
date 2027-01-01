@@ -400,13 +400,19 @@
   align-items: center;
   min-width: 0;
   padding: 0.5rem 0.8rem;
-  overflow-x: auto;
-  white-space: nowrap;
+  text-align: start;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   color: var(--anvil-text);
+}
+
+.install__flag {
+  white-space: nowrap;
 }
 
 .install__cmd::before {
   content: attr(data-prompt);
+  align-self: flex-start;
   margin-inline-end: 0.6em;
   color: var(--anvil-text-muted);
   user-select: none;
@@ -1422,10 +1428,7 @@
   .install__cmd {
     flex: 1 1 auto;
     padding-inline: 0.6rem;
-    overflow-x: visible;
     font-size: 0.65rem;
-    white-space: normal;
-    overflow-wrap: anywhere;
   }
 
   .install__copy {

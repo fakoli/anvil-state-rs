@@ -14,6 +14,7 @@ Enforces:
 
 from __future__ import annotations
 
+import html
 import importlib.util
 import json
 import os
@@ -573,9 +574,9 @@ class DocsSiteTests(unittest.TestCase):
             "--rollback",
             '=== "macOS"',
             '=== "Linux"',
-            '=== "Windows (PowerShell)"',
+            '=== "Windows (Linux container)"',
             "install.sh",
-            "install.ps1",
+            "api_key_file",
             "scripts/install_smoke.py",
         ):
             self.assertIn(required, install_doc, f"docs/installation.md missing required token {required!r}")
@@ -591,25 +592,30 @@ class DocsSiteTests(unittest.TestCase):
         deployment = (DOCS_DIR / "container-deployment.md").read_text(encoding="utf-8")
         self.assertIn("docker compose -f deploy/compose.yml up -d --pull never", deployment)
 
-    def test_homepage_and_installation_expose_all_three_os_installers(self) -> None:
-        index_md = (DOCS_DIR / "index.md").read_text(encoding="utf-8")
-        for token in (
-            'data-install-tab="macos"',
-            'data-install-tab="linux"',
-            'data-install-tab="windows"',
-            "install.sh",
-            "install.ps1",
-        ):
-            self.assertIn(token, index_md, f"docs/index.md missing 3-OS installer token {token!r}")
+    def test_entry_points_link_the_hub_and_offer_only_supported_install_paths(self) -> None:
+        site = self._built_site()
+        home = (site / "index.html").read_text(encoding="utf-8")
+        install = (site / "installation" / "index.html").read_text(encoding="utf-8")
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        for name, text in (("home", home), ("installation", install), ("README", readme)):
+            with self.subTest(page=name):
+                for token in ("Central Hub", "hub-mode", "stdio", "macOS", "Linux", "Windows", "Docker Desktop"):
+                    self.assertIn(token, text)
+                for retired in ("install.ps1", "powershell", "windows x86_64", "anvil-rs.exe"):
+                    self.assertNotIn(retired, text.lower())
+        self.assertIn("install_smoke.py", install)
 
-        site_dir = self._built_site()
-        home_html = (site_dir / "index.html").read_text(encoding="utf-8")
-        for token in ("macOS", "Linux", "Windows", "install.sh", "install.ps1"):
-            self.assertIn(token, home_html, f"built index.html missing {token!r}")
-
-        install_html = (site_dir / "installation" / "index.html").read_text(encoding="utf-8")
-        for token in ("macOS", "Linux", "Windows (PowerShell)", "install.sh", "install.ps1", "install_smoke.py"):
-            self.assertIn(token, install_html, f"built installation/index.html missing {token!r}")
+        commands = {
+            platform: html.unescape(value)
+            for platform, value in re.findall(r'data-install-tab="([^"]+)"[^>]*data-install-value="([^"]+)"', home)
+        }
+        self.assertEqual(set(commands), {"macos", "linux", "windows"})
+        self.assertEqual(commands["macos"], commands["linux"])
+        self.assertRegex(commands["macos"], r"^curl -fsSL https://\S+/install\.sh \| sh$")
+        self.assertEqual(commands["windows"].splitlines(), [
+            "docker build -t anvil-rs:local .",
+            "docker run --rm --read-only --network none anvil-rs:local --version",
+        ])
 
     def test_no_legacy_python_migration_or_retired_features_in_published_docs_and_html(self) -> None:
         # Negative fixture: injected legacy install/migration phrase must be caught.

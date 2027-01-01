@@ -1,9 +1,11 @@
 # Getting Started
 
-This guide takes you from an empty folder to two completed tasks: one added
-directly with `anvil-rs add`, and one planned from a small PRD. Every step
-makes a real file change, adds a unit test, commits in the task's worktree, and
-lets Anvil run the check automatically in a clean copy.
+For a shared project, start with [Central Hub](hub-mode.md). This walkthrough
+uses standalone mode in a shell with no Hub server configured.
+
+Start in an empty folder. Add one task with `anvil-rs add` and plan a second
+from a small PRD. For each task you’ll commit a file change and a unit test in
+its worktree. Anvil runs the test in a clean copy.
 
 ## Prerequisites
 
