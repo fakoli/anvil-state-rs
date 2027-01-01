@@ -913,10 +913,16 @@ fn handle_hub_prd(
             id,
             file,
             base_revision,
+            base_digest,
+            expect_absent,
             compare,
             reconcile,
-            ..
         } => {
+            if base_digest.is_some() {
+                return Err(CliError::InvalidInput(
+                    "--base-digest is unsupported in Hub mode. The Hub cannot check the PRD source digest.".to_owned(),
+                ));
+            }
             if compare || reconcile {
                 return Err(CliError::InvalidInput(
                     "--compare and --reconcile require local sidecar state and are unsupported in Hub mode.".to_owned(),
@@ -947,7 +953,8 @@ fn handle_hub_prd(
                 host: ctx.host.clone(),
                 markdown,
                 title: Some(parsed.title),
-                expected_revision: base_revision,
+                // Hub revisions start at one, so zero requires an absent PRD.
+                expected_revision: expect_absent.then_some(0).or(base_revision),
             };
             let resp = ctx.client.parse_prd(&ctx.project_key, &prd_id, &req)?;
             let text = format!(
@@ -1527,6 +1534,11 @@ fn handle_hub_release(
     global: &GlobalOpts,
     ctx: &HubCliContext,
 ) -> Result<CommandOutput, CliError> {
+    if args.blocked.is_some() {
+        return Err(CliError::InvalidInput(
+            "--blocked is unsupported in Hub mode. Hub release cannot block a task.".to_owned(),
+        ));
+    }
     let actor = resolve_actor(global.actor.as_deref(), "agent")?;
     let all = ctx.client.list_tasks(&ctx.project_key, None, None)?;
     let target_task = all
@@ -1544,12 +1556,11 @@ fn handle_hub_release(
         .active_claim_id
         .clone()
         .unwrap_or_else(|| args.claim_id.clone());
-    let reason = args.reason.or(args.blocked);
     let req = HubReleaseRequestV2 {
         actor: actor.as_str().to_owned(),
         host: ctx.host.clone(),
         claim_id: Some(claim_id),
-        reason,
+        reason: args.reason,
         force: args.force,
     };
     let resp = ctx

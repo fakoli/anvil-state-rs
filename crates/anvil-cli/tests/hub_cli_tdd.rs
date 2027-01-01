@@ -20,6 +20,27 @@ use hub::{
 
 const WRONG_API_KEY: &str = "anvil_hub_wrong_key_fedcba9876543210fedcba98";
 
+fn parse_with_digest(digest: &str) -> [&str; 6] {
+    [
+        "prd",
+        "parse",
+        "--base-revision",
+        "1",
+        "--base-digest",
+        digest,
+    ]
+}
+
+#[track_caller]
+fn assert_unsupported(response: serde_json::Value, flag: &str) {
+    let error = &response["error"];
+    assert_eq!(error["code"], "invalid_input", "{response}");
+    assert!(
+        error["message"].as_str().unwrap().contains(flag),
+        "{response}"
+    );
+}
+
 fn sample_hub_prd() -> &'static str {
     "# PRD: Satellite Hub Verification\n\n\
      ## Summary\n\n\
@@ -152,13 +173,17 @@ fn unreachable_hub_and_bad_api_key_fail_closed_with_recovery_hints_and_zero_loca
     drop(closed_listener);
     let dead_url = format!("http://127.0.0.1:{closed_port}");
 
-    let env_dead = satellite(&home, &repo).refused(&[
-        "--server",
-        &dead_url,
-        "--api-key-file",
-        key_file.to_str().unwrap(),
-        "status",
-    ]);
+    let refused_offline = |args: &[&str]| {
+        let mut cli = satellite(&home, &repo);
+        cli.args([
+            "--server",
+            &dead_url,
+            "--api-key-file",
+            key_file.to_str().unwrap(),
+        ]);
+        cli.refused(args)
+    };
+    let env_dead = refused_offline(&["status"]);
     assert_eq!(env_dead["error"]["code"], "hub_unreachable");
     assert!(
         env_dead["error"]["recovery_hint"]
@@ -173,6 +198,15 @@ fn unreachable_hub_and_bad_api_key_fail_closed_with_recovery_hints_and_zero_loca
     assert!(
         !home.join(".anvil-rs").join("workspaces").exists(),
         "unreachable hub must never create home .anvil-rs/workspaces"
+    );
+
+    // Unsupported options must fail before even looking up a claim or sending a PRD.
+    fs::write(repo.join("prd.md"), sample_hub_prd()).unwrap();
+    let blocked = ["release", "CLM-demo", "--blocked", "waiting"];
+    assert_unsupported(refused_offline(&blocked), "--blocked");
+    assert_unsupported(
+        refused_offline(&parse_with_digest(&"0".repeat(64))),
+        "--base-digest",
     );
 
     // Now test against a live Hub with a mismatched Bearer API key.
@@ -204,6 +238,38 @@ fn unreachable_hub_and_bad_api_key_fail_closed_with_recovery_hints_and_zero_loca
     );
     assert!(!repo.join(".anvil-rs").exists());
     assert!(!home.join(".anvil-rs").join("workspaces").exists());
+}
+
+#[test]
+fn hub_prd_parse_enforces_create_only_and_preserves_the_submitted_source() {
+    let hub = LiveHub::start("demo-hub-prds", HubRepo::Empty);
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, repo) = init_satellite_git_repo(tmp.path());
+    configure_satellite_home(&home, &hub.origin, "sat-host-1", Some("demo-hub-prds"));
+    let cli = || satellite(&home, &repo);
+    let draft = repo.join("prd.md");
+    fs::write(&draft, sample_hub_prd()).unwrap();
+    let create = ["prd", "parse", "--expect-absent"];
+    let created = cli().json(&create);
+    assert_eq!(created["data"]["prd"]["revision"], 1);
+
+    fs::write(
+        &draft,
+        sample_hub_prd().replace("Satellite Hub Verification", "Revised Plan"),
+    )
+    .unwrap();
+    assert_eq!(cli().refused(&create)["error"]["code"], "stale_state");
+    let stale_digest = "0".repeat(64);
+    assert_unsupported(
+        cli().refused(&parse_with_digest(&stale_digest)),
+        "--base-digest",
+    );
+    let unchanged = cli().json(&["prd", "show"]);
+    assert_eq!(unchanged["data"]["prd"]["revision"], 1);
+    assert_eq!(unchanged["data"]["markdown"], sample_hub_prd());
+
+    let updated = cli().json(&["prd", "parse"]);
+    assert_eq!(updated["data"]["prd"]["revision"], 2);
 }
 
 #[test]
@@ -416,11 +482,24 @@ fn satellite_end_to_end_hub_workflow_with_local_worktree_and_local_checks_zero_l
         assert_eq!(page["data"]["tasks"][0]["status"], "ready");
     }
 
-    // 10. Claim T002 and release it cleanly back to ready.
+    // 10. Refusing a blocked release must leave the claim available for a normal handoff.
     let claim2_json = run(&["--actor", "alice", "claim", "T002"]);
-    let claim2_id = claim2_json["data"]["claim_id"].as_str().unwrap().to_owned();
+    let claim2_id = claim2_json["data"]["claim_id"].as_str().unwrap();
+    let blocked = satellite(&sat_home, &sat_repo).refused(&[
+        "--actor",
+        "alice",
+        "release",
+        claim2_id,
+        "--blocked",
+        "waiting",
+    ]);
+    assert_unsupported(blocked, "--blocked");
+    assert_eq!(
+        run(&["show", "T002"])["data"]["task"]["active_claim_id"],
+        claim2_id
+    );
     let release_json = run(&[
-        "--actor", "alice", "release", &claim2_id, "--reason", "handoff",
+        "--actor", "alice", "release", claim2_id, "--reason", "handoff",
     ]);
     assert_eq!(release_json["data"]["status"], "ready");
 
