@@ -16,67 +16,46 @@ const CARGO_SUMMARY_FAILED_ONE: &str = "\ntest result: FAILED. 0 passed; 1 faile
 
 #[test]
 fn parse_cargo_failure_location_accepts_pid_and_legacy_formats() {
-    let with_pid = format!(
-        "test probe ... FAILED\n---- probe stdout ----\n\nthread 'probe' (723) panicked at crates/ac/tests/x.rs:45:9:\nmessage\n{CARGO_SUMMARY_FAILED_ONE}"
-    );
-    assert_eq!(
-        parse_cargo_failure_location(&with_pid),
-        Some(("probe", "crates/ac/tests/x.rs", 45, 9))
-    );
-    let without_pid = format!(
-        "test module::tests::probe ... FAILED\nthread 'module::tests::probe' panicked at crates/ac/tests/x.rs:45:9:\nmessage\n{CARGO_SUMMARY_FAILED_ONE}"
-    );
-    assert_eq!(
-        parse_cargo_failure_location(&without_pid),
-        Some(("module::tests::probe", "crates/ac/tests/x.rs", 45, 9))
-    );
-    let quoted_legacy = format!(
-        "test probe ... FAILED\nthread 'probe' panicked at 'boom', crates/ac/tests/x.rs:45:9\n{CARGO_SUMMARY_FAILED_ONE}"
-    );
-    assert_eq!(
-        parse_cargo_failure_location(&quoted_legacy),
-        Some(("probe", "crates/ac/tests/x.rs", 45, 9))
-    );
+    for (name, detail) in [
+        ("probe", "(723) panicked at crates/ac/tests/x.rs:45:9:"),
+        (
+            "module::tests::probe",
+            "panicked at crates/ac/tests/x.rs:45:9:",
+        ),
+        ("probe", "panicked at 'boom', crates/ac/tests/x.rs:45:9"),
+    ] {
+        let output = format!(
+            "test {name} ... FAILED\n---- {name} stdout ----\n\nthread '{name}' {detail}\nmessage\n{CARGO_SUMMARY_FAILED_ONE}"
+        );
+        assert_eq!(
+            parse_cargo_failure_location(&output),
+            Some((name, "crates/ac/tests/x.rs", 45, 9)),
+            "{detail}"
+        );
+    }
 }
 
 #[test]
 fn parse_cargo_failure_location_refuses_ambiguous_or_mismatched_output() {
-    let failed_zero = "test probe ... FAILED\nthread 'probe' panicked at src/x.rs:1:2:\ntest result: FAILED. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
-    assert_eq!(parse_cargo_failure_location(failed_zero), None);
-
-    let duplicate_test = format!(
-        "test probe ... FAILED\ntest probe ... FAILED\nthread 'probe' panicked at src/x.rs:1:2:\n{CARGO_SUMMARY_FAILED_ONE}"
-    );
-    assert_eq!(parse_cargo_failure_location(&duplicate_test), None);
-
-    let duplicate_panic = format!(
-        "test probe ... FAILED\nthread 'probe' panicked at src/x.rs:1:2:\nthread 'probe' panicked at src/x.rs:1:2:\n{CARGO_SUMMARY_FAILED_ONE}"
-    );
-    assert_eq!(parse_cargo_failure_location(&duplicate_panic), None);
-
-    let malformed = format!(
-        "test probe ... FAILED\nthread 'probe' panicked at src/x.rs:one:2:\n{CARGO_SUMMARY_FAILED_ONE}"
-    );
-    assert_eq!(parse_cargo_failure_location(&malformed), None);
-
-    let mismatched = format!(
-        "test probe ... FAILED\nthread 'other' panicked at src/x.rs:1:2:\n{CARGO_SUMMARY_FAILED_ONE}"
-    );
-    assert_eq!(parse_cargo_failure_location(&mismatched), None);
+    let test = "test probe ... FAILED\n";
+    let panic = "thread 'probe' panicked at src/x.rs:1:2:\n";
+    let summary = CARGO_SUMMARY_FAILED_ONE;
+    for output in [
+        format!("{test}{panic}{}", summary.replace("1 failed", "0 failed")),
+        format!("{test}{test}{panic}{summary}"),
+        format!("{test}{panic}{panic}{summary}"),
+        format!("{test}{}{summary}", panic.replace(":1:", ":one:")),
+        format!("{test}{}{summary}", panic.replace("probe", "other")),
+    ] {
+        assert_eq!(parse_cargo_failure_location(&output), None, "{output}");
+    }
 }
 
 fn exec_ok(stdout: &str, stderr: &str) -> Result<CommandExecution, VerifyError> {
-    Ok(CommandExecution {
-        exit_code: 0,
-        stdout: stdout.as_bytes().to_vec(),
-        stderr: stderr.as_bytes().to_vec(),
-        duration_ms: 15,
-        timed_out: false,
-        truncated: false,
-    })
+    execution(0, stdout, stderr)
 }
 
-fn exec_fail(exit_code: i32, stdout: &str, stderr: &str) -> Result<CommandExecution, VerifyError> {
+fn execution(exit_code: i32, stdout: &str, stderr: &str) -> Result<CommandExecution, VerifyError> {
     Ok(CommandExecution {
         exit_code,
         stdout: stdout.as_bytes().to_vec(),
@@ -147,84 +126,124 @@ fn t009_live_cargo_test_zero_tests_returns_no_tests_ran() {
 
 #[test]
 fn t009_all_five_runners_detect_zero_tests_and_positive_counts() {
-    // 1. cargo test
-    let j = judge_single_attempt(
-        "cargo test missing_name",
-        &exec_ok(
+    for (command, code, output, count) in [
+        (
+            "cargo test missing_name",
+            0,
             "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s\n",
-            "",
+            0,
         ),
-    );
-    assert_eq!(j.outcome, CheckOutcomeKind::NoTestsRan);
-
-    // 2. cargo nextest
-    let j = judge_single_attempt(
-        "cargo nextest run -E 'test(missing)'",
-        &exec_ok(
+        (
+            "cargo test",
+            0,
+            "running 3 tests\ntest result: ok. 3 passed; 0 failed\n",
+            3,
+        ),
+        (
+            "cargo nextest run -E 'test(missing)'",
+            0,
             "    Starting 0 tests across 1 binary\n     Summary [   0.001s] 0 tests run: 0 passed, 0 skipped\n",
-            "",
+            0,
         ),
-    );
-    assert_eq!(j.outcome, CheckOutcomeKind::NoTestsRan);
-    let j_ok = judge_single_attempt(
-        "cargo nextest run",
-        &exec_ok(
+        (
+            "cargo nextest run",
+            0,
             "     Summary [   0.400s] 8 tests run: 8 passed, 0 skipped\n",
-            "",
+            8,
         ),
-    );
-    assert_eq!(j_ok.outcome, CheckOutcomeKind::Passed);
-    assert_eq!(j_ok.test_count, Some(8));
-
-    // 3. pytest (exit 5 AND exit 0 with collected 0 items)
-    let j = judge_single_attempt(
-        "pytest -k nothing",
-        &exec_fail(5, "collected 0 items\n\nno tests ran in 0.01s\n", ""),
-    );
-    assert_eq!(j.outcome, CheckOutcomeKind::NoTestsRan);
-    let j_ok = judge_single_attempt("pytest", &exec_ok("3 passed in 0.12s\n", ""));
-    assert_eq!(j_ok.outcome, CheckOutcomeKind::Passed);
-    assert_eq!(j_ok.test_count, Some(3));
-
-    // 4. vitest
-    let j = judge_single_attempt(
-        "npx vitest --run missing.spec.ts",
-        &exec_fail(1, "No test files found, exiting with code 1\n", ""),
-    );
-    assert_eq!(j.outcome, CheckOutcomeKind::NoTestsRan);
-    let j_ok = judge_single_attempt(
-        "vitest --run",
-        &exec_ok(
+        (
+            "pytest -k nothing",
+            5,
+            "collected 0 items\n\nno tests ran in 0.01s\n",
+            0,
+        ),
+        ("pytest -k nothing", 0, "collected 0 items\n", 0),
+        ("pytest", 0, "3 passed in 0.12s\n", 3),
+        (
+            "npx vitest --run missing.spec.ts",
+            1,
+            "No test files found, exiting with code 1\n",
+            0,
+        ),
+        (
+            "vitest --run",
+            0,
             " Test Files  2 passed (2)\n      Tests  14 passed (14)\n",
-            "",
+            14,
         ),
-    );
-    assert_eq!(j_ok.outcome, CheckOutcomeKind::Passed);
-    assert_eq!(j_ok.test_count, Some(14));
-
-    // 5. go test
-    let j = judge_single_attempt(
-        "go test ./...",
-        &exec_ok("?   \texample.test/pkg\t[no test files]\n", ""),
-    );
-    assert_eq!(j.outcome, CheckOutcomeKind::NoTestsRan);
-    let j2 = judge_single_attempt(
-        "go test -run DoesNotExist ./...",
-        &exec_ok(
+        ("vitest --run", 0, "Tests\t0 passed (0)\n", 0),
+        (
+            "go test ./...",
+            0,
+            "?   \texample.test/pkg\t[no test files]\n",
+            0,
+        ),
+        (
+            "go test -run DoesNotExist ./...",
+            0,
             "testing: warning: no tests to run\nPASS\nok  \texample.test/pkg\t0.002s\n",
-            "",
+            0,
         ),
-    );
-    assert_eq!(j2.outcome, CheckOutcomeKind::NoTestsRan);
-    let j_ok = judge_single_attempt(
-        "go test -v ./...",
-        &exec_ok(
+        (
+            "go test -v ./...",
+            0,
             "=== RUN   TestAlpha\n--- PASS: TestAlpha (0.00s)\nPASS\n",
-            "",
+            1,
         ),
-    );
-    assert_eq!(j_ok.outcome, CheckOutcomeKind::Passed);
-    assert_eq!(j_ok.test_count, Some(1));
+    ] {
+        let judgment = judge_single_attempt(command, &execution(code, output, ""));
+        let expected = if count == 0 {
+            CheckOutcomeKind::NoTestsRan
+        } else {
+            CheckOutcomeKind::Passed
+        };
+        assert_eq!(judgment.outcome, expected, "{command}: {output}");
+        assert_eq!(judgment.exit_code, Some(code), "{command}");
+        assert_eq!(judgment.test_count, Some(count), "{command}");
+        assert_eq!(judgment.next_step.is_some(), count == 0, "{command}");
+        assert!(!judgment.not_judged, "{command}");
+    }
+}
+
+#[test]
+fn skipped_only_summaries_are_zero_but_partial_and_mixed_runs_are_distinct() {
+    use CheckOutcomeKind::{NoTestsRan, Passed};
+    let skipped_go = "=== RUN   TestOptional\n--- SKIP: TestOptional (0.00s)\nPASS\nok  \texample.test/pkg\t0.001s\n";
+    let mixed_go = format!("{skipped_go}ok\texample.test/other\t0.001s\n");
+    let skipped_pytest = "s    [100%]\n1 skipped in 0.01s\n";
+    let quiet_reason = "ss   [100%]\nSKIPPED [2] test.py:2: only 2 passed earlier\n";
+    let reason = "test.py::test_case SKIPPED (only 2 passed earlier)";
+    let skipped = format!("{reason}\n=== 1 skipped, 1 warning in 0.02s ===");
+    let mixed = format!("{reason}\n=== 10 passed, 2 skipped in 0.12s ===");
+    let expected_failure = format!("{reason}\n=== 1 skipped, 1 xfailed in 0.02s ===");
+    for (command, output, truncated, outcome, count) in [
+        ("go test -v", skipped_go, false, NoTestsRan, Some(0)),
+        ("go test -v", skipped_go, true, Passed, None),
+        (
+            "go test -v",
+            "=== RUN   TestOptional\n",
+            false,
+            Passed,
+            None,
+        ),
+        ("go test ./...", &mixed_go, false, Passed, Some(1)),
+        ("pytest -q", skipped_pytest, false, NoTestsRan, Some(0)),
+        ("pytest -q", skipped_pytest, true, Passed, None),
+        ("pytest -qq", "s    [100%]\n", false, Passed, None),
+        ("pytest -qq -rs", quiet_reason, false, Passed, None),
+        ("pytest -v", &skipped, false, NoTestsRan, Some(0)),
+        ("pytest -v", &mixed, false, Passed, Some(10)),
+        ("pytest -v", &expected_failure, false, Passed, None),
+    ] {
+        let mut raw = exec_ok(output, "").unwrap();
+        raw.truncated = truncated;
+        let result = judge_single_attempt(command, &Ok(raw));
+        assert_eq!(
+            (result.outcome, result.test_count),
+            (outcome, count),
+            "{command}: {output}"
+        );
+    }
 }
 
 #[test]
@@ -234,7 +253,7 @@ fn t009_r008_retry_once_records_passed_flaky_and_persists_failure_details() {
     let flaky = judge_with_retry("cargo test flaky_case", || {
         attempts += 1;
         if attempts == 1 {
-            exec_fail(101, "test flaky_case ... FAILED\n", "")
+            execution(101, "test flaky_case ... FAILED\n", "")
         } else {
             exec_ok("running 1 test\ntest result: ok. 1 passed; 0 failed\n", "")
         }
@@ -249,7 +268,7 @@ fn t009_r008_retry_once_records_passed_flaky_and_persists_failure_details() {
     let mut fail_attempts = 0u32;
     let failed = judge_with_retry("cargo test broken_case", || {
         fail_attempts += 1;
-        exec_fail(101, "assertion left == right failed: 1 != 2\n", "")
+        execution(101, "assertion left == right failed: 1 != 2\n", "")
     });
     assert_eq!(fail_attempts, 2);
     assert_eq!(failed.outcome, CheckOutcomeKind::CheckFailed);
@@ -266,47 +285,40 @@ fn t009_r008_retry_once_records_passed_flaky_and_persists_failure_details() {
 
 #[test]
 fn t009_missing_executable_and_disk_full_return_could_not_run_unjudged() {
-    let missing_io = judge_single_attempt(
-        "nonexistent-tool --check",
-        &Err(VerifyError::CommandIo {
-            command: "nonexistent-tool --check".to_owned(),
-            source: io::Error::new(io::ErrorKind::NotFound, "not found"),
-        }),
-    );
-    assert_eq!(missing_io.outcome, CheckOutcomeKind::CouldNotRun);
-    assert!(missing_io.not_judged);
-    assert!(
-        missing_io
-            .extract
-            .to_ascii_lowercase()
-            .contains("not judged"),
-        "must explain work was not judged: {missing_io:?}"
-    );
-
-    let missing_shell = judge_single_attempt(
-        "nonexistent-tool --check",
-        &exec_fail(127, "", "sh: 1: nonexistent-tool: command not found\n"),
-    );
-    assert_eq!(missing_shell.outcome, CheckOutcomeKind::CouldNotRun);
-    assert!(missing_shell.not_judged);
-
-    let disk_full = judge_single_attempt(
-        "cargo test",
-        &exec_fail(
-            1,
-            "",
-            "error: failed to write output: No space left on device (os error 28)\n",
+    let missing = "nonexistent-tool --check";
+    let io_failure = Err(VerifyError::CommandIo {
+        command: missing.to_owned(),
+        source: io::Error::new(io::ErrorKind::NotFound, "not found"),
+    });
+    for (command, raw) in [
+        (missing, io_failure),
+        (
+            missing,
+            execution(127, "", "sh: 1: nonexistent-tool: command not found\n"),
         ),
-    );
-    assert_eq!(disk_full.outcome, CheckOutcomeKind::CouldNotRun);
-    assert!(disk_full.not_judged);
-    assert!(
-        disk_full
-            .extract
-            .to_ascii_lowercase()
-            .contains("not judged"),
-        "{disk_full:?}"
-    );
+        (
+            "cargo test",
+            execution(
+                1,
+                "",
+                "error: failed to write output: No space left on device (os error 28)\n",
+            ),
+        ),
+    ] {
+        let judgment = judge_single_attempt(command, &raw);
+        assert_eq!(judgment.outcome, CheckOutcomeKind::CouldNotRun);
+        assert!(judgment.not_judged);
+        assert!(
+            judgment.extract.to_ascii_lowercase().contains("not judged"),
+            "{judgment:?}"
+        );
+        assert!(judgment.next_step.is_some());
+        assert_eq!(judgment.test_count, None);
+        assert_eq!(
+            judgment.exit_code,
+            raw.ok().map(|execution| execution.exit_code)
+        );
+    }
 }
 
 #[test]
@@ -328,7 +340,7 @@ fn f002_f006_f007_f011_judge_regression_cases() {
     let retried = judge_with_retry("cargo test", || {
         attempts += 1;
         if attempts == 1 {
-            exec_fail(101, "assertion failed: expected 'command not found'\n", "")
+            execution(101, "assertion failed: expected 'command not found'\n", "")
         } else {
             exec_ok("test result: ok. 1 passed; 0 failed\n", "")
         }
@@ -544,7 +556,7 @@ fn r4_f002_pytest_collection_error_and_mixed_output_classification() {
     // Exit 2 with `collected 0 items / 1 error` is a collection error (`CheckFailed`), never `NoTestsRan`.
     let collection_err = judge_single_attempt(
         "pytest",
-        &exec_fail(
+        &execution(
             2,
             "collected 0 items / 1 error\nERROR collecting tests/test_broken.py\nInterrupted: 1 error during collection\n",
             "",
@@ -562,4 +574,47 @@ fn r4_f002_pytest_collection_error_and_mixed_output_classification() {
     );
     assert_eq!(mixed_pass.outcome, CheckOutcomeKind::Passed);
     assert_eq!(mixed_pass.test_count, Some(1));
+}
+
+#[test]
+fn zero_test_markers_do_not_match_the_tail_of_a_positive_count() {
+    for (command, output, expected, count) in [
+        (
+            "vitest --run",
+            "Tests\t10 passed (10)\n",
+            CheckOutcomeKind::Passed,
+            Some(10),
+        ),
+        (
+            "vitest --run",
+            "10 passed\n",
+            CheckOutcomeKind::Passed,
+            None,
+        ),
+        (
+            "cargo nextest run",
+            "10 tests run: 10 passed, 0 skipped\n",
+            CheckOutcomeKind::Passed,
+            None,
+        ),
+        (
+            "vitest --run",
+            "0 passed\n",
+            CheckOutcomeKind::NoTestsRan,
+            Some(0),
+        ),
+        (
+            "cargo nextest run",
+            "0 tests run: 0 passed, 0 skipped\n",
+            CheckOutcomeKind::NoTestsRan,
+            Some(0),
+        ),
+    ] {
+        let judgment = judge_single_attempt(command, &exec_ok(output, ""));
+        assert_eq!(
+            (judgment.outcome, judgment.test_count),
+            (expected, count),
+            "{output}"
+        );
+    }
 }

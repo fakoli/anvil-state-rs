@@ -167,6 +167,10 @@ pub struct EnrolledRepository {
 }
 
 impl EnrolledRepository {
+    fn forbidden_paths(&self) -> [&Path; 2] {
+        [&self.repo_root, &self.state_dir]
+    }
+
     /// Derive a deterministic 24-character lowercase hex repository ID from a root path.
     #[must_use]
     pub fn repository_id_for_root(repo_root: &Path) -> String {

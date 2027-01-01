@@ -49,46 +49,55 @@ pub struct CheckJudgment {
     pub not_judged: bool,
 }
 
+impl CheckJudgment {
+    fn single(
+        command: &str,
+        exit_code: Option<i32>,
+        outcome: CheckOutcomeKind,
+        test_count: Option<u64>,
+        extract: String,
+        next_step: Option<String>,
+    ) -> Self {
+        Self {
+            command: command.to_owned(),
+            exit_code,
+            outcome,
+            test_count,
+            extract,
+            next_step,
+            attempt_count: 1,
+            display_label: outcome.display_label().to_owned(),
+            not_judged: outcome == CheckOutcomeKind::CouldNotRun,
+        }
+    }
+}
+
 /// Detect whether `command` invokes one of the known test runners.
 #[must_use]
 pub fn detect_test_runner(command: &str) -> Option<TestRunnerKind> {
     let lower = command.to_ascii_lowercase();
-    let tokens: Vec<&str> = lower.split_whitespace().collect();
-    if tokens.is_empty() {
-        return None;
-    }
-    for window in tokens.windows(2) {
-        let a = basename_token(window[0]);
-        let b = window[1];
-        if a == "cargo" && b == "nextest" {
-            return Some(TestRunnerKind::CargoNextest);
-        }
-        if a == "cargo" && b == "test" {
-            return Some(TestRunnerKind::CargoTest);
-        }
-        if a == "node" && b == "--test" {
-            return Some(TestRunnerKind::NodeTest);
-        }
-        if a == "go" && b == "test" {
-            return Some(TestRunnerKind::GoTest);
+    let tokens: Vec<_> = lower.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        match (basename_token(pair[0]), pair[1]) {
+            ("cargo", "nextest") => return Some(TestRunnerKind::CargoNextest),
+            ("cargo", "test") => return Some(TestRunnerKind::CargoTest),
+            ("node", "--test") => return Some(TestRunnerKind::NodeTest),
+            ("go", "test") => return Some(TestRunnerKind::GoTest),
+            _ => {}
         }
     }
-    for tok in &tokens {
-        let base = basename_token(tok);
-        if base == "pytest" || base == "py.test" {
-            return Some(TestRunnerKind::Pytest);
-        }
-        if base == "vitest" {
-            return Some(TestRunnerKind::Vitest);
+    for token in tokens {
+        match basename_token(token) {
+            "pytest" | "py.test" => return Some(TestRunnerKind::Pytest),
+            "vitest" => return Some(TestRunnerKind::Vitest),
+            _ => {}
         }
     }
     if lower.contains("vitest") {
-        return Some(TestRunnerKind::Vitest);
+        Some(TestRunnerKind::Vitest)
+    } else {
+        lower.contains("pytest").then_some(TestRunnerKind::Pytest)
     }
-    if lower.contains("pytest") {
-        return Some(TestRunnerKind::Pytest);
-    }
-    None
 }
 
 fn basename_token(tok: &str) -> &str {
@@ -116,14 +125,12 @@ pub fn judge_with_retry<F>(command: &str, mut run_once: F) -> CheckJudgment
 where
     F: FnMut() -> Result<CommandExecution, VerifyError>,
 {
-    let first_raw = run_once();
-    let first = judge_single_attempt(command, &first_raw);
+    let first = judge_single_attempt(command, &run_once());
     if first.outcome != CheckOutcomeKind::CheckFailed {
         return first;
     }
 
-    let second_raw = run_once();
-    let mut second = judge_single_attempt(command, &second_raw);
+    let mut second = judge_single_attempt(command, &run_once());
     second.attempt_count = 2;
     if second.outcome == CheckOutcomeKind::Passed {
         second.outcome = CheckOutcomeKind::PassedFlaky;
@@ -141,20 +148,9 @@ fn judge_verify_error(command: &str, err: &VerifyError) -> CheckJudgment {
     let extract = bound_extract(&format!(
         "Work was not judged because the check could not run: {reason}"
     ));
-    CheckJudgment {
-        outcome: CheckOutcomeKind::CouldNotRun,
-        command: command.to_owned(),
-        display_label: CheckOutcomeKind::CouldNotRun.display_label().to_owned(),
-        exit_code: None,
-        attempt_count: 1,
-        test_count: None,
-        extract,
-        next_step: Some(
-            "Work was not judged; fix the missing tool or disk space and re-run `anvil-rs submit --wait`."
-                .to_owned(),
-        ),
-        not_judged: true,
-    }
+    CheckJudgment::single(command, None, CheckOutcomeKind::CouldNotRun, None, extract, Some(
+        "Work was not judged; fix the missing tool or disk space and re-run `anvil-rs submit --wait`.".to_owned()
+    ))
 }
 
 fn classify_io_reason(source: &io::Error) -> String {
@@ -175,26 +171,30 @@ fn classify_io_reason(source: &io::Error) -> String {
 fn judge_execution(command: &str, exec: &CommandExecution) -> CheckJudgment {
     let combined = combine_output(&exec.stdout, &exec.stderr);
     let extract = bound_extract(&combined);
-    let lower = combined.to_ascii_lowercase();
+    let exit = Some(exec.exit_code);
+    let failed = |outcome, extract, next| {
+        let count = (outcome == CheckOutcomeKind::NoTestsRan).then_some(0);
+        CheckJudgment::single(command, exit, outcome, count, extract, Some(next))
+    };
+    let no_tests = |extract| {
+        failed(
+            CheckOutcomeKind::NoTestsRan,
+            extract,
+            format!(
+                "No tests were executed by `{command}`; adjust the test filter or add tests and re-run."
+            ),
+        )
+    };
 
     if exec.timed_out {
-        return CheckJudgment {
-            outcome: CheckOutcomeKind::TimedOut,
-            command: command.to_owned(),
-            display_label: CheckOutcomeKind::TimedOut.display_label().to_owned(),
-            exit_code: Some(exec.exit_code),
-            attempt_count: 1,
-            test_count: None,
+        return failed(
+            CheckOutcomeKind::TimedOut,
             extract,
-            next_step: Some(format!(
-                "Check timed out; optimize or narrow `{command}` and re-run."
-            )),
-            not_judged: false,
-        };
+            format!("Check timed out; optimize or narrow `{command}` and re-run."),
+        );
     }
 
     let runner = detect_test_runner(command);
-
     if exec.exit_code == 0 {
         // An ordinary check can pass without countable evidence. Closing verification
         // separately requires a complete, positive count.
@@ -203,19 +203,13 @@ fn judge_execution(command: &str, exec: &CommandExecution) -> CheckJudgment {
             Some(TestRunnerKind::NodeTest) => match parse_node_summary(&combined) {
                 Some((ran, 0)) => Some(ran),
                 Some(_) => {
-                    return CheckJudgment {
-                        outcome: CheckOutcomeKind::CheckFailed,
-                        command: command.to_owned(),
-                        display_label: CheckOutcomeKind::CheckFailed.display_label().to_owned(),
-                        exit_code: Some(0),
-                        attempt_count: 1,
-                        test_count: None,
+                    return failed(
+                        CheckOutcomeKind::CheckFailed,
                         extract,
-                        next_step: Some(format!(
+                        format!(
                             "Node reported failing tests despite exit code 0. Fix the failure and re-run `{command}`."
-                        )),
-                        not_judged: false,
-                    };
+                        ),
+                    );
                 }
                 None => None,
             },
@@ -223,71 +217,52 @@ fn judge_execution(command: &str, exec: &CommandExecution) -> CheckJudgment {
             None => None,
         };
         if count == Some(0) && !exec.truncated {
-            return no_tests_ran_judgment(command, exec.exit_code, extract);
+            return no_tests(extract);
         }
-        return CheckJudgment {
-            outcome: CheckOutcomeKind::Passed,
-            command: command.to_owned(),
-            display_label: CheckOutcomeKind::Passed.display_label().to_owned(),
-            exit_code: Some(0),
-            attempt_count: 1,
-            test_count: count.filter(|&n| n > 0),
+        return CheckJudgment::single(
+            command,
+            exit,
+            CheckOutcomeKind::Passed,
+            count.filter(|&n| n > 0),
             extract,
-            next_step: None,
-            not_judged: false,
-        };
+            None,
+        );
     }
 
-    // Check for infrastructure errors only on non-zero exit codes (F002).
+    // Infrastructure errors only apply on non-zero exits. An assertion can contain the
+    // words "command not found" in stdout without indicating a missing executable.
+    let lower = combined.to_ascii_lowercase();
     if is_disk_full_output(&lower) {
-        return CheckJudgment {
-            outcome: CheckOutcomeKind::CouldNotRun,
-            command: command.to_owned(),
-            display_label: CheckOutcomeKind::CouldNotRun.display_label().to_owned(),
-            exit_code: Some(exec.exit_code),
-            attempt_count: 1,
-            test_count: None,
-            extract: bound_extract(&format!("Work was not judged (disk full): {extract}")),
-            next_step: Some(
-                "Work was not judged due to insufficient disk space; free space and re-run `anvil-rs submit --wait`."
-                    .to_owned(),
-            ),
-            not_judged: true,
-        };
+        let message = "Work was not judged due to insufficient disk space; free space and re-run `anvil-rs submit --wait`.";
+        return failed(
+            CheckOutcomeKind::CouldNotRun,
+            bound_extract(&format!("Work was not judged (disk full): {extract}")),
+            message.to_owned(),
+        );
     }
-
     let stderr_lower = String::from_utf8_lossy(&exec.stderr).to_ascii_lowercase();
     if matches!(exec.exit_code, 126 | 127 | 9009) || is_missing_executable_output(&stderr_lower) {
-        return CheckJudgment {
-            outcome: CheckOutcomeKind::CouldNotRun,
-            command: command.to_owned(),
-            display_label: CheckOutcomeKind::CouldNotRun.display_label().to_owned(),
-            exit_code: Some(exec.exit_code),
-            attempt_count: 1,
-            test_count: None,
-            extract: bound_extract(&format!(
+        return failed(
+            CheckOutcomeKind::CouldNotRun,
+            bound_extract(&format!(
                 "Work was not judged (missing executable): {extract}"
             )),
-            next_step: Some(format!(
+            format!(
                 "Work was not judged because the executable for `{command}` was not found; install it or use `submit --replace-check`."
-            )),
-            not_judged: true,
-        };
+            ),
+        );
     }
 
-    // Pytest uses exit code 5 specifically for "no tests collected".
-    if runner == Some(TestRunnerKind::Pytest) && exec.exit_code == 5 {
-        return no_tests_ran_judgment(command, exec.exit_code, extract);
-    }
-
-    // Check for vitest / pytest reporting zero tests even with non-zero exit code.
-    // Never map pytest exit code 2 (collection/usage/interrupted error) to NoTestsRan (`F002`).
-    if let Some(kind) = runner
-        && matches!(kind, TestRunnerKind::Vitest | TestRunnerKind::Pytest)
-        && !(kind == TestRunnerKind::Pytest && exec.exit_code == 2)
-        && parse_runner_test_count(kind, &combined) == Some(0)
-    {
-        return no_tests_ran_judgment(command, exec.exit_code, extract);
+    // Pytest exit 5 means no tests collected. Exit 2 indicates interruption or collection error.
+    match runner {
+        Some(TestRunnerKind::Pytest) if exec.exit_code == 5 => return no_tests(extract),
+        Some(TestRunnerKind::Pytest) if exec.exit_code == 2 => {}
+        Some(kind @ (TestRunnerKind::Vitest | TestRunnerKind::Pytest))
+            if parse_runner_test_count(kind, &combined) == Some(0) =>
+        {
+            return no_tests(extract);
+        }
+        _ => {}
     }
 
     let next_step = if lower.contains(".env") || lower.contains("no such file or directory") {
@@ -297,34 +272,7 @@ fn judge_execution(command: &str, exec: &CommandExecution) -> CheckJudgment {
     } else {
         format!("Fix the failure and re-run `{command}`.")
     };
-
-    CheckJudgment {
-        outcome: CheckOutcomeKind::CheckFailed,
-        command: command.to_owned(),
-        display_label: CheckOutcomeKind::CheckFailed.display_label().to_owned(),
-        exit_code: Some(exec.exit_code),
-        attempt_count: 1,
-        test_count: None,
-        extract,
-        next_step: Some(next_step),
-        not_judged: false,
-    }
-}
-
-fn no_tests_ran_judgment(command: &str, exit_code: i32, extract: String) -> CheckJudgment {
-    CheckJudgment {
-        outcome: CheckOutcomeKind::NoTestsRan,
-        command: command.to_owned(),
-        display_label: CheckOutcomeKind::NoTestsRan.display_label().to_owned(),
-        exit_code: Some(exit_code),
-        attempt_count: 1,
-        test_count: Some(0),
-        extract,
-        next_step: Some(format!(
-            "No tests were executed by `{command}`; adjust the test filter or add tests and re-run."
-        )),
-        not_judged: false,
-    }
+    failed(CheckOutcomeKind::CheckFailed, extract, next_step)
 }
 
 fn is_disk_full_output(lower: &str) -> bool {
@@ -344,10 +292,10 @@ fn is_missing_executable_output(lower: &str) -> bool {
 #[must_use]
 pub fn parse_runner_test_count(runner: TestRunnerKind, output: &str) -> Option<u64> {
     match runner {
-        TestRunnerKind::CargoTest => parse_cargo_test_count(output),
+        TestRunnerKind::CargoTest => parse_cargo_summary(output).0,
         TestRunnerKind::CargoNextest => parse_cargo_nextest_count(output),
-        TestRunnerKind::Pytest => parse_pytest_count(output),
-        TestRunnerKind::Vitest => parse_vitest_count(output),
+        TestRunnerKind::Pytest => parse_pytest_summary(output).0,
+        TestRunnerKind::Vitest => parse_vitest_summary(output).0,
         TestRunnerKind::GoTest => parse_go_test_count(output),
         TestRunnerKind::NodeTest => parse_node_summary(output).map(|(ran, _)| ran),
     }
@@ -360,10 +308,10 @@ pub fn parse_runner_test_count(runner: TestRunnerKind, output: &str) -> Option<u
 #[must_use]
 pub fn parse_runner_failed_test_count(runner: TestRunnerKind, output: &str) -> Option<u64> {
     match runner {
-        TestRunnerKind::CargoTest => parse_cargo_test_failed_count(output),
+        TestRunnerKind::CargoTest => parse_cargo_summary(output).1,
         TestRunnerKind::CargoNextest => parse_cargo_nextest_failed_count(output),
-        TestRunnerKind::Pytest => parse_pytest_failed_count(output),
-        TestRunnerKind::Vitest => parse_vitest_failed_count(output),
+        TestRunnerKind::Pytest => parse_pytest_summary(output).1,
+        TestRunnerKind::Vitest => parse_vitest_summary(output).1,
         TestRunnerKind::GoTest => parse_go_test_failed_count(output),
         TestRunnerKind::NodeTest => parse_node_summary(output).map(|(_, failed)| failed),
     }
@@ -436,21 +384,6 @@ fn parse_node_summary(output: &str) -> Option<(u64, u64)> {
         .then_some((ran, failed))
 }
 
-fn parse_cargo_test_failed_count(output: &str) -> Option<u64> {
-    let mut saw_marker = false;
-    let mut failed: u64 = 0;
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("test result:") {
-            saw_marker = true;
-            if let Some(n) = extract_number_before_word(rest, "failed") {
-                failed = failed.saturating_add(n);
-            }
-        }
-    }
-    saw_marker.then_some(failed)
-}
-
 pub(crate) fn single_cargo_test_target(output: &str) -> Option<&str> {
     let mut target = None;
     let mut results = 0usize;
@@ -479,7 +412,7 @@ pub(crate) fn single_cargo_test_target(output: &str) -> Option<&str> {
 /// Locate the sole failing Cargo test and its unambiguous panic location.
 #[must_use]
 pub fn parse_cargo_failure_location(output: &str) -> Option<(&str, &str, usize, usize)> {
-    if parse_cargo_test_failed_count(output) != Some(1) {
+    if parse_cargo_summary(output).1 != Some(1) {
         return None;
     }
     let (mut test, mut panic) = (None, None);
@@ -548,40 +481,6 @@ fn parse_cargo_nextest_failed_count(output: &str) -> Option<u64> {
     None
 }
 
-fn parse_pytest_failed_count(output: &str) -> Option<u64> {
-    let lower = output.to_ascii_lowercase();
-    if lower.contains("error during collection") || lower.contains("interrupted:") {
-        return None;
-    }
-    let mut last_failed: Option<u64> = None;
-    for line in lower.lines() {
-        let trimmed = line.trim();
-        let is_summary_line = (trimmed.starts_with('=') && trimmed.ends_with('='))
-            || (trimmed.contains(" in ")
-                && (trimmed.ends_with('s')
-                    || trimmed.contains("s =")
-                    || (trimmed.contains("s (") && trimmed.ends_with(')'))));
-        if is_summary_line && let Some(n) = extract_number_before_word(trimmed, "failed") {
-            last_failed = Some(n);
-        }
-    }
-    last_failed
-}
-
-fn parse_vitest_failed_count(output: &str) -> Option<u64> {
-    let lower = output.to_ascii_lowercase();
-    let mut last_failed: Option<u64> = None;
-    for line in lower.lines() {
-        let trimmed = line.trim();
-        if (trimmed.starts_with("tests ") || trimmed.starts_with("tests\t"))
-            && let Some(n) = extract_number_before_word(trimmed, "failed")
-        {
-            last_failed = Some(n);
-        }
-    }
-    last_failed
-}
-
 fn parse_go_test_failed_count(output: &str) -> Option<u64> {
     let failed = output
         .lines()
@@ -590,7 +489,8 @@ fn parse_go_test_failed_count(output: &str) -> Option<u64> {
     (failed > 0).then_some(failed)
 }
 
-fn parse_cargo_test_count(output: &str) -> Option<u64> {
+fn parse_cargo_summary(output: &str) -> (Option<u64>, Option<u64>) {
+    let mut failed: Option<u64> = None;
     let mut saw_marker = false;
     let mut total: u64 = 0;
     let mut unmatched_nonzero_running: u64 = 0;
@@ -604,9 +504,9 @@ fn parse_cargo_test_count(output: &str) -> Option<u64> {
             if let Some(passed) = extract_number_before_word(rest, "passed") {
                 total = total.saturating_add(passed);
             }
-            if let Some(failed) = extract_number_before_word(rest, "failed") {
-                total = total.saturating_add(failed);
-            }
+            let failures = extract_number_before_word(rest, "failed").unwrap_or(0);
+            total = total.saturating_add(failures);
+            failed = Some(failed.unwrap_or(0).saturating_add(failures));
         } else if let Some(rest) = trimmed.strip_prefix("running ")
             && (rest.contains(" test") || rest.ends_with(" tests"))
             && let Some(n) = rest
@@ -625,10 +525,8 @@ fn parse_cargo_test_count(output: &str) -> Option<u64> {
         }
     }
 
-    if total == 0 && unmatched_nonzero_running > 0 {
-        return None;
-    }
-    saw_marker.then_some(total)
+    let complete = saw_marker && (total > 0 || unmatched_nonzero_running == 0);
+    (complete.then_some(total), failed)
 }
 
 fn parse_cargo_nextest_count(output: &str) -> Option<u64> {
@@ -639,119 +537,149 @@ fn parse_cargo_nextest_count(output: &str) -> Option<u64> {
         {
             return Some(n);
         }
-        if line.contains("0 tests run") || line.contains("starting 0 tests") {
+        if has_zero_marker(line, "0 tests run") || line.contains("starting 0 tests") {
             return Some(0);
         }
     }
     None
 }
 
-fn parse_pytest_count(output: &str) -> Option<u64> {
-    let lower = output.to_ascii_lowercase();
-    let mut total: u64 = 0;
-    let mut saw = false;
-    for line in lower.lines() {
-        for word in ["passed", "failed", "error"] {
-            if let Some(n) = extract_number_before_word(line, word) {
-                total = total.saturating_add(n);
-                saw = true;
-            }
-        }
+// Pytest -q omits the banner and can append a wall time after 60 seconds.
+fn is_pytest_summary(line: &str) -> bool {
+    let counts = line.trim_start_matches('=').trim_start();
+    if !counts.starts_with(|ch: char| ch.is_ascii_digit()) {
+        return false;
     }
-    if total > 0 {
-        return Some(total);
-    }
-    if lower.contains("error during collection") || lower.contains("interrupted:") {
-        return None;
-    }
-    if lower.contains("no tests ran") || lower.contains("collected 0 items") {
-        return Some(0);
-    }
-    saw.then_some(total)
+    (line.starts_with('=') && line.ends_with('='))
+        || line.split_once(" in ").is_some_and(|(_, elapsed)| {
+            elapsed
+                .split_whitespace()
+                .next()
+                .and_then(|seconds| seconds.strip_suffix('s'))
+                .is_some_and(|seconds| seconds.parse::<f64>().is_ok())
+        })
 }
 
-fn parse_vitest_count(output: &str) -> Option<u64> {
+fn parse_pytest_summary(output: &str) -> (Option<u64>, Option<u64>) {
     let lower = output.to_ascii_lowercase();
-    if lower.contains("no test files found")
-        || lower.contains("0 passed") && !lower.contains("tests ")
-    {
-        return Some(0);
-    }
-    let mut last_count: Option<u64> = None;
-    for line in lower.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("tests ") || trimmed.starts_with("tests\t") {
-            let passed = extract_number_before_word(trimmed, "passed");
-            let failed = extract_number_before_word(trimmed, "failed");
-            let skipped = extract_number_before_word(trimmed, "skipped");
-            let todo = extract_number_before_word(trimmed, "todo");
-            if passed.is_some() || failed.is_some() || skipped.is_some() || todo.is_some() {
-                let ran = passed.unwrap_or(0).saturating_add(failed.unwrap_or(0));
-                last_count = Some(ran);
+    let mut total: Option<u64> = None;
+    let mut last_failed = None;
+    let mut saw_summary = false;
+    for line in lower.lines().map(str::trim) {
+        if is_pytest_summary(line) {
+            // Only use bare counts when there is no summary. A verbose skip reason
+            // can itself mention earlier passes or failures.
+            if !saw_summary {
+                total = None;
+                saw_summary = true;
+            }
+            if extract_number_before_word(line, "skipped").is_some_and(|n| n > 0)
+                && !line.contains("xfailed")
+                && !line.contains("xpassed")
+            {
+                total.get_or_insert(0);
+            }
+        } else if saw_summary || line.starts_with("skipped [") {
+            // With -qq -rs, skip reasons can appear without any final counts.
+            continue;
+        }
+        for word in ["passed", "failed", "error"] {
+            if let Some(n) = extract_number_before_word(line, word) {
+                total = Some(total.unwrap_or(0).saturating_add(n));
+                if saw_summary && word == "failed" {
+                    last_failed = Some(n);
+                }
             }
         }
     }
-    last_count
+    if lower.contains("error during collection") || lower.contains("interrupted:") {
+        return (total.filter(|&n| n > 0), None);
+    }
+    if lower.contains("no tests ran") || lower.contains("collected 0 items") {
+        total.get_or_insert(0);
+    }
+    (total, last_failed)
+}
+
+fn parse_vitest_summary(output: &str) -> (Option<u64>, Option<u64>) {
+    let lower = output.to_ascii_lowercase();
+    let mut last_count = None;
+    let mut last_failed = None;
+    for line in lower.lines().map(str::trim) {
+        if !line.starts_with("tests ") && !line.starts_with("tests\t") {
+            continue;
+        }
+        let passed = extract_number_before_word(line, "passed");
+        let failed = extract_number_before_word(line, "failed");
+        last_failed = failed.or(last_failed);
+        if passed.is_some()
+            || failed.is_some()
+            || extract_number_before_word(line, "skipped").is_some()
+            || extract_number_before_word(line, "todo").is_some()
+        {
+            last_count = Some(passed.unwrap_or(0).saturating_add(failed.unwrap_or(0)));
+        }
+    }
+    if lower.contains("no test files found")
+        || (last_count.is_none() && has_zero_marker(&lower, "0 passed"))
+    {
+        last_count = Some(0);
+    }
+    (last_count, last_failed)
 }
 
 fn parse_go_test_count(output: &str) -> Option<u64> {
-    let mut saw_no_tests_files = false;
-    let mut saw_no_tests_warning = false;
-    let mut current_pkg_warned_no_tests = false;
-    let mut explicit_tests: u64 = 0;
-    let mut ok_packages: u64 = 0;
+    let mut saw_empty_package = false;
+    let mut current_package_empty = false;
+    let mut explicit_tests = 0;
+    let mut ok_packages = 0;
 
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.contains("[no test files]") {
-            saw_no_tests_files = true;
-            current_pkg_warned_no_tests = false;
-        }
-        if trimmed.contains("testing: warning: no tests to run") {
-            saw_no_tests_warning = true;
-            current_pkg_warned_no_tests = true;
-        }
-        if trimmed.contains("[no tests to run]") {
-            saw_no_tests_warning = true;
-            current_pkg_warned_no_tests = false;
-            continue;
-        }
-        if trimmed.starts_with("--- PASS:") || trimmed.starts_with("--- FAIL:") {
-            explicit_tests = explicit_tests.saturating_add(1);
-            current_pkg_warned_no_tests = false;
-        } else if (trimmed.starts_with("ok ") || trimmed.starts_with("ok\t"))
-            && !trimmed.contains("[no test files]")
+    for line in output.lines().map(str::trim) {
+        if line.contains("[no test files]") || line.contains("[no tests to run]") {
+            saw_empty_package = true;
+            current_package_empty = false;
+        } else if line.starts_with("--- SKIP: ")
+            || line.contains("testing: warning: no tests to run")
         {
-            if current_pkg_warned_no_tests {
-                current_pkg_warned_no_tests = false;
-            } else {
-                ok_packages = ok_packages.saturating_add(1);
-            }
+            // Go still prints PASS and an ok package summary when every test skips.
+            saw_empty_package = true;
+            current_package_empty = true;
+        } else if line.starts_with("--- PASS:") || line.starts_with("--- FAIL:") {
+            explicit_tests += 1;
+        } else if line.starts_with("ok ") || line.starts_with("ok\t") {
+            ok_packages += u64::from(!current_package_empty);
+            current_package_empty = false;
         }
     }
 
     if explicit_tests > 0 {
         Some(explicit_tests)
-    } else if ok_packages > 0 {
-        Some(ok_packages)
-    } else if saw_no_tests_warning || saw_no_tests_files {
-        Some(0)
     } else {
-        None
+        (saw_empty_package || ok_packages > 0).then_some(ok_packages)
     }
 }
 
+fn summary_separator(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ';' | ',' | '(' | ')' | ':')
+}
+
+fn has_zero_marker(text: &str, marker: &str) -> bool {
+    text.match_indices(marker)
+        .any(|(start, _)| start == 0 || text[..start].ends_with(summary_separator))
+}
+
 fn extract_number_before_word(text: &str, keyword: &str) -> Option<u64> {
-    let tokens: Vec<&str> = text
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | ',' | '(' | ')' | ':'))
-        .filter(|s| !s.is_empty())
-        .collect();
-    for pair in tokens.windows(2) {
-        if (pair[1] == keyword || pair[1].starts_with(keyword))
-            && let Ok(n) = pair[0].parse::<u64>()
+    let mut tokens = text
+        .split(summary_separator)
+        .filter(|word| !word.is_empty());
+    let mut previous = tokens.next()?;
+    for word in tokens {
+        if word.starts_with(keyword)
+            && let Ok(count) = previous.parse()
         {
-            return Some(n);
+            return Some(count);
         }
+        previous = word;
     }
     None
 }

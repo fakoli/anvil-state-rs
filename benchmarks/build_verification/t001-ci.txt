@@ -1,0 +1,445 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push cancels older runs of the same pull request. Each main commit gets its own group,
+# because GitHub keeps only one queued run per group and would drop the commits in between.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy, Policy Guards & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Enforce dependency and feature policies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 1. serde_json/preserve_order must never be activated in the core workspace.
+          tree_serde="$(cargo tree --locked --workspace -e features -i serde_json --prefix none)"
+          if printf '%s\n' "$tree_serde" | grep -Fxq 'serde_json feature "preserve_order"'; then
+            echo "ERROR: serde_json/preserve_order is active in the workspace dependency graph:" >&2
+            printf '%s\n' "$tree_serde" >&2
+            exit 1
+          fi
+
+          # 2. Banned/unsound legacy YAML crates must never enter the workspace tree.
+          tree_all="$(cargo tree --locked --workspace --prefix none --format '{p}')"
+          crates_all="$(printf '%s\n' "$tree_all" | awk '{print $1}' | sort -u)"
+          banned_yaml_re='^(serde[-_]yaml|serde[-_]yml|serde[-_]yaml[-_]ng|serde[-_]norway|yaml[-_]serde|unsafe[-_]libyaml)$'
+          if printf '%s\n' "$crates_all" | grep -Eq "$banned_yaml_re"; then
+            echo "ERROR: banned YAML crate detected in workspace dependency tree:" >&2
+            printf '%s\n' "$crates_all" | grep -E "$banned_yaml_re" >&2
+            exit 1
+          fi
+
+          # 3. Core offline anvil-cli binary must remain free of HTTP/OAuth/sync/LLM stacks (A004/A006).
+          tree_cli="$(cargo tree --locked -p anvil-cli --prefix none --format '{p}')"
+          crates_cli="$(printf '%s\n' "$tree_cli" | awk '{print $1}' | sort -u)"
+          if printf '%s\n' "$crates_cli" | grep -Eq '^(reqwest|oauth2|anvil-sync|anvil-llm)$'; then
+            echo "ERROR: forbidden network/OAuth/sync/LLM crate detected in anvil-cli dependency tree:" >&2
+            printf '%s\n' "$crates_cli" | grep -E '^(reqwest|oauth2|anvil-sync|anvil-llm)$' >&2
+            exit 1
+          fi
+
+          # 4. Enforce R014 error-lint allow reason policy and disposable clippy fixtures (single source of truth in packaging_tdd).
+          cargo test --locked -p anvil-cli --test packaging_tdd -- --exact t006_workspace_error_lints_enforced_in_ci_and_reject_disposable_fixtures
+
+      - name: Validate pyproject.toml maturin metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import tomllib
+
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          cli_cargo = tomllib.loads(pathlib.Path("crates/anvil-cli/Cargo.toml").read_text(encoding="utf-8"))
+
+          build_sys = pyproject["build-system"]
+          assert build_sys["build-backend"] == "maturin", build_sys
+          assert any(r.startswith("maturin>=") for r in build_sys["requires"]), build_sys
+
+          project = pyproject["project"]
+          ws_version = cargo["workspace"]["package"]["version"]
+          assert project["name"] == "anvil-state-rs", project
+          assert project["version"] == ws_version, (project["version"], ws_version)
+          assert project["dependencies"] == [], project["dependencies"]
+          assert pathlib.Path(project["readme"]).is_file(), project["readme"]
+
+          maturin = pyproject["tool"]["maturin"]
+          assert maturin["bindings"] == "bin", maturin
+          assert maturin["manifest-path"] == "crates/anvil-cli/Cargo.toml", maturin
+          assert maturin["locked"] is True, maturin
+          assert maturin["strip"] is True, maturin
+          assert pathlib.Path(maturin["manifest-path"]).is_file(), maturin["manifest-path"]
+
+          bins = cli_cargo.get("bin", [])
+          assert len(bins) == 1 and bins[0]["name"] == "anvil-rs", bins
+          print(f"Verified pyproject.toml maturin bin metadata (version={ws_version}, bin=anvil-rs)")
+          PY
+
+      - name: Run published proof cases (CLI and MCP)
+        run: cargo test --locked -p anvil-cli --test proof_cases_tdd
+
+      - name: Run workspace tests (debug)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked --no-fail-fast -- \
+            --skip proof_cases_tdd_ \
+            --skip cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
+            --skip mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
+            --skip server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
+            --skip store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
+            --skip thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs \
+            --skip large_log_50k_events_cli_status_next_claim_under_250ms \
+            --skip large_log_50k_events_snapshot_returns_complete_board_state_under_50ms
+
+      - name: Check batch replay and latency without competing store tests (debug)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p anvil-store --test store_tdd --color never -- \
+            --exact --test-threads=1 \
+            store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
+            | tee "$RUNNER_TEMP/store-batch.log"
+          # An exact filter that matches no tests also exits successfully.
+          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/store-batch.log"
+
+      - name: Verify release SLOs (<10ms cold start, <20ms MCP p95, <50ms 1k snapshot, <1s 1k plan and store batches)
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --no-fail-fast -p anvil-cli -p anvil-server -p anvil-store \
+            --test cli_tdd --test large_log_tdd --test mcp_cli_tdd --test serve_cli_tdd \
+            --test server_tdd --test snapshot_perf_tdd --test store_tdd -- \
+            --exact --test-threads=1 --nocapture \
+            cli_tdd_retained_commands_cold_start_and_end_to_end \
+            cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
+            large_log_50k_events_cli_status_next_claim_under_250ms \
+            large_log_50k_events_snapshot_returns_complete_board_state_under_50ms \
+            mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
+            serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path \
+            server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
+            store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
+            thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
+
+  macos-test:
+    name: macOS Workspace Test Suite
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-test
+
+      - name: Run Clippy (macOS)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run published proof cases (CLI and MCP)
+        run: cargo test --locked -p anvil-cli --test proof_cases_tdd
+
+      - name: Run workspace tests (debug)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat <<'EOF'
+          === macOS Debug Workspace Test Skips (deferred vs platform-skipped) ===
+          Deferred to dedicated steps in this job (still executed on macOS):
+          - proof_cases_tdd_* : already executed in dedicated "Run published proof cases (CLI and MCP)" step above
+          - cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical : release SLO timing test; executed in "Verify release SLOs (macOS)" step below
+          - server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity : release SLO timing test; executed in "Verify release SLOs (macOS)" step below
+          - store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks : isolated batch replay test; executed in dedicated debug and release steps below
+          - thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs : release SLO timing test; executed in "Verify release SLOs (macOS)" step below
+          - large_log_50k_events_snapshot_returns_complete_board_state_under_50ms : release SLO timing test; executed in "Verify release SLOs (macOS)" step below
+
+          Skipped on macOS (enforced on Linux CI/preflight; Linux-calibrated write-fsync SLOs):
+          - large_log_50k_events_cli_status_next_claim_under_250ms : macOS APFS F_FULLFSYNC + git claim latency (~558ms on 3-core macos-15 VM; status=13.5ms, next=12.0ms); enforced on Linux
+          - mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 : macOS APFS F_FULLFSYNC submit write latency (submit p95 ~33.5ms on macos-15 VM; status/claim/get_task <17ms); enforced on Linux
+          === Total permanently skipped on macOS: 2 tests ===
+          EOF
+          cargo test --workspace --locked --no-fail-fast -- \
+            --skip proof_cases_tdd_ \
+            --skip cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
+            --skip mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
+            --skip server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
+            --skip store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
+            --skip thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs \
+            --skip large_log_50k_events_cli_status_next_claim_under_250ms \
+            --skip large_log_50k_events_snapshot_returns_complete_board_state_under_50ms
+
+      - name: Check batch replay and latency without competing store tests (debug)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p anvil-store --test store_tdd --color never -- \
+            --exact --test-threads=1 \
+            store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
+            | tee "$RUNNER_TEMP/store-batch-macos.log"
+          # An exact filter that matches no tests also exits successfully.
+          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/store-batch-macos.log"
+
+      - name: Verify release SLOs (macOS)
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --no-fail-fast -p anvil-cli -p anvil-server -p anvil-store \
+            --test cli_tdd --test serve_cli_tdd \
+            --test server_tdd --test snapshot_perf_tdd --test store_tdd -- \
+            --exact --test-threads=1 --nocapture \
+            cli_tdd_retained_commands_cold_start_and_end_to_end \
+            cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
+            large_log_50k_events_snapshot_returns_complete_board_state_under_50ms \
+            serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path \
+            server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
+            store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
+            thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
+
+  windows-test:
+    name: Windows Workspace Test Suite
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-test
+
+      - name: Run Clippy (Windows)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run published proof cases (CLI and MCP)
+        run: cargo test --locked -p anvil-cli --test proof_cases_tdd
+
+      - name: Run workspace tests (debug)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat <<'EOF'
+          === Windows Debug Workspace Test Skips (deferred vs platform-skipped) ===
+          Deferred to dedicated steps in this job (still executed on Windows):
+          - proof_cases_tdd_* : already executed in dedicated "Run published proof cases (CLI and MCP)" step above
+          - cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical : release SLO timing test; executed in "Verify release SLOs (Windows)" step below
+          - server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity : release SLO timing test; executed in "Verify release SLOs (Windows)" step below
+          - store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks : isolated batch replay test; executed in dedicated debug and release steps below
+          - thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs : release SLO timing test; executed in "Verify release SLOs (Windows)" step below
+          - large_log_50k_events_snapshot_returns_complete_board_state_under_50ms : release SLO timing test; executed in "Verify release SLOs (Windows)" step below
+
+          Skipped on Windows (enforced on Linux CI/preflight; Linux-calibrated write-fsync SLOs):
+          - large_log_50k_events_cli_status_next_claim_under_250ms : Windows NTFS flush + process spawn latency on shared CI runner; enforced on Linux
+          - mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 : Windows NTFS flush submit write latency on shared CI runner; enforced on Linux
+          === Total permanently skipped on Windows: 2 tests ===
+          EOF
+          cargo test --workspace --locked --no-fail-fast -- \
+            --skip proof_cases_tdd_ \
+            --skip cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
+            --skip mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
+            --skip server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
+            --skip store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
+            --skip thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs \
+            --skip large_log_50k_events_cli_status_next_claim_under_250ms \
+            --skip large_log_50k_events_snapshot_returns_complete_board_state_under_50ms
+
+      - name: Check batch replay and latency without competing store tests (debug)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p anvil-store --test store_tdd --color never -- \
+            --exact --test-threads=1 \
+            store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
+            | tee "$RUNNER_TEMP/store-batch-windows.log"
+          # An exact filter that matches no tests also exits successfully.
+          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/store-batch-windows.log"
+
+      - name: Verify release SLOs (Windows)
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --no-fail-fast -p anvil-cli -p anvil-server -p anvil-store \
+            --test cli_tdd --test serve_cli_tdd \
+            --test server_tdd --test snapshot_perf_tdd --test store_tdd -- \
+            --exact --test-threads=1 --nocapture \
+            cli_tdd_retained_commands_cold_start_and_end_to_end \
+            cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
+            large_log_50k_events_snapshot_returns_complete_board_state_under_50ms \
+            serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path \
+            server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
+            store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
+            thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
+
+  web-workbench:
+    name: Web Workbench (Typecheck, Build, Vitest & Playwright E2E)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: web-workbench
+
+      - name: Install frontend dependencies
+        run: npm --prefix apps/web ci
+
+      - name: Verify codegen, typecheck, build, and committed dist parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix apps/web run generate:check
+          npm --prefix apps/web run typecheck
+          npm --prefix apps/web run build
+          git diff --exit-code apps/web/dist
+          if [ -n "$(git status --porcelain -- apps/web/dist)" ]; then
+            echo "ERROR: untracked or dirty files detected under apps/web/dist:" >&2
+            git status --porcelain -- apps/web/dist >&2
+            exit 1
+          fi
+
+      - name: Run frontend Vitest and codegen script tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix apps/web test -- --run
+          npm --prefix apps/web run test:scripts
+
+      - name: Build anvil-rs binary with embedded web assets
+        run: cargo build --locked -p anvil-cli
+
+      - name: Install Playwright Chromium
+        run: npx --prefix apps/web playwright install --with-deps chromium
+
+      - name: Run Playwright E2E journeys (J01-J12)
+        run: npx --prefix apps/web playwright test
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-test-results
+          path: apps/web/test-results
+          if-no-files-found: ignore
+          retention-days: 7
+
+  audit:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Run cargo audit
+        run: cargo audit
+
+  container-smoke:
+    name: Container Image & Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate Compose templates
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f deploy/compose.yml config >/dev/null
+          docker compose -f deploy/compose.yml -f deploy/compose.proxy.yml config >/dev/null
+
+      - name: Run container qualification unit tests
+        run: python3 -m unittest discover -s tests -p container_acceptance_test.py -v
+
+      - name: Run hardened container smoke acceptance
+        run: python3 scripts/container_acceptance.py
+
+      - name: Verify zero lingering acceptance containers
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          lingering="$(docker ps -a --filter 'label=anvil.acceptance.run' -q)"
+          if [ -n "$lingering" ]; then
+            echo "ERROR: lingering acceptance containers detected:" >&2
+            docker ps -a --filter 'label=anvil.acceptance.run' >&2
+            exit 1
+          fi

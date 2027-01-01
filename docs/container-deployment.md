@@ -1,8 +1,29 @@
-# Container Deployment Guide (`anvil-rs web`)
+# Container deployment
 
 Build `anvil-rs` and the embedded Web Workbench locally from the repository’s [Dockerfile](https://github.com/fakoli/anvil-state-rs/blob/main/Dockerfile). Releases do not publish container images. The Dockerfile supports `linux/amd64` and `linux/arm64` and uses a digest-pinned Debian runtime with Git and CA certificates.
 
-## Quick Start (Read-Only Default)
+## Linux container client on Windows
+
+Set Docker Desktop to Linux containers. Use the [Central Hub](hub-mode.md) for shared state. The client runs the CLI, local stdio MCP process, Git worktrees and checks inside Linux. It publishes no ports. There is no native Windows install.
+
+From the repository root, build the client and open a shell for first-time setup.
+
+```sh
+docker compose -f deploy/compose.client.yml build
+docker compose -f deploy/compose.client.yml run --rm --entrypoint sh anvil -i
+```
+
+Clone the project into `/workspaces/app`. Put the [client settings](hub-mode.md#connect-a-client) in `/var/lib/anvil/config.yaml`. Use the Hub's HTTPS address, a stable host ID and a protected key file such as `/var/lib/anvil/hub.key` (mode `0600`). Loopback points to the container itself. Run `anvil-rs --cwd /workspaces/app status` to check the connection.
+
+The two Docker volumes keep the checkout and client settings across runs. Keep worktrees on these Linux volumes. The runtime includes Git and CA certificates. For checks that require a compiler or other tools, use a development image with those tools, the same `anvil-rs` entry point and UID 10001. Select it with `ANVIL_IMAGE`.
+
+Configure the agent to run this command from the same directory. The `-T` flag keeps the stream suitable for MCP.
+
+```sh
+docker compose -f deploy/compose.client.yml run --rm -T anvil --cwd /workspaces/app mcp
+```
+
+## Read-only Workbench
 
 If you already have a checkout, start at `docker build` in the repository root.
 

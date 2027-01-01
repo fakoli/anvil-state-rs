@@ -12,39 +12,16 @@ fn anvil_bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_anvil-rs"))
 }
 
-fn strip_ambient_git_anvil_and_harness_env(cmd: &mut Command) {
-    for (raw_key, _) in std::env::vars_os() {
-        let key = raw_key.to_string_lossy();
-        if key.starts_with("GIT_")
-            || key.starts_with("ANVIL_")
-            || key.starts_with("CLAUDE")
-            || key.starts_with("CODEX_")
-            || key.starts_with("ANTIGRAVITY_")
-            || key.starts_with("AGY_")
-            || key.starts_with("PI_")
-        {
-            cmd.env_remove(&raw_key);
-        }
-    }
-    for key in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
-        cmd.env_remove(key);
-    }
-}
-
-const GIT_CONFIG_NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+#[path = "support/command.rs"]
+mod command;
+use command::{CliCommand, isolate_cli, isolated_command};
 
 fn isolated_git_cmd(dir: &Path, home: &Path, args: &[&str]) -> String {
-    let mut cmd = Command::new("git");
-    strip_ambient_git_anvil_and_harness_env(&mut cmd);
-    let out = cmd
-        .current_dir(dir)
-        .env("HOME", home)
+    let out = isolated_command("git", dir, home)
         .env("GIT_AUTHOR_NAME", "Anvil Test")
         .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
         .env("GIT_COMMITTER_NAME", "Anvil Test")
         .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", GIT_CONFIG_NULL_DEVICE)
         .args(args)
         .output()
         .expect("spawn git");
@@ -69,40 +46,94 @@ fn init_disposable_git_repo(repo_dir: &Path, home: &Path) -> String {
     isolated_git_cmd(repo_dir, home, &["rev-parse", "HEAD"])
 }
 
-fn run_json_in_dir(cwd: &Path, home: &Path, state_dir: &Path, args: &[&str]) -> (bool, Value) {
-    let mut cmd = anvil_bin();
-    strip_ambient_git_anvil_and_harness_env(&mut cmd);
-    let output = cmd
-        .current_dir(cwd)
-        .env("HOME", home)
-        .env("ANVIL_RS_HOME", home.join(".anvil-rs"))
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", GIT_CONFIG_NULL_DEVICE)
-        .arg("--state-dir")
-        .arg(state_dir)
-        .arg("--json")
-        .args(args)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let raw = if !stdout.trim().is_empty() {
-        stdout.trim()
-    } else {
-        stderr.trim()
-    };
-    let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|e| {
-        panic!("expected JSON from anvil-rs {args:?}, parse err: {e}\nstdout: {stdout}\nstderr: {stderr}")
-    });
-    (output.status.success(), parsed)
+// Keep --cwd coverage distinct from selecting a checkout via current_dir.
+#[derive(Clone, Copy)]
+enum Location<'a> {
+    Current(&'a Path),
+    Explicit(&'a Path),
 }
 
-fn run_json(state_dir: &Path, args: &[&str]) -> (bool, Value) {
-    // Keep state-only lifecycle tests outside the source checkout. A Git
-    // claim would otherwise create a real branch and linked worktree.
-    let root = state_dir.parent().unwrap();
-    run_json_in_dir(root, root, state_dir, args)
+#[derive(Clone, Copy)]
+struct Cli<'a> {
+    location: Location<'a>,
+    home: &'a Path,
+    state: Option<&'a Path>,
+    actor: Option<&'a str>,
+}
+
+impl<'a> Cli<'a> {
+    fn new(repo: &'a Path, home: &'a Path) -> Self {
+        Self {
+            location: Location::Current(repo),
+            home,
+            state: None,
+            actor: None,
+        }
+    }
+
+    fn via_cwd(repo: &'a Path, home: &'a Path) -> Self {
+        Self {
+            location: Location::Explicit(repo),
+            ..Self::new(repo, home)
+        }
+    }
+
+    fn with_state(repo: &'a Path, home: &'a Path, state: &'a Path) -> Self {
+        Self {
+            state: Some(state),
+            ..Self::new(repo, home)
+        }
+    }
+
+    // Never allow a state-only claim to create a linked worktree in the source checkout.
+    fn state_only(state: &'a Path) -> Self {
+        let root = state.parent().unwrap();
+        Self::with_state(root, root, state)
+    }
+
+    fn as_actor(self, actor: &'a str) -> Self {
+        Self {
+            actor: Some(actor),
+            ..self
+        }
+    }
+
+    #[track_caller]
+    fn plan_default_prd(self) {
+        self.json(&["--actor", "lead", "prd", "parse"]);
+        self.json(&["--actor", "lead", "prd", "approve"]);
+        self.json(&["--actor", "lead", "plan"]);
+    }
+
+    fn command(self) -> Command {
+        let mut cmd = anvil_bin();
+        isolate_cli(&mut cmd);
+        match self.location {
+            Location::Current(repo) => cmd.current_dir(repo),
+            Location::Explicit(repo) => cmd.arg("--cwd").arg(repo),
+        };
+        cmd.env("HOME", self.home).env("USERPROFILE", self.home);
+        if let Some(state) = self.state {
+            cmd.env("ANVIL_RS_HOME", self.home.join(".anvil-rs"))
+                .env("XDG_CONFIG_HOME", self.home.join(".config"))
+                .arg("--state-dir")
+                .arg(state);
+        }
+        if let Some(actor) = self.actor {
+            cmd.env("ANVIL_ACTOR", actor);
+        }
+        cmd
+    }
+
+    #[track_caller]
+    fn json(self, args: &[&str]) -> Value {
+        self.command().json(args)
+    }
+
+    #[track_caller]
+    fn refused(self, args: &[&str]) -> Value {
+        self.command().refused(args)
+    }
 }
 
 #[test]
@@ -116,8 +147,7 @@ fn cli_version_and_hook_smoke_work() {
     );
 
     let dir = tempfile::tempdir().unwrap();
-    let (ok, payload) = run_json(&dir.path().join("state"), &["hook", "smoke"]);
-    assert!(ok, "hook smoke failed: {payload}");
+    let payload = Cli::state_only(&dir.path().join("state")).json(&["hook", "smoke"]);
     assert_eq!(payload["ok"], true);
     assert_eq!(payload["command"], "hook");
     assert_eq!(payload["data"]["hook"], "smoke");
@@ -194,37 +224,18 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     let home_dir = root.path().join("home");
     let repo_dir = root.path().join("repo");
     let state_dir = root.path().join("state");
+    let cli = Cli::with_state(&repo_dir, &home_dir, &state_dir);
     let base_sha = init_disposable_git_repo(&repo_dir, &home_dir);
 
     // 1. Init + Status (all child processes isolated from caller repo/env)
-    let (ok, init_json) = run_json_in_dir(
-        &repo_dir,
-        &home_dir,
-        &state_dir,
-        &["init", "--name", "CLI E2E", "--project-id", "cli-e2e"],
-    );
-    assert!(ok, "init failed: {init_json}");
+    let init_json = cli.json(&["init", "--name", "CLI E2E", "--project-id", "cli-e2e"]);
     assert_eq!(init_json["data"]["project_id"], "cli-e2e");
 
-    let (ok, status_json) = run_json_in_dir(&repo_dir, &home_dir, &state_dir, &["status"]);
-    assert!(ok, "status failed: {status_json}");
+    let status_json = cli.json(&["status"]);
     assert_eq!(status_json["data"]["schema_version"], 2);
     let reason = status_json["data"]["state_reason"].as_str().unwrap();
     assert!(reason.contains("explicit"));
-    let mut human_cmd = anvil_bin();
-    strip_ambient_git_anvil_and_harness_env(&mut human_cmd);
-    let human = human_cmd
-        .current_dir(&repo_dir)
-        .env("HOME", &home_dir)
-        .env("ANVIL_RS_HOME", home_dir.join(".anvil-rs"))
-        .env("XDG_CONFIG_HOME", home_dir.join(".config"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", GIT_CONFIG_NULL_DEVICE)
-        .arg("--state-dir")
-        .arg(&state_dir)
-        .arg("status")
-        .output()
-        .unwrap();
+    let human = cli.command().arg("status").output().unwrap();
     let text = String::from_utf8(human.stdout).unwrap();
     assert!(
         human.status.success()
@@ -240,8 +251,7 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     seed_sourceless_task(&state_dir, &[verify_cmd_1, verify_cmd_2]);
 
     // A manually created PRD and task have no managed source.
-    let (ok, packet) = run_json_in_dir(&repo_dir, &home_dir, &state_dir, &["packet", "T001"]);
-    assert!(ok, "{packet}");
+    let packet = cli.json(&["packet", "T001"]);
     assert_eq!(packet["data"]["packet"]["packet_context_bytes"], 0);
     assert_eq!(
         packet["data"]["packet"]["required_proofs"][1]["command"],
@@ -249,20 +259,14 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     );
 
     // Claim and submit inside the disposable Git repository without touching any outer repo.
-    let (ok, claim) = run_json_in_dir(
-        &repo_dir,
-        &home_dir,
-        &state_dir,
-        &[
-            "claim",
-            "T001",
-            "--claim-id",
-            "CLM-0001",
-            "--actor",
-            "agent:worker",
-        ],
-    );
-    assert!(ok, "{claim}");
+    let claim = cli.json(&[
+        "claim",
+        "T001",
+        "--claim-id",
+        "CLM-0001",
+        "--actor",
+        "agent:worker",
+    ]);
     assert_eq!(claim["data"]["isolation_action"], "create_anvil_worktree");
     let claim_wt = Path::new(
         claim["data"]["worktree_path"]
@@ -279,26 +283,20 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
         canonical_root.display()
     );
 
-    let (ok, submit_json) = run_json_in_dir(
-        &claim_wt,
-        &home_dir,
-        &state_dir,
-        &[
-            "submit",
-            "T001",
-            "--claim",
-            "CLM-0001",
-            "--actor",
-            "agent:worker",
-            "--cwd",
-            claim_wt.to_str().unwrap(),
-            "--cmd",
-            verify_cmd_1,
-            "--cmd",
-            verify_cmd_2,
-        ],
-    );
-    assert!(ok, "submit failed: {submit_json}");
+    let submit_json = Cli::with_state(&claim_wt, &home_dir, &state_dir).json(&[
+        "submit",
+        "T001",
+        "--claim",
+        "CLM-0001",
+        "--actor",
+        "agent:worker",
+        "--cwd",
+        claim_wt.to_str().unwrap(),
+        "--cmd",
+        verify_cmd_1,
+        "--cmd",
+        verify_cmd_2,
+    ]);
     let submit_digest = submit_json["data"]["evidence_digest"]
         .as_str()
         .unwrap()
@@ -315,66 +313,45 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     assert_eq!(submit_digest, loaded_digest);
 
     // 6. Apply BEFORE verify MUST FAIL (strict evidence gate ON by default)
-    let (ok_early, _) = run_json_in_dir(
-        &repo_dir,
-        &home_dir,
-        &state_dir,
-        &[
-            "apply",
-            "T001",
-            "--claim",
-            "CLM-0001",
-            "--reviewer",
-            "human:reviewer",
-            "--decision",
-            "approved",
-        ],
-    );
-    assert!(
-        !ok_early,
-        "apply before passing local check_results must fail"
-    );
+    cli.refused(&[
+        "apply",
+        "T001",
+        "--claim",
+        "CLM-0001",
+        "--reviewer",
+        "human:reviewer",
+        "--decision",
+        "approved",
+    ]);
 
     // 7. Record passing local check_results for the exact claimed commit SHA
     record_passing_local_checks_in_store(&state_dir, "T001", Some("CLM-0001"), Some(&base_sha));
 
     // 8. Self-review MUST FAIL
-    let (ok_self, _) = run_json_in_dir(
-        &repo_dir,
-        &home_dir,
-        &state_dir,
-        &[
-            "apply",
-            "T001",
-            "--claim",
-            "CLM-0001",
-            "--reviewer",
-            "agent:worker",
-            "--decision",
-            "approved",
-        ],
-    );
-    assert!(!ok_self, "self-review must be rejected");
+    cli.refused(&[
+        "apply",
+        "T001",
+        "--claim",
+        "CLM-0001",
+        "--reviewer",
+        "agent:worker",
+        "--decision",
+        "approved",
+    ]);
 
     // 9. Explicit independent apply -> Done!
-    let (ok, apply_json) = run_json_in_dir(
-        &repo_dir,
-        &home_dir,
-        &state_dir,
-        &[
-            "apply",
-            "T001",
-            "--claim",
-            "CLM-0001",
-            "--reviewer",
-            "human:reviewer",
-            "--decision",
-            "approved",
-            "--rationale",
-            "Verified",
-        ],
-    );
-    assert!(ok, "apply failed: {apply_json}");
+    let apply_json = cli.json(&[
+        "apply",
+        "T001",
+        "--claim",
+        "CLM-0001",
+        "--reviewer",
+        "human:reviewer",
+        "--decision",
+        "approved",
+        "--rationale",
+        "Verified",
+    ]);
     assert_eq!(apply_json["data"]["task_status"], "done");
 
     // A PRD without source must never start a worker that can race recovery.
@@ -397,27 +374,14 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
             fs::remove_file(p).unwrap();
         }
     }
-    let (ok, replay_json) = run_json_in_dir(
-        &repo_dir,
-        &home_dir,
-        &state_dir,
-        &["doctor", "--repair", "--yes"],
-    );
-    assert!(ok, "doctor --repair failed: {replay_json}");
+    let replay_json = cli.json(&["doctor", "--repair", "--yes"]);
     assert_eq!(replay_json["data"]["events_replayed"], expected_count);
     assert!(!closing_waiter_state.exists(), "replay started a review");
 
-    let (ok, task_json) = run_json_in_dir(&repo_dir, &home_dir, &state_dir, &["show", "T001"]);
-    assert!(ok, "task show after replay failed: {task_json}");
+    let task_json = cli.json(&["show", "T001"]);
     assert_eq!(task_json["data"]["status"], "done");
 
-    let (closed, result) = run_json_in_dir(
-        &repo_dir,
-        &home_dir,
-        &state_dir,
-        &["prd", "close", "PRD-001"],
-    );
-    assert!(!closed, "a review needs the approved source: {result}");
+    let result = cli.refused(&["prd", "close", "PRD-001"]);
     assert!(
         result["error"]["message"]
             .as_str()
@@ -456,13 +420,13 @@ fn t005_lifecycle_test_binary_isolated_from_clean_and_dirty_outer_repo_and_selec
     let outer_state = outer.path().join("outer-state");
     let _outer_head = init_disposable_git_repo(&outer_repo, &outer_home);
 
-    let (ok_init, init_json) = run_json_in_dir(
-        &outer_repo,
-        &outer_home,
-        &outer_state,
-        &["init", "--name", "Outer Repo", "--project-id", "outer-repo"],
-    );
-    assert!(ok_init, "outer init failed: {init_json}");
+    Cli::with_state(&outer_repo, &outer_home, &outer_state).json(&[
+        "init",
+        "--name",
+        "Outer Repo",
+        "--project-id",
+        "outer-repo",
+    ]);
 
     let test_exe = std::env::current_exe().expect("current test binary");
 
@@ -553,21 +517,16 @@ fn t005_dirty_claim_target_control_refuses_dirty_shared_tree_without_clean_devel
     let home_dir = tmp.path().join("home");
     let repo_dir = tmp.path().join("repo");
     let state_dir = tmp.path().join("state");
+    let cli = Cli::with_state(&repo_dir, &home_dir, &state_dir);
     let _base = init_disposable_git_repo(&repo_dir, &home_dir);
 
-    let (ok_init, init_json) = run_json_in_dir(
-        &repo_dir,
-        &home_dir,
-        &state_dir,
-        &[
-            "init",
-            "--name",
-            "Dirty Control",
-            "--project-id",
-            "dirty-ctl",
-        ],
-    );
-    assert!(ok_init, "init failed: {init_json}");
+    cli.json(&[
+        "init",
+        "--name",
+        "Dirty Control",
+        "--project-id",
+        "dirty-ctl",
+    ]);
     seed_sourceless_task(&state_dir, &["printf 'ok'"]);
 
     // Create a linked tool worktree as the claim target and dirty it before claiming.
@@ -585,16 +544,12 @@ fn t005_dirty_claim_target_control_refuses_dirty_shared_tree_without_clean_devel
     );
     fs::write(target_wt.join("dirty_target.txt"), "uncommitted change\n").unwrap();
 
-    let (ok_claim, claim_json) = run_json_in_dir(
-        &target_wt,
-        &home_dir,
-        &state_dir,
-        &["claim", "T001", "--actor", "agent:dirty-control"],
-    );
-    assert!(
-        !ok_claim,
-        "dirty claim target must be refused by real CLI: {claim_json}"
-    );
+    let claim_json = Cli::with_state(&target_wt, &home_dir, &state_dir).refused(&[
+        "claim",
+        "T001",
+        "--actor",
+        "agent:dirty-control",
+    ]);
     assert_eq!(claim_json["ok"], false);
     assert_eq!(
         claim_json["error"]["code"],
@@ -602,8 +557,7 @@ fn t005_dirty_claim_target_control_refuses_dirty_shared_tree_without_clean_devel
         "expected dirty_shared_tree refusal code: {claim_json}"
     );
 
-    let (ok_show, show_json) = run_json_in_dir(&repo_dir, &home_dir, &state_dir, &["show", "T001"]);
-    assert!(ok_show, "show failed: {show_json}");
+    let show_json = cli.json(&["show", "T001"]);
     assert_eq!(
         show_json["data"]["status"], "ready",
         "dirty claim refusal must leave task unclaimed (ready): {show_json}"
@@ -632,23 +586,15 @@ fn run_cli_command_with_env(
         cmd.current_dir(dir);
     }
     // Isolate from any ambient GIT_* / ANVIL_* / harness env vars in the host test runner.
-    strip_ambient_git_anvil_and_harness_env(&mut cmd);
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", GIT_CONFIG_NULL_DEVICE);
-    for &(k, v) in envs {
-        cmd.env(k, v);
-    }
-    cmd.args(args);
-    let output = cmd.output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let raw = if !stdout.trim().is_empty() {
-        stdout.trim()
+    isolate_cli(&mut cmd);
+    let (ok, json, stdout, stderr) = cmd.with_env(envs).run(args);
+    // A pinned historical reader may send its error envelope to stderr.
+    let json = if stdout.trim().is_empty() {
+        serde_json::from_str(stderr.trim()).unwrap_or(Value::Null)
     } else {
-        stderr.trim()
+        json
     };
-    let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
-    (output.status.success(), parsed, stdout, stderr)
+    (ok, json, stdout, stderr)
 }
 
 fn sample_prd_markdown(title: &str) -> String {
@@ -782,8 +728,7 @@ fn seed_sourceless_task(state: &Path, checks: &[&str]) {
             Timestamp::now(),
         )
         .unwrap();
-    let (ok, reply) = run_json(state, &["prd", "approve", "--id", "PRD-001"]);
-    assert!(ok, "{reply}");
+    Cli::state_only(state).json(&["prd", "approve", "--id", "PRD-001"]);
     seed_ready_task(&store, "PRD-001", "T001", checks, &[]);
 }
 
@@ -818,49 +763,18 @@ fn cli_smart_anvil_root_maps_repo_and_worktree_to_canonical_home_workspace() {
     fs::create_dir_all(&repo_b).unwrap();
 
     // Initialize git repo in repo_a + linked worktree wt_a
-    let status = Command::new("git")
-        .args(["init", "-b", "main"])
-        .current_dir(&repo_a)
-        .output()
-        .unwrap();
-    assert!(status.status.success());
-    let _ = Command::new("git")
-        .args(["config", "user.email", "ci@example.test"])
-        .current_dir(&repo_a)
-        .output()
-        .unwrap();
-    let _ = Command::new("git")
-        .args(["config", "user.name", "CI"])
-        .current_dir(&repo_a)
-        .output()
-        .unwrap();
-    fs::write(repo_a.join("README.md"), "# repo-a\n").unwrap();
-    let _ = Command::new("git")
-        .args(["add", "README.md"])
-        .current_dir(&repo_a)
-        .output()
-        .unwrap();
-    let _ = Command::new("git")
-        .args(["commit", "-m", "init"])
-        .current_dir(&repo_a)
-        .output()
-        .unwrap();
+    init_disposable_git_repo(&repo_a, &fake_home);
     let wt_a = temp.path().join("wt-t001");
-    let wt_out = Command::new("git")
-        .args([
+    isolated_git_cmd(
+        &repo_a,
+        &fake_home,
+        &[
             "worktree",
             "add",
             "-b",
             "agent/t001-test",
             wt_a.to_str().unwrap(),
-        ])
-        .current_dir(&repo_a)
-        .output()
-        .unwrap();
-    assert!(
-        wt_out.status.success(),
-        "git worktree add failed: {}",
-        String::from_utf8_lossy(&wt_out.stderr)
+        ],
     );
 
     let home_str = fake_home.to_str().unwrap();
@@ -955,14 +869,9 @@ fn cli_prd_qualification_and_bare_id_disambiguation_never_cross_targets_default(
     fs::create_dir_all(&fake_home).unwrap();
     fs::create_dir_all(&repo).unwrap();
     let home = fake_home.to_str().unwrap();
-    let repo_s = repo.to_str().unwrap();
+    let cli = Cli::via_cwd(&repo, &fake_home);
 
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "init", "--name", "Multi PRD"],
-    );
-    assert!(ok);
+    cli.json(&["init", "--name", "Multi PRD"]);
 
     let source = sample_prd_markdown("Default");
     plan_source(
@@ -981,12 +890,7 @@ fn cli_prd_qualification_and_bare_id_disambiguation_never_cross_targets_default(
     );
 
     // 1. Bare `show T001` WITHOUT `--prd` MUST fail with `ambiguous_task_id` listing candidates!
-    let (ok_amb, amb_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "show", "T001"],
-    );
-    assert!(!ok_amb, "bare T001 must be ambiguous: {amb_json}");
+    let amb_json = cli.refused(&["show", "T001"]);
     assert_eq!(amb_json["error"]["code"], "ambiguous_task_id");
     let candidates = amb_json["error"]["candidates"].as_array().unwrap();
     assert_eq!(
@@ -997,12 +901,7 @@ fn cli_prd_qualification_and_bare_id_disambiguation_never_cross_targets_default(
         ]
     );
     {
-        let (ok, result, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &["--cwd", repo_s, "--json", "show", "T001"],
-        );
-        assert!(!ok);
+        let result = cli.refused(&["show", "T001"]);
         assert_eq!(
             result["error"]["candidates"],
             serde_json::json!([
@@ -1011,77 +910,26 @@ fn cli_prd_qualification_and_bare_id_disambiguation_never_cross_targets_default(
             ])
         );
         for candidate in ["default:T001", "feature-x:T001"] {
-            let (ok, resolved, _, _) = run_cli_with_env(
-                None,
-                &[("HOME", home)],
-                &["--cwd", repo_s, "--json", "show", candidate],
-            );
-            assert!(ok);
+            let resolved = cli.json(&["show", candidate]);
             assert_eq!(resolved["data"]["task_id"], candidate);
         }
     }
 
     // 2. Bare `show T002` WITHOUT `--prd` resolves uniquely to `feature-x:T002`!
-    let (ok_uniq, uniq_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "show", "T002"],
-    );
-    assert!(ok_uniq, "unique bare T002 should resolve: {uniq_json}");
+    let uniq_json = cli.json(&["show", "T002"]);
     assert_eq!(uniq_json["data"]["task_id"], "feature-x:T002");
 
     // 3. `claim T001 --prd feature-x` resolves `feature-x:T001` (NEVER silently targeting default:T001!)
-    let (ok_claim, claim_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--prd",
-            "feature-x",
-            "--actor",
-            "worker-1",
-            "claim",
-            "T001",
-        ],
-    );
-    assert!(
-        ok_claim,
-        "claim T001 --prd feature-x failed: {claim_json} / {err}"
-    );
+    let claim_json = cli.json(&["--prd", "feature-x", "--actor", "worker-1", "claim", "T001"]);
     assert_eq!(claim_json["data"]["claim"]["task_id"], "feature-x:T001");
 
     // Verify default:T001 is STILL untouched (`ready`)!
-    let (ok_def, def_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd", repo_s, "--json", "--prd", "default", "show", "T001",
-        ],
-    );
-    assert!(ok_def);
+    let def_json = cli.json(&["--prd", "default", "show", "T001"]);
     assert_eq!(def_json["data"]["task_id"], "default:T001");
     assert_eq!(def_json["data"]["status"], "ready");
 
     // 4. `show T001 --prd nonexistent` MUST fail closed (NEVER fallback to default:T001!)
-    let (ok_miss, miss_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--prd",
-            "feature-y",
-            "show",
-            "T001",
-        ],
-    );
-    assert!(
-        !ok_miss,
-        "missing PRD must not fall back to default:T001: {miss_json}"
-    );
+    cli.refused(&["--prd", "feature-y", "show", "T001"]);
 }
 
 fn lease_command(repo: &Path, actor: &str, args: &[&str], expected_success: bool) -> Value {
@@ -1735,13 +1583,9 @@ fn cli_captures_harness_session_and_worktree_identity_and_rich_conflict_diagnost
     fs::create_dir_all(&repo).unwrap();
     let home = fake_home.to_str().unwrap();
     let repo_s = repo.to_str().unwrap();
+    let cli = Cli::via_cwd(&repo, &fake_home);
 
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "init", "--name", "Identity Test"],
-    );
-    assert!(ok);
+    cli.json(&["init", "--name", "Identity Test"]);
     let source = sample_prd_markdown("Default")
         .replace("**Dependencies:** T001", "")
         .replace("src/core.rs", "src/shared.rs")
@@ -1813,14 +1657,7 @@ fn cli_captures_harness_session_and_worktree_identity_and_rich_conflict_diagnost
     );
     assert!(ok_rel, "release failed: {rel_json} / {err}");
 
-    let (ok_c2, c2_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd", repo_s, "--json", "--actor", "worker-b", "claim", "T002",
-        ],
-    );
-    assert!(ok_c2, "claim T002 after release failed: {c2_json}");
+    cli.json(&["--actor", "worker-b", "claim", "T002"]);
 }
 
 #[test]
@@ -2324,36 +2161,22 @@ fn cli_full_surface_prd_parse_plan_next_packet_preflight_snapshot_and_proof() {
     let repo = temp.path().join("repo");
     fs::create_dir_all(&fake_home).unwrap();
     fs::create_dir_all(&repo).unwrap();
-    let home = fake_home.to_str().unwrap();
-    let repo_s = repo.to_str().unwrap();
+    let cli = Cli::via_cwd(&repo, &fake_home);
 
     let prd_file = repo.join("prd.md");
     fs::write(&prd_file, sample_prd_markdown("Full Surface")).unwrap();
 
     // Initialize, parse, inspect and approve the current PRD.
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "init", "--name", "Full Surface"],
-    );
-    assert!(ok);
+    cli.json(&["init", "--name", "Full Surface"]);
 
-    let (ok, parse_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "prd",
-            "parse",
-            "--file",
-            prd_file.to_str().unwrap(),
-        ],
-    );
-    assert!(ok, "prd parse failed: {parse_json} / {err}");
+    let parse_json = cli.json(&[
+        "--actor",
+        "lead",
+        "prd",
+        "parse",
+        "--file",
+        prd_file.to_str().unwrap(),
+    ]);
     assert_eq!(parse_json["data"]["outcome"], "created");
     assert!(
         parse_json["data"]["managed_prd_path"]
@@ -2362,65 +2185,28 @@ fn cli_full_surface_prd_parse_plan_next_packet_preflight_snapshot_and_proof() {
             .ends_with("PRD-default.md")
     );
 
-    let (ok, prd_show_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "prd", "show"],
-    );
-    assert!(ok, "prd show failed: {prd_show_json} / {err}");
+    let prd_show_json = cli.json(&["prd", "show"]);
     assert_eq!(prd_show_json["data"]["lineage"]["current"]["revision"], 1);
 
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd", repo_s, "--json", "--actor", "lead", "prd", "approve",
-        ],
-    );
-    assert!(ok);
+    cli.json(&["--actor", "lead", "prd", "approve"]);
 
     // Plan and inspect the ready queue in compact and full modes.
-    let (ok, plan_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "--actor", "lead", "plan"],
-    );
-    assert!(ok, "plan failed: {plan_json} / {err}");
+    let plan_json = cli.json(&["--actor", "lead", "plan"]);
     assert_eq!(plan_json["data"]["created_count"], 2);
 
     // Compact list vs --full list
-    let (ok, list_compact, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "list"],
-    );
-    assert!(ok);
+    let list_compact = cli.json(&["list"]);
     assert_eq!(list_compact["data"]["compact"], true);
     assert_eq!(list_compact["data"]["total_count"], 2);
-    let (ok, list_full, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "--full", "list"],
-    );
-    assert!(ok);
+    let list_full = cli.json(&["--full", "list"]);
     assert_eq!(list_full["data"]["compact"], false);
 
     // next picks T001 (since T002 depends on T001!)
-    let (ok, next_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "--actor", "worker-1", "next"],
-    );
-    assert!(ok, "next failed: {next_json} / {err}");
+    let next_json = cli.json(&["--actor", "worker-1", "next"]);
     assert_eq!(next_json["data"]["offered_task_id"], "T001");
 
     // Packet, evidence preflight and snapshot recovery.
-    let (ok, pkt_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "packet", "T001"],
-    );
-    assert!(ok, "packet failed: {pkt_json} / {err}");
+    let pkt_json = cli.json(&["packet", "T001"]);
     assert_eq!(
         pkt_json["data"]["packet"]["constraints"],
         serde_json::json!(["Non-goal: No external network calls."])
@@ -2438,50 +2224,24 @@ fn cli_full_surface_prd_parse_plan_next_packet_preflight_snapshot_and_proof() {
             .contains("A001")
     );
 
-    let (ok, att_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "packet", "T001", "--attempt"],
-    );
-    assert!(ok, "packet --attempt failed: {att_json} / {err}");
+    let att_json = cli.json(&["packet", "T001", "--attempt"]);
     assert!(att_json["data"]["attempt_digest"].as_str().unwrap().len() == 64);
 
     let backup_dir = temp.path().join("backup-1");
     let restore_dir = temp.path().join("restored-state");
-    let (ok, snap_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "snapshot",
-            "create",
-            "--out",
-            backup_dir.to_str().unwrap(),
-        ],
-    );
-    assert!(ok, "snapshot create failed: {snap_json} / {err}");
+    let snap_json = cli.json(&["snapshot", "create", "--out", backup_dir.to_str().unwrap()]);
     let manifest = anvil_store::verify_snapshot_backup(&backup_dir).unwrap();
     assert_eq!(
         snap_json["data"]["manifest"],
         serde_json::to_value(manifest).unwrap()
     );
-    let (ok, rest_snap, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "snapshot",
-            "restore",
-            backup_dir.to_str().unwrap(),
-            "--target-state-dir",
-            restore_dir.to_str().unwrap(),
-        ],
-    );
-    assert!(ok, "snapshot restore failed: {rest_snap} / {err}");
+    let rest_snap = cli.json(&[
+        "snapshot",
+        "restore",
+        backup_dir.to_str().unwrap(),
+        "--target-state-dir",
+        restore_dir.to_str().unwrap(),
+    ]);
     assert_eq!(rest_snap["data"]["matched_backup_db_snapshot"], true);
 }
 
@@ -2492,75 +2252,36 @@ fn cli_non_completion_submit_categories_refuse_transition_and_preserve_attempts(
     let repo = temp.path().join("repo-cat");
     fs::create_dir_all(&fake_home).unwrap();
     fs::create_dir_all(&repo).unwrap();
-    let home = fake_home.to_str().unwrap();
-    let repo_s = repo.to_str().unwrap();
+    let cli = Cli::via_cwd(&repo, &fake_home);
 
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "--actor", "lead", "init"],
-    );
-    assert!(ok);
+    cli.json(&["--actor", "lead", "init"]);
     fs::write(repo.join("prd.md"), sample_prd_markdown("Category Gate")).unwrap();
-    for args in [
-        &["prd", "parse"][..],
-        &["prd", "approve"][..],
-        &["plan"][..],
-    ] {
-        let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
-        full.extend_from_slice(args);
-        let (ok, j, _, err) = run_cli_with_env(None, &[("HOME", home)], &full);
-        assert!(ok, "setup {args:?} failed: {j} / {err}");
-    }
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "builder-1",
-            "claim",
-            "T001",
-            "--claim-id",
-            "CLM-CAT1",
-        ],
-    );
-    assert!(ok);
+    cli.plan_default_prd();
+    cli.json(&[
+        "--actor",
+        "builder-1",
+        "claim",
+        "T001",
+        "--claim-id",
+        "CLM-CAT1",
+    ]);
 
     // Every non-completion category MUST fail closed, leave task in `claimed`,
     // and retain the lossless command attempt in `evidence_attempts`.
     for (idx, cat) in ["diagnostic", "blocked", "advisory"].iter().enumerate() {
-        let (ok_sub, sub_json, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "--actor",
-                "builder-1",
-                "submit",
-                "T001",
-                "--category",
-                cat,
-                "--cmd",
-                "test -f prd.md && printf 'core-ok'",
-            ],
-        );
-        assert!(
-            !ok_sub,
-            "non-completion category '{cat}' MUST NOT submit to needs_review: {sub_json}"
-        );
+        let sub_json = cli.refused(&[
+            "--actor",
+            "builder-1",
+            "submit",
+            "T001",
+            "--category",
+            cat,
+            "--cmd",
+            "test -f prd.md && printf 'core-ok'",
+        ]);
         assert_eq!(sub_json["error"]["code"], "evidence_gate_failed");
 
-        let (ok_show, show_json, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &["--cwd", repo_s, "--json", "--full", "show", "T001"],
-        );
-        assert!(ok_show);
+        let show_json = cli.json(&["--full", "show", "T001"]);
         assert_eq!(
             show_json["data"]["status"], "claimed",
             "task must remain claimed after '{cat}' submit: {show_json}"
@@ -2575,24 +2296,16 @@ fn cli_non_completion_submit_categories_refuse_transition_and_preserve_attempts(
     }
 
     // Completion submit succeeds cleanly and moves task to `needs_review`.
-    let (ok_comp, comp_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "builder-1",
-            "submit",
-            "T001",
-            "--category",
-            "completion",
-            "--cmd",
-            "test -f prd.md && printf 'core-ok'",
-        ],
-    );
-    assert!(ok_comp, "completion submit failed: {comp_json} / {err}");
+    let comp_json = cli.json(&[
+        "--actor",
+        "builder-1",
+        "submit",
+        "T001",
+        "--category",
+        "completion",
+        "--cmd",
+        "test -f prd.md && printf 'core-ok'",
+    ]);
     assert_eq!(comp_json["data"]["status"], "needs_review");
 }
 
@@ -2604,68 +2317,30 @@ fn cli_qualified_default_task_id_and_anvil_root_subdir_resolution() {
     fs::create_dir_all(&fake_home).unwrap();
     fs::create_dir_all(&repo).unwrap();
 
-    assert!(
-        Command::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(&repo)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    let _ = Command::new("git")
-        .args(["config", "user.email", "ci@example.test"])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
-    let _ = Command::new("git")
-        .args(["config", "user.name", "CI"])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
-    fs::write(repo.join("README.md"), "# repo\n").unwrap();
-    let _ = Command::new("git")
-        .args(["add", "README.md"])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
-    let _ = Command::new("git")
-        .args(["commit", "-m", "init"])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
+    init_disposable_git_repo(&repo, &fake_home);
 
     let repo_sub = repo.join("crates").join("nested");
     fs::create_dir_all(&repo_sub).unwrap();
 
     let wt = temp.path().join("wt-sub");
-    assert!(
-        Command::new("git")
-            .args([
-                "worktree",
-                "add",
-                "-b",
-                "agent/sub-test",
-                wt.to_str().unwrap()
-            ])
-            .current_dir(&repo)
-            .output()
-            .unwrap()
-            .status
-            .success()
+    isolated_git_cmd(
+        &repo,
+        &fake_home,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "agent/sub-test",
+            wt.to_str().unwrap(),
+        ],
     );
     let wt_sub = wt.join("crates").join("nested");
     fs::create_dir_all(&wt_sub).unwrap();
 
     let home = fake_home.to_str().unwrap();
-    let repo_s = repo.to_str().unwrap();
+    let cli = Cli::via_cwd(&repo, &fake_home);
 
-    let (ok, init_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "--actor", "lead", "init"],
-    );
-    assert!(ok, "init failed: {init_json} / {err}");
+    let init_json = cli.json(&["--actor", "lead", "init"]);
     let expected_state_dir = init_json["data"]["state_dir"].as_str().unwrap().to_owned();
 
     // Running from repo subdir and linked worktree subdir MUST resolve to the SAME Rust HOME workspace,
@@ -2689,34 +2364,15 @@ fn cli_qualified_default_task_id_and_anvil_root_subdir_resolution() {
 
     // Plan bare `T001` under `PRD-default`, then address it as `default:T001` and `PRD-default:T001`!
     fs::write(repo.join("prd.md"), sample_prd_markdown("Bare Default")).unwrap();
-    for args in [
-        &["prd", "parse"][..],
-        &["prd", "approve"][..],
-        &["plan"][..],
-    ] {
-        let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
-        full.extend_from_slice(args);
-        let (ok, j, _, err) = run_cli_with_env(None, &[("HOME", home)], &full);
-        assert!(ok, "setup {args:?} failed: {j} / {err}");
-    }
+    cli.plan_default_prd();
 
     for qualified in ["default:T001", "PRD-default:T001"] {
-        let (ok_show, show_json, _, err) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &["--cwd", repo_s, "--json", "show", qualified],
-        );
-        assert!(ok_show, "show {qualified} failed: {show_json} / {err}");
+        let show_json = cli.json(&["show", qualified]);
         assert_eq!(show_json["data"]["task_id"], "T001");
     }
 
     // A different PRD prefix MUST NOT resolve `PRD-default`'s bare `T001`!
-    let (ok_other, other_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "show", "feature-x:T001"],
-    );
-    assert!(!ok_other, "feature-x:T001 must not resolve default T001");
+    let other_json = cli.refused(&["show", "feature-x:T001"]);
     assert_eq!(other_json["error"]["code"], "not_found");
 }
 
@@ -2728,58 +2384,24 @@ fn cli_linked_worktree_artifact_assertions_use_checkout_root() {
     fs::create_dir_all(&fake_home).unwrap();
     fs::create_dir_all(&repo).unwrap();
 
-    assert!(
-        Command::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(&repo)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    let _ = Command::new("git")
-        .args(["config", "user.email", "ci@example.test"])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
-    let _ = Command::new("git")
-        .args(["config", "user.name", "CI"])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
-    fs::write(repo.join("README.md"), "# wt repo\n").unwrap();
-    let _ = Command::new("git")
-        .args(["add", "README.md"])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
-    let _ = Command::new("git")
-        .args(["commit", "-m", "init"])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
+    init_disposable_git_repo(&repo, &fake_home);
 
     // The wt-* prefix is reserved for Anvil-managed checkouts.
     let wt = temp.path().join("harness-t001");
-    assert!(
-        Command::new("git")
-            .args([
-                "worktree",
-                "add",
-                "-b",
-                "agent/wt-assert",
-                wt.to_str().unwrap()
-            ])
-            .current_dir(&repo)
-            .output()
-            .unwrap()
-            .status
-            .success()
+    isolated_git_cmd(
+        &repo,
+        &fake_home,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "agent/wt-assert",
+            wt.to_str().unwrap(),
+        ],
     );
 
-    let home = fake_home.to_str().unwrap();
-    let repo_s = repo.to_str().unwrap();
-    let wt_s = wt.to_str().unwrap();
+    let cli = Cli::via_cwd(&repo, &fake_home);
+    let wt_cli = Cli::via_cwd(&wt, &fake_home);
 
     let prd_with_assertion = r#"# Project: Worktree Checkout Root
 
@@ -2851,41 +2473,19 @@ Produce worktree-local source and JSON artifact.
 ```
 "#;
 
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "--actor", "lead", "init"],
-    );
-    assert!(ok);
+    cli.json(&["--actor", "lead", "init"]);
     fs::write(repo.join("prd.md"), prd_with_assertion).unwrap();
-    for args in [
-        &["prd", "parse"][..],
-        &["prd", "approve"][..],
-        &["plan"][..],
-    ] {
-        let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
-        full.extend_from_slice(args);
-        let (ok, j, _, err) = run_cli_with_env(None, &[("HOME", home)], &full);
-        assert!(ok, "setup {args:?} failed: {j} / {err}");
-    }
+    cli.plan_default_prd();
 
     // Claim the clean harness checkout before creating worktree-local files.
-    let (ok, claimed, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            wt_s,
-            "--json",
-            "--actor",
-            "builder-wt",
-            "claim",
-            "T001",
-            "--claim-id",
-            "CLM-WT1",
-        ],
-    );
-    assert!(ok, "claim in wt failed: {claimed} {err}");
+    let claimed = wt_cli.json(&[
+        "--actor",
+        "builder-wt",
+        "claim",
+        "T001",
+        "--claim-id",
+        "CLM-WT1",
+    ]);
     assert_eq!(claimed["data"]["isolation_action"], "reuse_linked_harness");
     fs::create_dir_all(wt.join("src")).unwrap();
     fs::write(wt.join("src").join("worktree_only.rs"), "pub fn ok() {}\n").unwrap();
@@ -2898,31 +2498,19 @@ Produce worktree-local source and JSON artifact.
     assert!(!repo.join("src").join("worktree_only.rs").exists());
     assert!(!repo.join("artifacts").join("result.json").exists());
 
-    let (ok_sub, sub_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            wt_s,
-            "--json",
-            "--actor",
-            "builder-wt",
-            "submit",
-            "T001",
-            "--cmd",
-            "git diff --check && printf 'wt-ok'",
-        ],
-    );
-    assert!(ok_sub, "submit in wt failed: {sub_json} / {err}");
+    let sub_json = wt_cli.json(&[
+        "--actor",
+        "builder-wt",
+        "submit",
+        "T001",
+        "--cmd",
+        "git diff --check && printf 'wt-ok'",
+    ]);
     let wt_state_dir = sub_json["data"]["state_dir"]
         .as_str()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            let (_, st, _, _) = run_cli_with_env(
-                None,
-                &[("HOME", home)],
-                &["--cwd", wt_s, "--json", "status"],
-            );
+            let st = wt_cli.json(&["status"]);
             std::path::PathBuf::from(st["data"]["state_dir"].as_str().unwrap())
         });
     record_passing_local_checks_in_store(
@@ -2932,25 +2520,14 @@ Produce worktree-local source and JSON artifact.
         sub_json["data"]["commit_sha"].as_str(),
     );
 
-    let (ok_app, app_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            wt_s,
-            "--json",
-            "--actor",
-            "human-lead",
-            "apply",
-            "T001",
-            "--decision",
-            "approved",
-        ],
-    );
-    assert!(
-        ok_app,
-        "apply in linked worktree with worktree-local artifact must succeed: {app_json} / {err}"
-    );
+    let app_json = wt_cli.json(&[
+        "--actor",
+        "human-lead",
+        "apply",
+        "T001",
+        "--decision",
+        "approved",
+    ]);
     assert_eq!(app_json["data"]["task_status"], "done");
 }
 
@@ -3465,75 +3042,31 @@ fn cli_offline_proof_and_snapshot_commands_succeed_without_home_env() {
     let repo = temp.path().join("repo-offline");
     fs::create_dir_all(&fake_home).unwrap();
     fs::create_dir_all(&repo).unwrap();
-    let home = fake_home.to_str().unwrap();
-    let repo_s = repo.to_str().unwrap();
+    let cli = Cli::via_cwd(&repo, &fake_home);
 
     // Setup a workspace + verified proof + snapshot with HOME set.
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "--actor", "lead", "init"],
-    );
-    assert!(ok);
+    cli.json(&["--actor", "lead", "init"]);
     fs::write(repo.join("prd.md"), sample_prd_markdown("Offline Verify")).unwrap();
-    for args in [
-        &["prd", "parse"][..],
-        &["prd", "approve"][..],
-        &["plan"][..],
-    ] {
-        let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
-        full.extend_from_slice(args);
-        let (ok, j, _, err) = run_cli_with_env(None, &[("HOME", home)], &full);
-        assert!(ok, "setup {args:?} failed: {j} / {err}");
-    }
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "worker",
-            "claim",
-            "T001",
-            "--claim-id",
-            "CLM-OFF1",
-        ],
-    );
-    assert!(ok);
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "worker",
-            "submit",
-            "T001",
-            "--cmd",
-            "test -f prd.md && printf 'core-ok'",
-        ],
-    );
-    assert!(ok);
+    cli.plan_default_prd();
+    cli.json(&[
+        "--actor",
+        "worker",
+        "claim",
+        "T001",
+        "--claim-id",
+        "CLM-OFF1",
+    ]);
+    cli.json(&[
+        "--actor",
+        "worker",
+        "submit",
+        "T001",
+        "--cmd",
+        "test -f prd.md && printf 'core-ok'",
+    ]);
 
     let backup_dir = temp.path().join("offline-backup");
-    let (ok, _, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "snapshot",
-            "create",
-            "--out",
-            backup_dir.to_str().unwrap(),
-        ],
-    );
-    assert!(ok, "snapshot create failed: {err}");
+    cli.json(&["snapshot", "create", "--out", backup_dir.to_str().unwrap()]);
 
     // Helper running with BOTH HOME and USERPROFILE completely removed.
     let run_no_home = |args: &[&str]| -> (bool, Value, String) {
@@ -3572,43 +3105,22 @@ fn cli_security_hardening_deep_error_redaction_and_symlink_config_guards() {
     fs::create_dir_all(&repo).unwrap();
     let home = fake_home.to_str().unwrap();
     let repo_s = repo.to_str().unwrap();
+    let cli = Cli::via_cwd(&repo, &fake_home);
 
-    let (ok, init_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "--actor", "lead", "init"],
-    );
-    assert!(ok);
+    let init_json = cli.json(&["--actor", "lead", "init"]);
     #[cfg_attr(not(unix), allow(unused_variables))]
     let state_dir = std::path::PathBuf::from(init_json["data"]["state_dir"].as_str().unwrap());
 
     fs::write(repo.join("prd.md"), sample_prd_markdown("Security Gate")).unwrap();
-    for args in [
-        &["prd", "parse"][..],
-        &["prd", "approve"][..],
-        &["plan"][..],
-    ] {
-        let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
-        full.extend_from_slice(args);
-        let (ok, j, _, err) = run_cli_with_env(None, &[("HOME", home)], &full);
-        assert!(ok, "setup {args:?} failed: {j} / {err}");
-    }
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "worker",
-            "claim",
-            "T001",
-            "--claim-id",
-            "CLM-SEC1",
-        ],
-    );
-    assert!(ok);
+    cli.plan_default_prd();
+    cli.json(&[
+        "--actor",
+        "worker",
+        "claim",
+        "T001",
+        "--claim-id",
+        "CLM-SEC1",
+    ]);
 
     // 1. Deep JSON error redaction: secret in `error.details.rejected_command` MUST be scrubbed!
     let fake_secret = "ghp_0123456789abcdef0123456789abcdef0123";
@@ -3652,22 +3164,7 @@ fn cli_security_hardening_deep_error_redaction_and_symlink_config_guards() {
         let packets_link = state_dir.join("packets");
         symlink(&outside_dir, &packets_link).unwrap();
 
-        let (ok_pkt, pkt_json, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "packet",
-                "T001",
-                "--write-to-packets-dir",
-            ],
-        );
-        assert!(
-            !ok_pkt,
-            "packet write through symlinked packets dir MUST fail closed: {pkt_json}"
-        );
+        let pkt_json = cli.refused(&["packet", "T001", "--write-to-packets-dir"]);
         assert_eq!(pkt_json["error"]["code"], "invalid_input");
         assert!(
             !outside_dir.join("T001.md").exists(),
@@ -3679,28 +3176,12 @@ fn cli_security_hardening_deep_error_redaction_and_symlink_config_guards() {
         let cfg_path = state_dir.join("config.yaml");
         let fifo_status = Command::new("mkfifo").arg(&cfg_path).output();
         if fifo_status.is_ok_and(|o| o.status.success()) {
-            let (ok_fifo, fifo_json, _, _) = run_cli_with_env(
-                None,
-                &[("HOME", home)],
-                &["--cwd", repo_s, "--json", "status"],
-            );
-            assert!(
-                !ok_fifo,
-                "FIFO config.yaml MUST fail closed instead of falling back to defaults: {fifo_json}"
-            );
+            let fifo_json = cli.refused(&["status"]);
             assert_eq!(fifo_json["error"]["code"], "config_error");
             fs::remove_file(&cfg_path).unwrap();
         }
         fs::create_dir(&cfg_path).unwrap();
-        let (ok_dir, dir_json, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &["--cwd", repo_s, "--json", "status"],
-        );
-        assert!(
-            !ok_dir,
-            "directory config.yaml MUST fail closed instead of falling back to defaults: {dir_json}"
-        );
+        let dir_json = cli.refused(&["status"]);
         assert_eq!(dir_json["error"]["code"], "config_error");
     }
 }
@@ -3790,64 +3271,30 @@ fn cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical() {
     let repo = temp.path().join("repo");
     fs::create_dir_all(&fake_home).unwrap();
     fs::create_dir_all(&repo).unwrap();
-    let home = fake_home.to_str().unwrap();
-    let repo_s = repo.to_str().unwrap();
+    let cli = Cli::via_cwd(&repo, &fake_home);
 
-    let (ok, init_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "init",
-            "--name",
-            "Scale 1000",
-        ],
-    );
-    assert!(ok, "init failed: {init_json} / {err}");
+    let init_json = cli.json(&["--actor", "lead", "init", "--name", "Scale 1000"]);
     let state_dir = Path::new(init_json["data"]["state_dir"].as_str().unwrap()).to_path_buf();
 
     let prd_file = repo.join("prd.md");
     fs::write(&prd_file, generate_scale_prd_markdown(1_000)).unwrap();
 
-    let (ok, parse_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "prd",
-            "parse",
-            "--file",
-            prd_file.to_str().unwrap(),
-        ],
-    );
-    assert!(ok, "prd parse 1000 failed: {parse_json} / {err}");
+    cli.json(&[
+        "--actor",
+        "lead",
+        "prd",
+        "parse",
+        "--file",
+        prd_file.to_str().unwrap(),
+    ]);
 
-    let (ok, app_prd, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd", repo_s, "--json", "--actor", "lead", "prd", "approve",
-        ],
-    );
-    assert!(ok, "prd approve failed: {app_prd} / {err}");
+    cli.json(&["--actor", "lead", "prd", "approve"]);
 
     // 1. Timed 1,000-task `anvil-rs plan` MUST exit 0 in < 1,000 ms!
     let plan_start = Instant::now();
-    let (ok, plan_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "--actor", "lead", "plan"],
-    );
+    let plan_json = cli.json(&["--actor", "lead", "plan"]);
     let plan_elapsed = plan_start.elapsed();
-    assert!(ok, "1000-task plan failed: {plan_json} / {err}");
+
     assert_eq!(plan_json["data"]["created_count"], 1_000);
     assert_eq!(plan_json["data"]["existing_count"], 0);
     assert!(
@@ -3857,12 +3304,7 @@ fn cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical() {
     );
 
     // 2. Idempotent re-plan creates 0 new tasks and reports 1,000 existing.
-    let (ok, replan_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "--actor", "lead", "plan"],
-    );
-    assert!(ok, "idempotent plan failed: {replan_json} / {err}");
+    let replan_json = cli.json(&["--actor", "lead", "plan"]);
     assert_eq!(replan_json["data"]["created_count"], 0);
     assert_eq!(replan_json["data"]["existing_count"], 1_000);
 
@@ -3887,15 +3329,7 @@ fn cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical() {
             fs::remove_file(p).unwrap();
         }
     }
-    let (ok, replay_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "doctor", "--repair", "--yes"],
-    );
-    assert!(
-        ok,
-        "1000-task doctor --repair failed: {replay_json} / {err}"
-    );
+    let replay_json = cli.json(&["doctor", "--repair", "--yes"]);
     assert_eq!(replay_json["data"]["state_sha256"], live_sha);
     assert_eq!(replay_json["data"]["events_replayed"], event_count);
 }
@@ -3952,23 +3386,9 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
     fs::create_dir_all(&fake_home).unwrap();
     fs::create_dir_all(&repo).unwrap();
     let home = fake_home.to_str().unwrap();
-    let repo_s = repo.to_str().unwrap();
+    let cli = Cli::via_cwd(&repo, &fake_home);
 
-    let (ok, init_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "init",
-            "--name",
-            "Atomic CLI",
-        ],
-    );
-    assert!(ok, "init failed: {init_json} / {err}");
+    let init_json = cli.json(&["--actor", "lead", "init", "--name", "Atomic CLI"]);
     let state_dir = Path::new(init_json["data"]["state_dir"].as_str().unwrap()).to_path_buf();
 
     // The previous plan must survive a new draft revision unchanged.
@@ -3979,29 +3399,16 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
     };
     let ok_file = repo.join("ok.md");
     fs::write(&ok_file, sample_prd_markdown("Valid PRD")).unwrap();
-    let (ok, parse_ok_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "prd",
-            "parse",
-            "--file",
-            ok_file.to_str().unwrap(),
-        ],
-    );
-    assert!(ok, "prd parse ok failed: {parse_ok_json} / {err}");
+    let parse_ok_json = cli.json(&[
+        "--actor",
+        "lead",
+        "prd",
+        "parse",
+        "--file",
+        ok_file.to_str().unwrap(),
+    ]);
     approve("default");
-    let (ok, plan_ok_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "--actor", "lead", "plan"],
-    );
-    assert!(ok, "plan ok failed: {plan_ok_json} / {err}");
+    cli.json(&["--actor", "lead", "plan"]);
     fs::write(&ok_file, sample_prd_markdown("Revised PRD")).unwrap();
     let base_rev = parse_ok_json["data"]["revision"]
         .as_u64()
@@ -4027,15 +3434,7 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
     assert_eq!(revision["data"]["status"], "draft");
 
     let store = anvil_store::Store::open(&state_dir).unwrap();
-    let (ok_rev_unapproved, rev_unapproved_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "--actor", "lead", "plan"],
-    );
-    assert!(
-        !ok_rev_unapproved,
-        "plan on unapproved PRD must fail atomically: {rev_unapproved_json}"
-    );
+    cli.refused(&["--actor", "lead", "plan"]);
     for tid in ["T001", "T002"] {
         assert_eq!(
             store
@@ -4071,24 +3470,16 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
     //    records `WriteFailedAfterLog`, and `anvil-rs replay` recovers cleanly.
     let wave2_file = repo.join("wave2.md");
     fs::write(&wave2_file, sample_prd_markdown("Wave 2 PRD")).unwrap();
-    let (ok_w2_parse, w2_parse_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "--prd",
-            "wave2",
-            "prd",
-            "parse",
-            "--file",
-            wave2_file.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_w2_parse, "wave2 parse failed: {w2_parse_json} / {err}");
+    cli.json(&[
+        "--actor",
+        "lead",
+        "--prd",
+        "wave2",
+        "prd",
+        "parse",
+        "--file",
+        wave2_file.to_str().unwrap(),
+    ]);
     approve("wave2");
 
     let log_before_fault = fs::read(store.events_log_path()).unwrap();
@@ -4105,17 +3496,7 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
         .unwrap();
     drop(fault_conn);
 
-    let (ok_w2_plan, w2_plan_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd", repo_s, "--json", "--actor", "lead", "--prd", "wave2", "plan",
-        ],
-    );
-    assert!(
-        !ok_w2_plan,
-        "mid-batch SQLite failure during plan must exit non-zero: {w2_plan_json}"
-    );
+    cli.refused(&["--actor", "lead", "--prd", "wave2", "plan"]);
     assert!(
         store
             .list_tasks_for_prd(&anvil_core::PrdId::new("PRD-wave2").unwrap())
@@ -4140,15 +3521,7 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
         "mid-batch SQLite plan failure must record Rejection in audit.jsonl"
     );
 
-    let (ok_replay, replay_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "doctor"],
-    );
-    assert!(
-        ok_replay,
-        "doctor verification failed: {replay_json} / {err}"
-    );
+    cli.json(&["doctor"]);
     assert!(
         store
             .list_tasks_for_prd(&anvil_core::PrdId::new("PRD-wave2").unwrap())
@@ -4223,6 +3596,7 @@ fn cli_tdd_retained_commands_cold_start_and_end_to_end() {
 
     let home = home_dir.to_str().unwrap();
     let repo_s = repo_dir.to_str().unwrap();
+    let cli = Cli::via_cwd(&repo_dir, &home_dir);
 
     let claim_help = lookup_text(&repo_dir, &["claim", "--help"]);
     for option in [
@@ -4301,22 +3675,7 @@ fn cli_tdd_retained_commands_cold_start_and_end_to_end() {
     );
 
     // 2. Initialize a real Git repository and Anvil State-RS workspace.
-    let run_git = |dir: &Path, args: &[&str]| {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .env("GIT_AUTHOR_NAME", "Anvil Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.test")
-            .env("GIT_COMMITTER_NAME", "Anvil Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.test")
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
+    let run_git = |dir: &Path, args: &[&str]| isolated_git_cmd(dir, &home_dir, args);
     run_git(&repo_dir, &["init", "-b", "main"]);
     fs::create_dir_all(repo_dir.join("src")).unwrap();
     fs::write(repo_dir.join("src/app.py"), "VALUE = 1\n").unwrap();
@@ -4327,19 +3686,7 @@ fn cli_tdd_retained_commands_cold_start_and_end_to_end() {
         &["-c", "commit.gpgsign=false", "commit", "-m", "init"],
     );
 
-    let (ok_init, init_json, _, err_init) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "init",
-            "--name",
-            "V02 Parity Suite",
-        ],
-    );
-    assert!(ok_init, "init failed: {init_json} / {err_init}");
+    let init_json = cli.json(&["init", "--name", "V02 Parity Suite"]);
     let state_dir = Path::new(init_json["data"]["state_dir"].as_str().unwrap()).to_path_buf();
 
     let verify_cmd = if cfg!(unix) {
@@ -4515,23 +3862,15 @@ Extend shared module alongside default PRD.
         "v2:T001"
     );
     // T004: `claim --worktree` isolates the task into a linked Git worktree + `agent/` branch.
-    let (ok_clm, clm_json, _, e) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--prd",
-            "default",
-            "--json",
-            "--actor",
-            "worker",
-            "claim",
-            "T001",
-            "--worktree",
-        ],
-    );
-    assert!(ok_clm, "claim --worktree failed: {clm_json} / {e}");
+    let clm_json = cli.json(&[
+        "--prd",
+        "default",
+        "--actor",
+        "worker",
+        "claim",
+        "T001",
+        "--worktree",
+    ]);
     let wt_path = Path::new(
         clm_json["data"]["worktree_path"]
             .as_str()
@@ -4571,35 +3910,23 @@ Extend shared module alongside default PRD.
     );
     assert!(ok_sub, "submit failed: {sub_json} / {e}");
 
-    let (_, st_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "status"],
-    );
+    let st_json = cli.json(&["status"]);
     record_passing_local_checks_in_store(
         Path::new(st_json["data"]["state_dir"].as_str().unwrap()),
         "T001",
         None,
         sub_json["data"]["commit_sha"].as_str(),
     );
-    let (ok_a, a_json, _, e) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--prd",
-            "default",
-            "--json",
-            "apply",
-            "T001",
-            "--decision",
-            "approved",
-            "--reviewer",
-            "human:reviewer",
-        ],
-    );
-    assert!(ok_a, "apply failed: {a_json} / {e}");
+    let a_json = cli.json(&[
+        "--prd",
+        "default",
+        "apply",
+        "T001",
+        "--decision",
+        "approved",
+        "--reviewer",
+        "human:reviewer",
+    ]);
     assert_eq!(a_json["data"]["task_status"], "done");
 
     // After approval, the previously blocked cross-PRD dependency can be claimed.
@@ -4608,22 +3935,14 @@ Extend shared module alongside default PRD.
     // T008: `serve enroll` / `serve list` / `serve unenroll` catalog lifecycle.
     let catalog_path = temp.path().join("serve-catalog.json");
     let cat_s = catalog_path.to_str().unwrap();
-    let (ok_en, en_json, _, e) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "serve",
-            "--config",
-            cat_s,
-            "enroll",
-            "--label",
-            "V02 Parity",
-        ],
-    );
-    assert!(ok_en, "serve enroll failed: {en_json} / {e}");
+    let en_json = cli.json(&[
+        "serve",
+        "--config",
+        cat_s,
+        "enroll",
+        "--label",
+        "V02 Parity",
+    ]);
     let repo_id = en_json["data"]["repository"]["id"]
         .as_str()
         .expect("enrolled repository id")
@@ -5614,8 +4933,7 @@ fn gap_chk_12_bundle_creation_with_a_task_id_is_rejected_before_state_access() {
 fn claimed_submission() -> (tempfile::TempDir, std::path::PathBuf) {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
-    let (ok, response) = run_json(&state, &["init", "--name", "Submission"]);
-    assert!(ok, "{response}");
+    Cli::state_only(&state).json(&["init", "--name", "Submission"]);
     seed_sourceless_task(&state, &["printf ok"]);
     for args in [
         &["init", "-b", "main"][..],
@@ -5640,8 +4958,7 @@ fn claimed_submission() -> (tempfile::TempDir, std::path::PathBuf) {
                 .success()
         );
     }
-    let (ok, claim) = run_json(&state, &["claim", "T001", "--actor", "author"]);
-    assert!(ok, "{claim}");
+    let claim = Cli::state_only(&state).json(&["claim", "T001", "--actor", "author"]);
     let path = std::path::PathBuf::from(claim["data"]["worktree_path"].as_str().unwrap());
     (root, path)
 }
@@ -5670,47 +4987,39 @@ fn gap_history_9_submit_records_claimed_checkout_commit_without_progress() {
         "work",
     ]);
     let head = git(&["rev-parse", "HEAD"]);
-    let (ok, submitted) = run_json(
-        &state,
-        &[
-            "--cwd",
-            worktree.to_str().unwrap(),
-            "--actor",
-            "author",
-            "submit",
-            "T001",
-            "--cmd",
-            "printf ok",
-        ],
-    );
-    assert!(ok, "{submitted}");
+    let submitted = Cli::state_only(&state).json(&[
+        "--cwd",
+        worktree.to_str().unwrap(),
+        "--actor",
+        "author",
+        "submit",
+        "T001",
+        "--cmd",
+        "printf ok",
+    ]);
     assert_eq!(submitted["data"]["status"], "needs_review");
     assert_eq!(submitted["data"]["commit_sha"], head);
     let log = fs::read_to_string(state.join("events.jsonl")).unwrap();
     let event: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
     assert_eq!(event["payload"]["data"]["commit_sha"], head);
     assert!(!log.contains("claim_progress_recorded"));
-    assert!(run_json(&state, &["doctor"]).0);
+    Cli::state_only(&state).json(&["doctor"]);
 }
 
 #[test]
 fn gap_chk_18_missing_evidence_keeps_the_claim() {
     let (root, worktree) = claimed_submission();
     let state = root.path().join("state");
-    let (ok, refused) = run_json(
-        &state,
-        &[
-            "--cwd",
-            worktree.to_str().unwrap(),
-            "--actor",
-            "author",
-            "submit",
-            "T001",
-            "--cmd",
-            "",
-        ],
-    );
-    assert!(!ok);
+    let refused = Cli::state_only(&state).refused(&[
+        "--cwd",
+        worktree.to_str().unwrap(),
+        "--actor",
+        "author",
+        "submit",
+        "T001",
+        "--cmd",
+        "",
+    ]);
     let expected = RefusalKind::MissingEvidence;
     assert_eq!(refused["error"]["code"], expected.code(), "{refused}");
     assert_eq!(refused["error"]["message"], expected.message());
@@ -5718,8 +5027,8 @@ fn gap_chk_18_missing_evidence_keeps_the_claim() {
         refused["error"]["next_command"].as_str(),
         expected.next_command()
     );
-    let (ok, shown) = run_json(&state, &["show", "T001"]);
-    assert!(ok && shown["data"]["status"] == "claimed", "{shown}");
+    let shown = Cli::state_only(&state).json(&["show", "T001"]);
+    assert_eq!(shown["data"]["status"], "claimed");
 }
 
 #[test]
@@ -5727,28 +5036,24 @@ fn submit_refuses_moved_head_and_does_not_run_again_during_review() {
     let (root, worktree) = claimed_submission();
     let state = root.path().join("state");
     for timeout in ["0", "18446744073709551615"] {
-        let (ok, reply) = run_json(
-            &state,
-            &[
-                "--cwd",
-                worktree.to_str().unwrap(),
-                "--actor",
-                "author",
-                "submit",
-                "T001",
-                "--cmd",
-                "printf unexpected > side-effect",
-                "--timeout-secs",
-                timeout,
-            ],
-        );
-        assert!(!ok, "{reply}");
+        let reply = Cli::state_only(&state).refused(&[
+            "--cwd",
+            worktree.to_str().unwrap(),
+            "--actor",
+            "author",
+            "submit",
+            "T001",
+            "--cmd",
+            "printf unexpected > side-effect",
+            "--timeout-secs",
+            timeout,
+        ]);
         assert_eq!(reply["error"]["code"], "invalid_input");
         assert!(!worktree.join("side-effect").exists());
     }
-    let submit = |command: &str| {
-        run_json(
-            &state,
+    let submit = |command: &str, success| {
+        command::checked_json(
+            Cli::state_only(&state).command(),
             &[
                 "--cwd",
                 worktree.to_str().unwrap(),
@@ -5759,27 +5064,26 @@ fn submit_refuses_moved_head_and_does_not_run_again_during_review() {
                 "--cmd",
                 command,
             ],
+            success,
         )
     };
-    let (ok, changed) = submit(
+    let changed = submit(
         "git -c user.name=Test -c user.email=test@example.test commit --allow-empty -m changed",
+        false,
     );
-    assert!(!ok, "{changed}");
     assert_eq!(
         changed["error"]["code"],
         RefusalKind::StaleClaim.code(),
         "{changed}"
     );
-    let (ok, failed) = submit("false");
-    assert!(!ok, "{failed}");
+    let failed = submit("false", false);
     assert_eq!(
         failed["error"]["code"],
         RefusalKind::GateRejected.code(),
         "{failed}"
     );
-    let (ok, success) = submit("printf ok");
-    assert!(ok, "{success}");
-    assert!(!submit("printf unexpected > side-effect").0);
+    submit("printf ok", true);
+    submit("printf unexpected > side-effect", false);
     assert!(!worktree.join("side-effect").exists());
 }
 
@@ -5932,26 +5236,22 @@ fn invalid_layout_does_not_silently_choose_a_different_state_folder() {
 fn submit_stops_between_commands_when_the_claimed_branch_changes() {
     let (root, worktree) = claimed_submission();
     let state = root.path().join("state");
-    let (ok, response) = run_json(
-        &state,
-        &[
-            "--cwd",
-            worktree.to_str().unwrap(),
-            "--actor",
-            "author",
-            "submit",
-            "T001",
-            "--cmd",
-            "git switch -c alternate",
-            "--cmd",
-            "printf unexpected > ran-in-another-checkout",
-            "--cmd",
-            "printf ok",
-            "--cmd",
-            "git switch -",
-        ],
-    );
-    assert!(!ok, "{response}");
+    let response = Cli::state_only(&state).refused(&[
+        "--cwd",
+        worktree.to_str().unwrap(),
+        "--actor",
+        "author",
+        "submit",
+        "T001",
+        "--cmd",
+        "git switch -c alternate",
+        "--cmd",
+        "printf unexpected > ran-in-another-checkout",
+        "--cmd",
+        "printf ok",
+        "--cmd",
+        "git switch -",
+    ]);
     assert_eq!(response["error"]["code"], RefusalKind::StaleClaim.code());
     assert!(!worktree.join("ran-in-another-checkout").exists());
     let store = anvil_store::Store::open(&state).unwrap();
@@ -6923,13 +6223,9 @@ fn t103_cli_prd_plan_show_and_task_writes_preserve_d001_prose_and_reject_secrets
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&home).unwrap();
     let home_s = home.to_str().unwrap();
+    let cli = Cli::new(&repo, &home);
 
-    let (ok_init, init_j, _, err_init) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s)],
-        &["--json", "init", "--name", "D001 CLI Repo"],
-    );
-    assert!(ok_init, "init failed: {init_j} / {err_init}");
+    let init_j = cli.json(&["init", "--name", "D001 CLI Repo"]);
     let state_dir = std::path::PathBuf::from(init_j["data"]["state_dir"].as_str().unwrap());
 
     let prd_md = "\
@@ -6974,38 +6270,13 @@ Token limit: 4096; password: hashed before storage; clone ssh://git@example.test
     let prd_file = repo.join("prd.md");
     fs::write(&prd_file, prd_md).unwrap();
 
-    let (ok_p, j_p, _, e_p) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "lead")],
-        &[
-            "--json",
-            "prd",
-            "parse",
-            "--file",
-            prd_file.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_p, "prd parse failed: {j_p} / {e_p}");
-    let (ok_r, j_r, _, e_r) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "lead")],
-        &["--json", "prd", "approve"],
-    );
-    assert!(ok_r, "prd approve failed: {j_r} / {e_r}");
-    let (ok_pl, j_pl, _, e_pl) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "lead")],
-        &["--json", "plan"],
-    );
-    assert!(ok_pl, "plan failed: {j_pl} / {e_pl}");
+    cli.as_actor("lead")
+        .json(&["prd", "parse", "--file", prd_file.to_str().unwrap()]);
+    cli.as_actor("lead").json(&["prd", "approve"]);
+    let j_pl = cli.as_actor("lead").json(&["plan"]);
 
     // Readback via `prd show` and `show T001` preserves allowed D001 text verbatim.
-    let (ok_ps, j_ps, _, e_ps) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s)],
-        &["--json", "prd", "show", "--prd", "default"],
-    );
-    assert!(ok_ps, "prd show failed: {j_ps} / {e_ps}");
+    let j_ps = cli.json(&["prd", "show", "--prd", "default"]);
     let ps_str = j_ps.to_string();
     assert!(ps_str.contains("Token limit: 4096"), "{ps_str}");
     assert!(ps_str.contains("--token-env ANTHROPIC_API_KEY"), "{ps_str}");
@@ -7018,12 +6289,7 @@ Token limit: 4096; password: hashed before storage; clone ssh://git@example.test
     assert!(!created_tasks.is_empty(), "plan must create T001: {j_pl}");
     let created_id = created_tasks[0].as_str().unwrap();
 
-    let (ok_ts, j_ts, _, e_ts) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s)],
-        &["--json", "show", created_id],
-    );
-    assert!(ok_ts, "show {created_id} failed: {j_ts} / {e_ts}");
+    let j_ts = cli.json(&["show", created_id]);
     assert_eq!(
         j_ts["data"]["title"],
         "Auth policy: enforce --token-env ANTHROPIC_API_KEY"
@@ -7044,12 +6310,9 @@ Token limit: 4096; password: hashed before storage; clone ssh://git@example.test
     // Allowed D001 prose/flags/URLs persist verbatim on `add` as well.
     let allowed_add_title =
         "Token limit: 4096; --token-env ANTHROPIC_API_KEY; ssh://git@example.test/org/repo.git";
-    let (ok_add, j_add, _, e_add) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "lead")],
-        &["--json", "add", allowed_add_title, "--check", "cargo test"],
-    );
-    assert!(ok_add, "allowed D001 add failed: {j_add} / {e_add}");
+    let j_add = cli
+        .as_actor("lead")
+        .json(&["add", allowed_add_title, "--check", "cargo test"]);
     let added_id = j_add["data"]["task_id"].as_str().unwrap();
     let added_task = store
         .get_task(&anvil_core::TaskId::new(added_id).unwrap())
@@ -7091,14 +6354,12 @@ fn t102_cli_notice_delivery_readonly_fallback_unreadable_plan_and_clean_zero_not
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
     let home_s = home.to_str().unwrap();
+    let cli = Cli::new(&repo, &home);
 
     // 1. Ordinary clean task run emits ZERO notices and does not create notices.jsonl.
-    let (ok_init, j_init, _, err_init) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "init", "--name", "Notice Demo"],
-    );
-    assert!(ok_init, "init failed: {j_init} / {err_init}");
+    let j_init = cli
+        .as_actor("alice")
+        .json(&["init", "--name", "Notice Demo"]);
     let state_dir = std::path::PathBuf::from(j_init["data"]["state_dir"].as_str().unwrap());
 
     let (ok_add, j_add, _, err_add) = run_cli_with_env(
@@ -7145,12 +6406,7 @@ fn t102_cli_notice_delivery_readonly_fallback_unreadable_plan_and_clean_zero_not
 
     // Doctor is strictly read-only: inspecting notices must not mutate notices.jsonl.
     let notices_before_doctor = fs::read(anvil_core::notices_file_path(&state_dir)).unwrap();
-    let (ok_doc, j_doc, _, err_doc) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "doctor"],
-    );
-    assert!(ok_doc, "doctor failed: {j_doc} / {err_doc}");
+    let j_doc = cli.as_actor("alice").json(&["doctor"]);
     assert_eq!(
         fs::read(anvil_core::notices_file_path(&state_dir)).unwrap(),
         notices_before_doctor,
@@ -7211,31 +6467,14 @@ fn t102_cli_notice_delivery_readonly_fallback_unreadable_plan_and_clean_zero_not
     let prd_file = repo.join("prd.md");
     let prd_md = "# Notice Plan\n\n## Summary\n\nVerify unreadable plan detection.\n\n## Goals\n\n- Keep managed plan files readable.\n\n## Requirements\n\n- **R001:** Managed PRD stays readable.\n\n## Features\n\n### F001: Notice feature\n**Requirements:** R001\n\n## Tasks\n\n### T001: Exercise plan notice\n\n**Feature:** F001\n**Priority:** high\n**Type:** feature\n\n**Acceptance criteria:**\n\n- Passes cleanly.\n\n**Verification:**\n\n- `cargo test`\n";
     fs::write(&prd_file, prd_md).unwrap();
-    let (ok_parse, j_parse, _, err_parse) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &[
-            "--json",
-            "prd",
-            "parse",
-            "--file",
-            prd_file.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_parse, "prd parse failed: {j_parse} / {err_parse}");
+    let j_parse =
+        cli.as_actor("alice")
+            .json(&["prd", "parse", "--file", prd_file.to_str().unwrap()]);
     let managed_prd =
         std::path::PathBuf::from(j_parse["data"]["managed_prd_path"].as_str().unwrap());
     fs::remove_file(&managed_prd).unwrap();
 
-    let (ok_st_bad, j_st_bad, _, err_st_bad) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "status"],
-    );
-    assert!(
-        ok_st_bad,
-        "status with unreadable plan failed: {j_st_bad} / {err_st_bad}"
-    );
+    let j_st_bad = cli.as_actor("alice").json(&["status"]);
     assert_eq!(j_st_bad["data"]["open_notice_count"], 1);
     let prd_notice = &j_st_bad["data"]["notices"][0];
     assert_eq!(prd_notice["code"], "prd_unreadable");
@@ -7283,11 +6522,7 @@ fn t102_cli_notice_delivery_readonly_fallback_unreadable_plan_and_clean_zero_not
 
     // Re-parsing restores the managed PRD and clears `prd_unreadable` immediately before any
     // intervening `status`, without printing a stale `prd_unreadable` notice on stderr (`F10`).
-    let (_, j_show_before, _, _) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "bob")],
-        &["--json", "prd", "show"],
-    );
+    let j_show_before = cli.as_actor("bob").json(&["prd", "show"]);
     let rep_rev = j_show_before["data"]["revision"]
         .as_u64()
         .unwrap()
@@ -7325,12 +6560,7 @@ fn t102_cli_notice_delivery_readonly_fallback_unreadable_plan_and_clean_zero_not
             .is_empty(),
         "prd_unreadable must clear immediately after prd parse without waiting for status"
     );
-    let (ok_st_fixed, j_st_fixed, _, _) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "status"],
-    );
-    assert!(ok_st_fixed, "status after re-parse failed: {j_st_fixed}");
+    let j_st_fixed = cli.as_actor("alice").json(&["status"]);
     assert_eq!(
         j_st_fixed["data"]["open_notice_count"], 0,
         "prd_unreadable must clear once managed PRD is restored: {j_st_fixed}"
@@ -7344,7 +6574,7 @@ fn f001_status_home_layout_recovers_interrupted_check_from_repo_root() {
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
-    let home_s = home.to_str().unwrap();
+    let cli = Cli::new(&repo, &home);
 
     // Initialize a real Git repo with one committed file.
     for args in [
@@ -7372,12 +6602,7 @@ fn f001_status_home_layout_recovers_interrupted_check_from_repo_root() {
 
     // Initialize Anvil in Home layout (`state_dir` lives under `$HOME/.anvil-rs/workspaces/...`,
     // distinct from `repo_root`).
-    let (ok_init, j_init, _, err_init) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "init"],
-    );
-    assert!(ok_init, "init failed: {j_init} / {err_init}");
+    let j_init = cli.as_actor("alice").json(&["init"]);
     let state_dir = std::path::PathBuf::from(j_init["data"]["state_dir"].as_str().unwrap());
     assert!(
         !state_dir.starts_with(&repo),
@@ -7414,12 +6639,7 @@ fn f001_status_home_layout_recovers_interrupted_check_from_repo_root() {
 
     // Running `status --json` must recover the interrupted check against `ws.repo_root`,
     // report zero recovery errors, and display refreshed post-recovery state.
-    let (ok_st, j_st, _, err_st) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "status"],
-    );
-    assert!(ok_st, "status failed: {j_st} / {err_st}");
+    let j_st = cli.as_actor("alice").json(&["status"]);
     assert_eq!(
         j_st["data"]["check_recovery_errors"]
             .as_array()
@@ -7447,25 +6667,9 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(repo.join("scripts")).unwrap();
     let home_s = home.to_str().unwrap();
+    let cli = Cli::new(&repo, &home);
 
-    let git = |dir: &Path, args: &[&str]| -> String {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Tester")
-            .env("GIT_AUTHOR_EMAIL", "tester@example.test")
-            .env("GIT_COMMITTER_NAME", "Tester")
-            .env("GIT_COMMITTER_EMAIL", "tester@example.test")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
+    let git = |dir: &Path, args: &[&str]| isolated_git_cmd(dir, &home, args);
 
     git(&repo, &["init", "-q", "-b", "main"]);
     fs::write(repo.join("marker.txt"), "pass\n").unwrap();
@@ -7504,39 +6708,25 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
     git(&repo, &["add", "marker.txt", check_rel, extra_rel]);
     git(&repo, &["commit", "-q", "-m", "init"]);
 
-    let (ok_init, j_init, _, err_init) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "init", "--name", "auto-cli"],
-    );
-    assert!(ok_init, "init failed: {j_init} / {err_init}");
+    cli.as_actor("alice").json(&["init", "--name", "auto-cli"]);
 
-    let (ok_add, j_add, _, err_add) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &[
-            "--json",
-            "add",
-            "Automatic submit task",
-            "--check",
-            check_cmd,
-            "--file",
-            "marker.txt",
-            "--claim",
-        ],
-    );
-    assert!(ok_add, "add failed: {j_add} / {err_add}");
+    let j_add = cli.as_actor("alice").json(&[
+        "add",
+        "Automatic submit task",
+        "--check",
+        check_cmd,
+        "--file",
+        "marker.txt",
+        "--claim",
+    ]);
     let task_id = j_add["data"]["task_id"].as_str().unwrap().to_owned();
     let wt = std::path::PathBuf::from(j_add["data"]["worktree_path"].as_str().unwrap());
 
+    let worktree_cli = Cli::new(&wt, &home).as_actor("alice");
+
     // 1. Uncommitted folder rejected naming dirty paths; `--check-only` reports results with NO status change.
     fs::write(wt.join("dirty_note.txt"), "wip\n").unwrap();
-    let (ok_dirty, j_dirty, _, _) = run_cli_with_env(
-        Some(&wt),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "submit", &task_id],
-    );
-    assert!(!ok_dirty, "dirty submit must fail: {j_dirty}");
+    let j_dirty = worktree_cli.refused(&["submit", &task_id]);
     assert_eq!(j_dirty["error"]["code"], "uncommitted_changes");
     let dirty_paths = j_dirty["error"]["dirty_paths"].as_array().unwrap();
     assert!(
@@ -7544,12 +6734,7 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
         "dirty_paths must name uncommitted file: {j_dirty}"
     );
 
-    let (ok_co, j_co, _, err_co) = run_cli_with_env(
-        Some(&wt),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "submit", &task_id, "--check-only"],
-    );
-    assert!(ok_co, "check-only failed: {j_co} / {err_co}");
+    let j_co = worktree_cli.json(&["submit", &task_id, "--check-only"]);
     assert_eq!(j_co["data"]["check_only"], true);
     assert_eq!(j_co["data"]["passed"], true);
     assert_eq!(j_co["data"]["has_uncommitted_changes"], true);
@@ -7558,30 +6743,11 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
     fs::remove_file(wt.join("dirty_note.txt")).unwrap();
 
     // 2. `--add-check` persists, `show` displays it as added, and failure blocks completion.
-    let (ok_add_fail, j_add_fail, _, _) = run_cli_with_env(
-        Some(&wt),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &[
-            "--json",
-            "submit",
-            &task_id,
-            "--add-check",
-            extra_cmd,
-            "--wait",
-        ],
-    );
-    assert!(
-        !ok_add_fail,
-        "failing added check must block completion: {j_add_fail}"
-    );
+    let j_add_fail =
+        worktree_cli.refused(&["submit", &task_id, "--add-check", extra_cmd, "--wait"]);
     assert_eq!(j_add_fail["error"]["details"]["status"], "claimed");
 
-    let (ok_show_added, j_show_added, _, err_sa) = run_cli_with_env(
-        Some(&wt),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "show", &task_id],
-    );
-    assert!(ok_show_added, "show failed: {j_show_added} / {err_sa}");
+    let j_show_added = worktree_cli.json(&["show", &task_id]);
     assert_eq!(
         j_show_added["data"]["added_checks"],
         serde_json::json!([extra_cmd])
@@ -7605,38 +6771,14 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
     git(&wt, &["commit", "-q", "-m", "add extra.txt"]);
     let commit_pass = git(&wt, &["rev-parse", "HEAD"]);
 
-    let (ok_cat, j_cat, _, _) = run_cli_with_env(
-        Some(&wt),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "submit", &task_id, "--category", "diagnostic"],
-    );
-    assert!(
-        !ok_cat,
-        "legacy --category without --cmd must fail: {j_cat}"
-    );
+    let j_cat = worktree_cli.refused(&["submit", &task_id, "--category", "diagnostic"]);
     assert_eq!(j_cat["error"]["code"], "missing_evidence");
-    let (ok_diff, j_diff, _, _) = run_cli_with_env(
-        Some(&wt),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "submit", &task_id, "--diff-file", "marker.txt"],
-    );
-    assert!(
-        !ok_diff,
-        "legacy --diff-file without --cmd must fail: {j_diff}"
-    );
+    let j_diff = worktree_cli.refused(&["submit", &task_id, "--diff-file", "marker.txt"]);
     assert_eq!(j_diff["error"]["code"], "missing_evidence");
 
     // Fix added check and submit once -> `done` with proof identifying checked commit (`T003`).
 
-    let (ok_done, j_done, _, err_done) = run_cli_with_env(
-        Some(&wt),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "submit", &task_id],
-    );
-    assert!(
-        ok_done,
-        "honest submit must finish task: {j_done} / {err_done}"
-    );
+    let j_done = worktree_cli.json(&["submit", &task_id]);
     assert_eq!(j_done["data"]["status"], "done");
     assert_eq!(j_done["data"]["commit_sha"], commit_pass);
 
@@ -7646,45 +6788,22 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
     git(&wt, &["commit", "-q", "-m", "break after pass"]);
     let commit_broken = git(&wt, &["rev-parse", "HEAD"]);
 
-    let (ok_show_un, j_show_un, _, err_su) = run_cli_with_env(
-        Some(&wt),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "show", &task_id],
-    );
-    assert!(ok_show_un, "show failed: {j_show_un} / {err_su}");
+    let j_show_un = worktree_cli.json(&["show", &task_id]);
     assert_eq!(j_show_un["data"]["checked_commit"], commit_pass);
     assert_eq!(j_show_un["data"]["head_commit"], commit_broken);
     assert_eq!(j_show_un["data"]["head_unchecked"], true);
     assert_eq!(j_show_un["data"]["head_status"], "unchecked");
 
     // F11: `show` from main repo CWD (outside worktree) on a Done task still inspects the managed worktree!
-    let (ok_show_main, j_show_main, _, err_sm) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "show", &task_id],
-    );
-    assert!(
-        ok_show_main,
-        "show from main failed: {j_show_main} / {err_sm}"
-    );
+    let j_show_main = cli.as_actor("alice").json(&["show", &task_id]);
     assert_eq!(j_show_main["data"]["head_unchecked"], true);
     assert_eq!(j_show_main["data"]["head_commit"], commit_broken);
 
     // F09: Mixing legacy `--cmd` with automatic `--wait` is rejected with `invalid_input`.
-    let (ok_mix, j_mix, _, _) = run_cli_with_env(
-        Some(&wt),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "submit", &task_id, "--cmd", check_cmd, "--wait"],
-    );
-    assert!(!ok_mix, "mixed legacy+auto flags must fail: {j_mix}");
+    let j_mix = worktree_cli.refused(&["submit", &task_id, "--cmd", check_cmd, "--wait"]);
     assert_eq!(j_mix["error"]["code"], "invalid_input");
 
-    let (ok_resub, j_resub, _, _) = run_cli_with_env(
-        Some(&wt),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "submit", &task_id, "--wait"],
-    );
-    assert!(!ok_resub, "broken resubmission must fail: {j_resub}");
+    let j_resub = worktree_cli.refused(&["submit", &task_id, "--wait"]);
     assert_eq!(j_resub["error"]["details"]["status"], "claimed");
     assert_eq!(j_resub["error"]["details"]["returned_to_claimed"], true);
     assert!(
@@ -7694,12 +6813,7 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
             .is_empty()
     );
 
-    let (ok_show_after, j_show_after, _, _) = run_cli_with_env(
-        Some(&wt),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "show", &task_id],
-    );
-    assert!(ok_show_after);
+    let j_show_after = worktree_cli.json(&["show", &task_id]);
     assert_eq!(j_show_after["data"]["status"], "claimed");
     assert_eq!(j_show_after["data"]["holder"], "alice");
     assert_eq!(j_show_after["data"]["checked_commit"], commit_pass);
@@ -7713,20 +6827,9 @@ fn t104_cli_detached_worker_survives_exit_and_wait_returns_final_result() {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(repo.join("scripts")).unwrap();
     let home_s = home.to_str().unwrap();
+    let cli = Cli::new(&repo, &home);
 
-    let git = |dir: &Path, args: &[&str]| -> String {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Tester")
-            .env("GIT_AUTHOR_EMAIL", "tester@example.test")
-            .env("GIT_COMMITTER_NAME", "Tester")
-            .env("GIT_COMMITTER_EMAIL", "tester@example.test")
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
+    let git = |dir: &Path, args: &[&str]| isolated_git_cmd(dir, &home, args);
 
     git(&repo, &["init", "-q", "-b", "main"]);
     fs::write(repo.join("marker.txt"), "pass\n").unwrap();
@@ -7755,30 +6858,19 @@ fn t104_cli_detached_worker_survives_exit_and_wait_returns_final_result() {
     git(&repo, &["add", "marker.txt", slow_rel]);
     git(&repo, &["commit", "-q", "-m", "init slow check"]);
 
-    let (ok_init, _, _, _) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "init", "--name", "bg-cli"],
-    );
-    assert!(ok_init);
+    cli.as_actor("alice").json(&["init", "--name", "bg-cli"]);
 
     // Task 1: without `--wait` and wait budget = 0s, returns `"still checking"` and detached worker
     // finishes after CLI process exits without another call.
-    let (ok_add1, j_add1, _, _) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &[
-            "--json",
-            "add",
-            "Slow background task",
-            "--check",
-            slow_cmd,
-            "--file",
-            "marker.txt",
-            "--claim",
-        ],
-    );
-    assert!(ok_add1);
+    let j_add1 = cli.as_actor("alice").json(&[
+        "add",
+        "Slow background task",
+        "--check",
+        slow_cmd,
+        "--file",
+        "marker.txt",
+        "--claim",
+    ]);
     let task1 = j_add1["data"]["task_id"].as_str().unwrap().to_owned();
     let wt1 = std::path::PathBuf::from(j_add1["data"]["worktree_path"].as_str().unwrap());
 
@@ -7815,21 +6907,15 @@ fn t104_cli_detached_worker_survives_exit_and_wait_returns_final_result() {
     );
 
     // Task 2: with `--wait` (and `--fresh` to bypass R004 reuse), CLI waits past budget and returns `done`.
-    let (ok_add2, j_add2, _, _) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &[
-            "--json",
-            "add",
-            "Slow wait task",
-            "--check",
-            slow_cmd,
-            "--file",
-            "other.txt",
-            "--claim",
-        ],
-    );
-    assert!(ok_add2);
+    let j_add2 = cli.as_actor("alice").json(&[
+        "add",
+        "Slow wait task",
+        "--check",
+        slow_cmd,
+        "--file",
+        "other.txt",
+        "--claim",
+    ]);
     let task2 = j_add2["data"]["task_id"].as_str().unwrap().to_owned();
     let wt2 = std::path::PathBuf::from(j_add2["data"]["worktree_path"].as_str().unwrap());
 
@@ -7853,7 +6939,7 @@ fn gap_trust_4_cli_release_blocked_apply_reject_reopen_landed_and_refuse_failed_
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
-    let home_s = home.to_str().unwrap();
+    let cli = Cli::new(&repo, &home);
 
     for args in [
         &["init", "-b", "main"][..],
@@ -7904,12 +6990,7 @@ fn gap_trust_4_cli_release_blocked_apply_reject_reopen_landed_and_refuse_failed_
         );
     }
 
-    let (ok_init, j_init, _, err_init) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "init"],
-    );
-    assert!(ok_init, "init failed: {j_init} / {err_init}");
+    let j_init = cli.as_actor("alice").json(&["init"]);
     let state_dir = std::path::PathBuf::from(j_init["data"]["state_dir"].as_str().unwrap());
 
     let store = anvil_store::Store::open(&state_dir).unwrap();
@@ -7921,71 +7002,44 @@ fn gap_trust_4_cli_release_blocked_apply_reject_reopen_landed_and_refuse_failed_
     drop(store);
 
     // 1. Claim -> release --blocked -> apply --reopen.
-    let (ok_clm, j_clm, _, err_clm) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "claim", tid.as_str()],
-    );
-    assert!(ok_clm, "claim failed: {j_clm} / {err_clm}");
+    cli.as_actor("alice").json(&["claim", tid.as_str()]);
 
-    let (ok_blk, j_blk, _, err_blk) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &[
-            "--json",
-            "release",
-            tid.as_str(),
-            "--blocked",
-            "waiting on upstream schema",
-        ],
-    );
-    assert!(ok_blk, "release --blocked failed: {j_blk} / {err_blk}");
+    let j_blk = cli.as_actor("alice").json(&[
+        "release",
+        tid.as_str(),
+        "--blocked",
+        "waiting on upstream schema",
+    ]);
     assert_eq!(j_blk["data"]["status"], "blocked");
     assert_eq!(j_blk["data"]["reason"], "waiting on upstream schema");
 
-    let (ok_reo, j_reo, _, err_reo) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &[
-            "--json",
-            "apply",
-            tid.as_str(),
-            "--reopen",
-            "--rationale",
-            "schema ready",
-        ],
-    );
-    assert!(ok_reo, "apply --reopen failed: {j_reo} / {err_reo}");
+    let j_reo = cli.as_actor("alice").json(&[
+        "apply",
+        tid.as_str(),
+        "--reopen",
+        "--rationale",
+        "schema ready",
+    ]);
     assert_eq!(j_reo["data"]["status"], "ready");
 
     // 2. Claim -> failed submit -> CLI `apply --decision approved` MUST refuse without changing state.
-    let (ok_clm2, j_clm2, _, err_clm2) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "claim", tid.as_str()],
-    );
-    assert!(ok_clm2, "claim2 failed: {j_clm2} / {err_clm2}");
+    let j_clm2 = cli.as_actor("alice").json(&["claim", tid.as_str()]);
     let wt2 = j_clm2["data"]["worktree_path"]
         .as_str()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| repo.clone());
-    let (_ok_sub_fail, _, _, _) = run_cli_with_env(
-        Some(&wt2),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "submit", tid.as_str(), "--wait"],
-    );
-    let (ok_acc, j_acc, _, _) = run_cli_with_env(
-        Some(&wt2),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "bob")],
-        &["--json", "apply", tid.as_str(), "--decision", "approved"],
-    );
-    assert!(!ok_acc, "CLI must refuse accepting failed checks: {j_acc}");
-    let (ok_show, j_show, _, _) = run_cli_with_env(
-        Some(&wt2),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "show", tid.as_str()],
-    );
-    assert!(ok_show);
+    Cli::new(&wt2, &home)
+        .as_actor("alice")
+        .refused(&["submit", tid.as_str(), "--wait"]);
+    Cli::new(&wt2, &home).as_actor("bob").refused(&[
+        "apply",
+        tid.as_str(),
+        "--decision",
+        "approved",
+    ]);
+    let j_show = Cli::new(&wt2, &home)
+        .as_actor("alice")
+        .json(&["show", tid.as_str()]);
     assert_eq!(j_show["data"]["status"], "claimed");
 
     // 3. Fix check -> submit -> done -> apply --landed -> show reports landed -> apply --reject -> ready.
@@ -8001,90 +7055,55 @@ fn gap_trust_4_cli_release_blocked_apply_reject_reopen_landed_and_refuse_failed_
                 .success()
         );
     }
-    let (ok_sub, j_sub, _, err_sub) = run_cli_with_env(
-        Some(&wt2),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "submit", tid.as_str(), "--wait"],
-    );
-    assert!(ok_sub, "submit failed: {j_sub} / {err_sub}");
+    let j_sub = Cli::new(&wt2, &home)
+        .as_actor("alice")
+        .json(&["submit", tid.as_str(), "--wait"]);
     assert_eq!(j_sub["data"]["status"], "done");
 
-    let (ok_land, j_land, _, err_land) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "bob")],
-        &["--json", "apply", tid.as_str(), "--landed"],
-    );
-    assert!(ok_land, "apply --landed failed: {j_land} / {err_land}");
+    let j_land = cli
+        .as_actor("bob")
+        .json(&["apply", tid.as_str(), "--landed"]);
     assert_eq!(j_land["data"]["landed"], true);
 
-    let (ok_rej, j_rej, _, err_rej) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "bob")],
-        &[
-            "--json",
-            "apply",
-            tid.as_str(),
-            "--reject",
-            "--rationale",
-            "regression in prod",
-        ],
-    );
-    assert!(ok_rej, "apply --reject failed: {j_rej} / {err_rej}");
+    let j_rej = cli.as_actor("bob").json(&[
+        "apply",
+        tid.as_str(),
+        "--reject",
+        "--rationale",
+        "regression in prod",
+    ]);
     assert_eq!(j_rej["data"]["status"], "ready");
     assert_eq!(j_rej["data"]["reason"], "regression in prod");
 
     // F08: CLI JSON error envelope must surface custom `Refusal::with_next` in `next_command`.
-    let (ok_ill, j_ill, _, _) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "bob")],
-        &[
-            "--json",
-            "apply",
-            tid.as_str(),
-            "--reject",
-            "--rationale",
-            "cannot reject ready",
-        ],
-    );
-    assert!(!ok_ill);
+    let j_ill = cli.as_actor("bob").refused(&[
+        "apply",
+        tid.as_str(),
+        "--reject",
+        "--rationale",
+        "cannot reject ready",
+    ]);
     assert_eq!(
         j_ill["error"]["next_command"],
         format!("anvil-rs claim {tid}")
     );
 
     // F03 & @rev-security #1: `--replace-check` rejects collect-only and keeps `--check-only` read-only.
-    let (ok_col, _, _, _) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &[
-            "--json",
-            "submit",
-            tid.as_str(),
-            "--replace-check",
-            "pytest --collect-only",
-        ],
-    );
-    assert!(!ok_col, "collect-only --replace-check must be refused");
+    cli.as_actor("alice").refused(&[
+        "submit",
+        tid.as_str(),
+        "--replace-check",
+        "pytest --collect-only",
+    ]);
 
-    let (ok_co, _, _, _) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &[
-            "--json",
-            "submit",
-            tid.as_str(),
-            "--check-only",
-            "--replace-check",
-            check_cmd,
-        ],
-    );
-    let _ = ok_co;
-    let (ok_show, j_show, _, _) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &["--json", "show", tid.as_str()],
-    );
-    assert!(ok_show);
+    cli.as_actor("alice").json(&[
+        "submit",
+        tid.as_str(),
+        "--check-only",
+        "--replace-check",
+        check_cmd,
+    ]);
+    let j_show = cli.as_actor("alice").json(&["show", tid.as_str()]);
     assert!(
         j_show["data"]["labels"]
             .as_array()
@@ -8107,26 +7126,19 @@ fn t110_cli_show_projects_full_r015_proof_details_text_and_json() {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
     let home_s = home.to_str().unwrap();
+    let cli = Cli::new(&repo, &home);
 
-    let (ok_init, init_json, _, _) =
-        run_cli_with_env(Some(&repo), &[("HOME", home_s)], &["--json", "init"]);
-    assert!(ok_init, "{init_json}");
+    let init_json = cli.json(&["init"]);
     #[cfg_attr(not(unix), allow(unused_variables))]
     let state_dir = std::path::PathBuf::from(init_json["data"]["state_dir"].as_str().unwrap());
-    let (ok_add, add_json, _, add_err) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s)],
-        &[
-            "--json",
-            "add",
-            "Verify show proof projection",
-            "--check",
-            "cargo test --locked",
-            "--file",
-            "src/lib.rs",
-        ],
-    );
-    assert!(ok_add, "{add_json} / {add_err}");
+    let add_json = cli.json(&[
+        "add",
+        "Verify show proof projection",
+        "--check",
+        "cargo test --locked",
+        "--file",
+        "src/lib.rs",
+    ]);
     let tid = add_json["data"]["task_id"].as_str().unwrap().to_owned();
     let store = Store::open(&state_dir).unwrap();
     let task_id = TaskId::new(&tid).unwrap();
@@ -8226,12 +7238,7 @@ fn t110_cli_show_projects_full_r015_proof_details_text_and_json() {
         "{stdout}"
     );
 
-    let (ok_json, j, _, _) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home_s)],
-        &["--json", "show", tid.as_str()],
-    );
-    assert!(ok_json, "{j}");
+    let j = cli.json(&["show", tid.as_str()]);
     let d = &j["data"];
     assert_eq!(d["reused_count"], 1);
     assert_eq!(d["flaky_count"], 1);
@@ -8263,42 +7270,31 @@ fn t008_cli_prd_draft_export_base_pairing_conflicts_compare_and_reconcile() {
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
     let state = tmp.path().join("state");
+    let cli = Cli::with_state(&repo, &home, &state);
     init_disposable_git_repo(&repo, &home);
 
-    let (ok_init, init_json) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "init",
-            "--name",
-            "T008 CLI Drafts",
-            "--project-id",
-            "t008-cli",
-        ],
-    );
-    assert!(ok_init, "init failed: {init_json}");
+    cli.json(&[
+        "init",
+        "--name",
+        "T008 CLI Drafts",
+        "--project-id",
+        "t008-cli",
+    ]);
 
     let initial_md = sample_prd_markdown("Draft Concurrency");
     let seed_file = tmp.path().join("seed.md");
     fs::write(&seed_file, &initial_md).unwrap();
 
     // 1. First submission for an absent ID exits 0 and creates draft rev 1.
-    let (ok_create, created) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "alpha",
-            "--file",
-            seed_file.to_str().unwrap(),
-            "--expect-absent",
-        ],
-    );
-    assert!(ok_create, "first create must succeed: {created}");
+    let created = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "alpha",
+        "--file",
+        seed_file.to_str().unwrap(),
+        "--expect-absent",
+    ]);
     assert_eq!(created["data"]["outcome"], "created");
     assert_eq!(created["data"]["revision"], 1);
     assert_eq!(created["data"]["status"], "draft");
@@ -8307,21 +7303,15 @@ fn t008_cli_prd_draft_export_base_pairing_conflicts_compare_and_reconcile() {
     let dup_file = tmp.path().join("dup.md");
     let dup_md = sample_prd_markdown("Duplicate Create Secret Prose");
     fs::write(&dup_file, &dup_md).unwrap();
-    let (ok_dup, dup_err) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "alpha",
-            "--file",
-            dup_file.to_str().unwrap(),
-            "--expect-absent",
-        ],
-    );
-    assert!(!ok_dup, "duplicate create must fail: {dup_err}");
+    let dup_err = cli.refused(&[
+        "prd",
+        "parse",
+        "--id",
+        "alpha",
+        "--file",
+        dup_file.to_str().unwrap(),
+        "--expect-absent",
+    ]);
     assert_eq!(dup_err["error"]["code"], "prd_already_exists");
     assert_eq!(dup_err["error"]["prd_id"], "PRD-alpha");
     assert_eq!(dup_err["error"]["current_revision"], 1);
@@ -8334,20 +7324,14 @@ fn t008_cli_prd_draft_export_base_pairing_conflicts_compare_and_reconcile() {
     let draft_a = tmp.path().join("draft_a.md");
     let draft_b = tmp.path().join("draft_b.md");
     for draft in [&draft_a, &draft_b] {
-        let (ok_exp, exp) = run_json_in_dir(
-            &repo,
-            &home,
-            &state,
-            &[
-                "prd",
-                "show",
-                "--id",
-                "alpha",
-                "--out",
-                draft.to_str().unwrap(),
-            ],
-        );
-        assert!(ok_exp, "export failed: {exp}");
+        cli.json(&[
+            "prd",
+            "show",
+            "--id",
+            "alpha",
+            "--out",
+            draft.to_str().unwrap(),
+        ]);
         assert_eq!(fs::read_to_string(draft).unwrap(), initial_md);
         let sidecar = PathBuf::from(format!("{}.anvil-base.json", draft.display()));
         assert!(
@@ -8360,41 +7344,29 @@ fn t008_cli_prd_draft_export_base_pairing_conflicts_compare_and_reconcile() {
     let events_before = fs::read(state.join("events.jsonl")).unwrap();
     let edited_a = initial_md.replace("Build core module", "Build core module v2");
     fs::write(&draft_a, &edited_a).unwrap();
-    let (ok_cmp, cmp_json) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "alpha",
-            "--file",
-            draft_a.to_str().unwrap(),
-            "--compare",
-        ],
-    );
-    assert!(ok_cmp, "compare failed: {cmp_json}");
+    let cmp_json = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "alpha",
+        "--file",
+        draft_a.to_str().unwrap(),
+        "--compare",
+    ]);
     assert_eq!(cmp_json["data"]["submitted"], false);
     assert_eq!(cmp_json["data"]["base_matches_current"], true);
     assert_eq!(cmp_json["data"]["readiness"]["advisory_only"], true);
     assert_eq!(fs::read(state.join("events.jsonl")).unwrap(), events_before);
 
     // 5. Submit draft A -> rev 2, updates draft A's sidecar, leaves draft B's sidecar at rev 1.
-    let (ok_sub_a, sub_a) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "alpha",
-            "--file",
-            draft_a.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_sub_a, "submit draft A failed: {sub_a}");
+    let sub_a = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "alpha",
+        "--file",
+        draft_a.to_str().unwrap(),
+    ]);
     assert_eq!(sub_a["data"]["outcome"], "revised");
     assert_eq!(sub_a["data"]["revision"], 2);
     let sidecar_b_raw =
@@ -8404,20 +7376,14 @@ fn t008_cli_prd_draft_export_base_pairing_conflicts_compare_and_reconcile() {
 
     // Unchanged resubmit on current base -> unchanged, 0 extra events.
     let events_after_rev2 = fs::read(state.join("events.jsonl")).unwrap();
-    let (ok_unch, unch) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "alpha",
-            "--file",
-            draft_a.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_unch, "unchanged submit failed: {unch}");
+    let unch = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "alpha",
+        "--file",
+        draft_a.to_str().unwrap(),
+    ]);
     assert_eq!(unch["data"]["outcome"], "unchanged");
     assert_eq!(unch["data"]["revision"], 2);
     assert_eq!(
@@ -8428,20 +7394,14 @@ fn t008_cli_prd_draft_export_base_pairing_conflicts_compare_and_reconcile() {
     // 6. Submitting stale draft B, an unbound file, or a wrongly scoped draft exits nonzero and preserves inputs.
     let edited_b = initial_md.replace("Write tests", "Write thorough tests B");
     fs::write(&draft_b, &edited_b).unwrap();
-    let (ok_stale_b, stale_b) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "alpha",
-            "--file",
-            draft_b.to_str().unwrap(),
-        ],
-    );
-    assert!(!ok_stale_b, "stale draft B must conflict: {stale_b}");
+    let stale_b = cli.refused(&[
+        "prd",
+        "parse",
+        "--id",
+        "alpha",
+        "--file",
+        draft_b.to_str().unwrap(),
+    ]);
     assert_eq!(stale_b["error"]["code"], "stale_state");
     assert_eq!(stale_b["error"]["prd_id"], "PRD-alpha");
     assert_eq!(stale_b["error"]["expected_revision"], 1);
@@ -8453,75 +7413,48 @@ fn t008_cli_prd_draft_export_base_pairing_conflicts_compare_and_reconcile() {
     // Unbound file fails closed.
     let unbound = tmp.path().join("unbound.md");
     fs::write(&unbound, &edited_b).unwrap();
-    let (ok_unbound, unbound_err) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "alpha",
-            "--file",
-            unbound.to_str().unwrap(),
-        ],
-    );
-    assert!(!ok_unbound, "unbound file must fail: {unbound_err}");
+    let unbound_err = cli.refused(&[
+        "prd",
+        "parse",
+        "--id",
+        "alpha",
+        "--file",
+        unbound.to_str().unwrap(),
+    ]);
     assert_eq!(unbound_err["error"]["code"], "prd_already_exists");
 
     // Wrongly scoped draft (exported for alpha, submitted to beta) fails closed.
-    let (ok_beta, _) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "beta",
-            "--file",
-            seed_file.to_str().unwrap(),
-            "--expect-absent",
-        ],
-    );
-    assert!(ok_beta);
-    let (ok_wrong_scope, wrong_scope) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "beta",
-            "--file",
-            draft_a.to_str().unwrap(),
-        ],
-    );
-    assert!(
-        !ok_wrong_scope,
-        "wrongly scoped draft must fail: {wrong_scope}"
-    );
+    cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "beta",
+        "--file",
+        seed_file.to_str().unwrap(),
+        "--expect-absent",
+    ]);
+    let wrong_scope = cli.refused(&[
+        "prd",
+        "parse",
+        "--id",
+        "beta",
+        "--file",
+        draft_a.to_str().unwrap(),
+    ]);
     assert_eq!(wrong_scope["error"]["code"], "stale_state");
     assert_eq!(wrong_scope["error"]["prd_id"], "PRD-beta");
 
     // 7. Reconcile draft B explicitly -> records ZERO PRD revisions; an intervening change causes a fresh conflict.
     let events_before_reconcile = fs::read(state.join("events.jsonl")).unwrap();
-    let (ok_rec, rec_json) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "alpha",
-            "--file",
-            draft_b.to_str().unwrap(),
-            "--reconcile",
-        ],
-    );
-    assert!(ok_rec, "reconcile failed: {rec_json}");
+    let rec_json = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "alpha",
+        "--file",
+        draft_b.to_str().unwrap(),
+        "--reconcile",
+    ]);
     assert_eq!(rec_json["data"]["outcome"], "reconciled");
     assert_eq!(rec_json["data"]["submitted"], false);
     assert_eq!(rec_json["data"]["reconciled_base_revision"], 2);
@@ -8533,74 +7466,47 @@ fn t008_cli_prd_draft_export_base_pairing_conflicts_compare_and_reconcile() {
     // Intervening prose-only edit from draft A advances alpha to rev 3.
     let prose_a = format!("{edited_a}\n## Problem Statement\n\nClarified summary prose.\n");
     fs::write(&draft_a, &prose_a).unwrap();
-    let (ok_intervene, intervene) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "alpha",
-            "--file",
-            draft_a.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_intervene, "intervening submit failed: {intervene}");
+    let intervene = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "alpha",
+        "--file",
+        draft_a.to_str().unwrap(),
+    ]);
     assert_eq!(intervene["data"]["revision"], 3);
 
     // Now draft B (reconciled to rev 2) MUST conflict again!
-    let (ok_fresh_conflict, fresh_conflict) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "alpha",
-            "--file",
-            draft_b.to_str().unwrap(),
-        ],
-    );
-    assert!(
-        !ok_fresh_conflict,
-        "intervening change must cause fresh conflict: {fresh_conflict}"
-    );
+    let fresh_conflict = cli.refused(&[
+        "prd",
+        "parse",
+        "--id",
+        "alpha",
+        "--file",
+        draft_b.to_str().unwrap(),
+    ]);
     assert_eq!(fresh_conflict["error"]["code"], "stale_state");
     assert_eq!(fresh_conflict["error"]["expected_revision"], 2);
     assert_eq!(fresh_conflict["error"]["current_revision"], 3);
 
     // Reconcile draft B again against rev 3, then submit -> rev 4!
-    let (ok_rec2, _) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "alpha",
-            "--file",
-            draft_b.to_str().unwrap(),
-            "--reconcile",
-        ],
-    );
-    assert!(ok_rec2);
-    let (ok_final, final_json) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "alpha",
-            "--file",
-            draft_b.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_final, "reconciled submit failed: {final_json}");
+    cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "alpha",
+        "--file",
+        draft_b.to_str().unwrap(),
+        "--reconcile",
+    ]);
+    let final_json = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "alpha",
+        "--file",
+        draft_b.to_str().unwrap(),
+    ]);
     assert_eq!(final_json["data"]["revision"], 4);
 
     // Reopen & replay parity check.
@@ -8621,21 +7527,16 @@ fn t006_cli_decision_edits_protected_in_managed_and_explicit_file_modes() {
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
     let state = tmp.path().join("state");
+    let cli = Cli::with_state(&repo, &home, &state);
     init_disposable_git_repo(&repo, &home);
 
-    let (ok_init, _) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "init",
-            "--name",
-            "T006 Decisions",
-            "--project-id",
-            "t006-dec",
-        ],
-    );
-    assert!(ok_init);
+    cli.json(&[
+        "init",
+        "--name",
+        "T006 Decisions",
+        "--project-id",
+        "t006-dec",
+    ]);
 
     let with_oq = format!(
         "{}\n## Open Questions\n\n- Which storage format should we use?\n",
@@ -8643,94 +7544,60 @@ fn t006_cli_decision_edits_protected_in_managed_and_explicit_file_modes() {
     );
     let seed = tmp.path().join("seed.md");
     fs::write(&seed, &with_oq).unwrap();
-    let (ok_create, created) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "dec",
-            "--file",
-            seed.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_create, "{created}");
+    let created = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "dec",
+        "--file",
+        seed.to_str().unwrap(),
+    ]);
     let managed_path = PathBuf::from(created["data"]["managed_prd_path"].as_str().unwrap());
 
     // --- Mode 1: Explicit `--file` decision edit race ---
     let operator_draft = tmp.path().join("operator_decision.md");
     let competing_draft = tmp.path().join("competing.md");
-    assert!(
-        run_json_in_dir(
-            &repo,
-            &home,
-            &state,
-            &[
-                "prd",
-                "show",
-                "--id",
-                "dec",
-                "--out",
-                operator_draft.to_str().unwrap()
-            ],
-        )
-        .0
-    );
-    assert!(
-        run_json_in_dir(
-            &repo,
-            &home,
-            &state,
-            &[
-                "prd",
-                "show",
-                "--id",
-                "dec",
-                "--out",
-                competing_draft.to_str().unwrap()
-            ],
-        )
-        .0
-    );
+    cli.json(&[
+        "prd",
+        "show",
+        "--id",
+        "dec",
+        "--out",
+        operator_draft.to_str().unwrap(),
+    ]);
+    cli.json(&[
+        "prd",
+        "show",
+        "--id",
+        "dec",
+        "--out",
+        competing_draft.to_str().unwrap(),
+    ]);
 
     // Competing writer commits rev 2 while keeping OQ001 open.
     let competing_md = with_oq.replace("Build core module", "Build core module (competing)");
     fs::write(&competing_draft, &competing_md).unwrap();
-    let (ok_comp, comp_json) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "dec",
-            "--file",
-            competing_draft.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_comp, "{comp_json}");
+    let comp_json = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "dec",
+        "--file",
+        competing_draft.to_str().unwrap(),
+    ]);
     assert_eq!(comp_json["data"]["revision"], 2);
 
     // Operator resolves OQ001 in their stale draft and attempts to submit -> structured stale error.
     let operator_resolved = sample_prd_markdown("Decision Edit");
     fs::write(&operator_draft, &operator_resolved).unwrap();
-    let (ok_stale, stale_err) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "dec",
-            "--file",
-            operator_draft.to_str().unwrap(),
-        ],
-    );
-    assert!(!ok_stale, "stale decision submit must fail: {stale_err}");
+    let stale_err = cli.refused(&[
+        "prd",
+        "parse",
+        "--id",
+        "dec",
+        "--file",
+        operator_draft.to_str().unwrap(),
+    ]);
     assert_eq!(stale_err["error"]["code"], "stale_state");
     assert_eq!(stale_err["error"]["expected_revision"], 1);
     assert_eq!(stale_err["error"]["current_revision"], 2);
@@ -8739,7 +7606,7 @@ fn t006_cli_decision_edits_protected_in_managed_and_explicit_file_modes() {
         operator_resolved
     );
     // Winning rev 2 still has OQ001 open.
-    let (_, show_v2) = run_json_in_dir(&repo, &home, &state, &["prd", "show", "--id", "dec"]);
+    let show_v2 = cli.json(&["prd", "show", "--id", "dec"]);
     assert_eq!(show_v2["data"]["revision"], 2);
     assert_eq!(
         show_v2["data"]["open_decisions"].as_array().unwrap().len(),
@@ -8747,45 +7614,30 @@ fn t006_cli_decision_edits_protected_in_managed_and_explicit_file_modes() {
     );
 
     // Operator reads new rev 2, reconciles, applies resolution, and retries -> rev 3 with 0 open decisions.
-    let (ok_rec, _) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "dec",
-            "--file",
-            operator_draft.to_str().unwrap(),
-            "--reconcile",
-        ],
-    );
-    assert!(ok_rec);
+    cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "dec",
+        "--file",
+        operator_draft.to_str().unwrap(),
+        "--reconcile",
+    ]);
     let resolved_on_v2 = competing_md.replace(
         "\n## Open Questions\n\n- Which storage format should we use?\n",
         "\n## Decisions\n\n- D001: Use SQLite WAL.\n",
     );
     fs::write(&operator_draft, &resolved_on_v2).unwrap();
-    let (ok_v3, v3_json) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "dec",
-            "--file",
-            operator_draft.to_str().unwrap(),
-        ],
-    );
-    assert!(
-        ok_v3,
-        "reconciled explicit-file decision edit failed: {v3_json}"
-    );
+    let v3_json = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "dec",
+        "--file",
+        operator_draft.to_str().unwrap(),
+    ]);
     assert_eq!(v3_json["data"]["revision"], 3);
-    let (_, show_v3) = run_json_in_dir(&repo, &home, &state, &["prd", "show", "--id", "dec"]);
+    let show_v3 = cli.json(&["prd", "show", "--id", "dec"]);
     assert_eq!(
         show_v3["data"]["open_decisions"].as_array().unwrap().len(),
         0
@@ -8799,41 +7651,29 @@ fn t006_cli_decision_edits_protected_in_managed_and_explicit_file_modes() {
         .to_owned();
     let with_oq2 = format!("{resolved_on_v2}\n## Open Questions\n\n- Should retries be bounded?\n");
     fs::write(&managed_path, &with_oq2).unwrap();
-    let (ok_v4, v4_json) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "dec",
-            "--base-revision",
-            "3",
-            "--base-digest",
-            &v3_sha,
-        ],
-    );
-    assert!(ok_v4, "managed file rev 4 failed: {v4_json}");
+    let v4_json = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "dec",
+        "--base-revision",
+        "3",
+        "--base-digest",
+        &v3_sha,
+    ]);
     assert_eq!(v4_json["data"]["revision"], 4);
 
     // Invalid base digest input is rejected cleanly without mutating state.
-    let (ok_bad, bad_err) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "dec",
-            "--base-revision",
-            "4",
-            "--base-digest",
-            "not-a-sha256",
-        ],
-    );
-    assert!(!ok_bad, "invalid base digest must fail: {bad_err}");
+    let bad_err = cli.refused(&[
+        "prd",
+        "parse",
+        "--id",
+        "dec",
+        "--base-revision",
+        "4",
+        "--base-digest",
+        "not-a-sha256",
+    ]);
     assert_eq!(bad_err["error"]["code"], "invalid_input");
 
     // Competing external writer advances to rev 5 while managed file still holds rev 4's sidecar.
@@ -8843,24 +7683,18 @@ fn t006_cli_decision_edits_protected_in_managed_and_explicit_file_modes() {
         .to_owned();
     let comp_v5 = with_oq2.replace("Build core module (competing)", "Build core module (v5)");
     fs::write(&competing_draft, &comp_v5).unwrap();
-    let (ok_v5, v5_json) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "dec",
-            "--file",
-            competing_draft.to_str().unwrap(),
-            "--base-revision",
-            "4",
-            "--base-digest",
-            &v4_sha,
-        ],
-    );
-    assert!(ok_v5, "competing v5 failed: {v5_json}");
+    let v5_json = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "dec",
+        "--file",
+        competing_draft.to_str().unwrap(),
+        "--base-revision",
+        "4",
+        "--base-digest",
+        &v4_sha,
+    ]);
     assert_eq!(v5_json["data"]["revision"], 5);
 
     // Managed file submit using stale rev 4 sidecar fails closed with stale_state.
@@ -8869,31 +7703,17 @@ fn t006_cli_decision_edits_protected_in_managed_and_explicit_file_modes() {
         "\n- D002: Cap retries at 3.\n",
     );
     fs::write(&managed_path, &managed_resolved).unwrap();
-    let (ok_stale_m, stale_m) =
-        run_json_in_dir(&repo, &home, &state, &["prd", "parse", "--id", "dec"]);
-    assert!(
-        !ok_stale_m,
-        "stale managed file submit must fail: {stale_m}"
-    );
+    let stale_m = cli.refused(&["prd", "parse", "--id", "dec"]);
     assert_eq!(stale_m["error"]["code"], "stale_state");
     assert_eq!(stale_m["error"]["expected_revision"], 4);
     assert_eq!(stale_m["error"]["current_revision"], 5);
     assert_eq!(fs::read_to_string(&managed_path).unwrap(), managed_resolved);
 
     // Reconcile managed file against rev 5, then submit -> rev 6 with 0 open decisions.
-    assert!(
-        run_json_in_dir(
-            &repo,
-            &home,
-            &state,
-            &["prd", "parse", "--id", "dec", "--reconcile"],
-        )
-        .0
-    );
-    let (ok_v6, v6_json) = run_json_in_dir(&repo, &home, &state, &["prd", "parse", "--id", "dec"]);
-    assert!(ok_v6, "reconciled managed file submit failed: {v6_json}");
+    cli.json(&["prd", "parse", "--id", "dec", "--reconcile"]);
+    let v6_json = cli.json(&["prd", "parse", "--id", "dec"]);
     assert_eq!(v6_json["data"]["revision"], 6);
-    let (_, show_v6) = run_json_in_dir(&repo, &home, &state, &["prd", "show", "--id", "dec"]);
+    let show_v6 = cli.json(&["prd", "show", "--id", "dec"]);
     assert_eq!(
         show_v6["data"]["open_decisions"].as_array().unwrap().len(),
         0
@@ -8908,27 +7728,22 @@ fn bpc04_review_regressions_export_compare_sidecar_flags_and_verified_show() {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
     let state = repo.join(".anvil-rs");
+    let cli = Cli::with_state(&repo, &home, &state);
 
-    assert!(run_json_in_dir(&repo, &home, &state, &["init", "--name", "Regressions"]).0);
+    cli.json(&["init", "--name", "Regressions"]);
 
     let seed = repo.join("seed.md");
     let v1_md = sample_prd_markdown("Review Regressions");
     fs::write(&seed, &v1_md).unwrap();
-    let (ok_v1, v1_json) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "reg",
-            "--file",
-            seed.to_str().unwrap(),
-            "--expect-absent",
-        ],
-    );
-    assert!(ok_v1, "{v1_json}");
+    let v1_json = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "reg",
+        "--file",
+        seed.to_str().unwrap(),
+        "--expect-absent",
+    ]);
     let v1_sha = v1_json["data"]["source_sha256"]
         .as_str()
         .unwrap()
@@ -8936,23 +7751,11 @@ fn bpc04_review_regressions_export_compare_sidecar_flags_and_verified_show() {
 
     // F001: Bare filename and relative path for `--out` resolve under working_dir and
     // preflight BOTH `<out>` and `<out>.anvil-base.json` before writing either file.
-    let (ok_bare, bare_json) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &["prd", "show", "--id", "reg", "--out", "bare-draft.md"],
-    );
-    assert!(ok_bare, "bare --out failed: {bare_json}");
+    cli.json(&["prd", "show", "--id", "reg", "--out", "bare-draft.md"]);
     assert!(repo.join("bare-draft.md").is_file());
     assert!(repo.join("bare-draft.md.anvil-base.json").is_file());
 
-    let (ok_rel, rel_json) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &["prd", "show", "--id", "reg", "--out", "sub/rel-draft.md"],
-    );
-    assert!(ok_rel, "relative --out failed: {rel_json}");
+    cli.json(&["prd", "show", "--id", "reg", "--out", "sub/rel-draft.md"]);
     assert!(repo.join("sub/rel-draft.md").is_file());
     assert!(repo.join("sub/rel-draft.md.anvil-base.json").is_file());
 
@@ -8960,16 +7763,7 @@ fn bpc04_review_regressions_export_compare_sidecar_flags_and_verified_show() {
     let guarded_draft = repo.join("guarded.md");
     let guarded_sidecar = repo.join("guarded.md.anvil-base.json");
     fs::write(&guarded_sidecar, "{\"sentinel\":true}\n").unwrap();
-    let (ok_guarded, guarded_err) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &["prd", "show", "--id", "reg", "--out", "guarded.md"],
-    );
-    assert!(
-        !ok_guarded,
-        "pre-existing sidecar without --force must fail: {guarded_err}"
-    );
+    cli.refused(&["prd", "show", "--id", "reg", "--out", "guarded.md"]);
     assert!(
         !guarded_draft.exists(),
         "draft file must not be created when sidecar preflight fails"
@@ -9022,72 +7816,45 @@ fn bpc04_review_regressions_export_compare_sidecar_flags_and_verified_show() {
     fs::write(&malformed_draft, &v2_md).unwrap();
     fs::write(&malformed_sidecar, "{ not valid json").unwrap();
 
-    let (ok_cmp_bad, cmp_bad) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "reg",
-            "--file",
-            malformed_draft.to_str().unwrap(),
-            "--compare",
-        ],
-    );
-    assert!(
-        ok_cmp_bad,
-        "compare with malformed sidecar failed: {cmp_bad}"
-    );
+    let cmp_bad = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "reg",
+        "--file",
+        malformed_draft.to_str().unwrap(),
+        "--compare",
+    ]);
     assert_eq!(cmp_bad["data"]["sidecar_status"], "malformed");
 
     // Explicit `--base-revision` + `--base-digest` succeeds despite malformed sidecar and overwrites it cleanly.
-    let (ok_explicit, exp_json) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "reg",
-            "--file",
-            malformed_draft.to_str().unwrap(),
-            "--base-revision",
-            "1",
-            "--base-digest",
-            &v1_sha,
-        ],
-    );
-    assert!(
-        ok_explicit,
-        "explicit base must ignore malformed sidecar: {exp_json}"
-    );
+    let exp_json = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "reg",
+        "--file",
+        malformed_draft.to_str().unwrap(),
+        "--base-revision",
+        "1",
+        "--base-digest",
+        &v1_sha,
+    ]);
     assert_eq!(exp_json["data"]["revision"], 2);
 
     // Corrupt sidecar again, then recover with `--reconcile`.
     fs::write(&malformed_sidecar, "{ still broken").unwrap();
     let notices_path = state.join("notices.json");
     let notices_before = fs::read(&notices_path).ok();
-    let (ok_rec_bad, rec_bad) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "reg",
-            "--file",
-            malformed_draft.to_str().unwrap(),
-            "--reconcile",
-        ],
-    );
-    assert!(
-        ok_rec_bad,
-        "reconcile must recover malformed sidecar: {rec_bad}"
-    );
+    let rec_bad = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "reg",
+        "--file",
+        malformed_draft.to_str().unwrap(),
+        "--reconcile",
+    ]);
     assert_eq!(rec_bad["data"]["reconciled_base_revision"], 2);
     // F007: `--compare` and `--reconcile` must never create or mutate notices.json.
     assert_eq!(fs::read(&notices_path).ok(), notices_before);
@@ -9105,23 +7872,14 @@ fn bpc04_review_regressions_export_compare_sidecar_flags_and_verified_show() {
     .unwrap();
     let v3_md = format!("{v2_md}\n- Extra line for uppercase digest test.\n");
     fs::write(&malformed_draft, &v3_md).unwrap();
-    let (ok_v3, v3_json) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "reg",
-            "--file",
-            malformed_draft.to_str().unwrap(),
-        ],
-    );
-    assert!(
-        ok_v3,
-        "uppercase sidecar digest should be normalized: {v3_json}"
-    );
+    let v3_json = cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "reg",
+        "--file",
+        malformed_draft.to_str().unwrap(),
+    ]);
     assert_eq!(v3_json["data"]["revision"], 3);
 
     // F004 symlink guard: symlinked `.anvil-base.json` still fails closed even with `--reconcile`.
@@ -9133,21 +7891,15 @@ fn bpc04_review_regressions_export_compare_sidecar_flags_and_verified_show() {
         let sym_sidecar = repo.join("sym-draft.md.anvil-base.json");
         fs::write(&sym_draft, &v3_md).unwrap();
         std::os::unix::fs::symlink(&target, &sym_sidecar).unwrap();
-        let (ok_sym, sym_err) = run_json_in_dir(
-            &repo,
-            &home,
-            &state,
-            &[
-                "prd",
-                "parse",
-                "--id",
-                "reg",
-                "--file",
-                sym_draft.to_str().unwrap(),
-                "--reconcile",
-            ],
-        );
-        assert!(!ok_sym, "symlinked sidecar must fail closed: {sym_err}");
+        cli.refused(&[
+            "prd",
+            "parse",
+            "--id",
+            "reg",
+            "--file",
+            sym_draft.to_str().unwrap(),
+            "--reconcile",
+        ]);
     }
 
     // F007: Mutually exclusive flags (`--compare --reconcile`, `--compare --base-revision`) rejected by clap.
@@ -9427,8 +8179,9 @@ fn t106_divergent_or_missing_draft_reported_in_status_and_prd_show_without_chang
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
     let state = repo.join(".anvil-rs");
+    let cli = Cli::with_state(&repo, &home, &state);
 
-    assert!(run_json_in_dir(&repo, &home, &state, &["init", "--name", "T106 Approved"]).0);
+    cli.json(&["init", "--name", "T106 Approved"]);
 
     let v1_md = "\
 # Project: T106 Plan Fidelity
@@ -9468,38 +8221,29 @@ Keep approved work immutable while reporting divergent or missing editable draft
 ";
     let seed = repo.join("prd.md");
     fs::write(&seed, v1_md).unwrap();
-    let (ok_p1, p1_json) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--file",
-            seed.to_str().unwrap(),
-            "--expect-absent",
-        ],
-    );
-    assert!(ok_p1, "{p1_json}");
+    let p1_json = cli.json(&[
+        "prd",
+        "parse",
+        "--file",
+        seed.to_str().unwrap(),
+        "--expect-absent",
+    ]);
     let managed = PathBuf::from(p1_json["data"]["managed_prd_path"].as_str().unwrap());
     let rev1_sha = p1_json["data"]["source_sha256"]
         .as_str()
         .unwrap()
         .to_owned();
 
-    assert!(run_json_in_dir(&repo, &home, &state, &["prd", "approve"]).0);
-    let (ok_plan1, plan1) = run_json_in_dir(&repo, &home, &state, &["plan"]);
-    assert!(ok_plan1, "{plan1}");
+    cli.json(&["prd", "approve"]);
+    let plan1 = cli.json(&["plan"]);
     assert_eq!(plan1["data"]["created_count"], 1);
 
-    let (ok_claim1, claim1) = run_json_in_dir(&repo, &home, &state, &["claim", "T001"]);
-    assert!(ok_claim1, "{claim1}");
+    let claim1 = cli.json(&["claim", "T001"]);
     let claim_id = claim1["data"]["claim"]["claim_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let (ok_pkt1, pkt1) = run_json_in_dir(&repo, &home, &state, &["packet", "T001"]);
-    assert!(ok_pkt1, "{pkt1}");
+    let pkt1 = cli.json(&["packet", "T001"]);
     let baseline_md = pkt1["data"]["markdown"].as_str().unwrap().to_owned();
     assert!(baseline_md.contains("R001"));
     assert!(baseline_md.contains("R002"));
@@ -9510,8 +8254,7 @@ Keep approved work immutable while reporting divergent or missing editable draft
     );
     fs::write(&managed, &v2_md).unwrap();
 
-    let (ok_st_a, st_a) = run_json_in_dir(&repo, &home, &state, &["status"]);
-    assert!(ok_st_a, "{st_a}");
+    let st_a = cli.json(&["status"]);
     assert_eq!(st_a["data"]["prds"][0]["editable_diverged"], true);
     assert_eq!(st_a["data"]["prds"][0]["editable_missing"], false);
     assert!(
@@ -9535,23 +8278,19 @@ Keep approved work immutable while reporting divergent or missing editable draft
         "status text must report local edits: {st_a_text}"
     );
 
-    let (ok_sh_a, sh_a) = run_json_in_dir(&repo, &home, &state, &["prd", "show"]);
-    assert!(ok_sh_a, "{sh_a}");
+    let sh_a = cli.json(&["prd", "show"]);
     assert_eq!(sh_a["data"]["editable_diverged"], true);
     assert_eq!(sh_a["data"]["editable_missing"], false);
 
     // Packet returns exact same approved Markdown; plan creates 0 new tasks.
-    let (ok_pkt_a, pkt_a) = run_json_in_dir(&repo, &home, &state, &["packet", "T001"]);
-    assert!(ok_pkt_a, "{pkt_a}");
+    let pkt_a = cli.json(&["packet", "T001"]);
     assert_eq!(pkt_a["data"]["markdown"].as_str().unwrap(), baseline_md);
-    let (ok_plan_a, plan_a) = run_json_in_dir(&repo, &home, &state, &["plan"]);
-    assert!(ok_plan_a, "{plan_a}");
+    let plan_a = cli.json(&["plan"]);
     assert_eq!(plan_a["data"]["created_count"], 0);
 
     // Scenario B: Editable copy deleted on disk while rev 1 is approved.
     fs::remove_file(&managed).unwrap();
-    let (ok_st_c, st_c) = run_json_in_dir(&repo, &home, &state, &["status"]);
-    assert!(ok_st_c, "{st_c}");
+    let st_c = cli.json(&["status"]);
     assert_eq!(st_c["data"]["prds"][0]["editable_missing"], true);
     assert!(
         !st_c["data"]["notices"]
@@ -9574,42 +8313,29 @@ Keep approved work immutable while reporting divergent or missing editable draft
         "status text must report missing editable file: {st_c_text}"
     );
 
-    let (ok_sh_c, sh_c) = run_json_in_dir(&repo, &home, &state, &["prd", "show"]);
-    assert!(ok_sh_c, "{sh_c}");
+    let sh_c = cli.json(&["prd", "show"]);
     assert_eq!(sh_c["data"]["editable_missing"], true);
 
-    let (ok_pkt_c, pkt_c) = run_json_in_dir(&repo, &home, &state, &["packet", "T001"]);
-    assert!(ok_pkt_c, "{pkt_c}");
+    let pkt_c = cli.json(&["packet", "T001"]);
     assert_eq!(pkt_c["data"]["markdown"].as_str().unwrap(), baseline_md);
 
     // Missing editable file does not prevent releasing and re-claiming T001.
-    assert!(run_json_in_dir(&repo, &home, &state, &["release", &claim_id]).0);
-    let (ok_reclaim, reclaim) = run_json_in_dir(&repo, &home, &state, &["claim", "T001"]);
-    assert!(
-        ok_reclaim,
-        "claim must succeed with missing editable file: {reclaim}"
-    );
+    cli.json(&["release", &claim_id]);
+    cli.json(&["claim", "T001"]);
 
     // Scenario C: Newer draft parsed as rev 2 (unapproved).
     fs::write(&managed, &v2_md).unwrap();
-    let (ok_p2, p2_json) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--base-revision",
-            "1",
-            "--base-digest",
-            &rev1_sha,
-        ],
-    );
-    assert!(ok_p2, "{p2_json}");
+    let p2_json = cli.json(&[
+        "prd",
+        "parse",
+        "--base-revision",
+        "1",
+        "--base-digest",
+        &rev1_sha,
+    ]);
     assert_eq!(p2_json["data"]["revision"], 2);
 
-    let (ok_st_b, st_b) = run_json_in_dir(&repo, &home, &state, &["status"]);
-    assert!(ok_st_b, "{st_b}");
+    let st_b = cli.json(&["status"]);
     assert_eq!(st_b["data"]["prds"][0]["has_unapproved_draft"], true);
     assert_eq!(st_b["data"]["prds"][0]["approved_revision"], 1);
     assert!(
@@ -9621,21 +8347,18 @@ Keep approved work immutable while reporting divergent or missing editable draft
         "reparsed unapproved draft must not emit prd_unreadable while approved snapshot is intact: {st_b}"
     );
 
-    let (ok_sh_b, sh_b) = run_json_in_dir(&repo, &home, &state, &["prd", "show"]);
-    assert!(ok_sh_b, "{sh_b}");
+    let sh_b = cli.json(&["prd", "show"]);
     assert_eq!(sh_b["data"]["has_unapproved_draft"], true);
     assert_eq!(sh_b["data"]["approved_revision"], 1);
 
     // Packet STILL returns exact approved rev 1 Markdown; plan on unapproved draft creates 0 tasks.
-    let (ok_pkt_b, pkt_b) = run_json_in_dir(&repo, &home, &state, &["packet", "T001"]);
-    assert!(ok_pkt_b, "{pkt_b}");
+    let pkt_b = cli.json(&["packet", "T001"]);
     assert_eq!(
         pkt_b["data"]["packet"]["requirements"],
         pkt1["data"]["packet"]["requirements"]
     );
-    let (ok_plan_b, plan_b) = run_json_in_dir(&repo, &home, &state, &["plan"]);
-    assert!(!ok_plan_b, "plan on unapproved draft must fail: {plan_b}");
-    let (_, list_b) = run_json_in_dir(&repo, &home, &state, &["list"]);
+    cli.refused(&["plan"]);
+    let list_b = cli.json(&["list"]);
     assert_eq!(list_b["data"]["tasks"].as_array().unwrap().len(), 1);
 }
 
@@ -9645,6 +8368,7 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
     let repo = dir.path().join("repo");
     let home = dir.path().join("home");
     let state = dir.path().join("state");
+    let cli = Cli::with_state(&repo, &home, &state);
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&home).unwrap();
     for args in [
@@ -9661,8 +8385,7 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
         assert!(st.success(), "git {args:?} failed");
     }
 
-    let (ok_init, _) = run_json_in_dir(&repo, &home, &state, &["init", "--name", "Prereq CLI"]);
-    assert!(ok_init);
+    cli.json(&["init", "--name", "Prereq CLI"]);
 
     let prd_doc = |title: &str, dep_line: &str, cmd: &str| {
         format!(
@@ -9704,21 +8427,15 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
         ("mid", &mid_file),
         ("zeta", &zeta_file),
     ] {
-        let (ok, out) = run_json_in_dir(
-            &repo,
-            &home,
-            &state,
-            &[
-                "prd",
-                "parse",
-                "--id",
-                id,
-                "--file",
-                file.to_str().unwrap(),
-                "--expect-absent",
-            ],
-        );
-        assert!(ok, "parse {id} failed: {out}");
+        let out = cli.json(&[
+            "prd",
+            "parse",
+            "--id",
+            id,
+            "--file",
+            file.to_str().unwrap(),
+            "--expect-absent",
+        ]);
         if id == "zeta" {
             zeta_sha = out["data"]["source_sha256"].as_str().unwrap().to_owned();
         }
@@ -9732,20 +8449,14 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
     )
     .unwrap();
     let events_before = fs::read(state.join("events.jsonl")).unwrap();
-    let (ok_self, self_err) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "self",
-            "--file",
-            self_file.to_str().unwrap(),
-        ],
-    );
-    assert!(!ok_self, "self-dep must fail: {self_err}");
+    cli.refused(&[
+        "prd",
+        "parse",
+        "--id",
+        "self",
+        "--file",
+        self_file.to_str().unwrap(),
+    ]);
     assert_eq!(fs::read(state.join("events.jsonl")).unwrap(), events_before);
 
     // Cycle (zeta -> alpha -> mid -> zeta) rejected before publication without mutating state.
@@ -9755,24 +8466,18 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
         prd_doc("Zeta Cycle", "**Depends on PRDs:** alpha\n", "cargo test"),
     )
     .unwrap();
-    let (ok_cyc, cyc_err) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "zeta",
-            "--file",
-            cycle_file.to_str().unwrap(),
-            "--base-revision",
-            "1",
-            "--base-digest",
-            &zeta_sha,
-        ],
-    );
-    assert!(!ok_cyc, "cycle must fail: {cyc_err}");
+    let cyc_err = cli.refused(&[
+        "prd",
+        "parse",
+        "--id",
+        "zeta",
+        "--file",
+        cycle_file.to_str().unwrap(),
+        "--base-revision",
+        "1",
+        "--base-digest",
+        &zeta_sha,
+    ]);
     assert!(
         cyc_err.to_string().contains("PRD-zeta") && cyc_err.to_string().contains("PRD-alpha"),
         "cycle error must name cycle PRDs: {cyc_err}"
@@ -9780,15 +8485,14 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
     assert_eq!(fs::read(state.join("events.jsonl")).unwrap(), events_before);
 
     // Approve & plan zeta so it has 1 open task.
-    assert!(run_json_in_dir(&repo, &home, &state, &["prd", "approve", "--id", "zeta"]).0);
-    assert!(run_json_in_dir(&repo, &home, &state, &["--prd", "zeta", "plan"]).0);
+    cli.json(&["prd", "approve", "--id", "zeta"]);
+    cli.json(&["--prd", "zeta", "plan"]);
 
     let expected_order = serde_json::json!(["PRD-zeta", "PRD-mid", "PRD-alpha"]);
     let expected_eligible = serde_json::json!(["PRD-zeta"]);
 
     // 1. `prd list` (JSON + text)
-    let (ok_list, list_json) = run_json_in_dir(&repo, &home, &state, &["prd", "list"]);
-    assert!(ok_list, "{list_json}");
+    let list_json = cli.json(&["prd", "list"]);
     assert_eq!(list_json["data"]["build_order"], expected_order);
     assert_eq!(list_json["data"]["eligible_prds"], expected_eligible);
     let list_ids: Vec<&str> = list_json["data"]["prds"]
@@ -9833,9 +8537,7 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
     );
 
     // 2. `prd show` (JSON + text)
-    let (ok_show, show_json) =
-        run_json_in_dir(&repo, &home, &state, &["prd", "show", "--id", "mid"]);
-    assert!(ok_show, "{show_json}");
+    let show_json = cli.json(&["prd", "show", "--id", "mid"]);
     assert_eq!(show_json["data"]["build_order"], expected_order);
     assert_eq!(show_json["data"]["eligible_prds"], expected_eligible);
     assert_eq!(show_json["data"]["eligible"], false);
@@ -9869,8 +8571,7 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
     assert!(show_text.contains("Next eligible: PRD-zeta"), "{show_text}");
 
     // 3. `status` (JSON + text)
-    let (ok_st, st_json) = run_json_in_dir(&repo, &home, &state, &["status"]);
-    assert!(ok_st, "{st_json}");
+    let st_json = cli.json(&["status"]);
     assert_eq!(st_json["data"]["build_order"], expected_order);
     assert_eq!(st_json["data"]["eligible_prds"], expected_eligible);
     let st_ids: Vec<&str> = st_json["data"]["prds"]
@@ -9899,9 +8600,7 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
 
     // 4. Early `prd approve --id mid` fails with blocking ID + open count; `--force` succeeds,
     //    but `next` still withholds `mid:T001` until `zeta:T001` finishes!
-    let (ok_early, early_err) =
-        run_json_in_dir(&repo, &home, &state, &["prd", "approve", "--id", "mid"]);
-    assert!(!ok_early, "early approve must fail: {early_err}");
+    let early_err = cli.refused(&["prd", "approve", "--id", "mid"]);
     assert_eq!(early_err["error"]["code"], "unmet_prd_prerequisites");
     assert!(
         early_err["error"]["detail"]
@@ -9912,52 +8611,37 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
         "early approve error must name blocking PRD and open count: {early_err}"
     );
 
-    let (ok_force, force_out) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &["prd", "approve", "--id", "mid", "--force"],
-    );
-    assert!(ok_force, "forced approve must succeed: {force_out}");
+    let force_out = cli.json(&["prd", "approve", "--id", "mid", "--force"]);
     assert_eq!(force_out["data"]["forced_prerequisites"], true);
-    assert!(run_json_in_dir(&repo, &home, &state, &["--prd", "mid", "plan"]).0);
+    cli.json(&["--prd", "mid", "plan"]);
 
     // `next` must pick `zeta:T001` first, and once `zeta:T001` is claimed, `next` must NOT offer `mid:T001`!
-    let (ok_next1, next1) = run_json_in_dir(&repo, &home, &state, &["next"]);
-    assert!(ok_next1, "{next1}");
+    let next1 = cli.json(&["next"]);
     assert_eq!(next1["data"]["task"]["task_id"], "zeta:T001");
 
-    let (ok_claim, claim_out) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &["--actor", "worker", "claim", "zeta:T001"],
-    );
-    assert!(ok_claim, "{claim_out}");
+    let claim_out = cli.json(&["--actor", "worker", "claim", "zeta:T001"]);
     let claim_wt = claim_out["data"]["claim"]["git_context"]["worktree_root"]
         .as_str()
         .map(PathBuf::from)
         .unwrap_or_else(|| repo.clone());
 
-    let (ok_next2, next2) = run_json_in_dir(&repo, &home, &state, &["next"]);
-    assert!(ok_next2, "{next2}");
+    let next2 = cli.json(&["next"]);
     assert!(
         next2["data"]["task"].is_null(),
         "next must withhold mid:T001 while zeta:T001 is open: {next2}"
     );
 
     // Complete `zeta:T001` -> now `mid:T001` becomes available via `next`!
-    let (ok_sub, sub_out) = run_json_in_dir(
-        &claim_wt,
-        &home,
-        &state,
-        &["--actor", "worker", "submit", "zeta:T001", "--wait"],
-    );
-    assert!(ok_sub, "{sub_out}");
+    let sub_out = Cli::with_state(&claim_wt, &home, &state).json(&[
+        "--actor",
+        "worker",
+        "submit",
+        "zeta:T001",
+        "--wait",
+    ]);
     assert_eq!(sub_out["data"]["status"], "done");
 
-    let (ok_next3, next3) = run_json_in_dir(&repo, &home, &state, &["next"]);
-    assert!(ok_next3, "{next3}");
+    let next3 = cli.json(&["next"]);
     assert_eq!(next3["data"]["task"]["task_id"], "mid:T001");
 }
 
@@ -9985,6 +8669,7 @@ fn gap_new_6_t005_prd_approve_refuses_checks_that_cannot_fail_and_accepts_mixed(
     );
     assert!(ok_init, "init failed: {init_out} / {err_init}");
     let state = PathBuf::from(init_out["data"]["state_dir"].as_str().unwrap());
+    let cli = Cli::with_state(&repo, &home, &state);
 
     let make_prd = |checks: &str| {
         format!(
@@ -10032,90 +8717,29 @@ Verify approval refuses tasks whose checks cannot fail.
         )
     };
 
-    // 1. Only `true` -> `prd approve` refuses naming T002 and leaves PRD unapproved.
-    let only_true = repo.join("only_true.md");
-    fs::write(&only_true, make_prd("- `true`")).unwrap();
-    let (ok_p1, p1) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "only-true",
-            "--file",
-            only_true.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_p1, "{p1}");
-    let (ok_a1, a1) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &["--actor", "lead", "prd", "approve", "--prd", "only-true"],
-    );
-    assert!(!ok_a1, "expected refusal for `true`-only task: {a1}");
-    let msg1 = a1["error"]["detail"].as_str().unwrap_or("");
-    assert!(msg1.contains("T002"), "refusal must name T002: {a1}");
-    let (ok_s1, s1) = run_json_in_dir(&repo, &home, &state, &["prd", "show", "--prd", "only-true"]);
-    assert!(ok_s1, "{s1}");
-    assert_eq!(s1["data"]["lineage"]["status"], "draft");
-
-    // 2. Only `echo ok` -> `prd approve` refuses naming T002 and leaves PRD unapproved.
-    let only_echo = repo.join("only_echo.md");
-    fs::write(&only_echo, make_prd("- `echo ok`")).unwrap();
-    let (ok_p2, p2) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "only-echo",
-            "--file",
-            only_echo.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_p2, "{p2}");
-    let (ok_a2, a2) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &["--actor", "lead", "prd", "approve", "--prd", "only-echo"],
-    );
-    assert!(!ok_a2, "expected refusal for `echo ok`-only task: {a2}");
-    let msg2 = a2["error"]["detail"].as_str().unwrap_or("");
-    assert!(msg2.contains("T002"), "refusal must name T002: {a2}");
-    let (ok_s2, s2) = run_json_in_dir(&repo, &home, &state, &["prd", "show", "--prd", "only-echo"]);
-    assert!(ok_s2, "{s2}");
-    assert_eq!(s2["data"]["lineage"]["status"], "draft");
+    for (id, check) in [("only-true", "true"), ("only-echo", "echo ok")] {
+        let file = repo.join(format!("{id}.md"));
+        fs::write(&file, make_prd(&format!("- `{check}`"))).unwrap();
+        cli.json(&["prd", "parse", "--id", id, "--file", file.to_str().unwrap()]);
+        let refusal = cli.refused(&["--actor", "lead", "prd", "approve", "--prd", id]);
+        let detail = refusal["error"]["detail"].as_str().unwrap();
+        assert!(detail.contains("T002"), "refusal must name T002: {refusal}");
+        let shown = cli.json(&["prd", "show", "--prd", id]);
+        assert_eq!(shown["data"]["lineage"]["status"], "draft");
+    }
 
     // 3. `true` AND a real test command (`cargo test`) -> `prd approve` accepts it!
     let mixed = repo.join("mixed.md");
     fs::write(&mixed, make_prd("- `true`\n- `cargo test`")).unwrap();
-    let (ok_p3, p3) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "mixed",
-            "--file",
-            mixed.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_p3, "{p3}");
-    let (ok_a3, a3) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &["--actor", "lead", "prd", "approve", "--prd", "mixed"],
-    );
-    assert!(ok_a3, "mixed `true` + `cargo test` must be accepted: {a3}");
+    cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "mixed",
+        "--file",
+        mixed.to_str().unwrap(),
+    ]);
+    let a3 = cli.json(&["--actor", "lead", "prd", "approve", "--prd", "mixed"]);
     assert_eq!(a3["data"]["status"], "approved");
 }
 
@@ -10125,6 +8749,7 @@ fn t003_t004_cli_prd_approve_preview_and_plan_revision_apply() {
     let repo = dir.path().join("repo");
     let home = dir.path().join("home");
     let state = dir.path().join("state");
+    let cli = Cli::with_state(&repo, &home, &state);
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&home).unwrap();
     for args in [
@@ -10143,7 +8768,7 @@ fn t003_t004_cli_prd_approve_preview_and_plan_revision_apply() {
         );
     }
 
-    assert!(run_json_in_dir(&repo, &home, &state, &["init", "--name", "Rev Apply CLI"]).0);
+    cli.json(&["init", "--name", "Rev Apply CLI"]);
     let prd_file = repo.join("prd.md");
     let v1_md = "\
 # Project: CLI Rev Apply
@@ -10192,27 +8817,13 @@ Verify CLI approve preview and plan revision apply.
 - `test -f prd.md`
 ";
     fs::write(&prd_file, v1_md).unwrap();
-    let (ok_p1, p1) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &["prd", "parse", "--file", prd_file.to_str().unwrap()],
-    );
-    assert!(ok_p1, "{p1}");
+    let p1 = cli.json(&["prd", "parse", "--file", prd_file.to_str().unwrap()]);
     let rev1_sha = p1["data"]["source_sha256"].as_str().unwrap().to_owned();
-    assert!(run_json_in_dir(&repo, &home, &state, &["prd", "approve"]).0);
-    assert!(run_json_in_dir(&repo, &home, &state, &["plan"]).0);
+    cli.json(&["prd", "approve"]);
+    cli.json(&["plan"]);
 
     // Claim T002 as `worker-cli`.
-    assert!(
-        run_json_in_dir(
-            &repo,
-            &home,
-            &state,
-            &["--actor", "worker-cli", "claim", "T002"]
-        )
-        .0
-    );
+    cli.json(&["--actor", "worker-cli", "claim", "T002"]);
 
     // Revise PRD: change T001 & T002, remove T003, add T004.
     let v2_md = "\
@@ -10262,26 +8873,19 @@ Verify CLI approve preview and plan revision apply.
 - `test -f prd.md`
 ";
     fs::write(&prd_file, v2_md).unwrap();
-    let (ok_p2, p2) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--file",
-            prd_file.to_str().unwrap(),
-            "--base-revision",
-            "1",
-            "--base-digest",
-            &rev1_sha,
-        ],
-    );
-    assert!(ok_p2, "{p2}");
+    cli.json(&[
+        "prd",
+        "parse",
+        "--file",
+        prd_file.to_str().unwrap(),
+        "--base-revision",
+        "1",
+        "--base-digest",
+        &rev1_sha,
+    ]);
 
     // `prd approve` displays the revision effect preview in JSON.
-    let (ok_app2, app2) = run_json_in_dir(&repo, &home, &state, &["prd", "approve"]);
-    assert!(ok_app2, "{app2}");
+    let app2 = cli.json(&["prd", "approve"]);
     assert_eq!(
         app2["data"]["revision_effect"]["added"][0]["task_id"],
         "T004"
@@ -10299,16 +8903,14 @@ Verify CLI approve preview and plan revision apply.
     );
 
     // `plan` applies rev 2 atomically: updates T001, notifies worker-cli for T002, withdraws T003, creates T004.
-    let (ok_plan2, plan2) = run_json_in_dir(&repo, &home, &state, &["plan"]);
-    assert!(ok_plan2, "{plan2}");
+    let plan2 = cli.json(&["plan"]);
     assert_eq!(plan2["data"]["created_count"], 1);
     assert_eq!(plan2["data"]["updated_count"], 1);
     assert_eq!(plan2["data"]["notified_claimed_count"], 1);
     assert_eq!(plan2["data"]["withdrawn_count"], 1);
 
     // Holder's next command (`status`) surfaces the resubmission notice!
-    let (ok_st, st) = run_json_in_dir(&repo, &home, &state, &["--actor", "worker-cli", "status"]);
-    assert!(ok_st, "{st}");
+    let st = cli.json(&["--actor", "worker-cli", "status"]);
     assert!(
         st["data"]["notices"]
             .as_array()
@@ -10319,8 +8921,7 @@ Verify CLI approve preview and plan revision apply.
     );
 
     // Withdrawn T003 cannot be claimed.
-    let (ok_clm3, clm3) = run_json_in_dir(&repo, &home, &state, &["claim", "T003"]);
-    assert!(!ok_clm3, "claiming withdrawn T003 must fail: {clm3}");
+    cli.refused(&["claim", "T003"]);
 }
 
 #[test]
@@ -10329,12 +8930,12 @@ fn gap_plan_3_work_packet_includes_requirements_rationale_and_constraints() {
     let repo = dir.path().join("repo");
     let home = dir.path().join("home");
     let state = dir.path().join("state");
+    let cli = Cli::with_state(&repo, &home, &state);
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&home).unwrap();
     init_disposable_git_repo(&repo, &home);
 
-    let (ok_i, init_val) = run_json_in_dir(&repo, &home, &state, &["init", "--name", "GapPlan3"]);
-    assert!(ok_i, "{init_val}");
+    cli.json(&["init", "--name", "GapPlan3"]);
 
     let prd_md = "\
 # Project: Gap PLAN-3 Packet Context
@@ -10386,20 +8987,11 @@ Ensure work packets carry requirements, rationale, and constraints.
 ";
     let prd_file = repo.join("prd.md");
     fs::write(&prd_file, prd_md).unwrap();
-    let (ok_p, p) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &["prd", "parse", "--file", prd_file.to_str().unwrap()],
-    );
-    assert!(ok_p, "{p}");
-    let (ok_a, a) = run_json_in_dir(&repo, &home, &state, &["prd", "approve"]);
-    assert!(ok_a, "{a}");
-    let (ok_pl, pl) = run_json_in_dir(&repo, &home, &state, &["plan"]);
-    assert!(ok_pl, "{pl}");
+    cli.json(&["prd", "parse", "--file", prd_file.to_str().unwrap()]);
+    cli.json(&["prd", "approve"]);
+    cli.json(&["plan"]);
 
-    let (ok_pkt, pkt) = run_json_in_dir(&repo, &home, &state, &["packet", "T001", "--full"]);
-    assert!(ok_pkt, "{pkt}");
+    let pkt = cli.json(&["packet", "T001", "--full"]);
     let packet = &pkt["data"]["packet"];
     let markdown = pkt["data"]["markdown"].as_str().unwrap_or("");
 
@@ -10429,6 +9021,7 @@ fn gap_plan_13_work_packet_carries_exact_commands_and_prior_review_findings() {
     let repo = dir.path().join("repo");
     let home = dir.path().join("home");
     let state = dir.path().join("state");
+    let cli = Cli::with_state(&repo, &home, &state);
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&home).unwrap();
     init_disposable_git_repo(&repo, &home);
@@ -10436,8 +9029,7 @@ fn gap_plan_13_work_packet_carries_exact_commands_and_prior_review_findings() {
     isolated_git_cmd(&repo, &home, &["add", "README.md"]);
     isolated_git_cmd(&repo, &home, &["commit", "-m", "add readme"]);
 
-    let (ok_i, init_val) = run_json_in_dir(&repo, &home, &state, &["init", "--name", "GapPlan13"]);
-    assert!(ok_i, "{init_val}");
+    cli.json(&["init", "--name", "GapPlan13"]);
 
     let prd_md = "\
 # Project: Gap PLAN-13 Commands And Prior Findings
@@ -10473,27 +9065,13 @@ Carry exact verification commands and prior review rejection findings into work 
 ";
     let prd_file = repo.join("prd.md");
     fs::write(&prd_file, prd_md).unwrap();
-    assert!(
-        run_json_in_dir(
-            &repo,
-            &home,
-            &state,
-            &["prd", "parse", "--file", prd_file.to_str().unwrap()],
-        )
-        .0
-    );
-    assert!(run_json_in_dir(&repo, &home, &state, &["prd", "approve"]).0);
-    assert!(run_json_in_dir(&repo, &home, &state, &["plan"]).0);
+    cli.json(&["prd", "parse", "--file", prd_file.to_str().unwrap()]);
+    cli.json(&["prd", "approve"]);
+    cli.json(&["plan"]);
 
     // Claim, commit code that still fails the verification command, and run `submit --wait`
     // so a real check failure is recorded on the task.
-    let (ok_c, clm) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &["--actor", "worker", "claim", "T001"],
-    );
-    assert!(ok_c, "{clm}");
+    let clm = cli.json(&["--actor", "worker", "claim", "T001"]);
     let wt = PathBuf::from(clm["data"]["worktree_path"].as_str().unwrap());
     fs::write(wt.join("README.md"), "# wrong content\n").unwrap();
     isolated_git_cmd(&wt, &home, &["add", "README.md"]);
@@ -10502,16 +9080,9 @@ Carry exact verification commands and prior review rejection findings into work 
         &home,
         &["commit", "-m", "attempt T001 with failing check"],
     );
-    let (ok_s, _sub) = run_json_in_dir(
-        &wt,
-        &home,
-        &state,
-        &["--actor", "worker", "submit", "T001", "--wait"],
-    );
-    assert!(!ok_s, "failing check must be refused by submit --wait");
+    Cli::with_state(&wt, &home, &state).refused(&["--actor", "worker", "submit", "T001", "--wait"]);
 
-    let (ok_pkt, pkt) = run_json_in_dir(&repo, &home, &state, &["packet", "T001", "--full"]);
-    assert!(ok_pkt, "{pkt}");
+    let pkt = cli.json(&["packet", "T001", "--full"]);
     let packet = &pkt["data"]["packet"];
     let markdown = pkt["data"]["markdown"].as_str().unwrap_or("");
 
@@ -10539,6 +9110,7 @@ fn gap_plan_10_coverage_links_surface_uncovered_criterion_in_prd_show_packet_and
     let repo = dir.path().join("repo");
     let home = dir.path().join("home");
     let state = dir.path().join("state");
+    let cli = Cli::with_state(&repo, &home, &state);
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&home).unwrap();
     init_disposable_git_repo(&repo, &home);
@@ -10546,8 +9118,7 @@ fn gap_plan_10_coverage_links_surface_uncovered_criterion_in_prd_show_packet_and
     isolated_git_cmd(&repo, &home, &["add", "README.md"]);
     isolated_git_cmd(&repo, &home, &["commit", "-m", "init"]);
 
-    let (ok_i, init_val) = run_json_in_dir(&repo, &home, &state, &["init", "--name", "GapPlan10"]);
-    assert!(ok_i, "{init_val}");
+    cli.json(&["init", "--name", "GapPlan10"]);
 
     // 1. PRD with checks covering criteria 1 and 2 of 3 -> prd show, packet, and show/review all display uncovered criterion 3.
     let prd_with_marks = "\
@@ -10586,19 +9157,10 @@ Link verification checks to acceptance criteria via `(covers ...)` annotations.
 ";
     let prd_file = repo.join("prd-marked.md");
     fs::write(&prd_file, prd_with_marks).unwrap();
-    assert!(
-        run_json_in_dir(
-            &repo,
-            &home,
-            &state,
-            &["prd", "parse", "--file", prd_file.to_str().unwrap()],
-        )
-        .0
-    );
+    cli.json(&["prd", "parse", "--file", prd_file.to_str().unwrap()]);
 
     // `prd show` (JSON + text) displays uncovered third criterion.
-    let (ok_show, show_j) = run_json_in_dir(&repo, &home, &state, &["prd", "show"]);
-    assert!(ok_show, "{show_j}");
+    let show_j = cli.json(&["prd", "show"]);
     let cov = &show_j["data"]["coverage"];
     assert_eq!(cov["has_any_coverage_marks"], Value::Bool(true));
     assert_eq!(cov["uncovered_criteria"], Value::from(1));
@@ -10609,17 +9171,15 @@ Link verification checks to acceptance criteria via `(covers ...)` annotations.
     );
 
     // `prd approve` (review/approval) succeeds (advisory only, D001) and surfaces the same uncovered criterion.
-    let (ok_app, app_j) = run_json_in_dir(&repo, &home, &state, &["prd", "approve"]);
-    assert!(ok_app, "{app_j}");
+    let app_j = cli.json(&["prd", "approve"]);
     assert_eq!(
         app_j["data"]["coverage"]["tasks"][0]["uncovered"][0]["index"],
         Value::from(3)
     );
-    assert!(run_json_in_dir(&repo, &home, &state, &["plan"]).0);
+    cli.json(&["plan"]);
 
     // `packet` displays uncovered third criterion.
-    let (ok_pkt, pkt_j) = run_json_in_dir(&repo, &home, &state, &["packet", "T001"]);
-    assert!(ok_pkt, "{pkt_j}");
+    let pkt_j = cli.json(&["packet", "T001"]);
     let pkt_md = pkt_j["data"]["markdown"].as_str().unwrap_or("");
     assert!(
         pkt_md.contains("## Uncovered acceptance criteria")
@@ -10632,8 +9192,7 @@ Link verification checks to acceptance criteria via `(covers ...)` annotations.
     );
 
     // Task `show` (review surface) displays the same uncovered third criterion.
-    let (ok_tshow, tshow_j) = run_json_in_dir(&repo, &home, &state, &["show", "T001"]);
-    assert!(ok_tshow, "{tshow_j}");
+    let tshow_j = cli.json(&["show", "T001"]);
     assert_eq!(
         tshow_j["data"]["uncovered_criteria"][0]["index"],
         Value::from(3)
@@ -10647,23 +9206,16 @@ Link verification checks to acceptance criteria via `(covers ...)` annotations.
     let prd_unmarked = prd_with_marks.replace(" (covers 1, 2)", "");
     let prd_unmarked_file = repo.join("prd-unmarked.md");
     fs::write(&prd_unmarked_file, prd_unmarked).unwrap();
-    let (ok_p2, p2_j) = run_json_in_dir(
-        &repo,
-        &home,
-        &state,
-        &[
-            "prd",
-            "parse",
-            "--id",
-            "unmarked",
-            "--file",
-            prd_unmarked_file.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_p2, "{p2_j}");
+    cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "unmarked",
+        "--file",
+        prd_unmarked_file.to_str().unwrap(),
+    ]);
 
-    let (ok_s2, s2_j) = run_json_in_dir(&repo, &home, &state, &["prd", "show", "--id", "unmarked"]);
-    assert!(ok_s2, "{s2_j}");
+    let s2_j = cli.json(&["prd", "show", "--id", "unmarked"]);
     assert_eq!(
         s2_j["data"]["coverage"]["has_any_coverage_marks"],
         Value::Bool(false)
@@ -10704,6 +9256,7 @@ fn gap_mkt_b_11_prd_show_warns_on_missing_test_file_and_unavailable_program_with
     let repo = dir.path().join("repo");
     let home = dir.path().join("home");
     let state = dir.path().join("state");
+    let cli = Cli::with_state(&repo, &home, &state);
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&home).unwrap();
     init_disposable_git_repo(&repo, &home);
@@ -10721,8 +9274,7 @@ fn gap_mkt_b_11_prd_show_warns_on_missing_test_file_and_unavailable_program_with
     isolated_git_cmd(&repo, &home, &["add", "."]);
     isolated_git_cmd(&repo, &home, &["commit", "-m", "init"]);
 
-    let (ok_i, init_val) = run_json_in_dir(&repo, &home, &state, &["init", "--name", "GapMktB11"]);
-    assert!(ok_i, "{init_val}");
+    cli.json(&["init", "--name", "GapMktB11"]);
 
     let prd_md = "\
 # Project: Gap MKT-B-11 Check Warnings
@@ -10768,18 +9320,9 @@ Warn in prd show when a check names a missing test file or unavailable program.
 ";
     let prd_file = repo.join("prd-r008.md");
     fs::write(&prd_file, prd_md).unwrap();
-    assert!(
-        run_json_in_dir(
-            &repo,
-            &home,
-            &state,
-            &["prd", "parse", "--file", prd_file.to_str().unwrap()],
-        )
-        .0
-    );
+    cli.json(&["prd", "parse", "--file", prd_file.to_str().unwrap()]);
 
-    let (ok_show, show_j) = run_json_in_dir(&repo, &home, &state, &["prd", "show"]);
-    assert!(ok_show, "{show_j}");
+    let show_j = cli.json(&["prd", "show"]);
     let warnings = show_j["data"]["verification_warnings"]
         .as_array()
         .expect("verification_warnings must be an array");
@@ -10863,6 +9406,8 @@ fn t109_closing_marker_refuses_state_mutations_and_keeps_reads_and_author_comman
     // Every state-changing command must fail closed with `closing_review_read_only`.
     let blocked_commands: &[&[&str]] = &[
         &["--json", "--actor", "reviewer", "claim", "T001"],
+        &["--json", "ask", "T001", "Keep this contract?"],
+        &["--json", "answer", "Q-1", "Yes"],
         &[
             "--json",
             "--actor",
@@ -11012,9 +9557,8 @@ fn t109_closing_marker_refuses_state_mutations_and_keeps_reads_and_author_comman
 fn list_waves_groups_parallel_waves_and_stacked_pr_slices() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path();
-    let (ok, _, stdout, stderr) =
-        run_cli_with_env(Some(repo), &[], &["init", "--layout", "local", "--json"]);
-    assert!(ok, "init failed: {stdout} {stderr}");
+    let cli = Cli::new(repo, repo);
+    cli.json(&["init", "--layout", "local"]);
 
     let prd_path = repo.join("prd-waves.md");
     fs::write(
@@ -11089,38 +9633,20 @@ Verify deterministic wave and stacked PR slice grouping.
     )
     .unwrap();
 
-    let (ok, _, stdout, stderr) = run_cli_with_env(
-        Some(repo),
-        &[],
-        &[
-            "--json",
-            "prd",
-            "parse",
-            "--id",
-            "waves-test",
-            "--file",
-            prd_path.to_str().unwrap(),
-        ],
-    );
-    assert!(ok, "prd parse failed: {stdout} {stderr}");
+    cli.json(&[
+        "prd",
+        "parse",
+        "--id",
+        "waves-test",
+        "--file",
+        prd_path.to_str().unwrap(),
+    ]);
 
-    let (ok, _, stdout, stderr) = run_cli_with_env(
-        Some(repo),
-        &[],
-        &["--json", "prd", "approve", "--id", "waves-test", "--force"],
-    );
-    assert!(ok, "prd approve failed: {stdout} {stderr}");
+    cli.json(&["prd", "approve", "--id", "waves-test", "--force"]);
 
-    let (ok, _, stdout, stderr) =
-        run_cli_with_env(Some(repo), &[], &["--json", "plan", "--prd", "waves-test"]);
-    assert!(ok, "plan failed: {stdout} {stderr}");
+    cli.json(&["plan", "--prd", "waves-test"]);
 
-    let (ok, val, stdout, stderr) = run_cli_with_env(
-        Some(repo),
-        &[],
-        &["--json", "list", "--prd", "waves-test", "--waves"],
-    );
-    assert!(ok, "list --waves --json failed: {stdout} {stderr}");
+    let val = cli.json(&["list", "--prd", "waves-test", "--waves"]);
     let data = &val["data"];
     assert_eq!(data["waves_mode"], true);
     assert_eq!(data["open_task_count"], 3);
@@ -11152,68 +9678,35 @@ Verify deterministic wave and stacked PR slice grouping.
 fn t105_cli_ask_answer_status_and_packet_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
-    let (ok, _, stdout, stderr) = run_cli_with_env(
-        Some(repo),
-        &[],
-        &["--json", "init", "--name", "qa-cli", "--layout", "local"],
-    );
-    assert!(ok, "init failed: {stdout} {stderr}");
+    let cli = Cli::new(repo, repo);
+    cli.json(&["init", "--name", "qa-cli", "--layout", "local"]);
 
     // Add two small tasks so `next` can offer other work after task 1 is blocked by `ask`.
-    let (ok, t1_val, stdout, stderr) = run_cli_with_env(
-        Some(repo),
-        &[],
-        &[
-            "--json",
-            "add",
-            "Add auth header",
-            "--check",
-            "cargo test",
-            "--file",
-            "src/auth.rs",
-        ],
-    );
-    assert!(ok, "add t1 failed: {stdout} {stderr}");
+    let t1_val = cli.json(&[
+        "add",
+        "Add auth header",
+        "--check",
+        "cargo test",
+        "--file",
+        "src/auth.rs",
+    ]);
     let t1 = t1_val["data"]["task_id"].as_str().unwrap().to_owned();
 
-    let (ok, t2_val, stdout, stderr) = run_cli_with_env(
-        Some(repo),
-        &[],
-        &[
-            "--json",
-            "add",
-            "Add metrics counter",
-            "--check",
-            "cargo test",
-            "--file",
-            "src/metrics.rs",
-        ],
-    );
-    assert!(ok, "add t2 failed: {stdout} {stderr}");
+    let t2_val = cli.json(&[
+        "add",
+        "Add metrics counter",
+        "--check",
+        "cargo test",
+        "--file",
+        "src/metrics.rs",
+    ]);
     let t2 = t2_val["data"]["task_id"].as_str().unwrap().to_owned();
 
     // Claim t1 as agent:alice.
-    let (ok, _, stdout, stderr) = run_cli_with_env(
-        Some(repo),
-        &[],
-        &["--json", "--actor", "agent:alice", "claim", &t1],
-    );
-    assert!(ok, "claim t1 failed: {stdout} {stderr}");
+    cli.json(&["--actor", "agent:alice", "claim", &t1]);
 
     // 1. Non-holder agent:bob rejected with holder's name.
-    let (ok, err_val, stdout, stderr) = run_cli_with_env(
-        Some(repo),
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "agent:bob",
-            "ask",
-            &t1,
-            "Which header?",
-        ],
-    );
-    assert!(!ok, "non-holder ask should fail: {stdout} {stderr}");
+    let err_val = cli.refused(&["--actor", "agent:bob", "ask", &t1, "Which header?"]);
     assert!(
         err_val["error"]["message"]
             .as_str()
@@ -11223,19 +9716,13 @@ fn t105_cli_ask_answer_status_and_packet_round_trip() {
     );
 
     // 2. Holder asks WITHOUT --assume -> blocks task, releases claim, `next` offers t2.
-    let (ok, ask1_val, stdout, stderr) = run_cli_with_env(
-        Some(repo),
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "agent:alice",
-            "ask",
-            &t1,
-            "Which auth header should requests send?",
-        ],
-    );
-    assert!(ok, "ask without --assume failed: {stdout} {stderr}");
+    let ask1_val = cli.json(&[
+        "--actor",
+        "agent:alice",
+        "ask",
+        &t1,
+        "Which auth header should requests send?",
+    ]);
     let q1 = ask1_val["data"]["question_id"].as_str().unwrap().to_owned();
     assert_eq!(ask1_val["data"]["blocked_task"], true);
     assert!(ask1_val["data"]["released_claim_id"].is_string());
@@ -11246,32 +9733,23 @@ fn t105_cli_ask_answer_status_and_packet_round_trip() {
     assert!(status_text.contains(&q1), "{status_text}");
 
     // `next` offers t2 while t1 is blocked waiting for owner reply.
-    let (ok, next_val, stdout, stderr) = run_cli_with_env(Some(repo), &[], &["--json", "next"]);
-    assert!(ok, "next failed: {stdout} {stderr}");
+    let next_val = cli.json(&["next"]);
     assert_eq!(
         next_val["data"]["task"]["task_id"].as_str(),
         Some(t2.as_str())
     );
 
     // 3. Owner answers Q-1 -> task returns to ready, packet displays question and answer!
-    let (ok, ans1_val, stdout, stderr) = run_cli_with_env(
-        Some(repo),
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "human:owner",
-            "answer",
-            &q1,
-            "Use Authorization bearer token.",
-        ],
-    );
-    assert!(ok, "answer failed: {stdout} {stderr}");
+    let ans1_val = cli.json(&[
+        "--actor",
+        "human:owner",
+        "answer",
+        &q1,
+        "Use Authorization bearer token.",
+    ]);
     assert_eq!(ans1_val["data"]["reopened_to_ready"], true);
 
-    let (ok, pkt_val, stdout, stderr) =
-        run_cli_with_env(Some(repo), &[], &["--json", "packet", &t1]);
-    assert!(ok, "packet failed: {stdout} {stderr}");
+    let pkt_val = cli.json(&["packet", &t1]);
     let pkt_md = pkt_val["data"]["markdown"].as_str().unwrap();
     assert!(pkt_md.contains("## Questions and answers"), "{pkt_md}");
     assert!(
@@ -11284,34 +9762,22 @@ fn t105_cli_ask_answer_status_and_packet_round_trip() {
     );
 
     // 4. Ask WITH --assume on t2 keeps claim open and remains visible in status.
-    let (ok, _, stdout, stderr) = run_cli_with_env(
-        Some(repo),
-        &[],
-        &["--json", "--actor", "agent:bob", "claim", &t2],
-    );
-    assert!(ok, "claim t2 failed: {stdout} {stderr}");
-    let (ok, ask2_val, stdout, stderr) = run_cli_with_env(
-        Some(repo),
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "agent:bob",
-            "ask",
-            &t2,
-            "Export counter as gauge or counter?",
-            "--assume",
-            "Counter",
-        ],
-    );
-    assert!(ok, "ask with --assume failed: {stdout} {stderr}");
+    cli.json(&["--actor", "agent:bob", "claim", &t2]);
+    let ask2_val = cli.json(&[
+        "--actor",
+        "agent:bob",
+        "ask",
+        &t2,
+        "Export counter as gauge or counter?",
+        "--assume",
+        "Counter",
+    ]);
     let q2 = ask2_val["data"]["question_id"].as_str().unwrap().to_owned();
     assert_eq!(ask2_val["data"]["blocked_task"], false);
     assert!(ask2_val["data"]["released_claim_id"].is_null());
 
     // Open question remains visible in status and packet!
-    let (ok, status_val, _, _) = run_cli_with_env(Some(repo), &[], &["--json", "status"]);
-    assert!(ok);
+    let status_val = cli.json(&["status"]);
     assert_eq!(status_val["data"]["open_question_count"], 1);
     assert_eq!(
         status_val["data"]["open_questions"][0]["question_id"].as_str(),
@@ -11366,26 +9832,7 @@ fn t005_status_flushes_deferred_pr_status_after_push_and_skips_in_closing() {
         .unwrap();
     }
 
-    let git_ok = |dir: &Path, args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env("HOME", &home)
-            .env("GIT_AUTHOR_NAME", "Anvil Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.test")
-            .env("GIT_COMMITTER_NAME", "Anvil Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.test")
-            .output()
-            .expect("spawn git");
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
+    let git_ok = |dir: &Path, args: &[&str]| isolated_git_cmd(dir, &home, args);
 
     git_ok(&remote, &["init", "--bare", "-b", "main"]);
     git_ok(&repo, &["init", "-b", "main"]);
@@ -11553,11 +10000,7 @@ fn t002_cli_stats_reports_metrics_and_empty_period_explicitly() {
     let state_dir = dir.path().join("state");
 
     // Initialize workspace via CLI.
-    let (ok, init_val) = run_json(
-        &state_dir,
-        &["init", "--name", "CLI Stats", "--project-id", "cli-stats"],
-    );
-    assert!(ok, "init failed: {init_val}");
+    Cli::state_only(&state_dir).json(&["init", "--name", "CLI Stats", "--project-id", "cli-stats"]);
 
     // Seed a deterministic multi-event timeline directly via Store so timestamps are exact.
     let store = anvil_store::Store::open(&state_dir).unwrap();
@@ -11688,11 +10131,13 @@ fn t002_cli_stats_reports_metrics_and_empty_period_explicitly() {
         .unwrap();
 
     // JSON query covering 2026-12-05: claim->submit = 600s, submit->done = 0s
-    let (ok, stats_val) = run_json(
-        &state_dir,
-        &["stats", "--since", "2026-12-05", "--until", "2026-12-05"],
-    );
-    assert!(ok, "stats failed: {stats_val}");
+    let stats_val = Cli::state_only(&state_dir).json(&[
+        "stats",
+        "--since",
+        "2026-12-05",
+        "--until",
+        "2026-12-05",
+    ]);
     let data = &stats_val["data"];
     assert_eq!(data["empty_period"], false);
     assert_eq!(data["completed_tasks"], 1);
@@ -11735,11 +10180,13 @@ fn t002_cli_stats_reports_metrics_and_empty_period_explicitly() {
     );
 
     // Empty period reports explicitly and emits null medians.
-    let (ok, empty_val) = run_json(
-        &state_dir,
-        &["stats", "--since", "2030-01-01", "--until", "2030-01-31"],
-    );
-    assert!(ok, "empty stats failed: {empty_val}");
+    let empty_val = Cli::state_only(&state_dir).json(&[
+        "stats",
+        "--since",
+        "2030-01-01",
+        "--until",
+        "2030-01-31",
+    ]);
     assert_eq!(empty_val["data"]["empty_period"], true);
     assert!(empty_val["data"]["claim_to_submit_median_secs"].is_null());
     assert!(empty_val["data"]["submit_to_done_median_secs"].is_null());

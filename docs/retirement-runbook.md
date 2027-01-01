@@ -6,17 +6,17 @@ This runbook defines the readiness gates, staged offline payloads, and human app
 
 ## Replacement install channels
 
-All retirement notices point users directly to the Rust `anvil-rs` distribution channels:
+Direct users to the [installation guide](installation.md) for their platform.
 
-- **GitHub Releases (`install.sh` / `install.ps1`):** Checksum-verified native binaries for Linux, macOS, and Windows at [fakoli/anvil-state-rs/releases](https://github.com/fakoli/anvil-state-rs/releases) (see [Installation & harnesses](installation.md)).
-- **Docker** — [Build locally from the Dockerfile](container-deployment.md).
-- **Documentation:** [https://anvilstate.com/](https://anvilstate.com/) and [Getting started](getting-started.md).
+- On macOS and Linux, use `install.sh` to install a checksum-verified native binary from [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases).
+- On Windows, run `anvil-rs` only in a [Linux container built locally](container-deployment.md).
+- See [Getting started](getting-started.md) for first use.
 
 ## Readiness gates (all required before live execution)
 
-Run `python3 scripts/verify_retirement_bundle.py --readiness <private-readiness.json>` offline before requesting owner approval. Live retirement is blocked unless **every** gate passes:
+Run `python3 scripts/verify_retirement_bundle.py` offline to inspect the staged bundle. Record the following evidence privately. After the owner approves the exact payload, rerun the verifier with `--readiness <private-readiness.json>`. Live retirement is blocked unless every gate passes.
 
-1. **Verified Rust install channels:** Verify that `install.sh` and `install.ps1` install checksum-verified native binaries in clean environments.
+1. **Verified Rust install channels.** Set `install_sh` only after verifying a clean, checksum-checked install on both macOS and Linux. Set `linux_container` only after building the reviewed revision as a Linux container on Windows and checking the binary version and Workbench health as described in the [container guide](container-deployment.md).
 2. **Two weeks of clean operation (`>= 14` days):** All active projects run cleanly on `anvil-rs` for at least 14 consecutive days with **zero intervening rollbacks** (`intervening_rollbacks == 0`). Any rollback resets the 14-day clock.
 3. **Preserved backups:** Read-only archive backups of prior static-site deployment manifests and legacy repository state are preserved outside the live host.
 4. **Integrated Hub & site evidence:** The offline verifier confirms commit-bound Hub contention and documentation evidence (`multi_host_hub_tdd.rs` and [Central Hub mode](hub-mode.md)), current CLI/MCP parity (`docs_parity_test.py`), strict site build (`docs_site_test.py`), and refreshed desktop (`1280x800`) and mobile (`390x844`) browser sign-off bound to the exact final site revision.
@@ -45,7 +45,7 @@ Staged artifact: [packaging/retirement/anvil-python-retirement.patch](https://gi
 
 The staged patch updates four files in `fakoli/anvil` before archival:
 
-- `README.md`: prepends a deprecation banner pointing users to `https://github.com/fakoli/anvil-state-rs`, GitHub Releases (`install.sh` / `install.ps1`), the [local Docker build guide](container-deployment.md), and `https://anvilstate.com/`.
+- `README.md`: prepends a deprecation banner pointing users to `https://github.com/fakoli/anvil-state-rs`, `install.sh` for macOS and Linux, the [Linux container guide](container-deployment.md) for Windows, and `https://anvilstate.com/`.
 - `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json`: marks the legacy plugin metadata as `[DEPRECATED]` with the canonical Rust repository URL.
 - `docs/index.md`: prepends a deprecation notice above the legacy landing page pointing visitors to `https://anvilstate.com/` and `https://github.com/fakoli/anvil-state-rs`.
 
@@ -60,7 +60,7 @@ The staged patch updates four files in `fakoli/anvil` before archival:
 Staged artifact: [packaging/retirement/pypi-deprecation-notice.md](https://github.com/fakoli/anvil-state-rs/blob/main/packaging/retirement/pypi-deprecation-notice.md).
 
 - **Preserve existing pinned wheels:** Never delete or yank working historical `anvil-state` releases on PyPI so pinned downstream environments do not break unexpectedly.
-- **Publish deprecation metadata only after owner approval:** If publishing a final deprecation patch release, set the Trove classifier to `Development Status :: 7 - Inactive` and include the replacement install links (`install.sh`, `install.ps1`, the [local Docker build guide](container-deployment.md), and `https://github.com/fakoli/anvil-state-rs`) in the PyPI project description.
+- **Publish deprecation metadata only after owner approval:** If publishing a final deprecation patch release, set the Trove classifier to `Development Status :: 7 - Inactive` and include the replacement install links (`install.sh` for macOS and Linux, the [Linux container guide](container-deployment.md) for Windows, and `https://github.com/fakoli/anvil-state-rs`) in the PyPI project description.
 
 ## Offline verification
 

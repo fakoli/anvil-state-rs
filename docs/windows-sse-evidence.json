@@ -2,8 +2,8 @@
   "schema_version": 1,
   "issue": "https://github.com/fakoli/anvil-state-rs/issues/97",
   "task_id": "v0.6-release-ci-reliability:T009",
-  "qualification_status": "pending_native_windows_ci",
-  "qualifies_windows": false,
+  "qualification_status": "qualified",
+  "qualifies_windows": true,
   "contract": {
     "scan_limit_bytes": 67108864,
     "scan_limits": [
@@ -29,10 +29,12 @@
     "busy_repo_isolation"
   ],
   "native_windows_commands": [
-    "cargo test --locked -p anvil-server --lib snapshot::frontier_tests::windows_last_writer_close_under_and_over_64mib_limits -- --exact --nocapture",
-    "cargo test --locked -p anvil-server --lib frontier_tests",
-    "cargo test --locked -p anvil-server --test server_tdd server_tdd_sse_ -- --nocapture"
+    "cargo test --locked -p anvil-server --lib frontier_tests -- --nocapture --test-threads=1",
+    "cargo test --locked -p anvil-server --test server_tdd server_tdd_sse_ -- --nocapture --test-threads=1"
   ],
+  "capture": "Use WINDOWS_SSE_QUALIFICATION_JSON from loopback for native_windows_execution. Add runner_os, tested_commit, run_id, job_id, first_attempt_failed, frontier_tests_passed (20) and server_tdd_sse_passed (7) from the same native CI job. Include its three WINDOWS_SSE_SCANNER_JSON objects in the native_windows_execution.scanner array.",
+  "timings": "scan_ms measures a fresh public scan separately from loopback frame waits. close_scan_ms measures the scanner with its previous sample retained.",
+  "qualification_check": "python3 tests/windows_sse_evidence_test.py --require-qualified",
   "portable_precheck": {
     "os": "linux",
     "portable_only": true,
@@ -53,7 +55,139 @@
     "windows_64mib_test_passed": true,
     "windows_loopback_sse_test_passed": true,
     "per_scenario_scan_ms_captured": false,
-    "notes": "Native windows-latest CI passed all 33 anvil-server lib tests (including windows_last_writer_close_under_and_over_64mib_limits) and all 7 Windows server_tdd_sse_* tests (including server_tdd_sse_last_writer_close_reopen_truncate_restart_and_busy_isolation) on attempt 1. Per-scenario scan_ms JSON requires a --nocapture Windows run, so qualifies_windows remains false."
+    "notes": "Native windows-latest CI passed all 33 anvil-server lib tests (including windows_last_writer_close_under_and_over_64mib_limits) and all 7 Windows server_tdd_sse_* tests (including server_tdd_sse_last_writer_close_reopen_truncate_restart_and_busy_isolation) on attempt 1. That earlier job did not capture per-scenario scan_ms values. The later native_windows_execution records the complete measurements."
   },
-  "native_windows_execution": null
+  "native_windows_execution": {
+    "os": "windows",
+    "portable_only": false,
+    "scenarios": {
+      "another_page_change": {
+        "blocking_handle_detected": false,
+        "duplicate_frames": 0,
+        "early_frames": 0,
+        "genuine_change_delivered": true,
+        "passed": true,
+        "scan_ms": 12.274500000000002
+      },
+      "busy_repo_isolation": {
+        "blocking_handle_detected": false,
+        "duplicate_frames": 0,
+        "early_frames": 0,
+        "genuine_change_delivered": true,
+        "other_repo_change_delivered": true,
+        "other_repo_stream_opened": true,
+        "passed": true,
+        "scan_ms": 11.618699999999999
+      },
+      "immediate_readonly_reopen": {
+        "blocking_handle_detected": false,
+        "early_frames": 0,
+        "extra_refreshes": 0,
+        "passed": true,
+        "scan_ms": 2.7109
+      },
+      "last_writer_close_under_limits": {
+        "blocking_handle_detected": false,
+        "committed_wal_prefix_bytes": 8272,
+        "early_frames": 0,
+        "extra_refreshes": 0,
+        "index_lost": true,
+        "logical_database_image_bytes": 323584,
+        "next_genuine_change_delivered": true,
+        "passed": true,
+        "repeated_poll_extra_refreshes": 0,
+        "scan_ms": 2.3738
+      },
+      "ordinary_restart": {
+        "blocking_handle_detected": false,
+        "duplicate_frames": 0,
+        "early_frames": 0,
+        "extra_refreshes": 0,
+        "genuine_change_delivered": true,
+        "passed": true,
+        "scan_ms": 11.921100000000001
+      },
+      "ordinary_truncate": {
+        "blocking_handle_detected": false,
+        "early_frames": 0,
+        "extra_refreshes": 0,
+        "passed": true,
+        "scan_ms": 2.9684
+      },
+      "over_64mib_committed_wal": {
+        "blocking_handle_detected": false,
+        "committed_wal_prefix_bytes": 74122952,
+        "early_frames": 0,
+        "extra_refreshes": 1,
+        "index_lost": true,
+        "logical_database_image_bytes": 1376256,
+        "next_genuine_change_delivered": true,
+        "passed": true,
+        "repeated_poll_extra_refreshes": 0,
+        "scan_ms": 6.2695
+      },
+      "over_64mib_logical_db": {
+        "blocking_handle_detected": false,
+        "committed_wal_prefix_bytes": 4152,
+        "early_frames": 0,
+        "extra_refreshes": 1,
+        "index_lost": true,
+        "logical_database_image_bytes": 67502080,
+        "next_genuine_change_delivered": true,
+        "passed": true,
+        "repeated_poll_extra_refreshes": 0,
+        "scan_ms": 2.5863
+      },
+      "reused_creation_time": {
+        "blocking_handle_detected": false,
+        "creation_time_reused": true,
+        "duplicate_frames": 0,
+        "early_frames": 0,
+        "genuine_change_delivered": true,
+        "passed": true,
+        "scan_ms": 12.4489
+      },
+      "subsequent_writer": {
+        "blocking_handle_detected": false,
+        "duplicate_frames": 0,
+        "early_frames": 0,
+        "genuine_change_delivered": true,
+        "passed": true,
+        "scan_ms": 12.2618
+      }
+    },
+    "runner_os": "windows-latest",
+    "tested_commit": "e757e4993bda8f7807e3cb851c888c1f0b2adbf1",
+    "run_id": 53073763019,
+    "job_id": 164347108806,
+    "first_attempt_failed": false,
+    "frontier_tests_passed": 20,
+    "server_tdd_sse_passed": 7,
+    "scanner": [
+      {
+        "close_scan_ms": 10.1171,
+        "committed_wal_prefix_bytes": 4152,
+        "extra_refreshes": 0,
+        "logical_database_image_bytes": 331776,
+        "os": "windows",
+        "scenario": "last_writer_close_under_limits"
+      },
+      {
+        "close_scan_ms": 0.9734999999999999,
+        "committed_wal_prefix_bytes": 4152,
+        "extra_refreshes": 1,
+        "logical_database_image_bytes": 67514368,
+        "os": "windows",
+        "scenario": "over_64mib_logical_db"
+      },
+      {
+        "close_scan_ms": 0.9931,
+        "committed_wal_prefix_bytes": 74122952,
+        "extra_refreshes": 1,
+        "logical_database_image_bytes": 1388544,
+        "os": "windows",
+        "scenario": "over_64mib_committed_wal"
+      }
+    ]
+  }
 }

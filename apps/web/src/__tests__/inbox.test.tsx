@@ -2,29 +2,20 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { AnvilApiClient, ApiV2ClientError } from "../api/client";
-import type { FrontierEventSourceLike } from "../api/useFrontierEvents";
+import type { InboxClosingFindingItemV2, InboxQuestionItemV2 } from "../api/schema.generated";
 import { ReviewInbox } from "../components/ReviewInbox";
+import {
+  jsonResponse,
+  makeCatalog,
+  makeInbox,
+  makeInspection,
+  makeRepository,
+  makeSnapshot,
+  passiveSource,
+} from "./fixtures";
 
 const REPO_A = "111111111111111111111111";
 const REPO_B = "222222222222222222222222";
-
-function jsonResponse(payload: unknown): Response {
-  return new Response(JSON.stringify(payload), {
-    status: 200,
-    headers: { "Content-Type": "application/json" },
-  });
-}
-
-function passiveSource(): FrontierEventSourceLike {
-  return {
-    onopen: null,
-    onmessage: null,
-    onerror: null,
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-    close: vi.fn(),
-  };
-}
 
 describe("ReviewInbox cross-repo navigation", () => {
   it.each([false, true])("opens the correct pending task from the inbox (unplanned=%s)", async (unplanned) => {
@@ -35,38 +26,18 @@ describe("ReviewInbox cross-repo navigation", () => {
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
-          machine: { id: "local", kind: "local", label: "dev" },
+        return jsonResponse(makeCatalog({
           repositories: [
-            {
-              id: REPO_A,
-              label: "repo-a",
-              project_id: "proj-a",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
-            },
-            {
-              id: REPO_B,
-              label: "repo-b",
-              project_id: "proj-b",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
-            },
+            makeRepository({ id: REPO_A, label: "repo-a", project_id: "proj-a" }),
+            makeRepository({ id: REPO_B, label: "repo-b", project_id: "proj-b" }),
           ],
-          workflow: { enabled: true, actor: "operator", reason: null },
           csrf_token: "tok",
-        });
+        }));
       }
       if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
+        return jsonResponse(makeInbox({
           summary: {
             repositories_total: 2,
-            repositories_ok: 1,
             repositories_failed: 1,
             needs_review_count: 1,
             decision_count: 1,
@@ -109,83 +80,49 @@ describe("ReviewInbox cross-repo navigation", () => {
               message: "Path missing on disk",
             },
           ],
-        });
+        }));
       }
       if (url.includes(`/repositories/${REPO_A}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repository: {
-            id: REPO_A,
-            label: "repo-a",
-            project_id: "proj-a",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Alpha", status: "approved" }],
-              features: [],
-              tasks: [],
-            },
-          },
-          task_revisions: {},
-          task_editability: {},
-          workflow: { enabled: true, versions: {}, actions: {} },
-        });
+        return jsonResponse(makeSnapshot({
+          prds: [{ ref: { prd_id: "default" }, title: "Alpha", status: "approved" }],
+        }, {
+          repository: makeRepository({ id: REPO_A, label: "repo-a", project_id: "proj-a" }),
+        }));
       }
       if (url.includes(`/repositories/${REPO_B}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repository: {
-            id: REPO_B,
-            label: "repo-b",
-            project_id: "proj-b",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [
-                { ref: { prd_id: "default" }, title: "Default", status: "approved" },
-                { ref: { prd_id: "mobile" }, title: "Mobile App", status: "reviewed" },
-              ],
-              features: [],
-              tasks: [
-                {
-                  id: storedId, ref: { prd_id: owner, task_id: "T010" },
-                  unplanned,
-                  local_id: "T010",
-                  prd_ref: { prd_id: owner },
-                  title: "Verify menu bar notification",
-                  status: "needs_review",
-                  priority: "high",
-                  dependency_refs: [],
-                  acceptance_criteria: [],
-                },
-              ],
+        return jsonResponse(makeSnapshot({
+          prds: [
+            { ref: { prd_id: "default" }, title: "Default", status: "approved" },
+            { ref: { prd_id: "mobile" }, title: "Mobile App", status: "reviewed" },
+          ],
+          tasks: [
+            {
+              id: storedId, ref: { prd_id: owner, task_id: "T010" },
+              unplanned,
+              local_id: "T010",
+              prd_ref: { prd_id: owner },
+              title: "Verify menu bar notification",
+              status: "needs_review",
+              priority: "high",
+              dependency_refs: [],
+              acceptance_criteria: [],
             },
-          },
+          ],
+        }, {
+          repository: makeRepository({ id: REPO_B, label: "repo-b", project_id: "proj-b" }),
           task_revisions: { [key]: 3 },
-          task_editability: {},
           workflow: {
             enabled: true,
             versions: { [key]: "a".repeat(64) },
             actions: { [key]: [approve] },
           },
-        });
+        }));
       }
       if (url.endsWith(`/repositories/${REPO_B}/tasks/${owner}/T010/preview`)) {
         return jsonResponse({ preview_id: "p".repeat(43), title: `Approve ${storedId}`, details: [] });
       }
       if (url.includes(`/repositories/${REPO_B}/tasks/${owner}/T010/inspection`)) {
-        return jsonResponse({
-          api_version: "2.0",
+        return jsonResponse(makeInspection({
           repository_id: REPO_B,
           prd_id: owner,
           task_id: "T010",
@@ -201,13 +138,8 @@ describe("ReviewInbox cross-repo navigation", () => {
             description: "Delivered menu bar hook.",
           },
           actions: [approve],
-          execution: {},
-          evidence: null,
-          attempt_view: {},
-          evidence_preflight: {},
-          reviews: [],
           git_diff: { available: true, files_changed_count: 2 },
-        });
+        }));
       }
       if (url.includes(`/repositories/${REPO_B}/prds/mobile`)) {
         return jsonResponse({
@@ -252,27 +184,16 @@ describe("ReviewInbox cross-repo navigation", () => {
     // Jump via decision item -> opens PRD editor view directly
     fireEvent.click(screen.getByRole("button", { name: /Review Inbox/i }));
     fireEvent.click(await screen.findByRole("button", { name: /Pick packaging signed team/ }));
-    await waitFor(() => {
-      expect(screen.getByText(/# Mobile PRD/)).toBeTruthy();
-    });
+    expect(await screen.findByText(/# Mobile PRD/)).toBeTruthy();
   });
 
   it("gap_chk_21_workbench_shows_open_notices_once_blocked_reasons_with_next_step_and_zero_notices_on_clean_task", () => {
     const onOpenTask = vi.fn();
     const { rerender } = render(
       <ReviewInbox
-        inbox={{
-          api_version: "2.0",
+        inbox={makeInbox({
           observed_at: "2026-12-13T12:00:00Z",
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 1,
-            blocked_count: 1,
-            notice_count: 1,
-            decision_count: 0,
-          },
+          summary: { needs_review_count: 1, blocked_count: 1, notice_count: 1 },
           notices: [
             {
               repository_id: REPO_A,
@@ -339,9 +260,7 @@ describe("ReviewInbox cross-repo navigation", () => {
               actions: [],
             },
           ],
-          decisions: [],
-          repository_errors: [],
-        }}
+        })}
         onRefresh={vi.fn()}
         onOpenTask={onOpenTask}
         onOpenDecision={vi.fn()}
@@ -366,18 +285,9 @@ describe("ReviewInbox cross-repo navigation", () => {
     // Ordinary clean inbox reports zero open notices and zero blocked tasks.
     rerender(
       <ReviewInbox
-        inbox={{
-          api_version: "2.0",
+        inbox={makeInbox({
           observed_at: "2026-12-13T12:05:00Z",
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 1,
-            blocked_count: 0,
-            notice_count: 0,
-            decision_count: 0,
-          },
+          summary: { needs_review_count: 1, blocked_count: 0, notice_count: 0 },
           notices: [],
           tasks: [
             {
@@ -399,9 +309,7 @@ describe("ReviewInbox cross-repo navigation", () => {
               actions: [],
             },
           ],
-          decisions: [],
-          repository_errors: [],
-        }}
+        })}
         onRefresh={vi.fn()}
         onOpenTask={vi.fn()}
         onOpenDecision={vi.fn()}
@@ -443,19 +351,9 @@ describe("ReviewInbox cross-repo navigation", () => {
     const onOpenTask = vi.fn();
     render(
       <ReviewInbox
-        inbox={{
-          api_version: "2.0",
+        inbox={makeInbox({
           observed_at: "2026-12-14T00:00:00Z",
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            blocked_count: 1,
-            labelled_count: 1,
-            notice_count: 0,
-            decision_count: 0,
-          },
+          summary: { blocked_count: 1, labelled_count: 1, notice_count: 0 },
           notices: [],
           tasks: [
             {
@@ -501,9 +399,7 @@ describe("ReviewInbox cross-repo navigation", () => {
               actions: [{ id: "dismiss_label", label: "Dismiss label", column: "active", requires_reason: false }],
             },
           ],
-          decisions: [],
-          repository_errors: [],
-        }}
+        })}
         onRefresh={vi.fn()}
         onOpenTask={onOpenTask}
         onOpenDecision={vi.fn()}
@@ -521,18 +417,13 @@ describe("ReviewInbox cross-repo navigation", () => {
   it("f001_renders_labelled_needs_review_task_consistently_with_last_failing_output", () => {
     render(
       <ReviewInbox
-        inbox={{
-          api_version: "2.0",
+        inbox={makeInbox({
           observed_at: "2026-12-14T06:15:00Z",
           summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
             needs_review_count: 1,
             blocked_count: 0,
             labelled_count: 1,
             notice_count: 0,
-            decision_count: 0,
           },
           notices: [],
           tasks: [
@@ -561,9 +452,7 @@ describe("ReviewInbox cross-repo navigation", () => {
               ],
             },
           ],
-          decisions: [],
-          repository_errors: [],
-        }}
+        })}
         onRefresh={vi.fn()}
         onOpenTask={vi.fn()}
         onOpenDecision={vi.fn()}
@@ -580,63 +469,54 @@ describe("ReviewInbox cross-repo navigation", () => {
   it("t006_closing_findings_inbox_enforces_reason_handles_fix_it_and_stale_409", async () => {
     const onOpenTask = vi.fn();
     const onDecide = vi.fn();
-    const { ApiV2ClientError } = await import("../api/client");
 
-    const inboxData = {
-      api_version: "2.0" as const,
+    const findings: InboxClosingFindingItemV2[] = [
+      {
+        repository_id: REPO_A,
+        repository_label: "repo-a",
+        project_id: "proj-a",
+        prd_id: "PRD-default",
+        review_id: "CR-101",
+        finding_id: "F001",
+        kind: "high_impact_out_of_plan",
+        title: "Unbuffered crash loses saved state",
+        user_impact: "Restarting immediately after save drops the last write.",
+        test_command: "cargo test --locked crash_durability",
+        output_extract: "assertion failed: recovered_events == 1",
+        test_commit_ref: "refs/anvil/closing/CR-101/F001",
+        linked_task_id: null,
+        disputed_reason: null,
+        recorded_at: "2026-12-16T00:05:00Z",
+      },
+      {
+        repository_id: REPO_A,
+        repository_label: "repo-a",
+        project_id: "proj-a",
+        prd_id: "PRD-default",
+        review_id: "CR-101",
+        finding_id: "F002",
+        kind: "disputed_by_agent",
+        title: "Disputed pagination boundary",
+        user_impact: "Empty page returned when cursor hits end.",
+        test_command: "cargo test --locked pagination_edge",
+        output_extract: "expected 0 items, got error",
+        test_commit_ref: null,
+        linked_task_id: "T9001",
+        disputed_reason: "Test checks legacy v1 cursor format.",
+        recorded_at: "2026-12-16T00:06:00Z",
+      },
+    ];
+    const inboxData = makeInbox({
       observed_at: "2026-12-16T00:10:00Z",
       summary: {
-        repositories_total: 1,
-        repositories_ok: 1,
-        repositories_failed: 0,
-        needs_review_count: 0,
         blocked_count: 0,
         labelled_count: 0,
         notice_count: 0,
-        decision_count: 0,
         closing_finding_count: 2,
       },
       notices: [],
-      tasks: [],
-      decisions: [],
-      closing_findings: [
-        {
-          repository_id: REPO_A,
-          repository_label: "repo-a",
-          project_id: "proj-a",
-          prd_id: "PRD-default",
-          review_id: "CR-101",
-          finding_id: "F001",
-          kind: "high_impact_out_of_plan" as const,
-          title: "Unbuffered crash loses saved state",
-          user_impact: "Restarting immediately after save drops the last write.",
-          test_command: "cargo test --locked crash_durability",
-          output_extract: "assertion failed: recovered_events == 1",
-          test_commit_ref: "refs/anvil/closing/CR-101/F001",
-          linked_task_id: null,
-          disputed_reason: null,
-          recorded_at: "2026-12-16T00:05:00Z",
-        },
-        {
-          repository_id: REPO_A,
-          repository_label: "repo-a",
-          project_id: "proj-a",
-          prd_id: "PRD-default",
-          review_id: "CR-101",
-          finding_id: "F002",
-          kind: "disputed_by_agent" as const,
-          title: "Disputed pagination boundary",
-          user_impact: "Empty page returned when cursor hits end.",
-          test_command: "cargo test --locked pagination_edge",
-          output_extract: "expected 0 items, got error",
-          test_commit_ref: null,
-          linked_task_id: "T9001",
-          disputed_reason: "Test checks legacy v1 cursor format.",
-          recorded_at: "2026-12-16T00:06:00Z",
-        },
-      ],
-      repository_errors: [],
-    };
+      closing_findings: findings,
+    });
 
     const { rerender } = render(
       <ReviewInbox
@@ -689,7 +569,7 @@ describe("ReviewInbox cross-repo navigation", () => {
 
     await waitFor(() => {
       expect(onDecide).toHaveBeenCalledWith(
-        inboxData.closing_findings[0],
+        findings[0],
         "fix_it",
         "Protect durability before release.",
       );
@@ -703,7 +583,7 @@ describe("ReviewInbox cross-repo navigation", () => {
       <ReviewInbox
         inbox={{
           ...inboxData,
-          closing_findings: [inboxData.closing_findings[1]!],
+          closing_findings: [findings[1]!],
           summary: { ...inboxData.summary, closing_finding_count: 1 },
         }}
         onRefresh={vi.fn()}
@@ -745,18 +625,37 @@ describe("ReviewInbox cross-repo navigation", () => {
 
   it("t004_open_questions_render_first_support_agree_disagree_and_preserve_on_error", async () => {
     const onAnswer = vi.fn();
-    const inboxData = {
-      api_version: "2.0" as const,
-      observed_at: "2026-12-20T20:00:00Z",
-      summary: {
-        repositories_total: 1,
-        repositories_ok: 1,
-        repositories_failed: 0,
-        needs_review_count: 0,
-        decision_count: 0,
-        blocked_count: 1,
-        question_count: 2,
+    const questions: InboxQuestionItemV2[] = [
+      {
+        repository_id: REPO_A,
+        repository_label: "repo-a",
+        project_id: "proj-a",
+        prd_id: "v0.6-daily-use",
+        task_id: "v0.6-daily-use:T004",
+        question_id: "Q-1",
+        asked_by: "lane-s6-web",
+        asked_at: "2026-12-20T18:00:00Z",
+        question: "Should open questions render first?",
+        assumption: "Yes, show questions first.",
+        blocked_task: false,
       },
+      {
+        repository_id: REPO_A,
+        repository_label: "repo-a",
+        project_id: "proj-a",
+        prd_id: "v0.6-daily-use",
+        task_id: "v0.6-daily-use:T005",
+        question_id: "Q-2",
+        asked_by: "lane-s6-web",
+        asked_at: "2026-12-20T19:45:00Z",
+        question: "Which default timeout should apply?",
+        assumption: null,
+        blocked_task: true,
+      },
+    ];
+    const inboxData = makeInbox({
+      observed_at: "2026-12-20T20:00:00Z",
+      summary: { blocked_count: 1, question_count: 2 },
       tasks: [
         {
           repository_id: REPO_A,
@@ -776,38 +675,9 @@ describe("ReviewInbox cross-repo navigation", () => {
           actions: [],
         },
       ],
-      decisions: [],
       notices: [],
-      questions: [
-        {
-          repository_id: REPO_A,
-          repository_label: "repo-a",
-          project_id: "proj-a",
-          prd_id: "v0.6-daily-use",
-          task_id: "v0.6-daily-use:T004",
-          question_id: "Q-1",
-          asked_by: "lane-s6-web",
-          asked_at: "2026-12-20T18:00:00Z",
-          question: "Should open questions render first?",
-          assumption: "Yes, show questions first.",
-          blocked_task: false,
-        },
-        {
-          repository_id: REPO_A,
-          repository_label: "repo-a",
-          project_id: "proj-a",
-          prd_id: "v0.6-daily-use",
-          task_id: "v0.6-daily-use:T005",
-          question_id: "Q-2",
-          asked_by: "lane-s6-web",
-          asked_at: "2026-12-20T19:45:00Z",
-          question: "Which default timeout should apply?",
-          assumption: null,
-          blocked_task: true,
-        },
-      ],
-      repository_errors: [],
-    };
+      questions,
+    });
 
     const { rerender } = render(
       <ReviewInbox
@@ -855,7 +725,7 @@ describe("ReviewInbox cross-repo navigation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Agree" }));
     await waitFor(() => {
       expect(onAnswer).toHaveBeenLastCalledWith(
-        inboxData.questions[0],
+        questions[0],
         "agree",
         "Yes, show questions first.",
       );
@@ -881,7 +751,7 @@ describe("ReviewInbox cross-repo navigation", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
     await waitFor(() => {
-      expect(onAnswer).toHaveBeenLastCalledWith(inboxData.questions[1], "agree", "30 seconds.");
+      expect(onAnswer).toHaveBeenLastCalledWith(questions[1], "agree", "30 seconds.");
       expect(screen.queryByText("Which default timeout should apply?")).toBeNull();
       expect(screen.getByText("Task reopened to ready.")).toBeTruthy();
     });
@@ -893,7 +763,7 @@ describe("ReviewInbox cross-repo navigation", () => {
           ...inboxData,
           questions: [
             {
-              ...inboxData.questions[0]!,
+              ...questions[0]!,
               question_id: "Q-3",
             },
           ],

@@ -1,18 +1,19 @@
 import type { MergeCheckResponseV2 } from "../api/schema.generated";
 
+export type MergeCheckState =
+  | { status: "loading" }
+  | { status: "success"; result: MergeCheckResponseV2 }
+  | { status: "error"; error: string };
+
 export interface MergeCheckPanelProps {
-  result: MergeCheckResponseV2 | null;
-  loading?: boolean;
-  error?: string | null;
+  check?: MergeCheckState;
   onRunCheck?: () => void;
 }
 
-export function MergeCheckPanel({
-  result,
-  loading = false,
-  error = null,
-  onRunCheck,
-}: MergeCheckPanelProps) {
+export function MergeCheckPanel({ check, onRunCheck }: MergeCheckPanelProps) {
+  const loading = check?.status === "loading";
+  const result = check?.status === "success" ? check.result : null;
+  const error = check?.status === "error" ? check.error : null;
   const conflicts = result?.siblings?.conflicts ?? [];
   const sharedSurfaces = result?.siblings?.shared_surfaces ?? [];
   const skipped = result?.siblings?.skipped ?? [];

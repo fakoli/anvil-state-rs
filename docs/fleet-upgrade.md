@@ -1,103 +1,65 @@
-# Fleet Upgrade Runbook
+# Fleet upgrade runbook
 
-Use `scripts/upgrade_fleet.py` to roll out a pinned GitHub Release of `anvil-rs` across Linux (`systemd`), macOS (`launchd`), and Windows (`schtasks`) hosts. The helper is stdlib-only, defaults to `--dry-run`, verifies SHA-256 archive checksums through `install.sh` and `install.ps1`, restarts managed `anvil-web` services, and checks `http://127.0.0.1:<port>/api/v2/healthz` after each restart.
+Use `scripts/upgrade_fleet.py` to install a pinned `anvil-rs` release on Linux or macOS. On Windows, [build and run a Linux container](container-deployment.md) and keep that host out of the native fleet manifest. The helper rejects unsupported hosts before applying any upgrades.
 
-## Prerequisites
+## Prepare the fleet
 
-- An explicit release tag matching `vX.Y.Z` (for example `v0.2.0`) already published on GitHub Releases with `SHA256SUMS.txt`.
-- Non-interactive SSH access for remote hosts (or `"transport": "local"` for the current host).
-- Managed `anvil-web` service definitions installed per [docs/web-setup.md](web-setup.md).
+Choose a published tag such as `v0.2.0` with a `SHA256SUMS.txt` file. Each target needs `curl`, `tar` and either `sha256sum` or `shasum`. Configure non-interactive SSH for remote hosts and [set up the web service](web-setup.md) on each host that runs the Workbench.
 
-## Fleet Manifest Format
-
-Keep your real host inventory outside Git (for example in an untracked local file or private operator repository). Use synthetic domains (`example.test`) and loopback `127.0.0.1` in shared templates:
+Keep your real inventory outside Git. This sample `fleet.json` uses the default service names, install directory (`$HOME/.local/bin`) and health port (`8780`).
 
 ```json
 {
   "schema_version": 1,
-  "repo": "fakoli/anvil-state-rs",
   "hosts": [
     {
       "name": "linux-node-01",
       "os": "linux",
-      "service_manager": "systemd",
-      "transport": "ssh",
-      "ssh_host": "operator@linux-node-01.example.test",
-      "install_dir": "$HOME/.local/bin",
-      "service_name": "anvil-web.service",
-      "healthz_port": 8780
+      "ssh_host": "operator@linux-node-01.example.test"
     },
     {
       "name": "macos-node-01",
       "os": "macos",
-      "service_manager": "launchd",
-      "transport": "ssh",
-      "ssh_host": "operator@macos-node-01.example.test",
-      "install_dir": "$HOME/.local/bin",
-      "service_name": "dev.anvil.web",
-      "healthz_port": 8780
-    },
-    {
-      "name": "windows-node-01",
-      "os": "windows",
-      "service_manager": "schtasks",
-      "transport": "ssh",
-      "ssh_host": "operator@windows-node-01.example.test",
-      "install_dir": "%USERPROFILE%\\.local\\bin",
-      "service_name": "\\Anvil\\AnvilWebWorkbench",
-      "healthz_port": 8780
+      "ssh_host": "operator@macos-node-01.example.test"
     }
   ]
 }
 ```
 
-Set `"skip_restart": true` on CLI-only hosts that do not run `anvil-web` (this also skips `/api/v2/healthz` by default unless `"skip_healthcheck": false` is explicitly set).
+| OS | Service manager | Default service |
+| --- | --- | --- |
+| `linux` | `systemd` (user unit) | `anvil-web.service` |
+| `macos` | `launchd` | `dev.anvil.web` |
 
-## Dry-Run First (Default)
+Set `"transport": "local"` in place of `ssh_host` for the current machine. Override `install_dir`, `service_name` or `healthz_port` per host if needed. On CLI-only hosts, `"skip_restart": true` also skips the health check unless you set `"skip_healthcheck": false`.
 
-Always inspect the exact per-host install, restart, and healthcheck commands before executing mutations:
+## Preview and apply
+
+Inspect the install, restart and health check commands. The default `--dry-run` makes no changes. Add `--json` for machine-readable output.
 
 ```bash
 python3 scripts/upgrade_fleet.py --manifest fleet.json --version v0.2.0 --dry-run
 ```
 
-For machine-readable output:
-
-```bash
-python3 scripts/upgrade_fleet.py --manifest fleet.json --version v0.2.0 --dry-run --json
-```
-
-Target a single host first as a canary with `--host`:
+Try one host first. The helper requires a pinned tag and rejects `latest`. Each host runs `install.sh`, which checks the release archive against `SHA256SUMS.txt` before replacing the binary.
 
 ```bash
 python3 scripts/upgrade_fleet.py --manifest fleet.json --version v0.2.0 --host linux-node-01 --apply
 ```
 
-Once the canary passes `/api/v2/healthz`, roll out to the full manifest:
+After the service restarts, the helper checks `http://127.0.0.1:8780/api/v2/healthz` on that host. Only `127.0.0.1` is allowed. Once the check passes, upgrade the fleet.
 
 ```bash
 python3 scripts/upgrade_fleet.py --manifest fleet.json --version v0.2.0 --apply
 ```
 
-## Per-Platform Operations
+A failed step stops work on that host. The helper continues with other hosts and exits with a failure if any host failed.
 
-| Platform | Installer | Service Restart | Health Check |
-| --- | --- | --- | --- |
-| Linux (`systemd --user`) | `install.sh --version <tag>` (`SHA256SUMS.txt` verified) | `systemctl --user daemon-reload && systemctl --user restart anvil-web.service` | `curl -fsS --max-time 5 http://127.0.0.1:8780/api/v2/healthz` |
-| macOS (`launchd`) | `install.sh --version <tag>` (`SHA256SUMS.txt` verified) | `launchctl kickstart -k "gui/$(id -u)/dev.anvil.web"` | `curl -fsS --max-time 5 http://127.0.0.1:8780/api/v2/healthz` |
-| Windows (`schtasks`) | `install.ps1 -Version <tag>` (`Get-FileHash` verified) | `schtasks /End /TN "\Anvil\AnvilWebWorkbench"` then `schtasks /Run /TN "\Anvil\AnvilWebWorkbench"` | `Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8780/api/v2/healthz` |
-
-## Safety Guardrails
-
-- **Checksum-verified only:** Every binary download passes through `install.sh` or `install.ps1` and fails closed if `SHA256SUMS.txt` is missing or mismatched.
-- **Strict version tags:** `--version` must match `vX.Y.Z` (unpinned `latest`, path traversal, and shell metacharacters are rejected).
-- **Loopback health checks:** `healthz_host` must be `127.0.0.1` (loopback hostname aliases and non-loopback targets are rejected).
-- **Zero private defaults:** The helper carries no hardcoded operator hostnames, tailnet domains, or personal paths.
-
-## Offline Verification
+## Offline verification
 
 ```bash
 python3 -m unittest discover -s tests -p upgrade_fleet_test.py
 python3 -m unittest discover -s tests -p install_scripts_test.py
+python3 -m unittest discover -s tests -p install_smoke_test.py
 python3 -m unittest discover -s tests -p release_runs_test.py
 ```

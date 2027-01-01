@@ -1,11 +1,13 @@
 //! Redacted Bearer API-key secret wrapper and restricted-permission key-file loader (`R005`, `R011`).
 
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::RemoteError;
+use anvil_core::ConfigLayer;
 
 /// Environment variable for operator-configured Hub server origin URL.
 pub const HUB_SERVER_ENV: &str = "ANVIL_RS_SERVER";
@@ -23,7 +25,8 @@ pub const DEFAULT_MAX_API_KEY_FILE_BYTES: usize = 4096;
 /// literal credentials never leak into logs, error envelopes, or panic output.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HubApiKey {
-    secret: String,
+    // Only operator resolution can select a keyless client. The transport limits it to loopback.
+    secret: Option<String>,
 }
 
 impl fmt::Debug for HubApiKey {
@@ -51,7 +54,56 @@ impl HubApiKey {
                 reason: "Hub API key must contain only visible ASCII characters without whitespace or control characters.".to_owned(),
             });
         }
-        Ok(Self { secret: raw })
+        Ok(Self { secret: Some(raw) })
+    }
+
+    /// Resolve CLI and stdio credentials in the same order, using operator settings only.
+    /// A configured but unreadable credential is always an error.
+    pub fn from_operator(
+        key_file: Option<&Path>,
+        config: &ConfigLayer,
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, RemoteError> {
+        if let Some(path) = key_file {
+            return Self::from_file(path);
+        }
+        if let Some(path) = lookup(HUB_API_KEY_FILE_ENV).filter(|value| !value.is_empty()) {
+            return Self::from_file(Path::new(&path));
+        }
+        let default_key = lookup(HUB_API_KEY_ENV);
+        if let Some(value) = default_key.as_deref()
+            && !value.to_string_lossy().trim().is_empty()
+        {
+            return Self::new(value.to_string_lossy().trim());
+        }
+        if let Some(configured) = &config.api_key_file {
+            let path = configured.trim();
+            if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"))
+                && let Some(home) = lookup("HOME")
+                    .or_else(|| lookup("USERPROFILE"))
+                    .filter(|v| !v.is_empty())
+            {
+                return Self::from_file(&PathBuf::from(home).join(rest));
+            }
+            return Self::from_file(Path::new(path));
+        }
+        if let Some(name) = config.api_key_env.as_deref().map(str::trim) {
+            let value = lookup(name).filter(|v| !v.is_empty()).ok_or_else(|| {
+                RemoteError::HubAuthFailed {
+                    status: 401,
+                    message: format!(
+                        "Central Hub API key environment variable '{name}' is not set or empty."
+                    ),
+                }
+            })?;
+            return Self::new(value.to_string_lossy().trim());
+        }
+        if default_key.is_some() {
+            return Err(RemoteError::InvalidApiKey {
+                reason: "The configured Hub credential is empty.".to_owned(),
+            });
+        }
+        Ok(Self { secret: None })
     }
 
     /// Read and validate a Hub Bearer API key from a restricted regular file.
@@ -182,7 +234,7 @@ impl HubApiKey {
 
     /// Borrow the raw secret token strictly for constructing an `Authorization: Bearer` header
     /// or scrubbing leaked tokens from diagnostic messages.
-    pub(crate) fn as_secret(&self) -> &str {
-        &self.secret
+    pub(crate) fn as_secret(&self) -> Option<&str> {
+        self.secret.as_deref()
     }
 }

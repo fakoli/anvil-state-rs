@@ -8,7 +8,6 @@
     "repository": "https://github.com/fakoli/anvil-state-rs",
     "releases": "https://github.com/fakoli/anvil-state-rs/releases",
     "install_sh": "https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh",
-    "install_ps1": "https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1",
     "site_url": "https://anvilstate.com/",
     "entry_page": "getting-started/",
     "container_build_guide": "https://github.com/fakoli/anvil-state-rs/blob/main/docs/container-deployment.md"
@@ -18,7 +17,7 @@
       "path": "docs/retirement-runbook.md",
       "target": "anvil-state-rs",
       "purpose": "Operator readiness gates and human-gated retirement runbook",
-      "sha256": "da9ebc2750cc97093c6577b67349f21f7d6ff1e9123a653c29f8903eba8872aa"
+      "sha256": "de195efa89b636ad7ad7ff43fd69e58a6bdc2e76940887f4f0723b6c05276d4c"
     },
     {
       "path": "packaging/retirement/ai-infra-anvilstate-cutover.patch",
@@ -30,13 +29,13 @@
       "path": "packaging/retirement/anvil-python-retirement.patch",
       "target": "fakoli/anvil",
       "purpose": "Staged deprecation diff (README.md, .claude-plugin/, docs/index.md)",
-      "sha256": "156a00d945105c90baf39a947b56f5ea51e3ce51dab11ebfd4223f246900280c"
+      "sha256": "01cf569c00a068275ef85f2d8d76889977391e87aeefe947797df26e0653fe3e"
     },
     {
       "path": "packaging/retirement/pypi-deprecation-notice.md",
       "target": "PyPI:anvil-state",
       "purpose": "Human-gated PyPI deprecation instructions preserving pinned wheels",
-      "sha256": "5ac0952458395c204ad8b7d93875dced13aa82a015ecc43849cc234535a16723"
+      "sha256": "c0142b59f7b69c7f0d6e94e7cec6e77398298dbbfcd848b01a9de64595d2254c"
     }
   ],
   "evidence_bindings": {
@@ -46,7 +45,7 @@
     "cli_mcp_parity_test": "tests/docs_parity_test.py",
     "site_build_test": "tests/docs_site_test.py",
     "browser_signoff": {
-      "site_tree_sha256": "24094098149b01628da0cadca35acf81380171f9fcd0d7040a7c2870ef892b3f",
+      "site_tree_sha256": "78e14e77a529c3c8fd4815839c6221dbd87f7242cbb031f2bba44bfbc7fea75c",
       "viewports": [
         "1280x800",
         "390x844"
@@ -55,13 +54,13 @@
       "failures": 0,
       "broken_images": 0,
       "horizontal_overflow_px": 0,
-      "verified_at": "2026-12-29T23:45:23Z"
+      "verified_at": "2027-01-01T05:38:17Z"
     }
   },
   "readiness_gate_template": {
     "verified_rust_install_channels": {
       "install_sh": false,
-      "install_ps1": false
+      "linux_container": false
     },
     "clean_operation_days": 0,
     "intervening_rollbacks": 0,

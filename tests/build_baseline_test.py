@@ -1,18 +1,18 @@
 """Offline regression checks against the public T001 measurement set."""
-import runpy
-from types import SimpleNamespace
 import json
 from pathlib import Path
+import sys
 import unittest
 
 BASE = Path(__file__).resolve().parents[1] / "benchmarks" / "build_verification"
-baseline = SimpleNamespace(**runpy.run_path(str(BASE / "run.py")))
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(BASE))
+import run as baseline
 
 
 class BaselineTests(unittest.TestCase):
     def setUp(self):
-        self.document = json.loads((BASE / "baseline.json").read_text(),
-                                   object_pairs_hook=baseline.unique_fields)
+        self.document = baseline.read_json(BASE / "baseline.json")
         self.local = self.document["evidence"]["local"]
         self.jobs = self.document["evidence"]["jobs"]
         self.linux = next(job for job in self.jobs if job["platform"] == "linux")

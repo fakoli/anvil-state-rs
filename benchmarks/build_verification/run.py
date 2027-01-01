@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -26,6 +27,7 @@ LOCAL_IDS = [f"{i}-{state}" for i in range(1, SAMPLES + 1) for state in STATES]
 PLATFORMS = ("linux", "macos", "windows")
 # Independent pin for the reviewed source records. Do not trust an ID supplied by a report.
 BASELINE_ID = "sha256:48cb6329c237cb3f81500755766e004ca360bc3ba59e11404c7253dd656cfb5e"
+ROLLBACK_ID = "7d464a8daf233a5a30249e47fd302d480843b11c683ecce1e88c72b52cbc3975"
 
 
 def sha(data):
@@ -303,6 +305,11 @@ def summarize(local, jobs):
     }
 
 
+def verify_rollback(rollback):
+    if fingerprint(rollback) != ROLLBACK_ID:
+        raise ValueError("Missing or unrecognized rollback evidence")
+
+
 def verify(document):
     """Validate the frozen measurement set without consulting Git, Cargo or the network."""
     if not isinstance(document, dict) or set(document) != {"baseline_id", "summary", "evidence"}:
@@ -315,11 +322,27 @@ def verify(document):
     return report
 
 
-def unique_fields(pairs):
+def unique_fields(pairs, *, message="Duplicate JSON key"):
     fields = dict(pairs)
     if len(fields) != len(pairs):
-        raise ValueError("Duplicate JSON key")
+        raise ValueError(message)
     return fields
+
+
+def parse_json(text, *, object_pairs_hook=unique_fields, nonfinite="Nonfinite number"):
+    """Reject duplicate fields and all nonfinite values, including exponent overflow."""
+    def finite_number(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(f"{nonfinite} {value}")
+        return number
+
+    return json.loads(text, object_pairs_hook=object_pairs_hook,
+                      parse_float=finite_number, parse_constant=finite_number)
+
+
+def read_json(path, *, object_pairs_hook=unique_fields):
+    return parse_json(path.read_text(encoding="utf-8"), object_pairs_hook=object_pairs_hook)
 
 
 def main():
@@ -335,7 +358,7 @@ def main():
         collect_local(directory)
         result = local_report(load_local(directory))
     else:
-        document = json.loads((args.check or BASELINE).read_text(), object_pairs_hook=unique_fields)
+        document = read_json(args.check or BASELINE)
         result = dict(baseline_id=BASELINE_ID, **verify(document))
         if args.jobs:
             result = {job["job_id"]: job_report(job) for job in document["evidence"]["jobs"]}

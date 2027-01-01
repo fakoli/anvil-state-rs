@@ -1,5 +1,11 @@
 //! Thin, sub-10ms single-binary CLI (`anvil-rs`) for Anvil State-RS (`R015`, `R016`, `R017`).
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!(
+    "Native anvil-rs installations support only Linux and macOS. \
+     On Windows, use a Linux container. See docs/container-deployment.md."
+);
+
 mod commands;
 
 mod doctor;

@@ -1,15 +1,16 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   ClaimTelemetryV2,
-  MergeCheckResponseV2,
   TaskInspectionResponseV2,
   TaskReviseRequestV2,
 } from "../api/schema.generated";
-import { isWebTaskAction } from "../api/snapshotTypes";
+import { asRecord, asString, asStringList, isWebTaskAction } from "../api/snapshotTypes";
+import { useSaveShortcut } from "../hooks/useSaveShortcut";
 import { buildTaskDraftKey, useLocalDraft } from "../hooks/useLocalDraft";
 import { formatActorAttribution, normalizeHostId } from "../utils/claimTelemetry";
 import { ClaimTelemetryStrip } from "./ClaimTelemetryStrip";
 import { MarkdownPreview } from "./MarkdownPreview";
+import type { MergeCheckState } from "./MergeCheckPanel";
 import { ReviewCockpit } from "./ReviewCockpit";
 
 export type TaskRightTab = "details" | "review" | "activity";
@@ -24,6 +25,15 @@ export interface TaskDraftFields {
   note: string;
 }
 
+export interface TaskCasHandlers {
+  getRetryRequest: (latest: TaskInspectionResponseV2) => {
+    request: TaskReviseRequestV2;
+    localSummary: string;
+    applySaved: (updated: TaskInspectionResponseV2) => void;
+  };
+  adoptServer: (latest: TaskInspectionResponseV2) => void;
+}
+
 export interface TaskEditorProps {
   repositoryId: string;
   inspection: TaskInspectionResponseV2;
@@ -31,9 +41,7 @@ export interface TaskEditorProps {
   saving: boolean;
   shortcutDisabled?: boolean;
   snapshotClaimTelemetry?: ClaimTelemetryV2 | null;
-  mergeCheck?: MergeCheckResponseV2 | null;
-  mergeCheckLoading?: boolean;
-  mergeCheckError?: string | null;
+  mergeCheck?: MergeCheckState;
   onSaveRevision: (
     request: TaskReviseRequestV2,
     onSaved: (updated: TaskInspectionResponseV2) => void,
@@ -42,28 +50,7 @@ export interface TaskEditorProps {
   onRequestAction: (actionId: string) => void;
   onRenewClaim?: (claimId?: string) => void;
   onCheckMerge?: () => void;
-  onRegisterCasHandlers: (handlers: {
-    getRetryRequest: (latest: TaskInspectionResponseV2) => {
-      request: TaskReviseRequestV2;
-      localSummary: string;
-      applySaved: (updated: TaskInspectionResponseV2) => void;
-    };
-    adoptServer: (latest: TaskInspectionResponseV2) => void;
-  } | null) => void;
-}
-
-function asString(val: unknown, fallback = ""): string {
-  return typeof val === "string" ? val : fallback;
-}
-
-function asRecord(val: unknown): Record<string, unknown> | null {
-  return val !== null && typeof val === "object" && !Array.isArray(val)
-    ? (val as Record<string, unknown>)
-    : null;
-}
-
-function asStringList(val: unknown): string[] {
-  return Array.isArray(val) ? val.filter((item): item is string => typeof item === "string") : [];
+  onRegisterCasHandlers: (handlers: TaskCasHandlers | null) => void;
 }
 
 function normalizePriority(val: unknown): "critical" | "high" | "medium" | "low" {
@@ -74,13 +61,13 @@ function normalizePriority(val: unknown): "critical" | "high" | "medium" | "low"
   return "medium";
 }
 
-function extractTaskDraft(task: Record<string, unknown>): TaskDraftFields {
+export function extractTaskDraft(task: Record<string, unknown>, fallbackTitle = ""): TaskDraftFields {
   const verificationRec = asRecord(task.verification);
   const commands = verificationRec
     ? asStringList(verificationRec.commands)
     : asStringList(task.verification_commands);
   return {
-    title: asString(task.title),
+    title: asString(task.title, fallbackTitle),
     priority: normalizePriority(task.priority),
     description: asString(task.description),
     acceptance_criteria_text: asStringList(task.acceptance_criteria).join("\n"),
@@ -116,10 +103,6 @@ export function buildTaskRevisionPayload(
   const task = inspection.task;
   const baseline = extractTaskDraft(task);
   const nextTitle = draft.title.trim() || asString(task.title, inspection.task_id);
-  const nextAc = splitNonEmptyLines(draft.acceptance_criteria_text);
-  const nextCmds = splitNonEmptyLines(draft.verification_commands_text);
-  const nextFiles = splitNonEmptyLines(draft.likely_files_text);
-
   const updates: Partial<TaskReviseRequestV2> = {};
   if (nextTitle !== baseline.title) {
     updates.title = nextTitle;
@@ -130,16 +113,12 @@ export function buildTaskRevisionPayload(
   if (draft.description !== baseline.description) {
     updates.description = draft.description;
   }
-  if (JSON.stringify(nextAc) !== JSON.stringify(splitNonEmptyLines(baseline.acceptance_criteria_text))) {
-    updates.acceptance_criteria = nextAc;
-  }
-  if (
-    JSON.stringify(nextCmds) !== JSON.stringify(splitNonEmptyLines(baseline.verification_commands_text))
-  ) {
-    updates.verification_commands = nextCmds;
-  }
-  if (JSON.stringify(nextFiles) !== JSON.stringify(splitNonEmptyLines(baseline.likely_files_text))) {
-    updates.likely_files = nextFiles;
+  for (const field of ["acceptance_criteria", "verification_commands", "likely_files"] as const) {
+    const key = `${field}_text` as const;
+    const lines = splitNonEmptyLines(draft[key]);
+    if (JSON.stringify(lines) !== JSON.stringify(splitNonEmptyLines(baseline[key]))) {
+      updates[field] = lines;
+    }
   }
   if (Object.keys(updates).length === 0) {
     updates.title = nextTitle;
@@ -161,9 +140,7 @@ export function TaskEditor({
   saving,
   shortcutDisabled = false,
   snapshotClaimTelemetry = null,
-  mergeCheck = null,
-  mergeCheckLoading = false,
-  mergeCheckError = null,
+  mergeCheck,
   onSaveRevision,
   onRequestAction,
   onRenewClaim,
@@ -227,19 +204,7 @@ export function TaskEditor({
     return () => onRegisterCasHandlers(null);
   }, [draft, markSavedRevision, onRegisterCasHandlers]);
 
-  useLayoutEffect(() => {
-    if (shortcutDisabled) {
-      return;
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
-        event.preventDefault();
-        triggerSave();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [triggerSave, shortcutDisabled]);
+  useSaveShortcut(triggerSave, shortcutDisabled);
 
   const attemptCurrent = asRecord(inspection.attempt_view.current);
   const attemptHistory = asRecord(inspection.attempt_view.history);
@@ -528,8 +493,6 @@ export function TaskEditor({
             attemptView={inspection.attempt_view}
             claimTelemetry={effectiveClaimTelemetry}
             mergeCheck={mergeCheck}
-            mergeCheckLoading={mergeCheckLoading}
-            mergeCheckError={mergeCheckError}
             proof={inspection.proof ?? null}
             evidence={inspection.evidence}
             evidencePreflight={inspection.evidence_preflight}

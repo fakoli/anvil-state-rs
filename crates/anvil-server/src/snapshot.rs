@@ -1902,13 +1902,6 @@ pub fn evaluate_task_editability(
     }
 }
 
-// The browser has no client session authority, even for the same actor.
-fn web_claim_holder(claim: Option<&ActiveClaimBulkRow>) -> Option<&str> {
-    claim
-        .filter(|row| row.session_id.is_none())
-        .map(|row| row.holder.as_str())
-}
-
 fn can_manage_claim(holder: Option<&str>, actor: Option<&str>) -> bool {
     holder.is_some_and(|holder| actor.is_none_or(|actor| actor == holder))
 }
@@ -2056,7 +2049,7 @@ struct PrdBulkRow {
     updated_at: String,
 }
 
-struct TaskBulkRow {
+struct TaskRow {
     task_id: String,
     prd_id: String,
     title: String,
@@ -2076,18 +2069,105 @@ struct TaskBulkRow {
     updated_at: String,
 }
 
-struct ActiveClaimBulkRow {
-    claim_id: String,
+impl TaskRow {
+    // Inspect each transaction's schema so a pooled reader sees a writer upgrade.
+    fn select_sql(conn: &Connection, clause: &'static str) -> String {
+        let (spec, closure) = if table_has_column(conn, "tasks", "revision") {
+            ("description, priority, revision", "closure_resolution")
+        } else {
+            ("'', 'medium', 1", "NULL")
+        };
+        format!(
+            "SELECT task_id, prd_id, title, {spec}, status,
+                    acceptance_criteria_json, verification_contract_json, depends_on_json,
+                    conflict_files_json, conflict_groups_json, active_claim_id,
+                    block_reason, {closure}, created_at, updated_at
+             FROM tasks {clause}"
+        )
+    }
+
+    fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let revision: i64 = row.get(5)?;
+        Ok(Self {
+            task_id: row.get(0)?,
+            prd_id: row.get(1)?,
+            title: row.get(2)?,
+            description: row.get(3)?,
+            priority: row.get(4)?,
+            revision: u64::try_from(revision).unwrap_or(1),
+            status: row.get(6)?,
+            acceptance_criteria_json: row.get(7)?,
+            verification_contract_json: row.get(8)?,
+            depends_on_json: row.get(9)?,
+            conflict_files_json: row.get(10)?,
+            conflict_groups_json: row.get(11)?,
+            active_claim_id: row.get(12)?,
+            block_reason: row.get(13)?,
+            closure_resolution: row.get(14)?,
+            created_at: row.get(15)?,
+            updated_at: row.get(16)?,
+        })
+    }
+}
+
+fn claim_host_sql(conn: &Connection) -> &'static str {
+    if table_has_column(conn, "claims", "host_id") {
+        "c.host_id"
+    } else {
+        "NULL"
+    }
+}
+
+struct ActiveClaimRow {
     task_id: String,
     prd_id: String,
-    holder: String,
-    session_id: Option<String>,
-    host_id: Option<String>,
-    claimed_at: String,
-    lease_expires_at: String,
-    updated_at: String,
-    renewed_count: u64,
-    latest_progress_phase: Option<String>,
+    // Keep raw identity for authorization separate from scrubbed display values.
+    // A browser cannot manage a session-bound claim, even for the same actor.
+    web_holder: Option<String>,
+    telemetry: ClaimTelemetryV2,
+}
+
+impl ActiveClaimRow {
+    fn select_sql(host_id: &'static str, clause: &'static str) -> String {
+        format!(
+            "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
+                    c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
+                    p.phase, {host_id}
+             FROM claims c
+             LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
+             WHERE c.status = 'active' {clause}"
+        )
+    }
+
+    fn decode(row: &rusqlite::Row<'_>, forbidden: &[&Path]) -> rusqlite::Result<Self> {
+        let holder: String = row.get(3)?;
+        let session_id: Option<String> = row.get(4)?;
+        let updated_at: String = row.get(7)?;
+        let renewal_count = u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0);
+        let scrub = |text: &str| sanitize_message(text, forbidden);
+        let telemetry = ClaimTelemetryV2 {
+            claim_id: row.get(0)?,
+            claimed_by: scrub(&holder),
+            session_id: session_id.as_deref().map(scrub),
+            created_at: row.get(5)?,
+            lease_expires_at: row.get(6)?,
+            last_renewed_at: (renewal_count > 0).then(|| updated_at.clone()),
+            last_heartbeat_at: updated_at,
+            renewal_count,
+            latest_progress_phase: row.get::<_, Option<String>>(9)?.as_deref().map(scrub),
+            host_id: row
+                .get::<_, Option<String>>(10)?
+                .as_deref()
+                .map(scrub)
+                .filter(|host| !host.is_empty()),
+        };
+        Ok(Self {
+            task_id: row.get(1)?,
+            prd_id: row.get(2)?,
+            web_holder: session_id.is_none().then_some(holder),
+            telemetry,
+        })
+    }
 }
 
 #[inline]
@@ -2297,12 +2377,12 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
         claim_id: &'a str,
         task_id: &'a str,
         prd_id: &'a str,
-        holder: String,
-        session_id: Option<String>,
+        holder: &'a str,
+        session_id: Option<&'a str>,
         claimed_at: &'a str,
         lease_expires_at: &'a str,
         renewed_count: u64,
-        latest_progress_phase: Option<String>,
+        latest_progress_phase: Option<&'a str>,
     }
 
     let writable = allow_writes && repo.native_writer;
@@ -2372,124 +2452,24 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
             }
         }
 
-        let tasks_has_v03 = table_has_column(conn, "tasks", "revision");
-        let mut tasks = Vec::new();
-        if tasks_has_v03 {
+        let tasks = {
+            let sql = TaskRow::select_sql(conn, "ORDER BY prd_id, task_id");
             let mut stmt = conn
-                .prepare_cached(
-                    "SELECT task_id, prd_id, title, description, priority, revision, status,
-                            acceptance_criteria_json, verification_contract_json, depends_on_json,
-                            conflict_files_json, conflict_groups_json, active_claim_id,
-                            block_reason, closure_resolution, created_at, updated_at
-                     FROM tasks ORDER BY prd_id, task_id",
-                )
+                .prepare_cached(&sql)
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    let rev: i64 = row.get(5)?;
-                    Ok(TaskBulkRow {
-                        task_id: row.get(0)?,
-                        prd_id: row.get(1)?,
-                        title: row.get(2)?,
-                        description: row.get(3)?,
-                        priority: row.get(4)?,
-                        revision: u64::try_from(rev).unwrap_or(1),
-                        status: row.get(6)?,
-                        acceptance_criteria_json: row.get(7)?,
-                        verification_contract_json: row.get(8)?,
-                        depends_on_json: row.get(9)?,
-                        conflict_files_json: row.get(10)?,
-                        conflict_groups_json: row.get(11)?,
-                        active_claim_id: row.get(12)?,
-                        block_reason: row.get(13)?,
-                        closure_resolution: row.get(14)?,
-                        created_at: row.get(15)?,
-                        updated_at: row.get(16)?,
-                    })
-                })
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            for r in rows {
-                tasks.push(r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?);
-            }
-        } else {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
-                            verification_contract_json, depends_on_json, conflict_files_json,
-                            conflict_groups_json, active_claim_id, block_reason, created_at, updated_at
-                     FROM tasks ORDER BY prd_id, task_id",
-                )
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok(TaskBulkRow {
-                        task_id: row.get(0)?,
-                        prd_id: row.get(1)?,
-                        title: row.get(2)?,
-                        description: String::new(),
-                        priority: "medium".to_owned(),
-                        revision: 1,
-                        status: row.get(3)?,
-                        acceptance_criteria_json: row.get(4)?,
-                        verification_contract_json: row.get(5)?,
-                        depends_on_json: row.get(6)?,
-                        conflict_files_json: row.get(7)?,
-                        conflict_groups_json: row.get(8)?,
-                        active_claim_id: row.get(9)?,
-                        block_reason: row.get(10)?,
-                        closure_resolution: None,
-                        created_at: row.get(11)?,
-                        updated_at: row.get(12)?,
-                    })
-                })
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            for r in rows {
-                tasks.push(r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?);
-            }
-        }
+            stmt.query_map([], TaskRow::decode)
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?
+        };
 
-        let mut active_claims_by_task: HashMap<String, ActiveClaimBulkRow> = HashMap::new();
+        let mut active_claims_by_task = HashMap::new();
         {
-            let claims_has_host_id = table_has_column(conn, "claims", "host_id");
-            let active_claim_sql = if claims_has_host_id {
-                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
-                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
-                        p.phase, c.host_id
-                 FROM claims c
-                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
-                 WHERE c.status = 'active'"
-            } else {
-                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
-                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
-                        p.phase, NULL
-                 FROM claims c
-                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
-                 WHERE c.status = 'active'"
-            };
+            let sql = ActiveClaimRow::select_sql(claim_host_sql(conn), "");
             let mut stmt = conn
-                .prepare_cached(active_claim_sql)
+                .prepare_cached(&sql)
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let rows = stmt
-                .query_map([], |row| {
-                    let renewed: i64 = row.get(8)?;
-                    Ok(ActiveClaimBulkRow {
-                        claim_id: row.get(0)?,
-                        task_id: row.get(1)?,
-                        prd_id: row.get(2)?,
-                        holder: row.get(3)?,
-                        session_id: row.get(4)?,
-                        claimed_at: row.get(5)?,
-                        lease_expires_at: row.get(6)?,
-                        updated_at: row.get(7)?,
-                        renewed_count: u64::try_from(renewed).unwrap_or(0),
-                        latest_progress_phase: row.get(9)?,
-                        host_id: row.get(10)?,
-                    })
-                })
+                .query_map([], |row| ActiveClaimRow::decode(row, &forbidden))
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             for r in rows {
                 let claim = r.map_err(|e| {
@@ -2592,7 +2572,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
         let mut closure_tmp = Vec::with_capacity(192);
         let mut first_closure = true;
         let mut first_blocker = true;
-        let mut claim_telemetry: BTreeMap<String, ClaimTelemetryV2> = BTreeMap::new();
+        let mut claim_telemetry = BTreeMap::new();
         let mut validated_json: HashSet<&str> = HashSet::with_capacity(64);
         let mut key_buf = String::with_capacity(64);
 
@@ -2712,42 +2692,15 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
 
             // claim_telemetry entry (only for active claims)
             if let Some(claim) = active_claim {
-                claim_telemetry.insert(
-                    key_buf.clone(),
-                    ClaimTelemetryV2 {
-                        claim_id: claim.claim_id.clone(),
-                        claimed_by: sanitize_message(&claim.holder, &forbidden),
-                        session_id: claim
-                            .session_id
-                            .as_deref()
-                            .map(|s| sanitize_message(s, &forbidden)),
-                        host_id: claim
-                            .host_id
-                            .as_deref()
-                            .map(|s| sanitize_message(s, &forbidden))
-                            .filter(|s| !s.is_empty()),
-                        created_at: claim.claimed_at.clone(),
-                        lease_expires_at: claim.lease_expires_at.clone(),
-                        last_heartbeat_at: claim.updated_at.clone(),
-                        renewal_count: claim.renewed_count,
-                        last_renewed_at: if claim.renewed_count > 0 {
-                            Some(claim.updated_at.clone())
-                        } else {
-                            None
-                        },
-                        latest_progress_phase: claim
-                            .latest_progress_phase
-                            .as_deref()
-                            .map(|s| sanitize_message(s, &forbidden)),
-                    },
-                );
+                claim_telemetry.insert(key_buf.clone(), &claim.telemetry);
             }
 
             // workflow.actions entry (zero reflection, pure static byte slices with canonical KanbanColumnId)
             push_json_str(&mut act_buf, &key_buf);
             act_buf.extend_from_slice(b":[");
             if writable {
-                let can_manage = can_manage_claim(web_claim_holder(active_claim), actor.as_deref());
+                let holder = active_claim.and_then(|claim| claim.web_holder.as_deref());
+                let can_manage = can_manage_claim(holder, actor.as_deref());
                 let mut first_act = true;
                 let mut push_act = |slice: &'static [u8]| {
                     if !first_act {
@@ -3071,21 +3024,15 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
         let fast_claims: Vec<FastActiveClaim<'_>> = active_claims_by_task
             .values()
             .map(|c| FastActiveClaim {
-                claim_id: &c.claim_id,
+                claim_id: &c.telemetry.claim_id,
                 task_id: &c.task_id,
                 prd_id: &c.prd_id,
-                holder: sanitize_message(&c.holder, &forbidden),
-                session_id: c
-                    .session_id
-                    .as_deref()
-                    .map(|s| sanitize_message(s, &forbidden)),
-                claimed_at: &c.claimed_at,
-                lease_expires_at: &c.lease_expires_at,
-                renewed_count: c.renewed_count,
-                latest_progress_phase: c
-                    .latest_progress_phase
-                    .as_deref()
-                    .map(|s| sanitize_message(s, &forbidden)),
+                holder: &c.telemetry.claimed_by,
+                session_id: c.telemetry.session_id.as_deref(),
+                claimed_at: &c.telemetry.created_at,
+                lease_expires_at: &c.telemetry.lease_expires_at,
+                renewed_count: c.telemetry.renewal_count,
+                latest_progress_phase: c.telemetry.latest_progress_phase.as_deref(),
             })
             .collect();
 
@@ -4032,13 +3979,7 @@ fn build_prd_delivery_status(
         }
         let test_runs = tests_by_finding.remove(&f.finding_id).unwrap_or_default();
         let owner_decision = decision_by_finding.remove(&f.finding_id);
-        let unconfirmed_reason = (f.status == ClosingFindingStatus::Unconfirmed)
-            .then(|| {
-                f.status_reason
-                    .as_deref()
-                    .map(|s| scrub_untruncated(s, forbidden))
-            })
-            .flatten();
+        let unconfirmed = f.status == ClosingFindingStatus::Unconfirmed;
         findings.push(ClosingFindingItemV2 {
             review_id: f.review_id,
             finding_id: f.finding_id,
@@ -4046,9 +3987,12 @@ fn build_prd_delivery_status(
             user_impact: scrub_untruncated(&f.user_impact, forbidden),
             test_command: scrub_untruncated(&f.test_command, forbidden),
             status: f.status,
-            broken_requirement_id: f.requirement_id,
+            broken_requirement_id: f.requirement_id.filter(|_| !unconfirmed),
             high_impact: f.high_impact,
-            unconfirmed_reason,
+            unconfirmed_reason: f
+                .status_reason
+                .filter(|_| unconfirmed)
+                .map(|reason| scrub_untruncated(&reason, forbidden)),
             test_commit_ref: f.test_commit_ref,
             linked_task_id: f.linked_task_id.map(|id| id.to_string()),
             disputed_reason: f
@@ -4855,69 +4799,10 @@ pub async fn build_task_inspection(
                 ));
             };
 
-            let tasks_has_v03 = table_has_column(conn, "tasks", "revision");
-            let task_row: TaskBulkRow = if tasks_has_v03 {
-                conn.query_row(
-                    "SELECT task_id, prd_id, title, description, priority, revision, status,
-                            acceptance_criteria_json, verification_contract_json, depends_on_json,
-                            conflict_files_json, conflict_groups_json, active_claim_id,
-                            block_reason, closure_resolution, created_at, updated_at
-                     FROM tasks WHERE task_id = ?1",
-                    params![stored_task_id],
-                    |row| {
-                        let rev: i64 = row.get(5)?;
-                        Ok(TaskBulkRow {
-                            task_id: row.get(0)?,
-                            prd_id: row.get(1)?,
-                            title: row.get(2)?,
-                            description: row.get(3)?,
-                            priority: row.get(4)?,
-                            revision: u64::try_from(rev).unwrap_or(1),
-                            status: row.get(6)?,
-                            acceptance_criteria_json: row.get(7)?,
-                            verification_contract_json: row.get(8)?,
-                            depends_on_json: row.get(9)?,
-                            conflict_files_json: row.get(10)?,
-                            conflict_groups_json: row.get(11)?,
-                            active_claim_id: row.get(12)?,
-                            block_reason: row.get(13)?,
-                            closure_resolution: row.get(14)?,
-                            created_at: row.get(15)?,
-                            updated_at: row.get(16)?,
-                        })
-                    },
-                )
-            } else {
-                conn.query_row(
-                    "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
-                            verification_contract_json, depends_on_json, conflict_files_json,
-                            conflict_groups_json, active_claim_id, block_reason, created_at, updated_at
-                     FROM tasks WHERE task_id = ?1",
-                    params![stored_task_id],
-                    |row| {
-                        Ok(TaskBulkRow {
-                            task_id: row.get(0)?,
-                            prd_id: row.get(1)?,
-                            title: row.get(2)?,
-                            description: String::new(),
-                            priority: "medium".to_owned(),
-                            revision: 1,
-                            status: row.get(3)?,
-                            acceptance_criteria_json: row.get(4)?,
-                            verification_contract_json: row.get(5)?,
-                            depends_on_json: row.get(6)?,
-                            conflict_files_json: row.get(7)?,
-                            conflict_groups_json: row.get(8)?,
-                            active_claim_id: row.get(9)?,
-                            block_reason: row.get(10)?,
-                            closure_resolution: None,
-                            created_at: row.get(11)?,
-                            updated_at: row.get(12)?,
-                        })
-                    },
-                )
-            }
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let task_sql = TaskRow::select_sql(conn, "WHERE task_id = ?1");
+            let task_row = conn
+                .query_row(&task_sql, params![stored_task_id], TaskRow::decode)
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
 
             let unplanned = small_owner.as_ref() == Some(&task_row.prd_id);
             let ready_allowed = unplanned || conn
@@ -4928,45 +4813,12 @@ pub async fn build_task_inspection(
                 )
                 .unwrap_or(false);
 
-            let claims_has_host_id = table_has_column(conn, "claims", "host_id");
-            let active_claim_sql = if claims_has_host_id {
-                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
-                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
-                        p.phase, c.host_id
-                 FROM claims c
-                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
-                 WHERE c.task_id = ?1 AND c.status = 'active'
-                 LIMIT 1"
-            } else {
-                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
-                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
-                        p.phase, NULL
-                 FROM claims c
-                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
-                 WHERE c.task_id = ?1 AND c.status = 'active'
-                 LIMIT 1"
-            };
-            let active_claim: Option<ActiveClaimBulkRow> = conn
-                .query_row(
-                    active_claim_sql,
-                    params![stored_task_id],
-                    |row| {
-                        let renewed: i64 = row.get(8)?;
-                        Ok(ActiveClaimBulkRow {
-                            claim_id: row.get(0)?,
-                            task_id: row.get(1)?,
-                            prd_id: row.get(2)?,
-                            holder: row.get(3)?,
-                            session_id: row.get(4)?,
-                            claimed_at: row.get(5)?,
-                            lease_expires_at: row.get(6)?,
-                            updated_at: row.get(7)?,
-                            renewed_count: u64::try_from(renewed).unwrap_or(0),
-                            latest_progress_phase: row.get(9)?,
-                            host_id: row.get(10)?,
-                        })
-                    },
-                )
+            let host_sql = claim_host_sql(conn);
+            let active_claim_sql = ActiveClaimRow::select_sql(host_sql, "AND c.task_id = ?1 LIMIT 1");
+            let active_claim = conn
+                .query_row(&active_claim_sql, params![stored_task_id], |row| {
+                    ActiveClaimRow::decode(row, &forbidden)
+                })
                 .optional()
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
 
@@ -4978,30 +4830,20 @@ pub async fn build_task_inspection(
                 branch: Option<String>,
                 host_id: Option<String>,
             }
-            let claims_has_branch = table_has_column(conn, "claims", "branch");
             let mut task_claims: Vec<TaskClaimMeta> = Vec::new();
             let mut claim_holder_by_id: HashMap<String, String> = HashMap::new();
             {
-                let sql = match (claims_has_branch, claims_has_host_id) {
-                    (true, true) => {
-                        "SELECT claim_id, holder, status, branch, host_id FROM claims
-                         WHERE task_id = ?1 ORDER BY generation DESC"
-                    }
-                    (true, false) => {
-                        "SELECT claim_id, holder, status, branch, NULL FROM claims
-                         WHERE task_id = ?1 ORDER BY generation DESC"
-                    }
-                    (false, true) => {
-                        "SELECT claim_id, holder, status, NULL, host_id FROM claims
-                         WHERE task_id = ?1 ORDER BY generation DESC"
-                    }
-                    (false, false) => {
-                        "SELECT claim_id, holder, status, NULL, NULL FROM claims
-                         WHERE task_id = ?1 ORDER BY generation DESC"
-                    }
+                let branch = if table_has_column(conn, "claims", "branch") {
+                    "c.branch"
+                } else {
+                    "NULL"
                 };
+                let sql = format!(
+                    "SELECT c.claim_id, c.holder, c.status, {branch}, {host_sql} FROM claims c
+                     WHERE c.task_id = ?1 ORDER BY c.generation DESC"
+                );
                 let mut stmt = conn
-                    .prepare_cached(sql)
+                    .prepare_cached(&sql)
                     .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
                 let rows = stmt
                     .query_map(params![stored_task_id], |r| {
@@ -5082,7 +4924,7 @@ pub async fn build_task_inspection(
             // Determine current attempt claim_id (active claim first, else newest evidence claim, else newest claim).
             let active_claim_id_ref = active_claim
                 .as_ref()
-                .map(|c| c.claim_id.as_str())
+                .map(|c| c.telemetry.claim_id.as_str())
                 .or(task_row.active_claim_id.as_deref());
             let target_claim_id: Option<String> = active_claim_id_ref
                 .map(ToOwned::to_owned)
@@ -5383,35 +5225,11 @@ pub async fn build_task_inspection(
                 &task_row.status,
                 ready_allowed,
                 has_active_claim,
-                web_claim_holder(active_claim.as_ref()),
+                active_claim.as_ref().and_then(|claim| claim.web_holder.as_deref()),
                 actor.as_deref(),
                 writable,
                 inspect_checks_passed,
             );
-
-            let claim_telemetry = active_claim.as_ref().map(|c| ClaimTelemetryV2 {
-                claim_id: c.claim_id.clone(),
-                claimed_by: sanitize_message(&c.holder, &forbidden),
-                session_id: c.session_id.as_deref().map(|s| sanitize_message(s, &forbidden)),
-                host_id: c
-                    .host_id
-                    .as_deref()
-                    .map(|s| sanitize_message(s, &forbidden))
-                    .filter(|s| !s.is_empty()),
-                created_at: c.claimed_at.clone(),
-                lease_expires_at: c.lease_expires_at.clone(),
-                last_heartbeat_at: c.updated_at.clone(),
-                renewal_count: c.renewed_count,
-                last_renewed_at: if c.renewed_count > 0 {
-                    Some(c.updated_at.clone())
-                } else {
-                    None
-                },
-                latest_progress_phase: c
-                    .latest_progress_phase
-                    .as_deref()
-                    .map(|s| sanitize_message(s, &forbidden)),
-            });
 
             let task_slug = prd_slug(&task_row.prd_id);
             let task_local_id = local_task_id(&task_row.task_id, &task_row.prd_id);
@@ -5673,7 +5491,7 @@ pub async fn build_task_inspection(
                 }));
             }
             if let Some(ref claim) = active_claim
-                && let Ok(exp) = Timestamp::parse_rfc3339_z(&claim.lease_expires_at)
+                && let Ok(exp) = Timestamp::parse_rfc3339_z(&claim.telemetry.lease_expires_at)
                 && exp <= Timestamp::now()
             {
                 problems.push("claim_lease_expired".to_owned());
@@ -5774,7 +5592,7 @@ pub async fn build_task_inspection(
                     truncated: false,
                     reason: None,
                 },
-                claim_telemetry,
+                claim_telemetry: active_claim.map(|claim| claim.telemetry),
                 proof,
             };
             Ok((resp, diff_hint, declared_conflict_files, evidence_changed_files))
@@ -6605,44 +6423,15 @@ pub async fn build_conflicts(
         let mut active_task_ids: HashSet<String> = HashSet::new();
         let mut active_claims: Vec<ActiveClaimSummaryV2> = Vec::new();
         {
-            let claims_has_host_id = table_has_column(conn, "claims", "host_id");
-            let conflict_claim_sql = if claims_has_host_id {
-                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
-                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
-                        p.phase, c.host_id
-                 FROM claims c
-                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
-                 WHERE c.status = 'active'
-                 ORDER BY c.claimed_at ASC, c.claim_id ASC"
-            } else {
-                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
-                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
-                        p.phase, NULL
-                 FROM claims c
-                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
-                 WHERE c.status = 'active'
-                 ORDER BY c.claimed_at ASC, c.claim_id ASC"
-            };
+            let sql = ActiveClaimRow::select_sql(
+                claim_host_sql(conn),
+                "ORDER BY c.claimed_at ASC, c.claim_id ASC",
+            );
             let mut stmt = conn
-                .prepare_cached(conflict_claim_sql)
+                .prepare_cached(&sql)
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let rows = stmt
-                .query_map([], |row| {
-                    let renewed: i64 = row.get(8)?;
-                    Ok(ActiveClaimBulkRow {
-                        claim_id: row.get(0)?,
-                        task_id: row.get(1)?,
-                        prd_id: row.get(2)?,
-                        holder: row.get(3)?,
-                        session_id: row.get(4)?,
-                        claimed_at: row.get(5)?,
-                        lease_expires_at: row.get(6)?,
-                        updated_at: row.get(7)?,
-                        renewed_count: u64::try_from(renewed).unwrap_or(0),
-                        latest_progress_phase: row.get(9)?,
-                        host_id: row.get(10)?,
-                    })
-                })
+                .query_map([], |row| ActiveClaimRow::decode(row, &forbidden))
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             for r in rows {
                 let c = r.map_err(|e| {
@@ -6654,34 +6443,20 @@ pub async fn build_conflicts(
                     .is_none_or(|p| p == c.prd_id || prd_opt.as_deref() == Some(c.prd_id.as_str()))
                 {
                     active_claims.push(ActiveClaimSummaryV2 {
-                        claim_id: c.claim_id,
+                        claim_id: c.telemetry.claim_id,
                         local_task_id: local_task_id(&c.task_id, &c.prd_id).to_owned(),
                         task_id: c.task_id,
                         prd_id: c.prd_id,
-                        claimed_by: sanitize_message(&c.holder, &forbidden),
-                        session_id: c
-                            .session_id
-                            .as_deref()
-                            .map(|s| sanitize_message(s, &forbidden)),
+                        claimed_by: c.telemetry.claimed_by,
+                        session_id: c.telemetry.session_id,
                         branch: None,
-                        host_id: c
-                            .host_id
-                            .as_deref()
-                            .map(|s| sanitize_message(s, &forbidden))
-                            .filter(|s| !s.is_empty()),
-                        created_at: c.claimed_at,
-                        lease_expires_at: c.lease_expires_at,
-                        last_heartbeat_at: c.updated_at.clone(),
-                        renewal_count: c.renewed_count,
-                        last_renewed_at: if c.renewed_count > 0 {
-                            Some(c.updated_at)
-                        } else {
-                            None
-                        },
-                        latest_progress_phase: c
-                            .latest_progress_phase
-                            .as_deref()
-                            .map(|s| sanitize_message(s, &forbidden)),
+                        host_id: c.telemetry.host_id,
+                        created_at: c.telemetry.created_at,
+                        lease_expires_at: c.telemetry.lease_expires_at,
+                        last_heartbeat_at: c.telemetry.last_heartbeat_at,
+                        renewal_count: c.telemetry.renewal_count,
+                        last_renewed_at: c.telemetry.last_renewed_at,
+                        latest_progress_phase: c.telemetry.latest_progress_phase,
                     });
                 }
             }
@@ -8143,6 +7918,10 @@ pub async fn build_host_diagnostics(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/windows_sse.rs"]
+mod windows_sse;
+
+#[cfg(test)]
 mod frontier_tests {
     use super::*;
     use std::fs::{self, File};
@@ -8845,409 +8624,117 @@ mod frontier_tests {
         );
     }
 
-    #[cfg(unix)]
-    fn portable_tag_step(
-        dir: &Path,
-        previous: Option<&(FrontierRevision, Option<PortableWalCommit>, Option<String>)>,
-    ) -> (FrontierRevision, Option<PortableWalCommit>, Option<String>) {
-        let rev = FrontierRevision::read(dir);
-        let prev_commit = previous.and_then(|(_, commit, _)| commit.as_ref());
-        let commit = rev
-            .db
-            .and_then(|_| PortableWalCommit::observe(dir, rev, prev_commit));
-        let tag = if let Some((old, old_commit, old_tag)) = previous
-            && rev.events == old.events
-        {
-            let same_commit = commit.as_ref().map(|current| {
-                old_commit
-                    .as_ref()
-                    .is_some_and(|prior| current.same_commit(prior))
-            });
-            let checkpoint = old.wal.is_some()
-                && (rev.wal == old.wal || rev.wal.is_none())
-                && rev
-                    .db
-                    .zip(old.db)
-                    .is_some_and(|(db, prior)| db.0 == prior.0)
-                && same_commit == Some(true);
-            if (rev == *old && same_commit != Some(false)) || checkpoint {
-                old_tag.clone()
-            } else {
-                let mut hasher = Sha256::new();
-                hasher.update(b"anvil.v2.portable_probe\0");
-                for part in [rev.events, rev.db, rev.wal] {
-                    if let Some((ino, len, secs, nanos)) = part {
-                        hasher.update([1u8]);
-                        hasher.update(ino.to_be_bytes());
-                        hasher.update(len.to_be_bytes());
-                        hasher.update(secs.to_be_bytes());
-                        hasher.update(nanos.to_be_bytes());
-                    } else {
-                        hasher.update([0u8]);
-                    }
-                }
-                if let Some(ref c) = commit {
-                    c.header.hash_identity(&mut hasher);
-                }
-                Some(hex::encode(hasher.finalize())[..16].to_owned())
-            }
-        } else {
-            let mut hasher = Sha256::new();
-            hasher.update(b"anvil.v2.portable_probe\0");
-            for part in [rev.events, rev.db, rev.wal] {
-                if let Some((ino, len, secs, nanos)) = part {
-                    hasher.update([1u8]);
-                    hasher.update(ino.to_be_bytes());
-                    hasher.update(len.to_be_bytes());
-                    hasher.update(secs.to_be_bytes());
-                    hasher.update(nanos.to_be_bytes());
-                } else {
-                    hasher.update([0u8]);
-                }
-            }
-            if let Some(ref c) = commit {
-                c.header.hash_identity(&mut hasher);
-            }
-            Some(hex::encode(hasher.finalize())[..16].to_owned())
-        };
-        let retained = commit.filter(|c| rev.wal.is_some() || c.retain_after_checkpoint());
-        (rev, retained, tag)
-    }
-
     #[test]
     fn windows_last_writer_close_under_and_over_64mib_limits()
     -> Result<(), Box<dyn std::error::Error>> {
-        // Issue #97 / T009: exercise both sides of both 64 MiB scan limits
-        // (logical database image and committed WAL prefix), plus last-writer close,
-        // immediate read-only reopen, TRUNCATE, RESTART, another-page updates,
-        // reused creation timestamps, and subsequent writers.
-        //
-        // On native Windows (`#[cfg(not(unix))]`) this executes the live production
-        // `scan_single_repo_frontier` scanner directly against real NTFS handles.
-        // On Unix (`#[cfg(unix)]`) it validates the identical `PortableWalCommit`
-        // state machine on inert fixture copies without disturbing POSIX SQLite locks.
-        #[cfg(not(unix))]
-        {
-            let run_timed =
-                |repo_id: &str,
-                 dir: &Path,
-                 prev: Option<&FrontierSample>|
-                 -> Result<(FrontierSample, f64), Box<dyn std::error::Error>> {
-                    let start = Instant::now();
-                    let sample = scan_single_repo_frontier(repo_id, dir, prev)
-                        .ok_or("expected committed frontier sample")?;
-                    let ms = start.elapsed().as_secs_f64() * 1000.0;
-                    Ok((sample, ms))
-                };
+        use windows_sse::{ScanCase, checkpoint};
 
-            // 1. Under both 64 MiB limits: TRUNCATE, last-writer close, immediate read-only
-            //    reopen, subsequent writer another-page change, and RESTART.
-            let under = tempfile::tempdir()?;
-            let dir = under.path();
+        assert_eq!(u64::from(windows_sse::LIMIT), PortableWalCommit::MAX_BYTES);
+        for case in ScanCase::ALL {
+            let fixture = tempfile::tempdir()?;
+            let dir = fixture.path();
             File::create(dir.join(STATE_LOCK_FILENAME))?;
             fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
-            let db_path = dir.join(STATE_DB_FILENAME);
-            let writer = anvil_store::open_connection(&db_path, true)?;
+            let path = dir.join(STATE_DB_FILENAME);
+            let writer = anvil_store::open_connection(&path, true)?;
             writer.execute_batch(
-                "CREATE TABLE demo(value TEXT);
-                 CREATE TABLE other(value TEXT);
-                 INSERT INTO demo VALUES('alpha');
-                 INSERT INTO other VALUES('first');
-                 PRAGMA wal_checkpoint(TRUNCATE);",
+                "CREATE TABLE demo(value TEXT); INSERT INTO demo VALUES('alpha');
+                 CREATE TABLE other(value TEXT); INSERT INTO other VALUES('first');",
             )?;
-            let (s0, ms_under_base) = run_timed("win-under", dir, None)?;
+            case.prepare(&writer)?;
+            let scan = |previous: Option<&FrontierSample>| {
+                scan_single_repo_frontier(case.name(), dir, previous)
+                    .ok_or("expected committed frontier")
+            };
+            let baseline = scan(None)?;
             writer.execute_batch("UPDATE demo SET value='bravo'")?;
-            let (s1, ms_under_write) = run_timed("win-under", dir, Some(&s0))?;
-            assert_ne!(s1.state, s0.state);
-            assert!(
-                s1.wal_commit.as_ref().and_then(|c| c.image).is_some(),
-                "under-limit commit must compute projected checkpoint digest"
-            );
-
-            // Ordinary TRUNCATE must emit 0 extra updates.
-            writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
-            let (s_trunc, ms_truncate) = run_timed("win-under", dir, Some(&s1))?;
-            assert_eq!(
-                s_trunc.state, s1.state,
-                "ordinary TRUNCATE emitted duplicate"
-            );
-
-            // Write again, then close the last writer and immediately reopen read-only.
+            let first = scan(Some(&baseline))?;
+            assert_ne!(first.state, baseline.state);
+            checkpoint(&writer, "TRUNCATE")?;
+            let truncated = scan(Some(&first))?;
+            assert_eq!(truncated.state, first.state, "duplicate at TRUNCATE");
             writer.execute_batch("UPDATE demo SET value='gamma'")?;
-            let (s2, _) = run_timed("win-under", dir, Some(&s_trunc))?;
-            assert_ne!(s2.state, s_trunc.state);
+            case.grow_wal(&writer)?;
+            let (database_bytes, wal_bytes) = case.sizes(&writer)?;
+            let written = scan(Some(&truncated))?;
+            assert_ne!(written.state, truncated.state);
+
+            // Never open raw SQLite descriptors against a live POSIX database.
+            // Check the Windows observer on inert copies alongside the real Unix scan.
+            #[cfg(unix)]
+            let copy = tempfile::tempdir()?;
+            #[cfg(unix)]
+            let portable_scan = |previous: Option<&PortableWalCommit>| {
+                PortableWalCommit::observe(
+                    copy.path(),
+                    FrontierRevision::read(copy.path()),
+                    previous,
+                )
+            };
+            #[cfg(unix)]
+            copy_portable_fixture(dir, copy.path())?;
+            #[cfg(unix)]
+            let witness = portable_scan(None).ok_or("missing portable commit")?;
+            #[cfg(not(unix))]
+            let witness = written.wal_commit.as_ref().ok_or("missing native commit")?;
+            assert_eq!(witness.image.is_some(), case == ScanCase::UnderLimits);
+
             drop(writer);
-            let reader = anvil_store::open_readonly_connection(&db_path)?;
-            let observed_val: String =
-                reader.query_row("SELECT value FROM demo", [], |r| r.get(0))?;
-            assert_eq!(observed_val, "gamma");
-            let (s_close, ms_under_close) = run_timed("win-under", dir, Some(&s2))?;
-            assert_eq!(
-                s_close.state, s2.state,
-                "under-limit last-writer close + immediate read-only reopen must emit 0 extra updates"
-            );
-            let (s_repeat, _) = run_timed("win-under", dir, Some(&s_close))?;
-            assert_eq!(s_repeat.state, s_close.state);
+            assert!(!dir.join("state.db-shm").try_exists()?);
+            let started = Instant::now();
+            let closed = scan(Some(&written))?;
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+            let extra = usize::from(closed.state != written.state);
+            if case == ScanCase::UnderLimits {
+                assert_eq!(extra, 0, "under-limit close duplicated a commit");
+            }
+
+            let reader = anvil_store::open_readonly_connection(&path)?;
+            let value: String = reader.query_row("SELECT value FROM demo", [], |row| row.get(0))?;
+            assert_eq!(value, "gamma");
+            #[cfg(unix)]
+            copy_portable_fixture(dir, copy.path())?;
+            let mut previous = closed;
+            for _ in 0..3 {
+                let poll = scan(Some(&previous))?;
+                assert_eq!(
+                    poll.state, previous.state,
+                    "duplicate close on repeated poll"
+                );
+                #[cfg(unix)]
+                assert_eq!(
+                    portable_scan(Some(&witness)).is_some_and(|next| next.same_commit(&witness)),
+                    case == ScanCase::UnderLimits
+                );
+                previous = poll;
+            }
             drop(reader);
 
-            // Subsequent writer opens cleanly (proving zero blocking handles) and changes
-            // another page + exercises RESTART.
-            let next_writer = anvil_store::open_connection(&db_path, false)?;
-            next_writer.execute_batch("UPDATE other SET value='second'")?;
-            let (s_other_page, _) = run_timed("win-under", dir, Some(&s_repeat))?;
-            assert_ne!(
-                s_other_page.state, s_repeat.state,
-                "another-page change by subsequent writer must be delivered"
-            );
-            next_writer.execute_batch("PRAGMA wal_checkpoint(RESTART)")?;
-            let (s_restart_idle, ms_restart) = run_timed("win-under", dir, Some(&s_other_page))?;
-            assert_eq!(s_restart_idle.state, s_other_page.state);
-            next_writer.execute_batch("UPDATE other SET value='thirds'")?;
-            let (s_after_restart, _) = run_timed("win-under", dir, Some(&s_restart_idle))?;
-            assert_ne!(
-                s_after_restart.state, s_restart_idle.state,
-                "same-size update after RESTART must be delivered"
-            );
-            drop(next_writer);
-
-            // 2. Over 64 MiB logical database limit (small WAL): ambiguous last-writer close
-            //    allows at most 1 extra refresh across repeated polls, then delivers next change.
-            let over_db = tempfile::tempdir()?;
-            let db_dir = over_db.path();
-            File::create(db_dir.join(STATE_LOCK_FILENAME))?;
-            fs::write(db_dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
-            let big_path = db_dir.join(STATE_DB_FILENAME);
-            let big_writer = anvil_store::open_connection(&big_path, true)?;
-            big_writer.execute_batch(
-                "PRAGMA synchronous=NORMAL;
-                 CREATE TABLE demo(value TEXT);
-                 CREATE TABLE other(value TEXT);
-                 CREATE TABLE pad(bytes BLOB);
-                 INSERT INTO demo VALUES('alpha');
-                 INSERT INTO other VALUES('first');
-                 INSERT INTO pad VALUES(zeroblob(67108864));
-                 PRAGMA wal_checkpoint(TRUNCATE);",
-            )?;
-            assert!(big_path.metadata()?.len() > PortableWalCommit::MAX_BYTES);
-            let (b0, _) = run_timed("win-over-db", db_dir, None)?;
-            big_writer.execute_batch("UPDATE demo SET value='bravo'")?;
-            let (b1, ms_over_db_write) = run_timed("win-over-db", db_dir, Some(&b0))?;
-            assert_ne!(b1.state, b0.state);
-            assert!(
-                b1.wal_commit.as_ref().and_then(|c| c.image).is_none(),
-                "logical DB > 64 MiB must skip full-image projection"
-            );
-            // In-session TRUNCATE while writer remains open still emits 0 extra updates.
-            big_writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
-            let (b_trunc, _) = run_timed("win-over-db", db_dir, Some(&b1))?;
-            assert_eq!(b_trunc.state, b1.state);
-            big_writer.execute_batch("UPDATE demo SET value='gamma'")?;
-            let (b2, _) = run_timed("win-over-db", db_dir, Some(&b_trunc))?;
-            assert_ne!(b2.state, b_trunc.state);
-            drop(big_writer);
-
-            // Ambiguous close: at most 1 extra refresh across repeated polls + read-only reopen.
-            let (b_close1, ms_over_db_close) = run_timed("win-over-db", db_dir, Some(&b2))?;
-            let over_db_extra = usize::from(b_close1.state != b2.state);
-            assert!(over_db_extra <= 1);
-            let big_reader = anvil_store::open_readonly_connection(&big_path)?;
-            let _: String = big_reader.query_row("SELECT value FROM demo", [], |r| r.get(0))?;
-            let mut prev_big = b_close1;
-            let mut over_db_repeat_extra = 0usize;
-            for _ in 0..3 {
-                let (poll, _) = run_timed("win-over-db", db_dir, Some(&prev_big))?;
-                if poll.state != prev_big.state {
-                    over_db_repeat_extra += 1;
-                }
-                prev_big = poll;
+            let next = anvil_store::open_connection(&path, false)?;
+            next.execute_batch("UPDATE other SET value='second'")?;
+            let other_page = scan(Some(&previous))?;
+            assert_ne!(other_page.state, previous.state);
+            #[cfg(unix)]
+            {
+                copy_portable_fixture(dir, copy.path())?;
+                let changed = portable_scan(None).ok_or("missing subsequent commit")?;
+                assert!(!changed.same_commit(&witness));
             }
-            assert_eq!(
-                over_db_repeat_extra, 0,
-                "ambiguous over-64MiB DB close must emit 0 further refreshes across repeated polls"
-            );
-            drop(big_reader);
+            checkpoint(&next, "RESTART")?;
+            let restarted = scan(Some(&other_page))?;
+            assert_eq!(restarted.state, other_page.state);
+            next.execute_batch("UPDATE other SET value='thirds'")?;
+            assert_ne!(scan(Some(&restarted))?.state, restarted.state);
 
-            let big_next = anvil_store::open_connection(&big_path, false)?;
-            big_next.execute_batch("UPDATE other SET value='second'")?;
-            let (b_next, _) = run_timed("win-over-db", db_dir, Some(&prev_big))?;
-            assert_ne!(b_next.state, prev_big.state);
-            drop(big_next);
-
-            // 3. Over 64 MiB committed WAL limit (logical DB <= 4 MiB, WAL > 64 MiB).
-            let over_wal = tempfile::tempdir()?;
-            let wal_dir = over_wal.path();
-            File::create(wal_dir.join(STATE_LOCK_FILENAME))?;
-            fs::write(wal_dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
-            let wal_db_path = wal_dir.join(STATE_DB_FILENAME);
-            let wal_writer = anvil_store::open_connection(&wal_db_path, true)?;
-            wal_writer.execute_batch(
-                "PRAGMA synchronous=NORMAL;
-                 PRAGMA wal_autocheckpoint=0;
-                 CREATE TABLE demo(id INTEGER PRIMARY KEY, payload BLOB);
-                 CREATE TABLE other(value TEXT);
-                 INSERT INTO demo VALUES(1, zeroblob(1048576));
-                 INSERT INTO other VALUES('first');
-                 PRAGMA wal_checkpoint(TRUNCATE);",
-            )?;
-            assert!(wal_db_path.metadata()?.len() <= 4 * 1024 * 1024);
-            let (w0, _) = run_timed("win-over-wal", wal_dir, None)?;
-            for i in 1..=70u32 {
-                let payload = vec![(i & 0xff) as u8; 1_048_576];
-                wal_writer.execute(
-                    "UPDATE demo SET payload = ?1 WHERE id = 1",
-                    [payload.as_slice()],
-                )?;
-            }
-            let wal_len = wal_dir.join("state.db-wal").metadata()?.len();
-            let db_len = wal_db_path.metadata()?.len();
-            assert!(
-                wal_len > PortableWalCommit::MAX_BYTES,
-                "WAL must exceed 64 MiB limit (wal_len={wal_len}, db_len={db_len})"
-            );
-            assert!(
-                db_len <= 4 * 1024 * 1024,
-                "logical DB must stay <= 4 MiB (db_len={db_len}, wal_len={wal_len})"
-            );
-            let (w1, ms_over_wal_write) = run_timed("win-over-wal", wal_dir, Some(&w0))?;
-            assert_ne!(w1.state, w0.state);
-            assert!(
-                w1.wal_commit.as_ref().and_then(|c| c.image).is_none(),
-                "committed WAL > 64 MiB must skip full-image projection"
-            );
-            drop(wal_writer);
-
-            let (w_close1, ms_over_wal_close) = run_timed("win-over-wal", wal_dir, Some(&w1))?;
-            let over_wal_extra = usize::from(w_close1.state != w1.state);
-            assert!(over_wal_extra <= 1);
-            let wal_reader = anvil_store::open_readonly_connection(&wal_db_path)?;
-            let _: String = wal_reader.query_row("SELECT value FROM other", [], |r| r.get(0))?;
-            let mut prev_wal = w_close1;
-            let mut over_wal_repeat_extra = 0usize;
-            for _ in 0..3 {
-                let (poll, _) = run_timed("win-over-wal", wal_dir, Some(&prev_wal))?;
-                if poll.state != prev_wal.state {
-                    over_wal_repeat_extra += 1;
-                }
-                prev_wal = poll;
-            }
-            assert_eq!(
-                over_wal_repeat_extra, 0,
-                "ambiguous over-64MiB WAL close must emit 0 further refreshes across repeated polls"
-            );
-            drop(wal_reader);
-
-            let wal_next = anvil_store::open_connection(&wal_db_path, false)?;
-            wal_next.execute_batch("UPDATE other SET value='second'")?;
-            let (w_next, _) = run_timed("win-over-wal", wal_dir, Some(&prev_wal))?;
-            assert_ne!(w_next.state, prev_wal.state);
-            drop(wal_next);
-
-            println!(
-                "WINDOWS_SSE_QUALIFICATION_JSON={{\"under_base_ms\":{ms_under_base:.3},\"under_write_ms\":{ms_under_write:.3},\"truncate_ms\":{ms_truncate:.3},\"under_close_ms\":{ms_under_close:.3},\"restart_ms\":{ms_restart:.3},\"over_db_write_ms\":{ms_over_db_write:.3},\"over_db_close_ms\":{ms_over_db_close:.3},\"over_db_extra\":{over_db_extra},\"over_wal_write_ms\":{ms_over_wal_write:.3},\"over_wal_close_ms\":{ms_over_wal_close:.3},\"over_wal_extra\":{over_wal_extra}}}"
-            );
+            let measurement = json!({
+                "os": std::env::consts::OS, "scenario": case.name(),
+                "logical_database_image_bytes": database_bytes,
+                "committed_wal_prefix_bytes": wal_bytes,
+                "close_scan_ms": elapsed, "extra_refreshes": extra,
+            });
+            let platform = if cfg!(windows) { "WINDOWS" } else { "PORTABLE" };
+            println!("{platform}_SSE_SCANNER_JSON={measurement}");
         }
-
-        #[cfg(unix)]
-        {
-            // Portable precheck on Unix inert fixture copies (explicitly does NOT qualify
-            // Windows, but exercises both 64 MiB limit boundaries of `PortableWalCommit`).
-            let over_db_src = tempfile::tempdir()?;
-            let over_db_copy = tempfile::tempdir()?;
-            let big_path = over_db_src.path().join(STATE_DB_FILENAME);
-            let writer = anvil_store::open_connection(&big_path, true)?;
-            writer.execute_batch(
-                "PRAGMA synchronous=NORMAL;
-                 CREATE TABLE demo(value TEXT);
-                 CREATE TABLE other(value TEXT);
-                 CREATE TABLE pad(bytes BLOB);
-                 INSERT INTO demo VALUES('alpha');
-                 INSERT INTO other VALUES('first');
-                 INSERT INTO pad VALUES(zeroblob(67108864));
-                 PRAGMA wal_checkpoint(TRUNCATE);
-                 UPDATE demo SET value='bravo';",
-            )?;
-            assert!(big_path.metadata()?.len() > PortableWalCommit::MAX_BYTES);
-            copy_portable_fixture(over_db_src.path(), over_db_copy.path())?;
-            fs::write(over_db_copy.path().join(EVENTS_LOG_FILENAME), b"{}\n")?;
-            let step1 = portable_tag_step(over_db_copy.path(), None);
-            assert!(step1.1.as_ref().and_then(|c| c.image).is_none());
-
-            // Last writer close -> ambiguous identity loss -> at most 1 extra refresh,
-            // 0 further refreshes across repeated polls.
-            drop(writer);
-            copy_portable_fixture(over_db_src.path(), over_db_copy.path())?;
-            let step_close = portable_tag_step(over_db_copy.path(), Some(&step1));
-            let mut prev = step_close;
-            for _ in 0..3 {
-                let poll = portable_tag_step(over_db_copy.path(), Some(&prev));
-                assert_eq!(poll.2, prev.2, "repeated poll after close must not re-fire");
-                prev = poll;
-            }
-            let next_writer = anvil_store::open_connection(&big_path, false)?;
-            next_writer.execute_batch("UPDATE other SET value='second'")?;
-            copy_portable_fixture(over_db_src.path(), over_db_copy.path())?;
-            let step_next = portable_tag_step(over_db_copy.path(), Some(&prev));
-            assert_ne!(step_next.2, prev.2, "subsequent writer change must fire");
-            drop(next_writer);
-
-            // Over 64 MiB committed WAL limit with small logical DB (<= 4 MiB).
-            let over_wal_src = tempfile::tempdir()?;
-            let over_wal_copy = tempfile::tempdir()?;
-            let wal_db_path = over_wal_src.path().join(STATE_DB_FILENAME);
-            let wal_writer = anvil_store::open_connection(&wal_db_path, true)?;
-            wal_writer.execute_batch(
-                "PRAGMA synchronous=NORMAL;
-                 PRAGMA wal_autocheckpoint=0;
-                 CREATE TABLE demo(id INTEGER PRIMARY KEY, payload BLOB);
-                 CREATE TABLE other(value TEXT);
-                 INSERT INTO demo VALUES(1, zeroblob(1048576));
-                 INSERT INTO other VALUES('first');
-                 PRAGMA wal_checkpoint(TRUNCATE);",
-            )?;
-            for i in 1..=70u32 {
-                let payload = vec![(i & 0xff) as u8; 1_048_576];
-                wal_writer.execute(
-                    "UPDATE demo SET payload = ?1 WHERE id = 1",
-                    [payload.as_slice()],
-                )?;
-            }
-            let wal_len = over_wal_src.path().join("state.db-wal").metadata()?.len();
-            let db_len = wal_db_path.metadata()?.len();
-            assert!(
-                wal_len > PortableWalCommit::MAX_BYTES,
-                "WAL must exceed 64 MiB limit (wal_len={wal_len}, db_len={db_len})"
-            );
-            assert!(
-                db_len <= 4 * 1024 * 1024,
-                "logical DB must stay <= 4 MiB (db_len={db_len}, wal_len={wal_len})"
-            );
-            copy_portable_fixture(over_wal_src.path(), over_wal_copy.path())?;
-            fs::write(over_wal_copy.path().join(EVENTS_LOG_FILENAME), b"{}\n")?;
-            let w1 = portable_tag_step(over_wal_copy.path(), None);
-            assert!(w1.1.as_ref().and_then(|c| c.image).is_none());
-            drop(wal_writer);
-            copy_portable_fixture(over_wal_src.path(), over_wal_copy.path())?;
-            let w_close = portable_tag_step(over_wal_copy.path(), Some(&w1));
-            let mut w_prev = w_close;
-            for _ in 0..3 {
-                let poll = portable_tag_step(over_wal_copy.path(), Some(&w_prev));
-                assert_eq!(
-                    poll.2, w_prev.2,
-                    "repeated poll after >64MiB WAL close must not re-fire"
-                );
-                w_prev = poll;
-            }
-            let wal_next = anvil_store::open_connection(&wal_db_path, false)?;
-            wal_next.execute_batch("UPDATE other SET value='second'")?;
-            copy_portable_fixture(over_wal_src.path(), over_wal_copy.path())?;
-            let w_next = portable_tag_step(over_wal_copy.path(), Some(&w_prev));
-            assert_ne!(
-                w_next.2, w_prev.2,
-                "another-page change after >64MiB WAL close must fire"
-            );
-            drop(wal_next);
-        }
-
         Ok(())
     }
 }

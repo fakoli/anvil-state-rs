@@ -241,15 +241,12 @@ fn cargo_and_installer_packaging_metadata_is_valid_and_synced() {
         "[workspace.package].license must be non-empty"
     );
 
-    for installer in ["install.sh", "install.ps1"] {
-        let content = fs::read_to_string(root.join(installer))
-            .unwrap_or_else(|e| panic!("{installer} must exist at repo root: {e}"));
-        for marker in ["SHA256SUMS.txt", "anvil-rs", "releases/download"] {
-            assert!(
-                content.contains(marker),
-                "{installer} must reference {marker:?}"
-            );
-        }
+    let installer = fs::read_to_string(root.join("install.sh")).expect("missing install.sh");
+    for marker in ["SHA256SUMS.txt", "anvil-rs", "releases/download"] {
+        assert!(
+            installer.contains(marker),
+            "install.sh must reference {marker:?}"
+        );
     }
 
     // Confirm target crate builds the single `anvil-rs` binary (no second web server binary).
@@ -283,13 +280,14 @@ fn cargo_and_installer_packaging_metadata_is_valid_and_synced() {
     let tag = format!("v{ws_version}");
     for doc in ["README.md", "docs/installation.md"] {
         let text = fs::read_to_string(root.join(doc)).expect("read installation examples");
-        for prefix in [
-            "--version ",
-            "ANVIL_RS_VERSION=",
-            "ANVIL_RS_VERSION = '",
-            "-Version ",
-            "--tag ",
-        ] {
+        assert!(
+            !text.contains("install.ps1"),
+            "{doc} offers a native Windows install"
+        );
+        assert!(
+            text.contains("docker run --rm --read-only --network none anvil-rs:local --version")
+        );
+        for prefix in ["--version ", "ANVIL_RS_VERSION=", "--tag "] {
             assert!(text.contains(prefix), "{doc} missing {prefix} example");
             for pin in text.split(prefix).skip(1) {
                 let value = pin
@@ -445,6 +443,7 @@ fn ci_workflow_enforces_workspace_tests_clippy_and_dependency_policy_guards() {
     assert!(
         check_runs.contains("Cargo.toml")
             && check_runs.contains("tomllib")
+            && check_runs.contains("install.sh")
             && check_runs.contains("install_scripts_test.py"),
         "ci.yml `check` job must validate Cargo packaging metadata and run install_scripts_test.py"
     );
@@ -620,8 +619,8 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         .and_then(Value::as_object)
         .expect("release.yml must define jobs");
 
-    // Only the six native jobs checked below may run. Docker smoke belongs in PR CI.
-    assert_eq!(jobs.len(), 6, "unexpected release job");
+    // Only the five native jobs checked below may run. Docker smoke belongs in PR CI.
+    assert_eq!(jobs.len(), 5, "unexpected release job");
     for (name, job) in jobs {
         let steps = job["steps"].as_array().expect("release job steps");
         for step in steps {
@@ -695,33 +694,6 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         "macos-preflight must run cargo test --workspace --locked"
     );
 
-    // 1c. Windows preflight job: runs workspace test suite on Windows and gates release qualification.
-    let windows_preflight = jobs
-        .get("windows-preflight")
-        .expect("release.yml must define windows-preflight job");
-    assert!(
-        windows_preflight.get("permissions").is_none(),
-        "windows-preflight must inherit read-only top-level permissions"
-    );
-    let windows_runner = windows_preflight
-        .get("runs-on")
-        .and_then(Value::as_str)
-        .expect("windows-preflight must declare runs-on");
-    assert!(
-        windows_runner.starts_with("windows-"),
-        "windows-preflight must run on a Windows runner, got {windows_runner}"
-    );
-    let windows_preflight_runs: String = runs
-        .iter()
-        .filter(|(j, _, _)| j == "windows-preflight")
-        .map(|(_, _, s)| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        windows_preflight_runs.contains("cargo test --workspace --locked"),
-        "windows-preflight must run cargo test --workspace --locked"
-    );
-
     // 2. Retired maturin wheels and PyPI publishing must remain absent.
     let uses = collect_all_uses(&doc);
     assert!(
@@ -750,7 +722,6 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
     );
     assert_needs_contains(binaries, "preflight", "binaries");
     assert_needs_contains(binaries, "macos-preflight", "binaries");
-    assert_needs_contains(binaries, "windows-preflight", "binaries");
     let bin_matrix = serde_json::to_string(
         binaries
             .get("strategy")
@@ -758,7 +729,7 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
             .expect("binaries job must define strategy.matrix"),
     )
     .expect("serialize binaries matrix");
-    for os_marker in ["ubuntu", "macos", "windows"] {
+    for os_marker in ["ubuntu", "macos"] {
         assert!(
             bin_matrix.contains(os_marker),
             "binaries matrix must include {os_marker} runner"
@@ -777,14 +748,6 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
     assert!(
         binaries_runs.contains("codesign") && binaries_runs.contains("notarytool"),
         "binaries job must include macOS Developer ID codesign/notarization readiness hook"
-    );
-    assert!(
-        binaries_runs.contains("WINDOWS_SIGNING") || binaries_runs.contains("signtool"),
-        "binaries job must include Windows Authenticode / Artifact Signing readiness hook"
-    );
-    assert!(
-        binaries_runs.contains("MSYS_NO_PATHCONV=1") && binaries_runs.contains("cygpath -w"),
-        "Windows signtool bash hook must disable MSYS2 path conversion and pass native cygpath -w paths"
     );
     assert!(
         binaries_runs.contains("ANVIL_REQUIRE_SIGNING"),
@@ -982,7 +945,6 @@ fn workspace_lockfile_and_packaging_files_are_public_safe_and_policy_clean() {
     ];
     for rel in [
         "install.sh",
-        "install.ps1",
         "Dockerfile",
         ".dockerignore",
         "deploy/compose.yml",
@@ -1678,6 +1640,33 @@ fn validate_compose_hardening(raw_yaml: &str) -> Result<(), String> {
 }
 
 #[test]
+fn compose_client_uses_stdio_and_container_owned_storage() {
+    let yaml = fs::read_to_string(repo_root().join("deploy/compose.client.yml")).unwrap();
+    let compose: Value = serde_saphyr::from_str(&yaml).unwrap();
+    let client = &compose["services"]["anvil"];
+    assert_eq!(client["user"], "10001:10001");
+    assert_eq!(client["read_only"], true);
+    assert_eq!(client["cap_drop"], serde_json::json!(["ALL"]));
+    assert_eq!(
+        client["security_opt"],
+        serde_json::json!(["no-new-privileges:true"])
+    );
+    assert_eq!(client["command"], serde_json::json!(["mcp"]));
+    assert_eq!(client["stdin_open"], true);
+    assert_eq!(client["healthcheck"]["disable"], true);
+    for key in ["ports", "environment", "env_file", "tty", "privileged"] {
+        assert!(client.get(key).is_none(), "unexpected client setting {key}");
+    }
+    assert_eq!(
+        client["volumes"],
+        serde_json::json!(["client-home:/var/lib/anvil", "client-work:/workspaces"])
+    );
+    for volume in ["client-home", "client-work"] {
+        assert_eq!(compose["volumes"].get(volume), Some(&Value::Null));
+    }
+}
+
+#[test]
 fn packaging_tdd_compose_and_container_docs_hardening_policy() {
     let root = repo_root();
 
@@ -2304,7 +2293,6 @@ fn packaging_tdd_import_command_is_absent_from_production_and_deployment() {
         "Dockerfile",
         ".dockerignore",
         "install.sh",
-        "install.ps1",
         "Cargo.toml",
         ".github/workflows",
         "scripts/container_acceptance.py",
@@ -2651,6 +2639,10 @@ fn validate_ci_container_smoke_policy(ci_raw: &str) -> Result<(), String> {
         ("release_image_test.py", None),
         ("release_gate_test.py", None),
         ("docker compose -f deploy/compose.yml config", pull_request),
+        (
+            "docker compose -f deploy/compose.client.yml config",
+            pull_request,
+        ),
         (
             "docker compose -f deploy/compose.yml -f deploy/compose.proxy.yml config",
             pull_request,

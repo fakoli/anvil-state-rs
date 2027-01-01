@@ -23,7 +23,7 @@ anvil-rs hook smoke --json
 
 ## Claude Code (`hooks.json`) example
 
-All hooks invoke `anvil-rs` directly with no shell wrapper so Linux, macOS, and Windows behave identically:
+Hooks invoke `anvil-rs` directly on macOS and Linux. On Windows, run the harness and hooks together in the [Linux container](../container-deployment.md#linux-container-client-on-windows).
 
 ```json
 {

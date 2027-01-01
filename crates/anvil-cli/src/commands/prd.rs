@@ -10,7 +10,8 @@ use anvil_core::{
 };
 use anvil_store::{
     DivergentLocalPolicy, ParsedPrdSyncMetadata, PrdConflictDetails, PrdConflictKind,
-    PrdSyncOutcome, PrdWriteBase, Store, StoreError,
+    PrdPrerequisiteGraph, PrdSyncOutcome, PrdView, PrdWriteBase, Store, StoreError,
+    UnmetPrdPrerequisite,
 };
 use clap::builder::{PossibleValue, StringValueParser, TypedValueParser};
 use clap::{Args, Subcommand};
@@ -1021,51 +1022,24 @@ pub fn handle_prd(
                 text.push_str("\nUnsubmitted local edits exist in the editable PRD file; submitted revision is unchanged.");
             }
             let prereq_graph = store.prd_prerequisite_graph()?;
-            let any_prerequisites = prereq_graph
-                .prds
-                .values()
-                .any(|entry| !entry.prerequisites.is_empty());
-            let eligibility = prereq_graph.prds.get(&prd_id);
-            let prerequisites = eligibility
-                .map(|e| e.prerequisites.clone())
-                .unwrap_or_default();
-            let unmet_prerequisites = eligibility
-                .map(|e| e.unmet_prerequisites.clone())
-                .unwrap_or_default();
-            let eligible = eligibility.is_none_or(|e| e.eligible);
+            let any_prerequisites = has_prerequisites(&prereq_graph);
+            let (prerequisites, unmet_prerequisites, eligible) =
+                prerequisites_for(&prereq_graph, &prd_id);
             if !prerequisites.is_empty() {
-                let deps_str = prerequisites
-                    .iter()
-                    .map(PrdId::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let deps_str = join_ids(prerequisites, ", ");
                 text.push_str(&format!("\nPrerequisites: {deps_str}"));
                 if unmet_prerequisites.is_empty() {
                     text.push_str("\nPrerequisite status: eligible");
                 } else {
-                    let unmet_str = unmet_prerequisites
-                        .iter()
-                        .map(format_unmet_prerequisite)
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let unmet_str = format_unmet(unmet_prerequisites);
                     text.push_str(&format!("\nUnmet prerequisites: {unmet_str}"));
                 }
             }
             if any_prerequisites && !prereq_graph.topological_order.is_empty() {
-                let order_str = prereq_graph
-                    .topological_order
-                    .iter()
-                    .map(PrdId::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" -> ");
+                let order_str = join_ids(&prereq_graph.topological_order, " -> ");
                 text.push_str(&format!("\nBuild order: {order_str}"));
                 if !prereq_graph.eligible_prds.is_empty() {
-                    let next_str = prereq_graph
-                        .eligible_prds
-                        .iter()
-                        .map(PrdId::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let next_str = join_ids(&prereq_graph.eligible_prds, ", ");
                     text.push_str(&format!("\nNext eligible: {next_str}"));
                 }
             }
@@ -1193,22 +1167,8 @@ pub fn handle_prd(
             let store = super::open_lookup(ws)?;
             let mut prds = store.list_prds()?;
             let prereq_graph = store.prd_prerequisite_graph()?;
-            let topo_pos: BTreeMap<&PrdId, usize> = prereq_graph
-                .topological_order
-                .iter()
-                .enumerate()
-                .map(|(idx, id)| (id, idx))
-                .collect();
-            prds.sort_by_key(|p| {
-                (
-                    topo_pos.get(&p.prd_id).copied().unwrap_or(usize::MAX),
-                    p.prd_id.clone(),
-                )
-            });
-            let any_prerequisites = prereq_graph
-                .prds
-                .values()
-                .any(|entry| !entry.prerequisites.is_empty());
+            sort_by_build_order(&mut prds, &prereq_graph);
+            let any_prerequisites = has_prerequisites(&prereq_graph);
             let mut holders_by_prd = BTreeMap::<PrdId, BTreeSet<String>>::new();
             for claim in store.list_blocking_claims(Timestamp::now())? {
                 holders_by_prd
@@ -1219,14 +1179,8 @@ pub fn handle_prd(
             let mut rows = Vec::new();
             let mut items = Vec::new();
             for prd in prds {
-                let eligibility = prereq_graph.prds.get(&prd.prd_id);
-                let prerequisites = eligibility
-                    .map(|e| e.prerequisites.clone())
-                    .unwrap_or_default();
-                let unmet_prerequisites = eligibility
-                    .map(|e| e.unmet_prerequisites.clone())
-                    .unwrap_or_default();
-                let eligible = eligibility.is_none_or(|e| e.eligible);
+                let (prerequisites, unmet_prerequisites, eligible) =
+                    prerequisites_for(&prereq_graph, &prd.prd_id);
                 let holders: Vec<_> = holders_by_prd
                     .remove(&prd.prd_id)
                     .unwrap_or_default()
@@ -1234,11 +1188,7 @@ pub fn handle_prd(
                     .collect();
                 if !global.json {
                     let display_title = if !unmet_prerequisites.is_empty() {
-                        let unmet_str = unmet_prerequisites
-                            .iter()
-                            .map(format_unmet_prerequisite)
-                            .collect::<Vec<_>>()
-                            .join(", ");
+                        let unmet_str = format_unmet(unmet_prerequisites);
                         format!("{} [waiting on: {unmet_str}]", prd.title)
                     } else if any_prerequisites && eligible {
                         format!("{} [next eligible]", prd.title)
@@ -1275,12 +1225,7 @@ pub fn handle_prd(
             }
             if !global.json {
                 if any_prerequisites && !prereq_graph.eligible_prds.is_empty() {
-                    let next_str = prereq_graph
-                        .eligible_prds
-                        .iter()
-                        .map(PrdId::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let next_str = join_ids(&prereq_graph.eligible_prds, ", ");
                     rows.push(format!("Next eligible: {next_str}"));
                 }
                 return Ok((rows.join("\n"), Value::Null));
@@ -1526,7 +1471,54 @@ pub fn handle_plan(
     ))
 }
 
-pub(crate) fn format_unmet_prerequisite(u: &anvil_store::UnmetPrdPrerequisite) -> String {
+pub(super) fn sort_by_build_order(prds: &mut [PrdView], graph: &PrdPrerequisiteGraph) {
+    let ranks: BTreeMap<_, _> = graph
+        .topological_order
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id, index))
+        .collect();
+    let rank = |prd: &PrdView| ranks.get(&prd.prd_id).copied().unwrap_or(usize::MAX);
+    prds.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.prd_id.cmp(&b.prd_id)));
+}
+
+pub(super) fn has_prerequisites(graph: &PrdPrerequisiteGraph) -> bool {
+    graph
+        .prds
+        .values()
+        .any(|entry| !entry.prerequisites.is_empty())
+}
+
+pub(super) fn prerequisites_for<'a>(
+    graph: &'a PrdPrerequisiteGraph,
+    id: &PrdId,
+) -> (&'a [PrdId], &'a [UnmetPrdPrerequisite], bool) {
+    match graph.prds.get(id) {
+        Some(entry) => (
+            &entry.prerequisites,
+            &entry.unmet_prerequisites,
+            entry.eligible,
+        ),
+        None => (&[], &[], true),
+    }
+}
+
+pub(super) fn join_ids(ids: &[PrdId], separator: &str) -> String {
+    ids.iter()
+        .map(PrdId::as_str)
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+pub(super) fn format_unmet(unmet: &[UnmetPrdPrerequisite]) -> String {
+    unmet
+        .iter()
+        .map(format_unmet_prerequisite)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_unmet_prerequisite(u: &UnmetPrdPrerequisite) -> String {
     if u.missing {
         format!("{} (missing)", u.prd_id)
     } else if u.total_task_count == 0 {

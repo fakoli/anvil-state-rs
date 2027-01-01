@@ -8,7 +8,9 @@ use anvil_mcp::{
     detect_harness_from_env,
 };
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+pub mod support;
+use support::LiveMcpClient;
 
 fn env_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
     let map: BTreeMap<&str, &str> = pairs.iter().copied().collect();
@@ -155,30 +157,7 @@ fn description_chars(value: &Value) -> usize {
     }
 }
 
-async fn send_json_line(writer: &mut tokio::io::DuplexStream, msg: &Value) {
-    let mut line = serde_json::to_string(msg).expect("serialize JSON-RPC message");
-    line.push('\n');
-    writer
-        .write_all(line.as_bytes())
-        .await
-        .expect("write JSON-RPC line");
-    writer.flush().await.expect("flush JSON-RPC line");
-}
-
-async fn recv_json_line(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .await
-        .expect("read JSON-RPC line");
-    assert!(n > 0, "unexpected EOF reading JSON-RPC response");
-    serde_json::from_str(&line).expect("parse JSON-RPC response")
-}
-
-async fn assert_retired_tools_rejected(
-    writer: &mut tokio::io::DuplexStream,
-    reader: &mut BufReader<tokio::io::DuplexStream>,
-) {
+async fn assert_retired_tools_rejected(client: &mut LiveMcpClient) {
     let retired = [
         "apply_review_decision",
         "assess_prd",
@@ -218,18 +197,13 @@ async fn assert_retired_tools_rejected(
         "withdraw_bundle",
     ];
     for name in retired {
-        send_json_line(
-            writer,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": name,
-                "method": "tools/call",
-                "params": {"name": name, "arguments": {}},
-            }),
-        )
-        .await;
-        let response = recv_json_line(reader).await;
-        assert_eq!(response["id"], name);
+        let response = client
+            .request_with_id(
+                json!(name),
+                "tools/call",
+                Some(json!({"name": name, "arguments": {}})),
+            )
+            .await;
         assert_eq!(response["error"]["code"], -32602, "{name}: {response}");
         assert_eq!(
             response["error"]["message"], "tool not found",
@@ -248,61 +222,12 @@ async fn gap_surface_10_live_clients_receive_identical_strict_tools_with_bounded
 }
 
 async fn query_tools(client: &str) -> Value {
-    let (client_to_server_w, client_to_server_r) = tokio::io::duplex(64 * 1024);
-    let (server_to_client_w, server_to_client_r) = tokio::io::duplex(64 * 1024);
-
     let server = AnvilMcpServer::new_with_env(
         McpServerConfig::default(),
         env_from(&[(HARNESS_ENV_VAR, client)]),
     );
-    let server_task = tokio::spawn(async move {
-        server
-            .serve_transport((client_to_server_r, server_to_client_w))
-            .await
-    });
-
-    let mut client_w = client_to_server_w;
-    let mut client_r = BufReader::new(server_to_client_r);
-
-    send_json_line(
-        &mut client_w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": { "name": client, "version": "0.1.0" }
-            }
-        }),
-    )
-    .await;
-    let init_resp = recv_json_line(&mut client_r).await;
-    assert_eq!(init_resp["id"], 1);
-    assert_eq!(init_resp["result"]["serverInfo"]["name"], "anvil-mcp");
-    assert!(init_resp["result"]["capabilities"]["tools"].is_object());
-
-    send_json_line(
-        &mut client_w,
-        &json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized"
-        }),
-    )
-    .await;
-
-    send_json_line(
-        &mut client_w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list"
-        }),
-    )
-    .await;
-    let list_resp = recv_json_line(&mut client_r).await;
-    assert_eq!(list_resp["id"], 2);
+    let mut client = LiveMcpClient::start(server, client, "0.1.0", 64 * 1024).await;
+    let list_resp = client.request_with_id(json!(2), "tools/list", None).await;
     let tools = &list_resp["result"]["tools"];
     let descriptions = description_chars(tools);
     assert!(
@@ -327,48 +252,31 @@ async fn query_tools(client: &str) -> Value {
         if name == "submit" || name == "apply" || name == "parse_prd" {
             assert_eq!(tool["annotations"]["destructiveHint"], true);
         }
-        send_json_line(
-            &mut client_w,
-            &json!({
-                "jsonrpc": "2.0", "id": name, "method": "tools/call",
-                "params": {"name": name, "arguments": {"unknown_option": true}}
-            }),
-        )
-        .await;
-        let response = recv_json_line(&mut client_r).await;
-        assert_eq!(response["id"], *name);
+        let response = client
+            .request_with_id(
+                name.clone(),
+                "tools/call",
+                Some(json!({"name": name, "arguments": {"unknown_option": true}})),
+            )
+            .await;
         assert_eq!(response["result"]["isError"], true, "{response}");
         assert!(response.to_string().contains("unknown field"), "{response}");
     }
-    assert_retired_tools_rejected(&mut client_w, &mut client_r).await;
+    assert_retired_tools_rejected(&mut client).await;
 
-    send_json_line(
-        &mut client_w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "status",
-                "arguments": {}
-            }
-        }),
-    )
-    .await;
-    let status_call = recv_json_line(&mut client_r).await;
-    assert_eq!(status_call["id"], 4);
+    let status_call = client
+        .request_with_id(
+            json!(4),
+            "tools/call",
+            Some(json!({"name": "status", "arguments": {}})),
+        )
+        .await;
     assert_eq!(
         status_call["result"]["structuredContent"]["command"],
         "status"
     );
 
-    drop(client_w);
-    drop(client_r);
-    server_task
-        .await
-        .expect("join server")
-        .expect("clean server shutdown");
-
+    client.shutdown().await;
     tools.clone()
 }
 

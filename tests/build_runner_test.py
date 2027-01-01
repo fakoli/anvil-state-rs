@@ -1,15 +1,16 @@
 """Offline T004 replay and negative fixtures. No compiler, nextest or network needed."""
 import json
 from pathlib import Path
-import runpy
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 BASE = Path(__file__).resolve().parents[1] / "benchmarks" / "build_verification"
-runner = SimpleNamespace(**runpy.run_path(str(BASE / "test_runner.py")))
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(BASE))
+import test_runner as runner
 
 CARGO = r"""
     Running tests/cases.rs (D:\target\debug\deps\cases-01abcde0987f1234.exe)
@@ -30,6 +31,20 @@ SUITES = {"example::cases": {"binary-path": "target/debug/deps/cases-0123", "bin
 
 
 class RunnerTests(unittest.TestCase):
+    def test_replay_and_collection_check_their_own_workflow_before_execution(self):
+        with TemporaryDirectory() as directory:
+            current = Path(directory) / "ci.yml"
+            current.write_text("name: changed\n", encoding="utf-8")
+            download = Mock(side_effect=AssertionError("unexpected download"))
+            with patch.multiple(runner, WORKFLOW=current, download=download):
+                runner.verify(runner.load())
+                with self.assertRaisesRegex(runner.TrialError, "workflow"):
+                    runner.trial(Path(directory), {"system": "Linux"})
+                download.assert_not_called()
+            with patch.object(runner, "REPLAY_WORKFLOW", current):
+                with self.assertRaisesRegex(runner.TrialError, "workflow"):
+                    runner.verify(runner.load())
+
     def test_compare_ignored_discovery_and_execution_including_doctests(self):
         discovery, binaries = runner.nextest_inventory(SUITES)
         actual = runner.cargo_cases(CARGO, binaries)
@@ -77,17 +92,17 @@ class RunnerTests(unittest.TestCase):
             def fixture_run(directory, label, command, environment, *, fault=False):
                 return 101 if fault else (outputs[label], 1)
 
-            stubs = dict(download=lambda *_: "fixture", trial_inputs=lambda *_: {},
+            stubs = dict(WORKFLOW=runner.REPLAY_WORKFLOW, download=lambda *_: "fixture", trial_inputs=lambda *_: {},
                          verify_target=lambda *_: metadata, run=fixture_run,
                          DISCOVERY_SHA256={"Linux": runner.fingerprint(original)})
             with self.subTest(binary=binary, ignored=ignored, deleted=deleted), TemporaryDirectory() as tmp:
-                with patch.dict(runner.trial.__globals__, stubs), patch.object(
+                with patch.multiple(runner, **stubs), patch.object(
                         subprocess, "check_output", return_value=b""):
                     with self.assertRaisesRegex(ValueError, "platform discovery"):
                         runner.trial(Path(tmp), {"system": "Linux", "fault": {}})
 
     def test_replay_rejects_joint_changes_to_execution_and_discovery(self):
-        evidence = json.loads((BASE / "test_runner.json").read_text())["evidence"]
+        evidence = runner.load()["evidence"]
         trial = next(row for row in evidence if row["system"] == "Windows")
         for row in trial["preflight"] + trial["samples"]:
             row["sha256"] = "0" * 64
@@ -131,7 +146,7 @@ class RunnerTests(unittest.TestCase):
             runner.nextest_inventory({**SUITES, "other::cases": SUITES["example::cases"]})
 
     def test_workflow_profile_selectors_order_and_serial_flags_cannot_drift(self):
-        workflow = runner.WORKFLOW.read_text(encoding="utf-8")
+        workflow = runner.REPLAY_WORKFLOW.read_text(encoding="utf-8")
         changes = (("--release", ""), ("--release", "--profile dev"), ("--release", "-r"),
                    ("--workspace --locked", "--workspace --locked -r"),
                    ("--test-threads=1", ""), ("--exact", ""), ("--locked", ""),
@@ -141,7 +156,7 @@ class RunnerTests(unittest.TestCase):
                    ('CARGO_PROFILE_RELEASE_LTO: "false"', 'CARGO_PROFILE_RELEASE_LTO: "true"'))
         with TemporaryDirectory() as tmp:
             fixture = Path(tmp) / "ci.yml"
-            with patch.dict(runner.ci_commands.__globals__, WORKFLOW=fixture):
+            with patch.object(runner, "WORKFLOW", fixture):
                 fixture.write_bytes(workflow.replace("\n", "\r\n").encode())
                 self.assertIn("--release", runner.ci_commands("Windows")["release"])
                 for old, new in changes:
@@ -168,7 +183,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_platform_ci_commands_keep_serial_performance_and_proof_gates(self):
         for system in ("Linux", "Windows", "Darwin"):
-            commands = runner.ci_commands(system)
+            commands = runner.ci_commands(system, replay=True)
             self.assertIn("proof_cases_tdd", commands["proof"])
             self.assertEqual(commands["debug"].count("--skip"), 8)
             for gate in ("batch", "release"):
@@ -178,6 +193,17 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual("policy" in commands, system == "Linux")
             self.assertEqual(len(commands["release"][commands["release"].index("--nocapture") + 1:]),
                              9 if system == "Linux" else 7)
+
+    def test_baseline_inventory_requires_verified_t001_records(self):
+        with TemporaryDirectory() as directory:
+            report = Path(directory) / "test_runner.json"
+            baseline = json.loads((BASE / "baseline.json").read_text(encoding="utf-8"))
+            sample = next(job for job in baseline["evidence"]["jobs"]
+                          if job["platform"] == "linux" and job["conclusion"] == "success")
+            sample["inventory"] = "0" * 64
+            report.with_name("baseline.json").write_text(json.dumps(baseline), encoding="utf-8")
+            with patch.object(runner, "REPORT", report), self.assertRaisesRegex(ValueError, "modified"):
+                runner.baseline_inventory("Linux")
 
     def test_removed_from_both_runners_still_fails_the_baseline(self):
         with self.assertRaisesRegex(ValueError, "T001 inventory mismatch"):
@@ -198,7 +224,7 @@ class RunnerTests(unittest.TestCase):
             for tool in versions:
                 with self.subTest(tool=tool), patch.dict(versions, {tool: "changed"}):
                     sample = Mock()
-                    with patch.dict(runner.checked_run.__globals__, run=sample):
+                    with patch.object(runner, "run", sample):
                         with self.assertRaisesRegex(ValueError, tool):
                             runner.checked_run(BASE, original, executable, "warm", [], environment)
                         sample.assert_not_called()
@@ -211,7 +237,7 @@ class RunnerTests(unittest.TestCase):
                 versions["rustc"] = "changed"
                 return "ok", 42
 
-            with patch.dict(runner.checked_run.__globals__, run=change_toolchain):
+            with patch.object(runner, "run", change_toolchain):
                 with self.assertRaisesRegex(ValueError, "rustc"):
                     runner.checked_run(BASE, original, executable, "warm", [], environment)
 
@@ -238,7 +264,7 @@ class RunnerTests(unittest.TestCase):
                     runner.verify_target(env, BASE)
 
     def test_report_is_recomputed_and_rejects_unreviewed_measurements(self):
-        report = json.loads((BASE / "test_runner.json").read_text())
+        report = runner.load()
         summary = runner.verify(report)
         self.assertEqual(set(summary), {"Linux", "Darwin", "Windows"})
         for platform in summary.values():
@@ -254,7 +280,7 @@ class RunnerTests(unittest.TestCase):
             runner.verify(report)
 
     def test_replay_requires_the_dedicated_gates_and_original_platform(self):
-        document = json.loads((BASE / "test_runner.json").read_text())
+        document = runner.load()
         trial = next(record for record in document["evidence"] if record["phase"] == "complete")
         for gate in ("proof-nextest", "batch-nextest", "release-nextest"):
             gates = dict(trial["gates"])
@@ -267,7 +293,7 @@ class RunnerTests(unittest.TestCase):
             json.loads('{"passed":false,"passed":true}', object_pairs_hook=runner.unique_fields)
 
     def test_local_cost_includes_failed_trial_without_hosted_minutes(self):
-        document = json.loads((BASE / "test_runner.json").read_text())
+        document = runner.load()
         summary = runner.verify(document)
         linux = summary["Linux"]
         self.assertGreater(linux["total_local_minutes"], linux["trial_minutes"])
@@ -275,7 +301,7 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("total_local_minutes", summary["Windows"])
 
     def test_interrupted_macos_execution_is_never_pooled_with_another_attempt(self):
-        document = json.loads((BASE / "test_runner.json").read_text())
+        document = runner.load()
         summary = runner.verify(document)
         self.assertEqual(summary["Darwin"]["matched_debug_preflights"], 2)
         self.assertFalse(summary["Darwin"]["parity"])
@@ -287,7 +313,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(summary["Windows"]["total_failures"], 2)
 
     def test_attempt_cannot_hide_a_failure_or_mix_inventories(self):
-        report = json.loads((BASE / "test_runner.json").read_text())
+        report = runner.load()
         trial = next(record for record in report["evidence"] if record["phase"] == "complete")
         self.assertFalse(runner.summarize(dict(trial, phase="warm-5-cargo", error="failed"))["parity"])
         with self.assertRaisesRegex(ValueError, "planted"):

@@ -9,12 +9,21 @@
 //! exclusion of missing/failed launches, unknown program/effort validation, and missing-reviewer
 //! `NotReviewed` recording + single example notice.
 
+#[path = "support/closing.rs"]
+mod closing;
+#[path = "support/project.rs"]
+mod project;
+
+use anvil_actions::{
+    apply::apply_landed,
+    closing::{prepare_closing_review_folder, record_due_reviews_if_landed},
+};
+use closing::{complete_task, git, prepare, submit_at_head};
+use project::{SOURCE, actor, fixture};
 use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::ffi::OsString;
-#[cfg(unix)]
 use std::fs;
-#[cfg(unix)]
 use std::path::Path;
 
 #[cfg(unix)]
@@ -27,11 +36,12 @@ use anvil_actions::agents::{
     record_missing_closing_reviewer, validate_closing_reviewer_setting,
 };
 use anvil_core::{
-    ActorId, ApprovalAuthority, CLOSING_REVIEWER_EXAMPLE, ClosingResultIdentity,
-    ClosingReviewRecordedData, ClosingReviewStatus, EvidenceGatePolicy, PrdId, PrdStatus,
-    ProjectId, TaskId, Timestamp, inspect_doctor_notices, parse_prd,
+    ActorId, CLOSING_REVIEWER_EXAMPLE, ClosingResultIdentity, ClosingReviewRecordedData,
+    ClosingReviewStatus, PrdId, TaskId, Timestamp, inspect_doctor_notices,
 };
-use anvil_store::{ParsedPrdSyncMetadata, Store};
+#[cfg(unix)]
+use anvil_core::{EvidenceGatePolicy, ProjectId};
+use anvil_store::Store;
 
 #[cfg(unix)]
 fn write_stub_executable(dir: &Path, name: &str, script_body: &str) {
@@ -270,83 +280,14 @@ fn t102_prepare_closing_review_command_pins_guard_env_and_scrubs_secrets() {
 
 #[test]
 fn t102_missing_closing_reviewer_records_not_reviewed_and_single_example_notice() {
-    let tmp = tempfile::tempdir().unwrap();
-    let state_dir = tmp.path().join(".anvil-rs");
-    let t0 = Timestamp::parse_rfc3339_z("2026-12-15T14:00:00Z").unwrap();
-    let lead = ActorId::new("human:lead").unwrap();
+    let (_dir, store) = fixture();
+    let t0 = Timestamp::now();
+    let state_dir = store.state_dir();
     let runner = ActorId::new("anvil:closing-runner").unwrap();
-    let store = Store::init(
-        &state_dir,
-        ProjectId::new("closing-t102-missing").unwrap(),
-        "Closing T102",
-        lead.clone(),
-        t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
-
     let prd_id = PrdId::new("PRD-NR1").unwrap();
-    let md = "# PRD-NR1\n\n## Summary\nTest.\n\n## Goals\n- Ship.\n\n## Requirements\n- **R001**: Works.\n";
-    let parsed = parse_prd(md).unwrap();
-    store
-        .sync_prd_bytes(
-            prd_id.clone(),
-            md.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-            lead.clone(),
-            t0.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            Some("reviewed".to_owned()),
-            None,
-            lead.clone(),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    let auth = ApprovalAuthority::human_confirmed(lead.clone());
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            Some("approved".to_owned()),
-            Some(&auth),
-            lead,
-            t0.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
-
-    let c1 = "1111111111111111111111111111111111111111".to_owned();
-    let identity = ClosingResultIdentity {
-        prd_id: prd_id.clone(),
-        approved_revision: 1,
-        task_commits: BTreeMap::from([(TaskId::new("T001").unwrap(), c1.clone())]),
-    };
-    let result_key = identity.result_key().unwrap();
-    let review_id = identity.review_id().unwrap();
-    store
-        .record_closing_review(
-            ClosingReviewRecordedData {
-                review_id,
-                prd_id: prd_id.clone(),
-                approved_revision: 1,
-                result_key,
-                task_commits: identity.task_commits,
-                integrated_commit: c1,
-                status: ClosingReviewStatus::Due,
-                manual: false,
-                reason: None,
-                requirement_results: Vec::new(),
-            },
-            runner.clone(),
-            t0.checked_add_secs(10).unwrap(),
-        )
-        .unwrap();
-
-    let due_review = store.current_closing_review(&prd_id).unwrap().unwrap();
+    let task = plan_tasks(&store, prd_id.as_str(), SOURCE).remove(0);
+    let commit = "1".repeat(40);
+    let due_review = due_review(&store, prd_id.clone(), [(task, commit.clone())], &commit);
     let t1 = t0.checked_add_secs(20).unwrap();
     assert!(record_missing_closing_reviewer(&store, &due_review, runner.clone(), t1).unwrap());
 
@@ -368,7 +309,7 @@ fn t102_missing_closing_reviewer_records_not_reviewed_and_single_example_notice(
         .unwrap()
     );
 
-    let notices = inspect_doctor_notices(&state_dir, t0.checked_add_secs(30).unwrap()).unwrap();
+    let notices = inspect_doctor_notices(state_dir, t0.checked_add_secs(30).unwrap()).unwrap();
     let missing_notices: Vec<_> = notices
         .iter()
         .filter(|n| n.code == NOTICE_CLOSING_NO_REVIEWER_SET)
@@ -449,8 +390,6 @@ fn t102_r1_regressions_reject_secret_model_and_symlinked_tests_dir() {
 #[cfg(unix)]
 #[test]
 fn t103_review_folder_displays_retries_unchecked_commits_and_all_r004_inputs() {
-    use std::process::Command;
-
     use anvil_actions::closing::{
         ClosingReviewFolderConfig, cleanup_closing_review_workspace,
         prepare_closing_review_command_for_workspace, prepare_closing_review_folder,
@@ -464,23 +403,7 @@ fn t103_review_folder_displays_retries_unchecked_commits_and_all_r004_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
-    let git = |args: &[&str]| -> String {
-        let out = Command::new("git")
-            .current_dir(&repo)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.test")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.test")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
+    let git = |args: &[&str]| closing::git(&repo, args);
 
     git(&["init", "-b", "main"]);
     fs::create_dir_all(repo.join("src")).unwrap();
@@ -535,163 +458,22 @@ fn t103_review_folder_displays_retries_unchecked_commits_and_all_r004_inputs() {
     )
     .unwrap();
 
-    // Target PRD being reviewed.
     let target_prd_id = PrdId::new("PRD-target").unwrap();
-    let target_md = r#"# Target Delivery PRD
-
-## Summary
-
-Deliver planned module cleanly.
-
-## Goals
-
-- Ship planned module with verified checks.
-
-## Requirements
-
-- R001: Deliver planned module cleanly.
-
-## Features
-
-### F001: Planned Module
-
-Deliver planned module.
-
-**Requirements:** R001
-
-## Tasks
-
-### T001: Implement planned module
-
-**Feature:** F001
-**Likely files:** src/planned.rs
-
-**Acceptance criteria:**
-- Planned module returns 1.
-
-**Verification:**
-- `cargo test --locked -p demo`
-"#;
-    let parsed_target = parse_prd(target_md).unwrap();
-    store
-        .sync_prd_bytes(
-            target_prd_id.clone(),
-            target_md.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_target),
-            owner.clone(),
-            t0.checked_add_secs(1).unwrap(),
+    let target_md = SOURCE
+        .replace("Project: Example", "Target Delivery PRD")
+        .replace("Refuse stale approval.", "Deliver planned module cleanly.")
+        .replace("src/", "src/planned.rs")
+        .replace("cargo test", "cargo test --locked -p demo");
+    let target_task_id = plan_tasks(&store, "PRD-target", &target_md).remove(0);
+    let other_md = SOURCE
+        .replace(
+            "R001: Refuse stale approval.",
+            "R010: Keep external billing isolated.\n- R011: Preserve audit trails.",
         )
-        .unwrap();
-    let auth = ApprovalAuthority::human_confirmed(owner.clone());
-    store
-        .transition_prd(
-            &target_prd_id,
-            PrdStatus::Reviewed,
-            Some("reviewed".to_owned()),
-            None,
-            owner.clone(),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &target_prd_id,
-            PrdStatus::Approved,
-            Some("approved".to_owned()),
-            Some(&auth),
-            owner.clone(),
-            t0.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
+        .replace("**Requirements:** R001", "**Requirements:** R010, R011")
+        .replace("src/", "src/billing.rs");
+    plan_tasks(&store, "PRD-other", &other_md);
 
-    // Another PRD with requirements & an open task.
-    let other_prd_id = PrdId::new("PRD-other").unwrap();
-    let other_md = r#"# Other Active PRD
-
-## Summary
-
-Keep external billing isolated.
-
-## Goals
-
-- Maintain billing isolation and audit trails.
-
-## Requirements
-
-- R010: Keep external billing isolated.
-- R011: Preserve audit trails.
-
-## Features
-
-### F001: Billing Isolation
-
-Keep external billing isolated.
-
-**Requirements:** R010, R011
-
-## Tasks
-
-### T001: Pending billing task
-
-**Feature:** F001
-**Likely files:** src/billing.rs
-
-**Acceptance criteria:**
-- Billing stays isolated.
-
-**Verification:**
-- `cargo test --locked -p billing`
-"#;
-    let parsed_other = parse_prd(other_md).unwrap();
-    store
-        .sync_prd_bytes(
-            other_prd_id.clone(),
-            other_md.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_other),
-            owner.clone(),
-            t0.checked_add_secs(4).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &other_prd_id,
-            PrdStatus::Reviewed,
-            Some("reviewed".to_owned()),
-            None,
-            owner.clone(),
-            t0.checked_add_secs(5).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &other_prd_id,
-            PrdStatus::Approved,
-            Some("approved".to_owned()),
-            Some(&auth),
-            owner.clone(),
-            t0.checked_add_secs(6).unwrap(),
-        )
-        .unwrap();
-
-    // Plan both PRDs.
-    anvil_actions::plan::plan_approved(
-        &store,
-        &target_prd_id,
-        true,
-        owner.clone(),
-        t0.checked_add_secs(7).unwrap(),
-    )
-    .unwrap();
-    anvil_actions::plan::plan_approved(
-        &store,
-        &other_prd_id,
-        true,
-        owner.clone(),
-        t0.checked_add_secs(8).unwrap(),
-    )
-    .unwrap();
-
-    let target_task_id = TaskId::new("target:T001").unwrap();
     let claim_id = ClaimId::new("CLM-T103-1").unwrap();
     store
         .claim_task(ClaimTaskInput {
@@ -719,58 +501,42 @@ Keep external billing isolated.
     };
     let reuse_key = reuse_inputs.reuse_key().unwrap();
 
-    // Failed refusal check result + retried passing check result (`attempt_count: 2`).
+    let mut check = CheckCompletedData {
+        result_id: "res-fail-1".to_owned(),
+        check_id: None,
+        task_id: target_task_id.clone(),
+        claim_id: Some(claim_id.clone()),
+        commit_sha: Some(c1.clone()),
+        reuse_key: reuse_key.clone(),
+        reuse_inputs: reuse_inputs.clone(),
+        outcome: CheckOutcomeKind::CheckFailed,
+        exit_code: Some(101),
+        attempt_count: 1,
+        test_count: Some(1),
+        output_extract: "assertion failed".to_owned(),
+        next_step: Some("fix failing test".to_owned()),
+        reused_from_result_id: None,
+        duration_ms: 120,
+        host_id: None,
+        os: None,
+        arch: None,
+    };
     store
         .record_check_completed(
-            CheckCompletedData {
-                result_id: "res-fail-1".to_owned(),
-                check_id: None,
-                task_id: target_task_id.clone(),
-                claim_id: Some(claim_id.clone()),
-                commit_sha: Some(c1.clone()),
-                reuse_key: reuse_key.clone(),
-                reuse_inputs: reuse_inputs.clone(),
-                outcome: CheckOutcomeKind::CheckFailed,
-                exit_code: Some(101),
-                attempt_count: 1,
-                test_count: Some(1),
-                output_extract: "assertion failed".to_owned(),
-                next_step: Some("fix failing test".to_owned()),
-                reused_from_result_id: None,
-                duration_ms: 120,
-                host_id: None,
-                os: None,
-                arch: None,
-            },
+            check.clone(),
             author.clone(),
             t0.checked_add_secs(10).unwrap(),
         )
         .unwrap();
+    check.result_id = "res-pass-2".into();
+    check.outcome = CheckOutcomeKind::PassedFlaky;
+    check.exit_code = Some(0);
+    check.attempt_count = 2;
+    check.test_count = Some(2);
+    check.output_extract = "ok".into();
+    check.next_step = None;
     store
-        .record_check_completed(
-            CheckCompletedData {
-                result_id: "res-pass-2".to_owned(),
-                check_id: None,
-                task_id: target_task_id.clone(),
-                claim_id: Some(claim_id),
-                commit_sha: Some(c1.clone()),
-                reuse_key,
-                reuse_inputs,
-                outcome: CheckOutcomeKind::PassedFlaky,
-                exit_code: Some(0),
-                attempt_count: 2,
-                test_count: Some(2),
-                output_extract: "ok".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
-                duration_ms: 140,
-                host_id: None,
-                os: None,
-                arch: None,
-            },
-            author.clone(),
-            t0.checked_add_secs(11).unwrap(),
-        )
+        .record_check_completed(check, author, t0.checked_add_secs(11).unwrap())
         .unwrap();
 
     store
@@ -802,37 +568,7 @@ Keep external billing isolated.
         )
         .unwrap();
 
-    let identity = ClosingResultIdentity {
-        prd_id: target_prd_id.clone(),
-        approved_revision: 1,
-        task_commits: BTreeMap::from([(target_task_id.clone(), c1.clone())]),
-    };
-    let result_key = identity.result_key().unwrap();
-    let review_id = identity.review_id().unwrap();
-    store
-        .record_closing_review(
-            ClosingReviewRecordedData {
-                review_id: review_id.clone(),
-                prd_id: target_prd_id.clone(),
-                approved_revision: 1,
-                result_key,
-                task_commits: identity.task_commits,
-                integrated_commit: c2.clone(),
-                status: ClosingReviewStatus::Due,
-                manual: false,
-                reason: None,
-                requirement_results: Vec::new(),
-            },
-            owner,
-            t0.checked_add_secs(12).unwrap(),
-        )
-        .unwrap();
-    let review = store
-        .current_closing_review(&target_prd_id)
-        .unwrap()
-        .unwrap();
-
-    // Create sentinel files in check-runner and an author worktree to verify isolation on cleanup.
+    let review = due_review(&store, target_prd_id, [(target_task_id, c1)], &c2);
     let check_runner_sentinel = state_dir
         .join("check-runner")
         .join("build-dir")
@@ -1009,221 +745,370 @@ Keep external billing isolated.
     );
 }
 
-#[cfg(unix)]
-#[test]
-fn t103_r1_multi_task_prd_does_not_misattribute_later_task_commits_or_files() {
-    use std::process::Command;
+fn plan_tasks(store: &Store, name: &str, source: &str) -> Vec<TaskId> {
+    closing::plan_review(store, project::reviewed_prd(store, name, source))
+}
 
-    use anvil_actions::closing::{ClosingReviewFolderConfig, prepare_closing_review_folder};
-    use anvil_core::TaskLandedRecordedData;
-
-    let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("repo");
-    fs::create_dir_all(repo.join("src")).unwrap();
-    let git = |args: &[&str]| -> String {
-        let out = Command::new("git")
-            .current_dir(&repo)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.test")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.test")
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
-
-    git(&["init", "-b", "main"]);
-    fs::write(repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
-    git(&["add", "-A"]);
-    git(&["commit", "-m", "base"]);
-
-    fs::write(repo.join("src/a.rs"), "pub fn a() -> u32 { 1 }\n").unwrap();
-    git(&["add", "-A"]);
-    git(&["commit", "-m", "T001 change"]);
-    let c1 = git(&["rev-parse", "HEAD"]);
-
-    fs::write(repo.join("src/b.rs"), "pub fn b() -> u32 { 2 }\n").unwrap();
-    git(&["add", "-A"]);
-    git(&["commit", "-m", "T002 change"]);
-    let c2 = git(&["rev-parse", "HEAD"]);
-
-    let state_dir = dir.path().join("state");
-    let t0 = Timestamp::now();
-    let owner = ActorId::new("owner").unwrap();
-    let store = Store::init(
-        &state_dir,
-        ProjectId::new("multi-t103").unwrap(),
-        "Multi T103".to_owned(),
-        owner.clone(),
-        t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
-
-    let prd_id = PrdId::new("PRD-multi").unwrap();
-    let md = r#"# Multi Task PRD
-
-## Summary
-
-Two tasks.
-
-## Goals
-
-- Ship both.
-
-## Requirements
-
-- R001: Deliver A and B.
-
-## Features
-
-### F001: Core
-
-Deliver A and B.
-
-**Requirements:** R001
-
-## Tasks
-
-### T001: Deliver A
-
-**Feature:** F001
-**Likely files:** src/a.rs
-
-**Acceptance criteria:**
-- A works.
-
-**Verification:**
-- `cargo test --locked -p demo`
-
-### T002: Deliver B
-
-**Feature:** F001
-**Likely files:** src/b.rs
-
-**Acceptance criteria:**
-- B works.
-
-**Verification:**
-- `cargo test --locked -p demo`
-"#;
-    let parsed = parse_prd(md).unwrap();
-    store
-        .sync_prd_bytes(
-            prd_id.clone(),
-            md.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-            owner.clone(),
-            t0.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    let auth = ApprovalAuthority::human_confirmed(owner.clone());
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            Some("reviewed".to_owned()),
-            None,
-            owner.clone(),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            Some("approved".to_owned()),
-            Some(&auth),
-            owner.clone(),
-            t0.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
-    anvil_actions::plan::plan_approved(
-        &store,
-        &prd_id,
-        true,
-        owner.clone(),
-        t0.checked_add_secs(4).unwrap(),
-    )
-    .unwrap();
-
-    let t1 = TaskId::new("multi:T001").unwrap();
-    let t2 = TaskId::new("multi:T002").unwrap();
-    store
-        .record_task_landed(
-            TaskLandedRecordedData {
-                task_id: t1.clone(),
-                commit_sha: Some(c1.clone()),
-                manual: false,
-                unchecked_commits: false,
-                reason: None,
-            },
-            owner.clone(),
-            t0.checked_add_secs(5).unwrap(),
-        )
-        .unwrap();
-    store
-        .record_task_landed(
-            TaskLandedRecordedData {
-                task_id: t2.clone(),
-                commit_sha: Some(c2.clone()),
-                manual: false,
-                unchecked_commits: false,
-                reason: None,
-            },
-            owner.clone(),
-            t0.checked_add_secs(6).unwrap(),
-        )
-        .unwrap();
-
+fn due_review<const N: usize>(
+    store: &Store,
+    prd_id: PrdId,
+    tasks: [(TaskId, String); N],
+    integrated: &str,
+) -> anvil_store::ClosingReviewView {
     let identity = ClosingResultIdentity {
         prd_id: prd_id.clone(),
         approved_revision: 1,
-        task_commits: BTreeMap::from([(t1.clone(), c1), (t2.clone(), c2.clone())]),
+        task_commits: BTreeMap::from(tasks),
     };
-    let result_key = identity.result_key().unwrap();
-    let review_id = identity.review_id().unwrap();
     store
         .record_closing_review(
             ClosingReviewRecordedData {
-                review_id,
+                review_id: identity.review_id().unwrap(),
                 prd_id: prd_id.clone(),
                 approved_revision: 1,
-                result_key,
+                result_key: identity.result_key().unwrap(),
                 task_commits: identity.task_commits,
-                integrated_commit: c2,
+                integrated_commit: integrated.into(),
                 status: ClosingReviewStatus::Due,
                 manual: false,
                 reason: None,
                 requirement_results: Vec::new(),
             },
-            owner,
-            t0.checked_add_secs(7).unwrap(),
+            actor(),
+            Timestamp::now(),
         )
         .unwrap();
-    let review = store.current_closing_review(&prd_id).unwrap().unwrap();
+    store.current_closing_review(&prd_id).unwrap().unwrap()
+}
 
-    let ws = prepare_closing_review_folder(
+fn commit_files(repo: &Path, files: &[(&str, &str)], message: &str) -> String {
+    for (path, contents) in files {
+        let target = repo.join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, contents).unwrap();
+    }
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", message]);
+    git(repo, &["rev-parse", "HEAD"])
+}
+
+fn submit_from(store: &Store, repo: &Path, task: &TaskId, start: &str) {
+    submit_at_head(
+        store,
+        repo,
+        task,
+        &actor(),
+        Timestamp::now(),
+        true,
+        Some(start),
+    );
+}
+
+fn land(store: &Store, task: &TaskId, commit: &str) {
+    apply_landed(store, task, Some(commit), None, &actor(), Timestamp::now()).unwrap();
+}
+
+fn recorded(store: &Store, repo: &Path, task: &TaskId) -> anvil_store::ClosingReviewView {
+    record_due_reviews_if_landed(store, repo, "main", &actor(), Timestamp::now())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.task_commits.contains_key(task))
+        .unwrap()
+}
+
+struct Inputs {
+    patch: String,
+    context: String,
+    copy: std::path::PathBuf,
+}
+
+impl Inputs {
+    fn load(store: &Store, repo: &Path, review: &anvil_store::ClosingReviewView) -> Self {
+        let folder =
+            prepare_closing_review_folder(store, repo, review, &Default::default()).unwrap();
+        assert_eq!(
+            git(&folder.copy_dir, &["rev-parse", "HEAD"]),
+            review.integrated_commit
+        );
+        Self {
+            patch: fs::read_to_string(folder.combined_diff_path).unwrap(),
+            context: fs::read_to_string(folder.context_path).unwrap(),
+            copy: folder.copy_dir,
+        }
+    }
+    fn task(&self, task: &TaskId) -> &str {
+        self.context
+            .split_once(&format!("### {task}"))
+            .unwrap()
+            .1
+            .split("\n##")
+            .next()
+            .unwrap()
+    }
+    fn assert_files(&self, expected: &[&str]) {
+        let mut actual: Vec<_> = self
+            .patch
+            .lines()
+            .filter_map(|l| {
+                l.strip_prefix("diff --git a/")?
+                    .split_once(" b/")
+                    .map(|(_, p)| p)
+            })
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "{}", self.patch);
+    }
+}
+
+#[test]
+fn t103_r1_multi_task_prd_does_not_misattribute_later_task_commits_or_files() {
+    let (dir, store) = fixture();
+    let repo = dir.path().join("repo");
+    let tasks = prepare(&store, &repo, true);
+    // These legacy reviews have a checked SHA but no claim metadata.
+    let a = commit_files(&repo, &[("src/a.rs", "a")], "first");
+    let b = commit_files(&repo, &[("src/b.rs", "b")], "second");
+    let review = due_review(
         &store,
-        &repo,
-        &review,
-        &ClosingReviewFolderConfig::default(),
+        PrdId::new("PRD-demo").unwrap(),
+        [(tasks[0].clone(), a), (tasks[1].clone(), b.clone())],
+        &b,
+    );
+    let inputs = Inputs::load(&store, &repo, &review);
+    inputs.assert_files(&["src/a.rs", "src/b.rs"]);
+    let first = inputs.task(&tasks[0]);
+    assert!(first.contains("- **Unchecked Commits:** none"), "{first}");
+    assert!(
+        first.contains("- **Files Changed Outside Plan:** none"),
+        "{first}"
+    );
+    assert!(inputs.task(&tasks[1]).contains("src/b.rs"));
+}
+
+#[test]
+fn review_excludes_neighbor_work_across_forward_merge_squash_and_later_tips() {
+    for how in ["--ff-only", "--no-ff", "--squash"] {
+        for explicit in [false, true] {
+            let (dir, store) = fixture();
+            let repo = dir.path().join("repo");
+            let guide = prepare(&store, &repo, false).remove(0);
+            let journal = plan_tasks(
+                &store,
+                "PRD-journal",
+                &SOURCE.replace("cargo test", "git diff --check"),
+            )
+            .remove(0);
+            let root = git(&repo, &["rev-parse", "HEAD"]);
+            git(&repo, &["checkout", "-qb", "journal"]);
+            let repair = commit_files(
+                &repo,
+                &[("journal/entry", "fixed"), ("journal/test", "ok")],
+                "independent repair",
+            );
+            submit_from(&store, &repo, &journal, &root);
+            git(&repo, &["checkout", "-q", "main"]);
+            git(
+                &repo,
+                &[
+                    "merge",
+                    if how == "--no-ff" { how } else { "--ff-only" },
+                    "--no-edit",
+                    "journal",
+                ],
+            );
+            land(&store, &journal, &repair);
+            let before = git(&repo, &["rev-parse", "HEAD"]);
+            git(&repo, &["checkout", "-qb", "guide"]);
+            let files = ["docs/a", "docs/b", "docs/c", "docs/d", "docs/e"];
+            let checked = commit_files(&repo, &files.map(|file| (file, "guide")), "guide only");
+            submit_from(
+                &store,
+                &repo,
+                &guide,
+                if how == "--squash" { &before } else { &root },
+            );
+            git(&repo, &["checkout", "-q", "main"]);
+            git(
+                &repo,
+                &[
+                    "merge",
+                    if how == "--squash" { how } else { "--ff-only" },
+                    "guide",
+                ],
+            );
+            if how == "--squash" {
+                git(&repo, &["commit", "-qm", "squash guide"]);
+            }
+            let landed = git(&repo, &["rev-parse", "HEAD"]);
+            if explicit {
+                land(&store, &guide, &landed);
+            }
+            let tip = commit_files(&repo, &[("later", "tip")], "later");
+            let mut reviews =
+                record_due_reviews_if_landed(&store, &repo, "main", &actor(), Timestamp::now())
+                    .unwrap();
+            assert_eq!(reviews.len(), 2);
+            reviews.sort_by_key(|review| !review.task_commits.contains_key(&guide));
+            let inputs = Inputs::load(&store, &repo, &reviews[0]);
+            assert_eq!(reviews[0].task_commits[&guide], checked);
+            assert_eq!(reviews[0].integrated_commit, tip);
+            assert!(
+                inputs.copy.join("later").exists() && inputs.copy.join("journal/entry").exists()
+            );
+            inputs.assert_files(&files);
+            assert!(!inputs.task(&guide).contains("journal/entry"));
+            assert!(
+                inputs.task(&guide).contains(&landed),
+                "missing landing for {how} explicit={explicit}"
+            );
+            Inputs::load(&store, &repo, &reviews[1])
+                .assert_files(&["journal/entry", "journal/test"]);
+        }
+    }
+}
+
+#[test]
+fn joint_and_separate_landings_keep_post_check_edits_under_their_task() {
+    for reverse in [false, true] {
+        for joint in [false, true] {
+            for sibling_first in [false, true] {
+                let (dir, store) = fixture();
+                let repo = dir.path().join("repo");
+                let mut tasks = prepare(&store, &repo, true);
+                if reverse {
+                    tasks.reverse();
+                }
+                let (first, second) = (&tasks[0], &tasks[1]);
+                let root = git(&repo, &["rev-parse", "HEAD"]);
+                commit_files(&repo, &[("extra/a", "first")], "first");
+                submit_from(&store, &repo, first, &root);
+                let followup =
+                    commit_files(&repo, &[("extra/b", "follow-up")], "unchecked follow-up");
+                let last = commit_files(&repo, &[("extra/c", "second")], "second");
+                submit_from(&store, &repo, second, &followup);
+                if sibling_first {
+                    land(&store, second, &last);
+                }
+                land(&store, first, if joint { &last } else { &followup });
+                if !sibling_first {
+                    land(&store, second, &last);
+                }
+                let inputs = Inputs::load(&store, &repo, &recorded(&store, &repo, first));
+                inputs.assert_files(&["extra/a", "extra/b", "extra/c"]);
+                let a = inputs.task(first);
+                let b = inputs.task(second);
+                assert!(
+                    a.contains("extra/a")
+                        && a.contains("extra/b")
+                        && a.contains("unchecked follow-up")
+                        && !a.contains("extra/c"),
+                    "{a}"
+                );
+                assert!(
+                    !b.contains("extra/a") && !b.contains("extra/b") && b.contains("extra/c"),
+                    "{b}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rejected_attempt_and_post_selection_landing_cannot_widen_an_accepted_retry() {
+    for retired in [false, true] {
+        let (dir, store) = fixture();
+        let repo = dir.path().join("repo");
+        let task = prepare(&store, &repo, false).remove(0);
+        let old = commit_files(&repo, &[("old.txt", "rejected")], "obsolete");
+        complete_task(&store, &repo, &task, &actor(), Timestamp::now(), true);
+        if retired {
+            land(&store, &task, &old);
+        }
+        store
+            .reject_done_task(&task, "start over", actor(), Timestamp::now())
+            .unwrap();
+        let new = commit_files(&repo, &[("new.txt", "accepted")], "retry");
+        submit_from(&store, &repo, &task, &old);
+        let later = commit_files(&repo, &[("other.txt", "neighbor")], "unrelated");
+        let review = recorded(&store, &repo, &task);
+        assert_eq!(review.task_commits[&task], new);
+        let original = Inputs::load(&store, &repo, &review);
+        original.assert_files(&["new.txt"]);
+        land(&store, &task, &later);
+        let retry = Inputs::load(&store, &repo, &review);
+        assert_eq!(retry.patch, original.patch);
+        assert_eq!(retry.task(&task), original.task(&task));
+    }
+}
+
+#[test]
+fn same_file_squash_keeps_the_guide_hunks_on_both_sides_of_a_journal_edit() {
+    let (dir, store) = fixture();
+    let repo = dir.path().join("repo");
+    let guide = prepare(&store, &repo, false).remove(0);
+    let journal = plan_tasks(
+        &store,
+        "PRD-journal",
+        &SOURCE.replace("cargo test", "git diff --check"),
     )
-    .unwrap();
-    let ctx = fs::read_to_string(&ws.context_path).unwrap();
-    let t1_start = ctx.find("### multi:T001").unwrap();
-    let t2_start = ctx.find("### multi:T002").unwrap();
-    let t1_section = &ctx[t1_start..t2_start];
-    assert!(
-        t1_section.contains("- **Unchecked Commits:** none"),
-        "T001 must not inherit T002 commit as unchecked: {t1_section}"
-    );
-    assert!(
-        t1_section.contains("- **Files Changed Outside Plan:** none"),
-        "T001 must not inherit T002 file src/b.rs: {t1_section}"
-    );
+    .remove(0);
+    let initial = (0..32).map(|n| format!("line {n}\n")).collect::<String>();
+    let root = commit_files(&repo, &[("shared", &initial)], "shared base");
+    git(&repo, &["checkout", "-qb", "topic"]);
+    let first = initial.replace("line 0", "guide one");
+    let start = commit_files(&repo, &[("shared", &first)], "opening guide");
+    let middle = first.replace("line 15", "journal\nextra row");
+    commit_files(&repo, &[("shared", &middle)], "journal inserts a line");
+    submit_from(&store, &repo, &journal, &start);
+    let end = middle.replace("line 31", "guide two");
+    commit_files(&repo, &[("shared", &end)], "closing guide");
+    submit_from(&store, &repo, &guide, &root);
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["merge", "--squash", "topic"]);
+    git(&repo, &["commit", "-qm", "joint delivery"]);
+    let landed = git(&repo, &["rev-parse", "HEAD"]);
+    for task in [&guide, &journal] {
+        land(&store, task, &landed);
+    }
+    let reviews =
+        record_due_reviews_if_landed(&store, &repo, "main", &actor(), Timestamp::now()).unwrap();
+    assert_eq!(reviews.len(), 2);
+    for review in reviews {
+        let inputs = Inputs::load(&store, &repo, &review);
+        assert_eq!(fs::read_to_string(inputs.copy.join("shared")).unwrap(), end);
+        let is_guide = review.task_commits.contains_key(&guide);
+        for (line, count) in [
+            ("+guide one", is_guide),
+            ("+guide two", is_guide),
+            ("+journal", !is_guide),
+        ] {
+            assert_eq!(
+                inputs.patch.matches(line).count(),
+                usize::from(count),
+                "{}",
+                inputs.patch
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unresolved_merge_preserves_the_checkout_and_discloses_missing_ownership() {
+    let (dir, store) = fixture();
+    let repo = dir.path().join("repo");
+    let task = prepare(&store, &repo, false).remove(0);
+    let root = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-qb", "topic"]);
+    commit_files(&repo, &[("ignored", "old")], "topic");
+    git(&repo, &["checkout", "-q", "main"]);
+    commit_files(&repo, &[("kept", "current")], "existing");
+    git(&repo, &["merge", "-s", "ours", "--no-edit", "topic"]);
+    submit_from(&store, &repo, &task, &root);
+    let inputs = Inputs::load(&store, &repo, &recorded(&store, &repo, &task));
+    assert!(inputs.patch.is_empty());
+    assert!(inputs.context.contains("Attribution limit"));
+    assert!(inputs.copy.join("kept").is_file());
+    assert!(!inputs.copy.join("ignored").exists());
 }
 
 #[cfg(unix)]
@@ -1238,31 +1123,20 @@ fn setup_t002_repo_and_due_review(
     String,
     String,
 ) {
-    use std::process::Command;
-
     let repo = base.join("repo");
-    fs::create_dir_all(repo.join("src")).unwrap();
-    let git = |args: &[&str]| -> String {
-        let out = Command::new("git")
-            .current_dir(&repo)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.test")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.test")
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
-
-    git(&["init", "-b", "main"]);
-    fs::write(repo.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
-    git(&["add", "-A"]);
-    git(&["commit", "-m", "initial commit"]);
-    let c1 = git(&["rev-parse", "HEAD"]);
-    let c1_tree = git(&["rev-parse", "HEAD^{tree}"]);
-
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-qb", "main"]);
+    commit_files(
+        &repo,
+        &[("src/lib.rs", "pub fn v() -> u32 { 0 }\n")],
+        "before task",
+    );
+    let c1 = commit_files(
+        &repo,
+        &[("src/lib.rs", "pub fn v() -> u32 { 1 }\n")],
+        "delivered",
+    );
+    let c1_tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
     let state_dir = base.join("state");
     let t0 = Timestamp::now();
     let owner = ActorId::new("owner").unwrap();
@@ -1277,76 +1151,11 @@ fn setup_t002_repo_and_due_review(
     .unwrap();
 
     let prd_id = PrdId::new(format!("PRD-{prd_slug}")).unwrap();
-    let md = format!(
-        "# PRD {prd_slug}\n\n## Summary\n\nShip cleanly.\n\n## Goals\n\n- Deliver.\n\n## Requirements\n\n- R001: Works.\n\n## Features\n\n### F001: Core\n\nCore feature.\n\n**Requirements:** R001\n\n## Tasks\n\n### T001: Build\n\n**Feature:** F001\n**Likely files:** src/lib.rs\n\n**Acceptance criteria:**\n- Works.\n\n**Verification:**\n- `cargo test --locked -p demo`\n"
-    );
-    let parsed = parse_prd(&md).unwrap();
-    store
-        .sync_prd_bytes(
-            prd_id.clone(),
-            md.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-            owner.clone(),
-            t0.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    let auth = ApprovalAuthority::human_confirmed(owner.clone());
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            Some("reviewed".to_owned()),
-            None,
-            owner.clone(),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            Some("approved".to_owned()),
-            Some(&auth),
-            owner.clone(),
-            t0.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
-    anvil_actions::plan::plan_approved(
-        &store,
-        &prd_id,
-        true,
-        owner.clone(),
-        t0.checked_add_secs(4).unwrap(),
-    )
-    .unwrap();
-
-    let task_id = TaskId::new(format!("{prd_slug}:T001")).unwrap();
-    let identity = ClosingResultIdentity {
-        prd_id: prd_id.clone(),
-        approved_revision: 1,
-        task_commits: BTreeMap::from([(task_id, c1.clone())]),
-    };
-    let result_key = identity.result_key().unwrap();
-    let review_id = identity.review_id().unwrap();
-    store
-        .record_closing_review(
-            ClosingReviewRecordedData {
-                review_id,
-                prd_id: prd_id.clone(),
-                approved_revision: 1,
-                result_key,
-                task_commits: identity.task_commits,
-                integrated_commit: c1.clone(),
-                status: ClosingReviewStatus::Due,
-                manual: false,
-                reason: None,
-                requirement_results: Vec::new(),
-            },
-            owner,
-            t0.checked_add_secs(5).unwrap(),
-        )
-        .unwrap();
-    let review = store.current_closing_review(&prd_id).unwrap().unwrap();
+    let source = SOURCE
+        .replace("src/", "src/lib.rs")
+        .replace("cargo test", "cargo test --locked -p demo");
+    let task_id = plan_tasks(&store, prd_id.as_str(), &source).remove(0);
+    let review = due_review(&store, prd_id, [(task_id, c1.clone())], &c1);
     (repo, state_dir, store, review, c1, c1_tree)
 }
 
@@ -1511,240 +1320,109 @@ fn t002_retry_on_crash_or_unreadable_and_not_reviewed_with_notice_after_second_f
     use anvil_actions::closing::{
         ClosingRunConfig, NOTICE_CLOSING_REVIEW_FAILED, run_closing_review,
     };
-    use anvil_core::ClosingAttemptOutcome;
-
+    use anvil_core::ClosingAttemptOutcome::{Crashed, Succeeded, TimedOut, UnreadableReport};
     let runner = ActorId::new("closing-runner").unwrap();
-
-    // Case 1: Attempt 1 crashes, attempt 2 succeeds -> 1 retry recorded, overall succeeds.
-    {
+    for (name, first_attempt, second_attempt, expected) in [
+        ("retry-crash", "exit 1", "", [Crashed, Succeeded]),
+        (
+            "unreadable",
+            "echo invalid > findings.json; exit 0",
+            "echo invalid > findings.json; exit 0",
+            [UnreadableReport, UnreadableReport],
+        ),
+        ("timeout", "sleep 10", "sleep 10", [TimedOut, TimedOut]),
+        (
+            "reset-dirty",
+            "echo dirty > copy/dirty.txt; ln -s /etc/hosts findings.json; exit 0",
+            "[ ! -e copy/dirty.txt ] && [ ! -L findings.json ] || exit 98",
+            [UnreadableReport, Succeeded],
+        ),
+    ] {
         let dir = tempfile::tempdir().unwrap();
-        let (repo, _state_dir, store, review, _c1, _c1_tree) =
-            setup_t002_repo_and_due_review(dir.path(), "retry-crash");
-        let stub_bin = dir.path().join("bin");
-        fs::create_dir_all(&stub_bin).unwrap();
-        let counter_file = dir.path().join("count");
+        let (repo, state, store, review, _, _) = setup_t002_repo_and_due_review(dir.path(), name);
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        // The executable persists outside the review copy. Its marker survives retries.
         let body = format!(
-            "cat >/dev/null\nif [ ! -f '{}' ]; then\n  touch '{}'\n  exit 1\nfi\nprintf '{{\"findings\":[]}}\\n' > findings.json\n",
-            counter_file.display(),
-            counter_file.display()
+            r#"cat >/dev/null
+if [ ! -f "$0.called" ]; then
+  touch "$0.called"
+  {first_attempt}
+else
+  {second_attempt}
+  printf '{{"findings":[]}}\n' > findings.json
+fi"#
         );
-        write_stub_executable(&stub_bin, "claude", &body);
-        let path_override =
-            std::env::join_paths([stub_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
-                .unwrap();
-        let parent_env = vec![(OsString::from("PATH"), path_override.clone())];
-
-        let outcome = run_closing_review(
-            &store,
-            &repo,
-            &review,
-            Some("claude claude-fable-5-2 high"),
-            &AllowlistedAgentCli::ALL,
-            &parent_env,
-            Some(path_override.as_os_str()),
-            &ClosingRunConfig {
-                timeout_secs: 15,
-                ..ClosingRunConfig::default()
-            },
-            &runner,
-            Timestamp::now(),
-        )
-        .unwrap();
-        assert!(outcome.succeeded);
-        assert_eq!(outcome.attempts, 2);
+        write_stub_executable(&bin, "claude", &body);
+        let path = std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+            .unwrap();
+        let config = ClosingRunConfig {
+            timeout_secs: if expected[0] == TimedOut { 1 } else { 15 },
+            ..Default::default()
+        };
+        let run = |now| {
+            run_closing_review(
+                &store,
+                &repo,
+                &review,
+                Some("claude claude-fable-5-2 high"),
+                &AllowlistedAgentCli::ALL,
+                &[("PATH".into(), path.clone())],
+                Some(&path),
+                &config,
+                &runner,
+                now,
+            )
+        };
+        let now = Timestamp::now();
+        let outcome = run(now).unwrap();
+        assert_eq!(outcome.attempts, 2, "{name}");
+        assert_eq!(
+            outcome.succeeded,
+            expected[1] == Succeeded,
+            "{name}: {:?}",
+            outcome.failure_reason
+        );
+        assert_eq!(outcome.final_outcome, Some(expected[1]), "{name}");
+        assert!(outcome.cleanup.removed_run_dir, "{name}");
         let attempts = store
-            .list_closing_review_attempts(Some(review.review_id.as_str()))
+            .list_closing_review_attempts(Some(&review.review_id))
             .unwrap();
-        assert!(
+        assert_eq!(
             attempts
                 .iter()
-                .any(|a| a.attempt_number == 1 && a.outcome == ClosingAttemptOutcome::Crashed)
+                .map(|a| (a.attempt_number, a.outcome))
+                .collect::<Vec<_>>(),
+            [
+                (1, anvil_core::ClosingAttemptOutcome::Started),
+                (1, expected[0]),
+                (2, anvil_core::ClosingAttemptOutcome::Started),
+                (2, expected[1])
+            ],
+            "{name}"
         );
-        assert!(
-            attempts
-                .iter()
-                .any(|a| a.attempt_number == 2 && a.outcome == ClosingAttemptOutcome::Succeeded)
-        );
-    }
-
-    // Case 2: Both attempts write unreadable findings.json -> NotReviewed + single notice.
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, state_dir, store, review, _c1, _c1_tree) =
-            setup_t002_repo_and_due_review(dir.path(), "unreadable");
-        let stub_bin = dir.path().join("bin");
-        fs::create_dir_all(&stub_bin).unwrap();
-        write_stub_executable(
-            &stub_bin,
-            "claude",
-            "cat >/dev/null\nprintf 'not-valid-json' > findings.json\n",
-        );
-        let path_override =
-            std::env::join_paths([stub_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+        if !outcome.succeeded {
+            let updated = store
+                .current_closing_review(&review.prd_id)
+                .unwrap()
                 .unwrap();
-        let parent_env = vec![(OsString::from("PATH"), path_override.clone())];
-        let now = Timestamp::now();
-
-        let outcome = run_closing_review(
-            &store,
-            &repo,
-            &review,
-            Some("claude claude-fable-5-2 high"),
-            &AllowlistedAgentCli::ALL,
-            &parent_env,
-            Some(path_override.as_os_str()),
-            &ClosingRunConfig {
-                timeout_secs: 15,
-                ..ClosingRunConfig::default()
-            },
-            &runner,
-            now,
-        )
-        .unwrap();
-        assert!(!outcome.succeeded);
-        assert_eq!(outcome.attempts, 2);
-        assert_eq!(
-            outcome.final_outcome,
-            Some(ClosingAttemptOutcome::UnreadableReport)
-        );
-        assert!(outcome.cleanup.removed_run_dir);
-
-        let updated = store
-            .current_closing_review(&review.prd_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(updated.status, ClosingReviewStatus::NotReviewed);
-        assert!(updated.reason.as_deref().unwrap().contains("not reviewed"));
-
-        let notices = inspect_doctor_notices(&state_dir, now.checked_add_secs(5).unwrap()).unwrap();
-        let failed_notices: Vec<_> = notices
-            .iter()
-            .filter(|n| n.code == NOTICE_CLOSING_REVIEW_FAILED)
-            .collect();
-        assert_eq!(failed_notices.len(), 1);
-
-        // Re-running with a stale Due snapshot after review became terminal must refuse
-        // and must NOT emit a second failure notice (F4).
-        let stale_err = run_closing_review(
-            &store,
-            &repo,
-            &review,
-            Some("claude claude-fable-5-2 high"),
-            &AllowlistedAgentCli::ALL,
-            &parent_env,
-            Some(path_override.as_os_str()),
-            &ClosingRunConfig {
-                timeout_secs: 15,
-                ..ClosingRunConfig::default()
-            },
-            &runner,
-            now.checked_add_secs(6).unwrap(),
-        )
-        .unwrap_err();
-        assert_eq!(stale_err.kind, anvil_actions::RefusalKind::InvalidInput);
-        let notices_after =
-            inspect_doctor_notices(&state_dir, now.checked_add_secs(7).unwrap()).unwrap();
-        assert_eq!(
-            notices_after
-                .iter()
-                .filter(|n| n.code == NOTICE_CLOSING_REVIEW_FAILED)
-                .count(),
-            1
-        );
-    }
-
-    // Case 3: Timeout on both attempts -> TimedOut + NotReviewed + single notice.
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, state_dir, store, review, _c1, _c1_tree) =
-            setup_t002_repo_and_due_review(dir.path(), "timeout");
-        let stub_bin = dir.path().join("bin");
-        fs::create_dir_all(&stub_bin).unwrap();
-        write_stub_executable(&stub_bin, "claude", "cat >/dev/null\nsleep 10\n");
-        let path_override =
-            std::env::join_paths([stub_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
-                .unwrap();
-        let parent_env = vec![(OsString::from("PATH"), path_override.clone())];
-        let now = Timestamp::now();
-
-        let outcome = run_closing_review(
-            &store,
-            &repo,
-            &review,
-            Some("claude claude-fable-5-2 high"),
-            &AllowlistedAgentCli::ALL,
-            &parent_env,
-            Some(path_override.as_os_str()),
-            &ClosingRunConfig {
-                timeout_secs: 1,
-                ..ClosingRunConfig::default()
-            },
-            &runner,
-            now,
-        )
-        .unwrap();
-        assert!(!outcome.succeeded);
-        assert_eq!(outcome.attempts, 2);
-        assert_eq!(outcome.final_outcome, Some(ClosingAttemptOutcome::TimedOut));
-
-        let updated = store
-            .current_closing_review(&review.prd_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(updated.status, ClosingReviewStatus::NotReviewed);
-        let notices = inspect_doctor_notices(&state_dir, now.checked_add_secs(5).unwrap()).unwrap();
-        assert_eq!(
-            notices
-                .iter()
-                .filter(|n| n.code == NOTICE_CLOSING_REVIEW_FAILED)
-                .count(),
-            1
-        );
-    }
-
-    // Case 4: Attempt 1 mutates copy/ and leaves a symlink at findings.json -> attempt 2
-    // resets the isolated run_dir cleanly (F2 + F3) and succeeds.
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, _state_dir, store, review, _c1, _c1_tree) =
-            setup_t002_repo_and_due_review(dir.path(), "reset-dirty");
-        let stub_bin = dir.path().join("bin");
-        fs::create_dir_all(&stub_bin).unwrap();
-        let counter_file = dir.path().join("dirty_count");
-        let body = format!(
-            "cat >/dev/null\nif [ ! -f '{}' ]; then\n  touch '{}'\n  printf 'dirty' > copy/dirty.txt\n  ln -s /etc/hosts findings.json\n  exit 0\nfi\n[ ! -e copy/dirty.txt ] && [ ! -L findings.json ] || exit 98\nprintf '{{\"findings\":[]}}\\n' > findings.json\n",
-            counter_file.display(),
-            counter_file.display()
-        );
-        write_stub_executable(&stub_bin, "claude", &body);
-        let path_override =
-            std::env::join_paths([stub_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
-                .unwrap();
-        let parent_env = vec![(OsString::from("PATH"), path_override.clone())];
-
-        let outcome = run_closing_review(
-            &store,
-            &repo,
-            &review,
-            Some("claude claude-fable-5-2 high"),
-            &AllowlistedAgentCli::ALL,
-            &parent_env,
-            Some(path_override.as_os_str()),
-            &ClosingRunConfig {
-                timeout_secs: 15,
-                ..ClosingRunConfig::default()
-            },
-            &runner,
-            Timestamp::now(),
-        )
-        .unwrap();
-        assert!(outcome.succeeded, "{:?}", outcome.failure_reason);
-        assert_eq!(outcome.attempts, 2);
-        assert_eq!(
-            outcome.final_outcome,
-            Some(ClosingAttemptOutcome::Succeeded)
-        );
-        assert!(outcome.cleanup.removed_run_dir);
+            assert_eq!(updated.status, ClosingReviewStatus::NotReviewed);
+            assert!(updated.reason.as_deref().unwrap().contains("not reviewed"));
+            let failure_count = |seconds| {
+                inspect_doctor_notices(&state, now.checked_add_secs(seconds).unwrap())
+                    .unwrap()
+                    .iter()
+                    .filter(|n| n.code == NOTICE_CLOSING_REVIEW_FAILED)
+                    .count()
+            };
+            assert_eq!(failure_count(5), 1);
+            // A stale due snapshot cannot issue another failure notice.
+            assert_eq!(
+                run(now.checked_add_secs(6).unwrap()).unwrap_err().kind,
+                anvil_actions::RefusalKind::InvalidInput
+            );
+            assert_eq!(failure_count(7), 1);
+        }
     }
 }
 
@@ -2070,7 +1748,7 @@ fn closing_runner_keeps_test_commits_until_confirmation_and_routes_once() {
         echo scratch > verify-build
         cd copy
         mkdir tests
-        echo 'def test_case(): assert False' > tests/test_case.py
+        echo 'def test_case(): assert "{{ 0 }}" in open("src/lib.rs").read()' > tests/test_case.py
         git add tests/test_case.py
         git -c user.name=Review -c user.email=review@example.test commit -qm 'Reproduce issue'
         sha=$(git rev-parse HEAD)
@@ -2096,6 +1774,13 @@ EOF
         test -f tests/test_case.py
         grep -q 'pub fn v()' src/lib.rs
         if git config --get evidence.untrusted; then exit 2; fi
+        if grep -q '{ 0 }' src/lib.rs; then
+            echo 'tests/test_case.py::test_case PASSED [100%]'
+            echo '1 passed in 0.01s'
+            exit 0
+        fi
+        echo 'tests/test_case.py:1: AssertionError'
+        echo 'FAILED tests/test_case.py::test_case - AssertionError'
         echo '1 failed in 0.01s'
         exit 1
     "#,
@@ -2259,4 +1944,94 @@ fn closing_fixture_inputs_is_owner_only_and_requires_both_paths() {
             "incomplete closing_fixture_inputs must be rejected"
         );
     }
+}
+#[test]
+fn ancestry_does_not_credit_a_discarded_topic() {
+    for manual in [false, true] {
+        let (dir, store) = fixture();
+        let repo = dir.path().join("repo");
+        let task = prepare(&store, &repo, false).remove(0);
+        let start = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-qb", "topic"]);
+        commit_files(&repo, &[("dropped", "not delivered")], "checked topic");
+        submit_from(&store, &repo, &task, &start);
+        git(&repo, &["checkout", "-q", "main"]);
+        commit_files(&repo, &[("kept", "unchanged")], "main");
+        git(&repo, &["merge", "-s", "ours", "--no-edit", "topic"]);
+        if manual {
+            land(&store, &task, &git(&repo, &["rev-parse", "HEAD"]));
+        }
+        let inputs = Inputs::load(&store, &repo, &recorded(&store, &repo, &task));
+        assert!(inputs.patch.is_empty());
+        assert!(inputs.context.contains("Attribution limit"));
+        assert!(!inputs.copy.join("dropped").exists());
+    }
+}
+
+#[test]
+fn mixed_squash_preserves_only_landed_edits_and_cannot_count_a_hunk_twice() {
+    let block = |value: &str| format!("a\nb\nc\nd\n{value}\ne\nf\ng\nh\n");
+    for (second, first_landed, last_landed, merge, expected) in [
+        ("mine", "mine", "old", false, 1),
+        ("checked", "mine", "replacement", false, 1),
+        // Only the sibling changed, despite identical surrounding text.
+        ("old", "old", "mine", false, 0),
+        ("old", "old", "mine", true, 0),
+    ] {
+        let (dir, store) = fixture();
+        let repo = dir.path().join("repo");
+        let task = prepare(&store, &repo, false).remove(0);
+        let save = |first: &str, last: &str| {
+            commit_files(&repo, &[("shared", &(block(first) + &block(last)))], first)
+        };
+        let root = save("old", "old");
+        git(&repo, &["checkout", "-qb", "topic"]);
+        save("mine", second);
+        submit_from(&store, &repo, &task, &root);
+        git(&repo, &["checkout", "-q", "main"]);
+        if merge {
+            git(&repo, &["merge", "--no-ff", "--no-commit", "topic"]);
+        }
+        land(&store, &task, &save(first_landed, last_landed));
+        let inputs = Inputs::load(&store, &repo, &recorded(&store, &repo, &task));
+        assert_eq!(
+            inputs.patch.matches("+mine").count(),
+            expected,
+            "{}",
+            inputs.patch
+        );
+        assert!(!inputs.patch.contains("+replacement") && !inputs.patch.contains("+checked"));
+        assert!(inputs.context.contains("Attribution limit"));
+    }
+}
+
+#[test]
+fn history_stays_pinned_and_capped_path_lists_keep_the_real_count() {
+    let (dir, store) = fixture();
+    let repo = dir.path().join("repo");
+    let task = prepare(&store, &repo, false).remove(0);
+    let start = git(&repo, &["rev-parse", "HEAD"]);
+    for i in 1..=65 {
+        fs::write(repo.join(format!("extra-{i:02}")), "extra").unwrap();
+    }
+    let checked = commit_files(&repo, &[], "outside plan");
+    submit_from(&store, &repo, &task, &start);
+    let review = recorded(&store, &repo, &task);
+    let original = Inputs::load(&store, &repo, &review);
+    assert!(original.patch.contains("extra-65"));
+    assert!(
+        original
+            .task(&task)
+            .contains("Files Changed Outside Plan (65)")
+    );
+    assert!(original.task(&task).contains("first 64"));
+    store
+        .reject_done_task(&task, "new review", actor(), Timestamp::now())
+        .unwrap();
+    commit_files(&repo, &[("changed", "retry")], "new claim");
+    submit_from(&store, &repo, &task, &checked);
+    assert_eq!(
+        Inputs::load(&store, &repo, &review).context,
+        original.context
+    );
 }

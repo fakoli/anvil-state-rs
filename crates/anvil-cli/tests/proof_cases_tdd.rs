@@ -6,9 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -274,111 +273,9 @@ fn write_executable_script(path: &Path, unix_body: &str, win_body: &str) {
     }
 }
 
-struct StdioMcpClient {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-    next_id: u64,
-}
-
-impl StdioMcpClient {
-    fn spawn(cwd: &Path, home: &Path) -> Self {
-        let mut cmd = isolated_command(anvil_bin());
-        cmd.current_dir(cwd)
-            .args(["--cwd", cwd.to_str().unwrap(), "mcp"])
-            .env("HOME", home)
-            .env("USERPROFILE", home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("spawn anvil-rs mcp");
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let mut client = Self {
-            child,
-            stdin: Some(stdin),
-            stdout,
-            next_id: 1,
-        };
-        client.initialize();
-        client
-    }
-
-    fn send_json(&mut self, msg: &Value) {
-        let stdin = self.stdin.as_mut().expect("stdin open");
-        let mut line = serde_json::to_string(msg).expect("serialize JSON-RPC");
-        line.push('\n');
-        stdin.write_all(line.as_bytes()).expect("write JSON-RPC");
-        stdin.flush().expect("flush JSON-RPC");
-    }
-
-    fn recv_json(&mut self) -> Value {
-        let mut line = String::new();
-        let n = self.stdout.read_line(&mut line).expect("read JSON-RPC");
-        assert!(n > 0, "unexpected EOF reading JSON-RPC from anvil-rs mcp");
-        serde_json::from_str(&line).unwrap_or_else(|e| {
-            panic!("invalid JSON-RPC frame ({e}): {line:?}");
-        })
-    }
-
-    fn initialize(&mut self) {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.send_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": { "name": "proof-cases-tdd", "version": "0.1.0" }
-            }
-        }));
-        let resp = self.recv_json();
-        assert_eq!(resp["id"], id);
-        assert_eq!(resp["result"]["serverInfo"]["name"], "anvil-mcp");
-        self.send_json(&json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized"
-        }));
-    }
-
-    fn call(&mut self, name: &str, arguments: Value) -> (bool, Value) {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.send_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": {
-                "name": name,
-                "arguments": arguments
-            }
-        }));
-        let resp = self.recv_json();
-        assert_eq!(resp["id"], id);
-        assert!(
-            resp.get("error").is_none(),
-            "unexpected JSON-RPC protocol/schema error calling `{name}`: {resp}"
-        );
-        let is_err = resp["result"]["isError"].as_bool().unwrap_or(false);
-        let structured = resp["result"]["structuredContent"].clone();
-        let ok = !is_err && structured["ok"].as_bool().unwrap_or(false);
-        (ok, structured)
-    }
-}
-
-impl Drop for StdioMcpClient {
-    fn drop(&mut self) {
-        drop(self.stdin.take());
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "Drop cannot propagate child wait errors during test cleanup"
-        )]
-        let _ = self.child.wait();
-    }
-}
+#[path = "support/stdio.rs"]
+pub mod stdio;
+use stdio::StdioMcpProcess;
 
 struct CaseEnv {
     _tmp: TempDir,
@@ -478,85 +375,83 @@ impl CaseEnv {
         (out.status.success() && parsed["ok"] == true, parsed)
     }
 
+    fn mcp(&self, cwd: &Path, name: &str, args: Value) -> (bool, Value) {
+        let mut cmd = isolated_command(anvil_bin());
+        cmd.current_dir(cwd)
+            .arg("--cwd")
+            .arg(cwd)
+            .arg("mcp")
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"));
+        let mut mcp = StdioMcpProcess::connect(&mut cmd, "2025-03-26", "proof-cases-tdd", "0.1.0");
+        let mut resp = mcp.call_raw(name, args);
+        mcp.shutdown_cleanly();
+        assert!(
+            resp.get("error").is_none(),
+            "unexpected JSON-RPC error for {name}: {resp}"
+        );
+        let failed = resp["result"]["isError"].as_bool().expect("MCP isError");
+        let structured = resp["result"]["structuredContent"].take();
+        assert_eq!(structured["ok"], !failed, "{name}: {structured}");
+        (!failed, structured)
+    }
+
     fn add_claimed_task(
         &self,
         iface: Interface,
         title: &str,
         check: &str,
     ) -> (String, String, PathBuf) {
-        match iface {
-            Interface::Cli => {
-                let (ok, val) = self.cli_json(
-                    &self.repo,
-                    &[
-                        "--actor",
-                        "proof-agent",
-                        "add",
-                        title,
-                        "--check",
-                        check,
-                        "--file",
-                        "app.txt",
-                        "--claim",
-                    ],
-                );
-                assert!(ok, "cli add --claim failed: {val}");
-                let data = &val["data"];
-                let task_id = data["task_id"].as_str().expect("task_id").to_owned();
-                let claim_id = data["claim"]["claim_id"]
-                    .as_str()
-                    .expect("claim_id")
-                    .to_owned();
-                let wt = data["worktree_path"]
-                    .as_str()
-                    .or_else(|| data["claim"]["git_context"]["worktree_root"].as_str())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| self.repo.clone());
-                (task_id, claim_id, wt)
-            }
-            Interface::Mcp => {
-                let mut client = StdioMcpClient::spawn(&self.repo, &self.home);
-                let (ok, val) = client.call(
-                    "add_task",
-                    json!({
-                        "title": title,
-                        "check": check,
-                        "files": ["app.txt"],
-                        "claim": true,
-                        "actor": "proof-agent",
-                    }),
-                );
-                assert!(ok, "mcp add_task failed: {val}");
-                let data = &val["data"];
-                let task_id = data["task_id"].as_str().expect("task_id").to_owned();
-                let claim_id = data["claim"]["claim_id"]
-                    .as_str()
-                    .expect("claim_id")
-                    .to_owned();
-                let wt = data["worktree_path"]
-                    .as_str()
-                    .or_else(|| data["claim"]["git_context"]["worktree_root"].as_str())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| self.repo.clone());
-                (task_id, claim_id, wt)
-            }
-        }
+        let (ok, response) = match iface {
+            Interface::Cli => self.cli_json(
+                &self.repo,
+                &[
+                    "--actor",
+                    "proof-agent",
+                    "add",
+                    title,
+                    "--check",
+                    check,
+                    "--file",
+                    "app.txt",
+                    "--claim",
+                ],
+            ),
+            Interface::Mcp => self.mcp(
+                &self.repo,
+                "add_task",
+                json!({
+                    "title": title,
+                    "check": check,
+                    "files": ["app.txt"],
+                    "claim": true,
+                    "actor": "proof-agent",
+                }),
+            ),
+        };
+        assert!(ok, "{iface:?} add with claim failed: {response}");
+        let data = &response["data"];
+        let task_id = data["task_id"].as_str().expect("task_id").to_owned();
+        let claim_id = data["claim"]["claim_id"]
+            .as_str()
+            .expect("claim_id")
+            .to_owned();
+        let worktree = data["worktree_path"]
+            .as_str()
+            .or_else(|| data["claim"]["git_context"]["worktree_root"].as_str())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.repo.clone());
+        (task_id, claim_id, worktree)
     }
 
     fn show_task(&self, iface: Interface, cwd: &Path, task_id: &str) -> Value {
-        match iface {
-            Interface::Cli => {
-                let (ok, val) = self.cli_json(cwd, &["show", task_id]);
-                assert!(ok, "cli show {task_id} failed: {val}");
-                val["data"].clone()
-            }
-            Interface::Mcp => {
-                let mut client = StdioMcpClient::spawn(cwd, &self.home);
-                let (ok, val) = client.call("get_task", json!({ "task_id": task_id }));
-                assert!(ok, "mcp get_task {task_id} failed: {val}");
-                val["data"].clone()
-            }
-        }
+        let (ok, mut response) = match iface {
+            Interface::Cli => self.cli_json(cwd, &["show", task_id]),
+            Interface::Mcp => self.mcp(cwd, "get_task", json!({ "task_id": task_id })),
+        };
+        assert!(ok, "{iface:?} show {task_id} failed: {response}");
+        response["data"].take()
     }
 
     fn submit_auto(
@@ -574,7 +469,6 @@ impl CaseEnv {
                 self.cli_json(cwd, &args)
             }
             Interface::Mcp => {
-                let mut client = StdioMcpClient::spawn(cwd, &self.home);
                 let mut params = json!({
                     "task_id": task_id,
                     "actor": "proof-agent",
@@ -585,7 +479,7 @@ impl CaseEnv {
                         params[k] = v.clone();
                     }
                 }
-                client.call("submit", params)
+                self.mcp(cwd, "submit", params)
             }
         }
     }
@@ -612,7 +506,6 @@ impl CaseEnv {
                 self.cli_json(cwd, &args)
             }
             Interface::Mcp => {
-                let mut client = StdioMcpClient::spawn(cwd, &self.home);
                 let mut params = json!({
                     "task_id": task_id,
                     "actor": "proof-agent",
@@ -621,7 +514,7 @@ impl CaseEnv {
                 if let Some(cat) = category {
                     params["category"] = json!(cat);
                 }
-                client.call("submit", params)
+                self.mcp(cwd, "submit", params)
             }
         }
     }
@@ -641,18 +534,16 @@ impl CaseEnv {
                     "attempt approval without passing check",
                 ],
             ),
-            Interface::Mcp => {
-                let mut client = StdioMcpClient::spawn(cwd, &self.home);
-                client.call(
-                    "apply",
-                    json!({
-                        "task_id": task_id,
-                        "actor": "reviewer-1",
-                        "decision": "approved",
-                        "rationale": "attempt approval without passing check",
-                    }),
-                )
-            }
+            Interface::Mcp => self.mcp(
+                cwd,
+                "apply",
+                json!({
+                    "task_id": task_id,
+                    "actor": "reviewer-1",
+                    "decision": "approved",
+                    "rationale": "attempt approval without passing check",
+                }),
+            ),
         }
     }
 }

@@ -4,15 +4,15 @@ Run the embedded **Anvil Web Workbench** directly from the single `anvil-rs` bin
 
 ## Quick Start
 
-Install or build `anvil-rs`, confirm the binary version, and start the workbench on `127.0.0.1:8780`:
+On Windows, follow the [Linux container setup](container-deployment.md).
+
+On Linux and macOS, start the Workbench with `anvil-rs web`. To try it from a source checkout, run the following commands in the repository root. The build includes the web assets and requires no Node installation.
 
 ```bash
-# Build from source (Node-free Rust build; embedded SPA assets are pre-built)
-cargo build --release -p anvil-cli
+cargo build --locked --release -p anvil-cli
 ./target/release/anvil-rs --version
 
-# Start read-only on strict IPv4 loopback 127.0.0.1:8780
-anvil-rs web --host 127.0.0.1 --port 8780
+./target/release/anvil-rs web --host 127.0.0.1 --port 8780
 ```
 
 Open `http://127.0.0.1:8780/` in your browser. To enable confirmed browser writes (task revisions, Kanban transitions, planning, and workspace open/close), pass both `--allow-writes` and an explicit `--actor`:
@@ -205,7 +205,7 @@ Remote proxy requests never follow HTTP `3xx` redirects, strip cookies and ambie
 
 ## Running as a Background Service
 
-All shipped service templates invoke `anvil-rs web` directly with a CWD-independent working directory, owner-private file modes, and read-only defaults on `127.0.0.1:8780`.
+The Linux and macOS service templates run `anvil-rs web` as your user, with `/` as the working directory and owner-private file permissions. Both start in read-only mode on `127.0.0.1:8780`. Before enabling either service, check `command -v anvil-rs` and use the absolute path to your installed binary in the copied template.
 
 ### Linux (`systemd --user`)
 
@@ -240,18 +240,16 @@ launchctl print "gui/$(id -u)/dev.anvil.web"
 
 Hardening included in the plist: `WorkingDirectory` set to `/`, `Umask` set to `63` (`0077`), `KeepAlive` on non-zero exit only, `ExitTimeOut` `15` seconds, and explicit file descriptor limits.
 
-### Windows (Scheduled Task)
+### Windows (Linux container)
 
-Template: `deploy/windows/anvil-web-task.xml`
+Configure Docker to run Linux containers. Follow the [container deployment guide](container-deployment.md) to build the image locally and start the Workbench with Compose. The supplied `deploy/compose.yml` publishes only `127.0.0.1:8780` on the host. Keep repositories mounted read-only and store SQLite state in the container's `anvil-state` named volume at `/var/lib/anvil`.
+
+Check the service and follow its logs from the repository root.
 
 ```powershell
-# Review `<Command>` in deploy\windows\anvil-web-task.xml so it matches your anvil-rs.exe path
-schtasks /Create /TN "\Anvil\AnvilWebWorkbench" /XML "deploy\windows\anvil-web-task.xml" /F
-schtasks /Run /TN "\Anvil\AnvilWebWorkbench"
-schtasks /Query /TN "\Anvil\AnvilWebWorkbench" /V /FO LIST
+docker compose -f deploy/compose.yml ps
+docker compose -f deploy/compose.yml logs -f
 ```
-
-Hardening included in the task XML: `LeastPrivilege` execution under the interactive user token, `WorkingDirectory` set to `%SystemDrive%\`, `MultipleInstancesPolicy` set to `IgnoreNew`, and strict `127.0.0.1:8780` arguments.
 
 ## Health & Diagnostics Checks
 

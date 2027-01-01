@@ -227,11 +227,9 @@ latency budget.
   contractual `status`, `next`, and `claim` CLI measurements (`< 250 ms` each),
   emits `LARGE_LOG_DIAGNOSTIC_JSON`, and adds a deterministic over-budget
   control (`large_log_over_budget_control_identifies_phase_and_retains_sample`).
-- **Platform exemptions preserved**: macOS and Windows retain their two
-  existing Linux-calibrated write-fsync skips
-  (`large_log_50k_events_cli_status_next_claim_under_250ms` and
-  `mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95`) while Linux
-  enforces all nine release SLO gates serially.
+- Linux enforces all nine release checks serially. macOS runs seven. The
+  large-log CLI claim and warm MCP round-trip limits are calibrated for
+  Linux writes and fsync.
 
 ### Recorded first-attempt measurements (Linux)
 
@@ -269,3 +267,22 @@ explicit in [release-reliability.json](release-reliability.json):
 The historical rehearsal recorded `published: false` for both `github_releases`
 and `ghcr`. See [release recovery](release-recovery.md) for the current
 native release checks and rollback procedure.
+
+## Local Windows validation
+
+Use Docker Desktop with [the Linux container client](container-deployment.md#linux-container-client-on-windows).
+Check the Hub connection from the container, then run the local stdio MCP
+client against the same checkout. Keep Git worktrees on Linux volumes.
+
+### Historical native Windows results
+
+Before native Windows builds retired, the [Windows job for PR #249](https://github.com/fakoli/anvil-state-rs/actions/runs/53073763019/job/164347108806)
+passed 20 scanner tests and seven loopback tests on `e757e4993b`.
+The [ten recorded scenarios](windows-sse-evidence.json) meet the limits in
+[#97](https://github.com/fakoli/anvil-state-rs/issues/97). Ordinary checkpoints
+produced no extra refreshes. When the last writer closed and either the database
+or the committed WAL exceeded 64 MiB, each case produced one extra refresh.
+Repeated polls added none and the next genuine write reached the client.
+
+These measurements apply to that native revision. Windows deployments now
+use the Linux container, which exercises Linux SQLite behavior.

@@ -9,7 +9,7 @@
 # Verify binary path (`command -v anvil-rs`) and adjust ExecStart if installed
 # outside `%h/.local/bin/anvil-rs` (for example `/usr/local/bin/anvil-rs`).
 # Keep WorkingDirectory=/ so the service stays CWD-independent and loads
-# workspaces and remote hosts from `~/.anvil/serve-catalog.json`.
+# workspaces and remote hosts from `~/.anvil-rs/serve-catalog.json`.
 
 [Unit]
 Description=Anvil State-RS Local Web Workbench (127.0.0.1:8780)

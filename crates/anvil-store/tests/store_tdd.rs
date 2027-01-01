@@ -1,16 +1,22 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod support;
+
 use std::fs;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+use support::{
+    actor, approved_prd, check_commands, claim_input, ready_task, review_and_approve,
+    revision_input, seconds_after, task_input, test_store, ts,
+};
 
 use anvil_core::{
     AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, CheckCompletedData,
-    CheckOutcomeKind, CheckReuseInputs, ClaimId, ClaimStatus, ClosureResolution, CommandProof,
-    DiffProof, EvidenceBundle, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, ProofId, TaskId,
-    TaskPriority, TaskRevisedData, TaskStatus, Timestamp, TransitionError, VerificationContract,
-    canonical_json_bytes, sha256_hex,
+    CheckOutcomeKind, CheckQueuedData, CheckReuseInputs, ClaimId, ClaimStatus, ClosureResolution,
+    CommandProof, DiffProof, EvidenceBundle, EvidenceGatePolicy, PendingCheckStatus, PrdId,
+    PrdStatus, ProjectId, ProofId, TaskId, TaskPriority, TaskRevisedData, TaskStatus, Timestamp,
+    TransitionError, VerificationContract, canonical_json_bytes, sha256_hex,
 };
 use anvil_store::{
     AuditKind, BUSY_TIMEOUT_MS, BatchMutation, ClaimIdentity, ClaimTaskInput, ConflictKind,
@@ -20,14 +26,6 @@ use anvil_store::{
     STATE_LOCK_FILENAME, Store, StoreError, TransitionTaskInput,
 };
 use rusqlite::Connection;
-
-fn ts(iso: &str) -> Timestamp {
-    Timestamp::parse_rfc3339_z(iso).unwrap()
-}
-
-fn actor(s: &str) -> ActorId {
-    ActorId::new(s).unwrap()
-}
 
 fn record_passing_checks_for_task(
     store: &Store,
@@ -89,15 +87,7 @@ fn record_passing_checks_for_task(
 fn lookup_reads_share_one_projection_across_concurrent_writes() {
     let dir = tempfile::tempdir().unwrap();
     let now = Timestamp::now();
-    let store = Store::init(
-        dir.path(),
-        ProjectId::new("lookup").unwrap(),
-        "Lookup",
-        actor("owner"),
-        now,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    let store = test_store(dir.path(), "lookup", "Lookup", actor("owner"), now);
     let mut reader = ReadOnlyStore::open_consistent_read(dir.path()).unwrap();
     assert!(reader.list_tasks().unwrap().is_empty());
     store
@@ -119,15 +109,13 @@ fn lookup_reads_share_one_projection_across_concurrent_writes() {
 #[test]
 fn sqlite_uses_wal_foreign_keys_v2_schema_and_sidecar_lock() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::init(
+    let store = test_store(
         dir.path(),
-        ProjectId::new("anvil-state-rs").unwrap(),
+        "anvil-state-rs",
         "Anvil State RS",
         actor("cli:init"),
         ts("2026-12-08T10:00:00Z"),
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
 
     assert!(dir.path().join(EVENTS_LOG_FILENAME).is_file());
     assert!(dir.path().join(STATE_DB_FILENAME).is_file());
@@ -181,6 +169,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
 
     let project_id = ProjectId::new("anvil-state-rs").unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
     let store = Store::init(
         state_dir.path(),
         project_id.clone(),
@@ -200,7 +189,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             "Core Domain Engine",
             sha256_hex(b"# PRD-001"),
             actor("human:lead"),
-            t0.checked_add_secs(10).unwrap(),
+            at(10),
         )
         .unwrap();
     store
@@ -209,7 +198,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             "Storage Engine",
             sha256_hex(b"# PRD-002"),
             actor("human:lead"),
-            t0.checked_add_secs(20).unwrap(),
+            at(20),
         )
         .unwrap();
 
@@ -240,7 +229,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
                 },
             },
             actor("human:lead"),
-            t0.checked_add_secs(30).unwrap(),
+            at(30),
         )
         .unwrap();
 
@@ -266,7 +255,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
                 },
             },
             actor("human:lead"),
-            t0.checked_add_secs(40).unwrap(),
+            at(40),
         )
         .unwrap();
 
@@ -289,7 +278,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
                 },
             },
             actor("human:lead"),
-            t0.checked_add_secs(50).unwrap(),
+            at(50),
         )
         .unwrap();
 
@@ -301,18 +290,12 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
                 TaskStatus::Reviewed,
                 None,
                 actor("human:lead"),
-                t0.checked_add_secs(60).unwrap(),
+                at(60),
             )
             .unwrap();
     }
     let err = store
-        .transition_task(
-            &t1,
-            TaskStatus::Ready,
-            None,
-            actor("human:lead"),
-            t0.checked_add_secs(65).unwrap(),
-        )
+        .transition_task(&t1, TaskStatus::Ready, None, actor("human:lead"), at(65))
         .unwrap_err();
     assert!(matches!(
         err,
@@ -330,7 +313,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
                 Some("Reviewed".to_owned()),
                 None,
                 lead.clone(),
-                t0.checked_add_secs(70).unwrap(),
+                at(70),
             )
             .unwrap();
         // Approving a PRD without explicit human authority MUST fail closed!
@@ -341,7 +324,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
                 Some("Unconfirmed".to_owned()),
                 None,
                 lead.clone(),
-                t0.checked_add_secs(75).unwrap(),
+                at(75),
             )
             .unwrap_err();
         assert!(matches!(
@@ -355,7 +338,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
                 Some("Approved".to_owned()),
                 Some(&lead_approval),
                 lead.clone(),
-                t0.checked_add_secs(80).unwrap(),
+                at(80),
             )
             .unwrap();
     }
@@ -366,7 +349,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
                 TaskStatus::Ready,
                 None,
                 actor("human:lead"),
-                t0.checked_add_secs(90).unwrap(),
+                at(90),
             )
             .unwrap();
     }
@@ -375,30 +358,20 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
     let clm1 = ClaimId::new("CLM-0001").unwrap();
     let worker_a = actor("agent:worker-a");
     let worker_b = actor("agent:worker-b");
-    let claim_time = t0.checked_add_secs(100).unwrap();
+    let claim_time = at(100);
     store
-        .claim_task(ClaimTaskInput {
-            task_id: t1.clone(),
-            claim_id: clm1.clone(),
-            holder: worker_a.clone(),
-            identity: ClaimIdentity::default(),
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 900,
-            now: claim_time,
-        })
+        .claim_task(claim_input(&t1, &clm1, &worker_a, (300, 900), claim_time))
         .unwrap();
 
     let before_contention = store.canonical_snapshot().unwrap();
     let conflict = store
-        .claim_task(ClaimTaskInput {
-            task_id: t1.clone(),
-            claim_id: ClaimId::new("CLM-CONTENDER").unwrap(),
-            holder: worker_b.clone(),
-            identity: ClaimIdentity::default(),
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 900,
-            now: claim_time.checked_add_secs(4).unwrap(),
-        })
+        .claim_task(claim_input(
+            &t1,
+            &ClaimId::new("CLM-CONTENDER").unwrap(),
+            &worker_b,
+            (300, 900),
+            seconds_after(claim_time, 4),
+        ))
         .unwrap_err();
     assert!(matches!(
         conflict,
@@ -410,15 +383,13 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
 
     // Cross-PRD file overlap also preserves the original claim and all its reservations.
     let conflict_err = store
-        .claim_task(ClaimTaskInput {
-            task_id: t2.clone(),
-            claim_id: ClaimId::new("CLM-0002").unwrap(),
-            holder: worker_b.clone(),
-            identity: ClaimIdentity::default(),
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 900,
-            now: claim_time.checked_add_secs(5).unwrap(),
-        })
+        .claim_task(claim_input(
+            &t2,
+            &ClaimId::new("CLM-0002").unwrap(),
+            &worker_b,
+            (300, 900),
+            seconds_after(claim_time, 5),
+        ))
         .unwrap_err();
     assert!(matches!(
         conflict_err,
@@ -441,15 +412,13 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
 
     // Dependency gate MUST block claiming T003 while T001 is not Done
     let dep_err = store
-        .claim_task(ClaimTaskInput {
-            task_id: t3.clone(),
-            claim_id: ClaimId::new("CLM-0003").unwrap(),
-            holder: worker_b.clone(),
-            identity: ClaimIdentity::default(),
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 900,
-            now: claim_time.checked_add_secs(6).unwrap(),
-        })
+        .claim_task(claim_input(
+            &t3,
+            &ClaimId::new("CLM-0003").unwrap(),
+            &worker_b,
+            (300, 900),
+            seconds_after(claim_time, 6),
+        ))
         .unwrap_err();
     assert!(matches!(
         dep_err,
@@ -464,7 +433,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             expected_generation: None,
             session_id: None,
             lease_ttl_secs: 300,
-            now: claim_time.checked_add_secs(60).unwrap(),
+            now: seconds_after(claim_time, 60),
         })
         .unwrap();
     assert!(matches!(no_prog_outcome, RenewalOutcome::NoOp { .. }));
@@ -481,7 +450,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             phase: "green_impl".to_owned(),
             summary: "Implemented transition checks".to_owned(),
             files_touched: vec!["crates/anvil-core/src/lib.rs".to_owned()],
-            now: claim_time.checked_add_secs(120).unwrap(),
+            now: seconds_after(claim_time, 120),
         })
         .unwrap();
     assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::InProgress);
@@ -493,7 +462,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             expected_generation: None,
             session_id: None,
             lease_ttl_secs: 300,
-            now: claim_time.checked_add_secs(150).unwrap(),
+            now: seconds_after(claim_time, 150),
         })
         .unwrap();
     assert!(renewed.is_renewed());
@@ -506,14 +475,14 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             expected_generation: None,
             session_id: None,
             lease_ttl_secs: 300,
-            now: claim_time.checked_add_secs(160).unwrap(),
+            now: seconds_after(claim_time, 160),
         })
         .unwrap();
     assert!(second_noop.is_noop());
     assert_eq!(store.get_claim(&clm1).unwrap().renewed_count, 1);
 
     // Submit evidence (strict gate requires both passing command and DiffProof)
-    let ev_time = claim_time.checked_add_secs(200).unwrap();
+    let ev_time = seconds_after(claim_time, 200);
     let evidence = EvidenceBundle {
         command_proofs: vec![CommandProof {
             id: ProofId::new("PRF-cmd-1").unwrap(),
@@ -549,7 +518,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         claim_id: clm1.clone(),
         decision: AcceptanceDecision::Approved,
         reviewer_id: actor("human:reviewer"),
-        accepted_at: ev_time.checked_add_secs(30).unwrap(),
+        accepted_at: seconds_after(ev_time, 30),
         evidence_digest: evidence.digest().unwrap(),
         verified_proof_id: None,
         rationale: Some("Verified cleanly".to_owned()),
@@ -579,7 +548,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         &t1,
         &clm1,
         Some("abcdef1"),
-        ev_time.checked_add_secs(21).unwrap(),
+        seconds_after(ev_time, 21),
     );
 
     // Mismatched evidence_digest in AcceptanceProof MUST fail even after local checks pass!
@@ -616,7 +585,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             acceptance,
             Some(&reviewer_authority),
             reviewer_actor.clone(),
-            ev_time.checked_add_secs(30).unwrap(),
+            seconds_after(ev_time, 30),
         )
         .unwrap();
     assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::Accepted);
@@ -636,12 +605,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
     ));
 
     store
-        .complete_task(
-            &t1,
-            &clm1,
-            reviewer_actor,
-            ev_time.checked_add_secs(35).unwrap(),
-        )
+        .complete_task(&t1, &clm1, reviewer_actor, seconds_after(ev_time, 35))
         .unwrap();
     assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::Done);
     assert_eq!(
@@ -651,27 +615,22 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
     assert!(store.list_conflict_locks().unwrap().is_empty());
 
     // Now T002 in PRD-002 can claim the file! Test lease expiry -> reap_stale_claims -> re-claim + max age cutoff
-    let t2_claim_time = ev_time.checked_add_secs(40).unwrap();
+    let t2_claim_time = seconds_after(ev_time, 40);
     let clm2a = ClaimId::new("CLM-0002A").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            task_id: t2.clone(),
-            claim_id: clm2a.clone(),
-            holder: worker_b.clone(),
-            identity: ClaimIdentity::default(),
-            lease_ttl_secs: 60,
-            max_claim_age_secs: 100,
-            now: t2_claim_time,
-        })
+        .claim_task(claim_input(
+            &t2,
+            &clm2a,
+            &worker_b,
+            (60, 100),
+            t2_claim_time,
+        ))
         .unwrap();
     assert_eq!(store.list_conflict_locks().unwrap().len(), 1);
 
     // Reap after lease expires (t + 65s)
     let reaped = store
-        .reap_stale_claims(
-            actor("system:reaper"),
-            t2_claim_time.checked_add_secs(65).unwrap(),
-        )
+        .reap_stale_claims(actor("system:reaper"), seconds_after(t2_claim_time, 65))
         .unwrap();
     assert_eq!(reaped.len(), 1);
     assert_eq!(
@@ -682,18 +641,10 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
     assert!(store.list_conflict_locks().unwrap().is_empty());
 
     // Re-claim T002 with tight max_claim_age_secs=90, lease_ttl_secs=60 and verify hard cutoff cap!
-    let t2_reclaim = t2_claim_time.checked_add_secs(70).unwrap();
+    let t2_reclaim = seconds_after(t2_claim_time, 70);
     let clm2b = ClaimId::new("CLM-0002B").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            task_id: t2.clone(),
-            claim_id: clm2b.clone(),
-            holder: worker_b.clone(),
-            identity: ClaimIdentity::default(),
-            lease_ttl_secs: 60,
-            max_claim_age_secs: 90,
-            now: t2_reclaim,
-        })
+        .claim_task(claim_input(&t2, &clm2b, &worker_b, (60, 90), t2_reclaim))
         .unwrap();
     store
         .record_progress(RecordProgressInput {
@@ -705,7 +656,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             phase: "step1".to_owned(),
             summary: "Started".to_owned(),
             files_touched: vec!["crates/anvil-core/src/lib.rs".to_owned()],
-            now: t2_reclaim.checked_add_secs(45).unwrap(),
+            now: seconds_after(t2_reclaim, 45),
         })
         .unwrap();
     // Asking for +60s at +50s would exceed max_expires_at (+90s), so it MUST be capped to +90s!
@@ -716,7 +667,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             expected_generation: Some(2),
             session_id: None,
             lease_ttl_secs: 60,
-            now: t2_reclaim.checked_add_secs(50).unwrap(),
+            now: seconds_after(t2_reclaim, 50),
         })
         .unwrap();
     let clm2b_view = store.get_claim(&clm2b).unwrap();
@@ -733,7 +684,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             phase: "step2".to_owned(),
             summary: "More work".to_owned(),
             files_touched: vec!["crates/anvil-core/src/lib.rs".to_owned()],
-            now: t2_reclaim.checked_add_secs(70).unwrap(),
+            now: seconds_after(t2_reclaim, 70),
         })
         .unwrap();
     assert!(matches!(
@@ -749,18 +700,10 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
     ));
 
     // Also exercise T003 rejection -> Drafted lifecycle now that T001 is Done
-    let t3_time = t2_reclaim.checked_add_secs(80).unwrap();
+    let t3_time = seconds_after(t2_reclaim, 80);
     let clm3 = ClaimId::new("CLM-0003").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            task_id: t3.clone(),
-            claim_id: clm3.clone(),
-            holder: worker_a.clone(),
-            identity: ClaimIdentity::default(),
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 900,
-            now: t3_time,
-        })
+        .claim_task(claim_input(&t3, &clm3, &worker_a, (300, 900), t3_time))
         .unwrap();
     store
         .record_progress(RecordProgressInput {
@@ -772,7 +715,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             phase: "draft".to_owned(),
             summary: "First pass".to_owned(),
             files_touched: vec!["crates/anvil-store/src/lib.rs".to_owned()],
-            now: t3_time.checked_add_secs(5).unwrap(),
+            now: seconds_after(t3_time, 5),
         })
         .unwrap();
     let t3_ev = EvidenceBundle {
@@ -795,7 +738,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             &clm3,
             t3_ev.clone(),
             worker_a.clone(),
-            t3_time.checked_add_secs(10).unwrap(),
+            seconds_after(t3_time, 10),
         )
         .unwrap();
     let rejection = AcceptanceProof {
@@ -806,7 +749,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         claim_id: clm3,
         decision: AcceptanceDecision::Rejected,
         reviewer_id: actor("human:reviewer"),
-        accepted_at: t3_time.checked_add_secs(15).unwrap(),
+        accepted_at: seconds_after(t3_time, 15),
         evidence_digest: t3_ev.digest().unwrap(),
         verified_proof_id: None,
         rationale: Some("Needs edge-case test".to_owned()),
@@ -820,7 +763,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             rejection,
             None,
             actor("human:reviewer"),
-            t3_time.checked_add_secs(15).unwrap(),
+            seconds_after(t3_time, 15),
         )
         .unwrap();
     assert_eq!(store.get_task(&t3).unwrap().status, TaskStatus::Rejected);
@@ -830,7 +773,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             TaskStatus::Drafted,
             None,
             actor("human:lead"),
-            t3_time.checked_add_secs(20).unwrap(),
+            seconds_after(t3_time, 20),
         )
         .unwrap();
     assert_eq!(store.get_task(&t3).unwrap().status, TaskStatus::Drafted);
@@ -903,22 +846,20 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
 fn replay_from_empty_detects_tampered_event_log() {
     let dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
-    let store = Store::init(
+    let store = test_store(
         dir.path(),
-        ProjectId::new("tamper-test").unwrap(),
+        "tamper-test",
         "Tamper Test",
         actor("cli:init"),
         t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
     store
         .create_prd(
             PrdId::new("PRD-001").unwrap(),
             "Original Title",
             sha256_hex(b"prd"),
             actor("cli:init"),
-            t0.checked_add_secs(10).unwrap(),
+            seconds_after(t0, 10),
         )
         .unwrap();
 
@@ -944,17 +885,13 @@ fn replay_from_empty_detects_tampered_event_log() {
 fn concurrent_writers_serialize_cleanly_via_sidecar_lock_and_replay_identically() {
     let dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
-    let store = Arc::new(
-        Store::init(
-            dir.path(),
-            ProjectId::new("concurrency-test").unwrap(),
-            "Concurrency Test",
-            actor("cli:init"),
-            t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap(),
-    );
+    let store = Arc::new(test_store(
+        dir.path(),
+        "concurrency-test",
+        "Concurrency Test",
+        actor("cli:init"),
+        t0,
+    ));
     let prd_id = PrdId::new("PRD-001").unwrap();
     store
         .create_prd(
@@ -962,7 +899,7 @@ fn concurrent_writers_serialize_cleanly_via_sidecar_lock_and_replay_identically(
             "Concurrent PRD",
             sha256_hex(b"concurrent"),
             actor("cli:init"),
-            t0.checked_add_secs(1).unwrap(),
+            seconds_after(t0, 1),
         )
         .unwrap();
 
@@ -977,20 +914,17 @@ fn concurrent_writers_serialize_cleanly_via_sidecar_lock_and_replay_identically(
                 store_ref
                     .create_task(
                         CreateTaskInput {
-                            task_id,
-                            prd_id: prd_clone.clone(),
-                            title: format!("Task {num}"),
-                            acceptance_criteria: vec![format!("Task {num} passes verification")],
                             conflict_files: vec![format!("src/mod_{num}.rs")],
-                            conflict_groups: Vec::new(),
-                            depends_on: Vec::new(),
-                            verification_contract: VerificationContract {
-                                required_commands: vec!["true".to_owned()],
-                                ..VerificationContract::default()
-                            },
+                            verification_contract: check_commands(&["true"]),
+                            ..task_input(
+                                &task_id,
+                                &prd_clone,
+                                format!("Task {num}"),
+                                format!("Task {num} passes verification"),
+                            )
                         },
                         actor(&format!("agent:w{worker_idx}")),
-                        t0.checked_add_secs(i64::from(num)).unwrap(),
+                        seconds_after(t0, i64::from(num)),
                     )
                     .unwrap();
             }
@@ -1019,6 +953,7 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
     let _work_dir = tempfile::tempdir().unwrap();
     let project_id = ProjectId::new("regression-guards").unwrap();
     let t0 = ts("2026-12-08T12:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
 
     let store = Store::init(
         state_dir.path(),
@@ -1036,31 +971,11 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
             "Guards PRD",
             sha256_hex(b"prd"),
             actor("human:lead"),
-            t0.checked_add_secs(1).unwrap(),
+            at(1),
         )
         .unwrap();
     let lead = actor("human:lead");
-    let lead_approval = ApprovalAuthority::human_confirmed(lead.clone());
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&lead_approval),
-            lead,
-            t0.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
+    review_and_approve(&store, &prd_id, lead, at(2), at(3));
 
     let task_id = TaskId::new("T001").unwrap();
     store
@@ -1087,41 +1002,22 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
                 },
             },
             actor("human:lead"),
-            t0.checked_add_secs(4).unwrap(),
+            at(4),
         )
         .unwrap();
-    store
-        .transition_task(
-            &task_id,
-            TaskStatus::Reviewed,
-            None,
-            actor("human:lead"),
-            t0.checked_add_secs(5).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_task(
-            &task_id,
-            TaskStatus::Ready,
-            None,
-            actor("human:lead"),
-            t0.checked_add_secs(6).unwrap(),
-        )
-        .unwrap();
+    ready_task(&store, &task_id, actor("human:lead"), at(5), at(6));
 
     let claim_id = ClaimId::new("CLM-0001").unwrap();
     let worker = actor("agent:worker");
-    let claim_t = t0.checked_add_secs(10).unwrap();
+    let claim_t = at(10);
     store
-        .claim_task(ClaimTaskInput {
-            task_id: task_id.clone(),
-            claim_id: claim_id.clone(),
-            holder: worker.clone(),
-            identity: ClaimIdentity::default(),
-            lease_ttl_secs: 60,
-            max_claim_age_secs: 120,
-            now: claim_t,
-        })
+        .claim_task(claim_input(
+            &task_id,
+            &claim_id,
+            &worker,
+            (60, 120),
+            claim_t,
+        ))
         .unwrap();
     store
         .record_progress(RecordProgressInput {
@@ -1133,7 +1029,7 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
             phase: "impl".to_owned(),
             summary: "Ready".to_owned(),
             files_touched: vec!["src/lib.rs".to_owned()],
-            now: claim_t.checked_add_secs(10).unwrap(),
+            now: seconds_after(claim_t, 10),
         })
         .unwrap();
 
@@ -1236,7 +1132,7 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
             &claim_id,
             valid_reverse_id_bundle.clone(),
             worker.clone(),
-            claim_t.checked_add_secs(20).unwrap(),
+            seconds_after(claim_t, 20),
         )
         .unwrap();
     let loaded_bundle = store.get_evidence_bundle(&task_id, &claim_id).unwrap();
@@ -1253,7 +1149,7 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
         &task_id,
         &claim_id,
         None,
-        claim_t.checked_add_secs(26).unwrap(),
+        seconds_after(claim_t, 26),
     );
 
     // 5. Apply review using submit_digest -> moves task to Accepted
@@ -1265,7 +1161,7 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
         claim_id: claim_id.clone(),
         decision: AcceptanceDecision::Approved,
         reviewer_id: actor("human:reviewer"),
-        accepted_at: claim_t.checked_add_secs(30).unwrap(),
+        accepted_at: seconds_after(claim_t, 30),
         evidence_digest: submit_digest,
         verified_proof_id: None,
         rationale: Some("Verified".to_owned()),
@@ -1281,7 +1177,7 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
             acc,
             Some(&reviewer_authority),
             reviewer_actor.clone(),
-            claim_t.checked_add_secs(30).unwrap(),
+            seconds_after(claim_t, 30),
         )
         .unwrap();
     assert_eq!(
@@ -1291,10 +1187,7 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
 
     // 6. Reaping stale claims or releasing claim while task is Accepted MUST NOT strand the task!
     let reaped = store
-        .reap_stale_claims(
-            actor("system:reaper"),
-            claim_t.checked_add_secs(500).unwrap(),
-        )
+        .reap_stale_claims(actor("system:reaper"), seconds_after(claim_t, 500))
         .unwrap();
     assert!(
         reaped.is_empty(),
@@ -1317,7 +1210,7 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
             &task_id,
             &claim_id,
             reviewer_actor,
-            claim_t.checked_add_secs(502).unwrap(),
+            seconds_after(claim_t, 502),
         )
         .unwrap();
     assert_eq!(store.get_task(&task_id).unwrap().status, TaskStatus::Done);
@@ -1328,7 +1221,7 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
     let extra_ev = anvil_core::Event::new(
         next_seq,
         snap.document.status.last_event_id,
-        claim_t.checked_add_secs(600).unwrap(),
+        seconds_after(claim_t, 600),
         actor("human:lead"),
         anvil_core::EventPayload::PrdCreated(anvil_core::PrdCreatedData {
             prd_id: PrdId::new("PRD-CRASH").unwrap(),
@@ -1354,7 +1247,7 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
             "Should catch up and succeed",
             sha256_hex(b"next"),
             actor("human:lead"),
-            claim_t.checked_add_secs(601).unwrap(),
+            seconds_after(claim_t, 601),
         )
         .unwrap();
     assert_eq!(next_ev.seq, next_seq + 1);
@@ -1375,97 +1268,47 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
 fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
     let dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
-    let store = Store::init(
+    let at = |offset| seconds_after(t0, offset);
+    let store = test_store(
         dir.path(),
-        ProjectId::new("zero-skiplist").unwrap(),
+        "zero-skiplist",
         "Zero Skip-List Snapshot Test",
         actor("human:lead"),
         t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
 
     let prd_id = PrdId::new("PRD-001").unwrap();
-    store
-        .create_prd(
-            prd_id.clone(),
-            "Core PRD",
-            sha256_hex(b"prd"),
-            actor("human:lead"),
-            t0.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            actor("human:lead"),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    let lead_auth = ApprovalAuthority::human_confirmed(actor("human:lead"));
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&lead_auth),
-            actor("human:lead"),
-            t0.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
+    approved_prd(
+        &store,
+        &prd_id,
+        "Core PRD",
+        sha256_hex(b"prd"),
+        actor("human:lead"),
+        [at(1), at(2), at(3)],
+    );
 
     let task_id = TaskId::new("T001").unwrap();
     store
         .create_task(
             CreateTaskInput {
-                task_id: task_id.clone(),
-                prd_id: prd_id.clone(),
-                title: "Task 1".to_owned(),
-                acceptance_criteria: vec!["passes".to_owned()],
                 conflict_files: vec!["src/lib.rs".to_owned()],
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract {
-                    required_commands: vec!["true".to_owned()],
-                    ..VerificationContract::default()
-                },
+                verification_contract: check_commands(&["true"]),
+                ..task_input(&task_id, &prd_id, "Task 1", "passes")
             },
             actor("human:lead"),
-            t0.checked_add_secs(4).unwrap(),
+            at(4),
         )
         .unwrap();
-    store
-        .transition_task(
-            &task_id,
-            TaskStatus::Reviewed,
-            None,
-            actor("human:lead"),
-            t0.checked_add_secs(5).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_task(
-            &task_id,
-            TaskStatus::Ready,
-            None,
-            actor("human:lead"),
-            t0.checked_add_secs(6).unwrap(),
-        )
-        .unwrap();
+    ready_task(&store, &task_id, actor("human:lead"), at(5), at(6));
     let claim_id = ClaimId::new("CLM-001").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            task_id,
-            claim_id,
-            holder: actor("agent:w1"),
-            identity: ClaimIdentity::default(),
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 1200,
-            now: t0.checked_add_secs(7).unwrap(),
-        })
+        .claim_task(claim_input(
+            &task_id,
+            &claim_id,
+            &actor("agent:w1"),
+            (300, 1200),
+            at(7),
+        ))
         .unwrap();
 
     // 1. Introspect sqlite_master: SNAPSHOT_COVERED_TABLES MUST match all 11 tables exactly.
@@ -1620,37 +1463,22 @@ fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
 
 #[test]
 fn replay_rejects_sequence_gaps_hash_chain_tamper_genesis_and_projection_errors() {
-    let t0 = ts("2026-12-08T10:00:00Z");
-
-    let write_events = |dir: &std::path::Path, events: &[anvil_core::Event]| {
-        let mut buf = Vec::new();
-        for ev in events {
-            buf.extend_from_slice(&anvil_core::canonical_json_bytes(ev).unwrap());
-            buf.push(b'\n');
-        }
-        fs::write(dir.join(EVENTS_LOG_FILENAME), buf).unwrap();
+    use EventLogCorruptionKind::{
+        BrokenHashChain, EmptyLog, EventIdMismatch, InvalidGenesis, ProjectionInvariant,
+        SequenceGap, UnterminatedLine,
     };
+    use anvil_core::{Event, EventId, EventPayload, PrdCreatedData, PrdStatusChangedData};
+    use support::replay::{assert_corrupt_bytes, assert_corrupt_events, genesis};
 
-    let init_ev = anvil_core::Event::new(
-        1,
-        None,
-        t0,
-        actor("human:lead"),
-        anvil_core::EventPayload::ProjectInitialized(anvil_core::ProjectInitializedData {
-            project_id: ProjectId::new("replay-integrity").unwrap(),
-            name: "Replay Integrity".to_owned(),
-            policy: EvidenceGatePolicy::default(),
-        }),
-    )
-    .unwrap();
-
-    let prd_ev = |seq: u64, parent: Option<anvil_core::EventId>, id: &str| {
-        anvil_core::Event::new(
+    let t0 = ts("2026-12-08T10:00:00Z");
+    let init = genesis("replay-integrity", "Replay Integrity", t0);
+    let prd = |seq: u64, parent: Option<EventId>, id: &str| {
+        Event::new(
             seq,
             parent,
-            t0.checked_add_secs(i64::try_from(seq).unwrap()).unwrap(),
+            seconds_after(t0, i64::try_from(seq).unwrap()),
             actor("human:lead"),
-            anvil_core::EventPayload::PrdCreated(anvil_core::PrdCreatedData {
+            EventPayload::PrdCreated(PrdCreatedData {
                 prd_id: PrdId::new(id).unwrap(),
                 title: format!("Title {id}"),
                 content_sha256: sha256_hex(id.as_bytes()),
@@ -1659,239 +1487,88 @@ fn replay_rejects_sequence_gaps_hash_chain_tamper_genesis_and_projection_errors(
         .unwrap()
     };
 
-    // 1. Missing sequence number (seq 1 -> seq 3 skipping seq 2) -> SequenceGap at line 2
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let ev3 = prd_ev(3, Some(init_ev.id.clone()), "PRD-3");
-        write_events(dir.path(), &[init_ev.clone(), ev3]);
-        assert!(matches!(
-            Store::replay_from_empty(dir.path()),
-            Err(StoreError::CorruptEventLog {
-                line: 2,
-                kind: EventLogCorruptionKind::SequenceGap,
-                ..
-            })
-        ));
-    }
+    let parent = Some(init.id.clone());
+    let second = prd(2, parent.clone(), "PRD-2");
+    let skipped = prd(3, parent.clone(), "PRD-3");
+    let duplicate = prd(2, Some(second.id.clone()), "PRD-2B");
+    assert_corrupt_events(&[init.clone(), skipped], 2, SequenceGap);
+    assert_corrupt_events(&[init.clone(), second.clone(), duplicate], 3, SequenceGap);
+    assert_corrupt_events(std::slice::from_ref(&second), 1, SequenceGap);
 
-    // 2. Duplicate sequence number (seq 1, 2, 2) -> SequenceGap at line 3
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let ev2 = prd_ev(2, Some(init_ev.id.clone()), "PRD-2");
-        let ev2_dup = prd_ev(2, Some(ev2.id.clone()), "PRD-2B");
-        write_events(dir.path(), &[init_ev.clone(), ev2, ev2_dup]);
-        assert!(matches!(
-            Store::replay_from_empty(dir.path()),
-            Err(StoreError::CorruptEventLog {
-                line: 3,
-                kind: EventLogCorruptionKind::SequenceGap,
-                ..
-            })
-        ));
-    }
-
-    // 3. Non-1 genesis sequence (starts at seq 2) -> SequenceGap at line 1
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let ev2 = prd_ev(2, Some(init_ev.id.clone()), "PRD-2");
-        write_events(dir.path(), &[ev2]);
-        assert!(matches!(
-            Store::replay_from_empty(dir.path()),
-            Err(StoreError::CorruptEventLog {
-                line: 1,
-                kind: EventLogCorruptionKind::SequenceGap,
-                ..
-            })
-        ));
-    }
-
-    // 4. Broken parent_id hash chain (valid seq 2 + valid self-EventId, wrong parent_id)
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let fake_parent = anvil_core::EventId::new(format!("E-{}", "a".repeat(64))).unwrap();
-        let ev2 = prd_ev(2, Some(fake_parent), "PRD-2");
-        write_events(dir.path(), &[init_ev.clone(), ev2]);
-        assert!(matches!(
-            Store::replay_from_empty(dir.path()),
-            Err(StoreError::CorruptEventLog {
-                line: 2,
-                kind: EventLogCorruptionKind::BrokenHashChain,
-                ..
-            })
-        ));
-    }
-
-    // 5. Non-ProjectInitialized genesis at seq 1 -> InvalidGenesis at line 1
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let bad_genesis = prd_ev(1, None, "PRD-1");
-        write_events(dir.path(), &[bad_genesis]);
-        assert!(matches!(
-            Store::replay_from_empty(dir.path()),
-            Err(StoreError::CorruptEventLog {
-                line: 1,
-                kind: EventLogCorruptionKind::InvalidGenesis,
-                ..
-            })
-        ));
-    }
-
-    // 6. Duplicate ProjectInitialized at seq 2 -> InvalidGenesis at line 2
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let dup_init = anvil_core::Event::new(
+    let fake_parent = EventId::new(format!("E-{}", "a".repeat(64))).unwrap();
+    assert_corrupt_events(
+        &[init.clone(), prd(2, Some(fake_parent), "PRD-2")],
+        2,
+        BrokenHashChain,
+    );
+    assert_corrupt_events(&[prd(1, None, "PRD-1")], 1, InvalidGenesis);
+    let next = |payload| {
+        Event::new(
             2,
-            Some(init_ev.id.clone()),
-            t0.checked_add_secs(2).unwrap(),
+            parent.clone(),
+            seconds_after(t0, 2),
             actor("human:lead"),
-            anvil_core::EventPayload::ProjectInitialized(anvil_core::ProjectInitializedData {
-                project_id: ProjectId::new("hijack-proj").unwrap(),
-                name: "Hijack".to_owned(),
-                policy: EvidenceGatePolicy::default(),
-            }),
+            payload,
         )
-        .unwrap();
-        write_events(dir.path(), &[init_ev.clone(), dup_init]);
-        assert!(matches!(
-            Store::replay_from_empty(dir.path()),
-            Err(StoreError::CorruptEventLog {
-                line: 2,
-                kind: EventLogCorruptionKind::InvalidGenesis,
-                ..
-            })
-        ));
-    }
+        .unwrap()
+    };
+    let duplicate_init = next(genesis("hijack-proj", "Hijack", t0).payload);
+    assert_corrupt_events(&[init.clone(), duplicate_init], 2, InvalidGenesis);
 
-    // 7. Tampered unknown field on event JSON without recomputing stored-byte EventId -> EventIdMismatch at line 2
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let ev2 = prd_ev(2, Some(init_ev.id.clone()), "PRD-2");
-        let l1 = String::from_utf8(anvil_core::canonical_json_bytes(&init_ev).unwrap()).unwrap();
-        let mut v2: serde_json::Value = serde_json::to_value(&ev2).unwrap();
-        v2.as_object_mut()
-            .unwrap()
-            .insert("unknown_extra".to_owned(), serde_json::json!(true));
-        fs::write(
-            dir.path().join(EVENTS_LOG_FILENAME),
-            format!("{l1}\n{}\n", serde_json::to_string(&v2).unwrap()),
-        )
-        .unwrap();
-        assert!(matches!(
-            Store::replay_from_empty(dir.path()),
-            Err(StoreError::CorruptEventLog {
-                line: 2,
-                kind: EventLogCorruptionKind::EventIdMismatch,
-                ..
-            })
-        ));
-    }
+    // Unknown fields count toward the stored-byte ID. A missing final newline
+    // and an empty file have distinct errors.
+    let first_line = String::from_utf8(canonical_json_bytes(&init).unwrap()).unwrap();
+    let mut tampered = serde_json::to_value(&second).unwrap();
+    tampered["unknown_extra"] = serde_json::json!(true);
+    assert_corrupt_bytes(
+        format!("{first_line}\n{tampered}\n").as_bytes(),
+        2,
+        EventIdMismatch,
+    );
+    assert_corrupt_bytes(first_line.as_bytes(), 1, UnterminatedLine);
+    assert_corrupt_bytes(b"", 0, EmptyLog);
 
-    // An earlier execution event requires its original reader. Neither a
-    // normal event with an unknown field nor malformed JSON is exempted.
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let mut old = serde_json::to_value(prd_ev(2, Some(init_ev.id.clone()), "PRD-2")).unwrap();
-        old["payload"] = serde_json::json!({"action":"bundle_created", "data":{}});
-        let path = dir.path().join(EVENTS_LOG_FILENAME);
-        let bytes = format!("{}\n{old}\n", serde_json::to_string(&init_ev).unwrap());
-        fs::write(&path, &bytes).unwrap();
-        assert!(matches!(
-            Store::replay_from_empty(dir.path()),
-            Err(StoreError::UnsupportedExecutionHistory { line: 2 })
-        ));
-        assert_eq!(fs::read_to_string(path).unwrap(), bytes);
-        assert!(!dir.path().join(STATE_DB_FILENAME).exists());
-    }
+    // Earlier execution events require their original reader.
+    let dir = tempfile::tempdir().unwrap();
+    let mut old = serde_json::to_value(&second).unwrap();
+    old["payload"] = serde_json::json!({"action":"bundle_created", "data":{}});
+    let path = dir.path().join(EVENTS_LOG_FILENAME);
+    let bytes = format!("{}\n{old}\n", serde_json::to_string(&init).unwrap());
+    fs::write(&path, &bytes).unwrap();
+    assert!(matches!(
+        Store::replay_from_empty(dir.path()),
+        Err(StoreError::UnsupportedExecutionHistory { line: 2 })
+    ));
+    assert_eq!(fs::read_to_string(path).unwrap(), bytes);
+    assert!(!dir.path().join(STATE_DB_FILENAME).exists());
 
-    // 8. Unterminated final line -> UnterminatedLine
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let l1 = String::from_utf8(anvil_core::canonical_json_bytes(&init_ev).unwrap()).unwrap();
-        fs::write(dir.path().join(EVENTS_LOG_FILENAME), l1).unwrap();
-        assert!(matches!(
-            Store::replay_from_empty(dir.path()),
-            Err(StoreError::CorruptEventLog {
-                kind: EventLogCorruptionKind::UnterminatedLine,
-                ..
-            })
-        ));
-    }
-
-    // 9. Empty log -> EmptyLog
-    {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join(EVENTS_LOG_FILENAME), b"").unwrap();
-        assert!(matches!(
-            Store::replay_from_empty(dir.path()),
-            Err(StoreError::CorruptEventLog {
-                kind: EventLogCorruptionKind::EmptyLog,
-                ..
-            })
-        ));
-    }
-
-    // 10. Hash-valid event violating pure-apply projection invariant (0-row UPDATE) -> ProjectionInvariant at exact line 2
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let ghost_transition = anvil_core::Event::new(
-            2,
-            Some(init_ev.id.clone()),
-            t0.checked_add_secs(2).unwrap(),
-            actor("human:lead"),
-            anvil_core::EventPayload::PrdStatusChanged(anvil_core::PrdStatusChangedData {
-                prd_id: PrdId::new("PRD-GHOST").unwrap(),
-                from: PrdStatus::Draft,
-                to: PrdStatus::Reviewed,
-                note: None,
-                approved_markdown: None,
-                approved_revision: None,
-                approved_source_sha256: None,
-            }),
-        )
-        .unwrap();
-        write_events(dir.path(), &[init_ev.clone(), ghost_transition]);
-        assert!(matches!(
-            Store::replay_from_empty(dir.path()),
-            Err(StoreError::CorruptEventLog {
-                line: 2,
-                kind: EventLogCorruptionKind::ProjectionInvariant,
-                ..
-            })
-        ));
-    }
-
-    // 11. Hash-valid event violating SQLite PK constraint -> ProjectionInvariant at exact line 3
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let ev2 = prd_ev(2, Some(init_ev.id.clone()), "PRD-DUP");
-        let ev3 = prd_ev(3, Some(ev2.id.clone()), "PRD-DUP");
-        write_events(dir.path(), &[init_ev, ev2, ev3]);
-        assert!(matches!(
-            Store::replay_from_empty(dir.path()),
-            Err(StoreError::CorruptEventLog {
-                line: 3,
-                kind: EventLogCorruptionKind::ProjectionInvariant,
-                ..
-            })
-        ));
-    }
+    // Valid hashes still require a matching update target and unique PRD IDs.
+    let ghost_transition = next(EventPayload::PrdStatusChanged(PrdStatusChangedData {
+        prd_id: PrdId::new("PRD-GHOST").unwrap(),
+        from: PrdStatus::Draft,
+        to: PrdStatus::Reviewed,
+        note: None,
+        approved_markdown: None,
+        approved_revision: None,
+        approved_source_sha256: None,
+    }));
+    assert_corrupt_events(&[init.clone(), ghost_transition], 2, ProjectionInvariant);
+    let original = prd(2, parent, "PRD-DUP");
+    let duplicate_prd = prd(3, Some(original.id.clone()), "PRD-DUP");
+    assert_corrupt_events(&[init, original, duplicate_prd], 3, ProjectionInvariant);
 }
 
 #[test]
 fn replay_and_snapshot_never_open_raw_os_fd_on_active_state_db() {
     let dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
-    let store = Arc::new(
-        Store::init(
-            dir.path(),
-            ProjectId::new("fd-safety").unwrap(),
-            "Active DB FD Safety",
-            actor("human:lead"),
-            t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap(),
-    );
+    let store = Arc::new(test_store(
+        dir.path(),
+        "fd-safety",
+        "Active DB FD Safety",
+        actor("human:lead"),
+        t0,
+    ));
 
     // Hold a live SQLite WAL read transaction (POSIX fcntl locks on `state.db`) while
     // executing concurrent writes, atomic MVCC snapshots, head-parity checks, and
@@ -1918,7 +1595,7 @@ fn replay_and_snapshot_never_open_raw_os_fd_on_active_state_db() {
                     format!("PRD {i}"),
                     sha256_hex(format!("prd-{i}").as_bytes()),
                     actor("human:lead"),
-                    t0.checked_add_secs(i64::from(i)).unwrap(),
+                    seconds_after(t0, i64::from(i)),
                 )
                 .unwrap();
         }
@@ -2017,10 +1694,7 @@ fn make_task_input(prd_id: &PrdId, num: usize) -> CreateTaskInput {
         } else {
             Vec::new()
         },
-        verification_contract: VerificationContract {
-            required_commands: vec!["printf 'ok'".to_owned()],
-            ..VerificationContract::default()
-        },
+        verification_contract: check_commands(&["printf 'ok'"]),
     }
 }
 
@@ -2040,29 +1714,14 @@ fn lease_recovery_fixture(
         policy,
     )
     .unwrap();
-    store
-        .create_prd(
-            prd.clone(),
-            "Overlap",
-            sha256_hex(b"overlap"),
-            lead.clone(),
-            now,
-        )
-        .unwrap();
-    store
-        .transition_prd(&prd, PrdStatus::Reviewed, None, None, lead.clone(), now)
-        .unwrap();
-    let authority = ApprovalAuthority::human_confirmed(lead.clone());
-    store
-        .transition_prd(
-            &prd,
-            PrdStatus::Approved,
-            None,
-            Some(&authority),
-            lead.clone(),
-            now,
-        )
-        .unwrap();
+    approved_prd(
+        &store,
+        &prd,
+        "Overlap",
+        sha256_hex(b"overlap"),
+        lead.clone(),
+        [now; 3],
+    );
     let task = make_task_input(&prd, 1);
     let task_id = task.task_id.clone();
     store.create_task(task, lead.clone(), now).unwrap();
@@ -2072,16 +1731,17 @@ fn lease_recovery_fixture(
             .unwrap();
     }
     let first = ClaimTaskInput {
-        claim_id: ClaimId::new("CLM-FIRST").unwrap(),
-        task_id: task_id.clone(),
-        holder: actor("worker"),
         identity: ClaimIdentity {
             session_id: Some("first".into()),
             ..Default::default()
         },
-        lease_ttl_secs: 60,
-        max_claim_age_secs: 240,
-        now,
+        ..claim_input(
+            &task_id,
+            &ClaimId::new("CLM-FIRST").unwrap(),
+            &actor("worker"),
+            (60, 240),
+            now,
+        )
     };
     (directory, store, first)
 }
@@ -2094,7 +1754,7 @@ fn reaped_lease_restores_only_its_own_progress_and_submission_on_replay() {
     let task = &first.task_id;
     let worker = first.holder.clone();
     let resume = |claim_id: &ClaimId, generation, seconds| {
-        let now = first.now.checked_add_secs(seconds).unwrap();
+        let now = seconds_after(first.now, seconds);
         store
             .reap_stale_claims(actor("system:reaper"), now)
             .unwrap();
@@ -2132,7 +1792,7 @@ fn reaped_lease_restores_only_its_own_progress_and_submission_on_replay() {
         .unwrap();
     assert_eq!(resume(id, 1, 61), TaskStatus::InProgress);
 
-    let submitted_at = first.now.checked_add_secs(63).unwrap();
+    let submitted_at = seconds_after(first.now, 63);
     let mut evidence = EvidenceBundle {
         command_proofs: vec![CommandProof {
             id: ProofId::new("PRF-first").unwrap(),
@@ -2150,7 +1810,7 @@ fn reaped_lease_restores_only_its_own_progress_and_submission_on_replay() {
         .submit_evidence(task, id, evidence.clone(), worker.clone(), submitted_at)
         .unwrap();
     assert_eq!(resume(id, 1, 123), TaskStatus::NeedsReview);
-    let after_resume = first.now.checked_add_secs(124).unwrap();
+    let after_resume = seconds_after(first.now, 124);
     let submitted = store.canonical_snapshot().unwrap();
     evidence.command_proofs[0].id = ProofId::new("PRF-replacement").unwrap();
     assert!(matches!(
@@ -2195,7 +1855,7 @@ fn empty_non_strict_submission_still_resumes_under_review() {
             first.now,
         )
         .unwrap();
-    let later = first.now.checked_add_secs(61).unwrap();
+    let later = seconds_after(first.now, 61);
     store
         .reap_stale_claims(actor("system:reaper"), later)
         .unwrap();
@@ -2222,23 +1882,16 @@ fn empty_non_strict_submission_still_resumes_under_review() {
 fn a_changed_task_contract_invalidates_a_reaped_lease_even_with_unchanged_files() {
     let (directory, store, first) = lease_recovery_fixture(EvidenceGatePolicy::default());
     store.claim_task(first.clone()).unwrap();
-    let later = first.now.checked_add_secs(61).unwrap();
+    let later = seconds_after(first.now, 61);
     let lead = actor("human:lead");
     store.reap_stale_claims(lead.clone(), later).unwrap();
     store
         .revise_task(
             ReviseTaskInput {
-                task_id: first.task_id.clone(),
-                expected_revision: 1,
                 expected_status: Some(TaskStatus::Ready),
-                expected_updated_at: None,
-                title: None,
-                description: None,
-                priority: None,
                 acceptance_criteria: Some(vec!["The new contract passes".into()]),
                 verification_commands: Some(vec!["printf 'new'".into()]),
-                likely_files: None,
-                note: None,
+                ..revision_input(first.task_id.clone(), 1)
             },
             lead,
             later,
@@ -2286,7 +1939,7 @@ fn forced_release_and_lease_recovery_preserve_authority_and_replay() {
         expected_generation: Some(1),
         session_id: None,
         lease_ttl_secs: 60,
-        now: now.checked_add_secs(62).unwrap(),
+        now: seconds_after(now, 62),
     };
     assert!(matches!(
         store.renew_or_resume_live_claim(renewal.clone()),
@@ -2300,7 +1953,7 @@ fn forced_release_and_lease_recovery_preserve_authority_and_replay() {
             .unwrap()
             .is_renewed()
     );
-    let later = now.checked_add_secs(124).unwrap();
+    let later = seconds_after(now, 124);
     store.reap_stale_claims(lead.clone(), later).unwrap();
     assert_eq!(store.get_claim(&id).unwrap().status, ClaimStatus::Expired);
     renewal.now = later;
@@ -2343,7 +1996,7 @@ fn forced_release_and_lease_recovery_preserve_authority_and_replay() {
         store.get_task(&task_id).unwrap().active_claim_id,
         Some(replacement.clone())
     );
-    let after_reaping = later.checked_add_secs(62).unwrap();
+    let after_reaping = seconds_after(later, 62);
     store
         .reap_stale_claims(lead.clone(), after_reaping)
         .unwrap();
@@ -2395,38 +2048,21 @@ fn gap_trust_8_folder_overlap() {
     let now = ts("2026-12-08T14:00:00Z");
     let lead = actor("human:lead");
     let prd = PrdId::new("PRD-001").unwrap();
-    let store = Store::init(
+    let store = test_store(
         directory.path(),
-        ProjectId::new("folder-overlap").unwrap(),
+        "folder-overlap",
         "Folder overlap",
         lead.clone(),
         now,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
-    store
-        .create_prd(
-            prd.clone(),
-            "Overlap",
-            sha256_hex(b"overlap"),
-            lead.clone(),
-            now,
-        )
-        .unwrap();
-    store
-        .transition_prd(&prd, PrdStatus::Reviewed, None, None, lead.clone(), now)
-        .unwrap();
-    let authority = ApprovalAuthority::human_confirmed(lead.clone());
-    store
-        .transition_prd(
-            &prd,
-            PrdStatus::Approved,
-            None,
-            Some(&authority),
-            lead.clone(),
-            now,
-        )
-        .unwrap();
+    );
+    approved_prd(
+        &store,
+        &prd,
+        "Overlap",
+        sha256_hex(b"overlap"),
+        lead.clone(),
+        [now; 3],
+    );
     let prepare = |number: usize, paths: &[&str]| {
         let mut input = make_task_input(&prd, number);
         input.depends_on.clear();
@@ -2438,15 +2074,13 @@ fn gap_trust_8_folder_overlap() {
                 .transition_task(&task_id, status, None, lead.clone(), now)
                 .unwrap();
         }
-        ClaimTaskInput {
-            task_id,
-            claim_id: ClaimId::new(format!("CLM-{number:04}")).unwrap(),
-            holder: actor(&format!("worker:{number}")),
-            identity: ClaimIdentity::default(),
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 900,
+        claim_input(
+            &task_id,
+            &ClaimId::new(format!("CLM-{number:04}")).unwrap(),
+            &actor(&format!("worker:{number}")),
+            (300, 900),
             now,
-        }
+        )
     };
     let mut folder = prepare(1, &["./src"]);
     let nested = prepare(2, &["src//./mul.py"]);
@@ -2510,10 +2144,10 @@ fn gap_trust_8_folder_overlap() {
 
     // Inspection must find every blocked descendant, even if a stale lock sorts first.
     let mut deeper = prepare(5, &["src/árbol/tests"]);
-    deeper.now = now.checked_add_secs(30).unwrap();
+    deeper.now = seconds_after(now, 30);
     store.claim_task(deeper.clone()).unwrap();
     let overlaps = store
-        .inspect_claim_conflicts(&folder.task_id, now.checked_add_secs(300).unwrap())
+        .inspect_claim_conflicts(&folder.task_id, seconds_after(now, 300))
         .unwrap();
     assert_eq!(overlaps.len(), 2);
     assert_eq!(overlaps[0].actor, nested.holder);
@@ -2542,6 +2176,7 @@ fn gap_trust_8_folder_overlap() {
 fn store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks()
  {
     let t0 = ts("2026-12-08T14:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
     let lead = actor("human:lead");
     let prd_id = PrdId::new("PRD-001").unwrap();
 
@@ -2550,53 +2185,23 @@ fn store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equiva
     let single_dir = tempfile::tempdir().unwrap();
     let batch_dir = tempfile::tempdir().unwrap();
     let init_approved = |dir: &std::path::Path| -> Store {
-        let store = Store::init(
-            dir,
-            ProjectId::new("batch-parity").unwrap(),
-            "Batch Parity",
+        let store = test_store(dir, "batch-parity", "Batch Parity", lead.clone(), t0);
+        approved_prd(
+            &store,
+            &prd_id,
+            "Parity PRD",
+            sha256_hex(b"parity-prd"),
             lead.clone(),
-            t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
-        store
-            .create_prd(
-                prd_id.clone(),
-                "Parity PRD",
-                sha256_hex(b"parity-prd"),
-                lead.clone(),
-                t0.checked_add_secs(1).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Reviewed,
-                None,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(2).unwrap(),
-            )
-            .unwrap();
-        let auth = ApprovalAuthority::human_confirmed(lead.clone());
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Approved,
-                None,
-                Some(&auth),
-                lead.clone(),
-                t0.checked_add_secs(3).unwrap(),
-            )
-            .unwrap();
+            [at(1), at(2), at(3)],
+        );
         store
     };
 
     let single_store = init_approved(single_dir.path());
     let batch_store = init_approved(batch_dir.path());
 
-    let t_create = t0.checked_add_secs(10).unwrap();
-    let t_review = t0.checked_add_secs(20).unwrap();
+    let t_create = at(10);
+    let t_review = at(20);
     let sample_inputs: Vec<CreateTaskInput> =
         (1..=5).map(|i| make_task_input(&prd_id, i)).collect();
 
@@ -2613,12 +2218,7 @@ fn store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equiva
     let mut transitions = Vec::new();
     for i in 1..=5 {
         let tid = TaskId::new(format!("T{i:04}")).unwrap();
-        single_store
-            .transition_task(&tid, TaskStatus::Reviewed, None, lead.clone(), t_review)
-            .unwrap();
-        single_store
-            .transition_task(&tid, TaskStatus::Ready, None, lead.clone(), t_review)
-            .unwrap();
+        ready_task(&single_store, &tid, lead.clone(), t_review, t_review);
         transitions.push(TransitionTaskInput {
             task_id: tid.clone(),
             to: TaskStatus::Reviewed,
@@ -2688,7 +2288,7 @@ fn store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equiva
                 }),
             ],
             lead.clone(),
-            t0.checked_add_secs(30).unwrap(),
+            at(30),
         )
         .unwrap();
     assert_eq!(mixed_events.len(), 3);
@@ -2776,56 +2376,33 @@ fn store_tdd_batched_writes_fail_atomically_on_mid_batch_domain_oversize_and_pos
  {
     let dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T15:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
     let lead = actor("human:lead");
     let prd_id = PrdId::new("PRD-001").unwrap();
     let unapproved_prd = PrdId::new("PRD-DRAFT").unwrap();
 
-    let store = Store::init(
+    let store = test_store(
         dir.path(),
-        ProjectId::new("batch-atomicity").unwrap(),
+        "batch-atomicity",
         "Batch Atomicity",
         lead.clone(),
         t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
-    store
-        .create_prd(
-            prd_id.clone(),
-            "Approved PRD",
-            sha256_hex(b"approved"),
-            lead.clone(),
-            t0.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    let auth = ApprovalAuthority::human_confirmed(lead.clone());
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&auth),
-            lead.clone(),
-            t0.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
+    );
+    approved_prd(
+        &store,
+        &prd_id,
+        "Approved PRD",
+        sha256_hex(b"approved"),
+        lead.clone(),
+        [at(1), at(2), at(3)],
+    );
     store
         .create_prd(
             unapproved_prd.clone(),
             "Draft PRD",
             sha256_hex(b"draft"),
             lead.clone(),
-            t0.checked_add_secs(4).unwrap(),
+            at(4),
         )
         .unwrap();
 
@@ -2840,11 +2417,7 @@ fn store_tdd_batched_writes_fail_atomically_on_mid_batch_domain_oversize_and_pos
         make_task_input(&prd_id, 3),
     ];
     let dup_err = store
-        .create_tasks_batch(
-            dup_batch.clone(),
-            lead.clone(),
-            t0.checked_add_secs(10).unwrap(),
-        )
+        .create_tasks_batch(dup_batch.clone(), lead.clone(), at(10))
         .unwrap_err();
     assert!(matches!(
         dup_err,
@@ -2857,7 +2430,7 @@ fn store_tdd_batched_writes_fail_atomically_on_mid_batch_domain_oversize_and_pos
     // (b) Mid-batch missing PRD or unsafe path rejects with zero partial rows or log lines.
     dup_batch[2] = make_task_input(&PrdId::new("PRD-MISSING").unwrap(), 4);
     let missing_err = store
-        .create_tasks_batch(dup_batch, lead.clone(), t0.checked_add_secs(11).unwrap())
+        .create_tasks_batch(dup_batch, lead.clone(), at(11))
         .unwrap_err();
     assert!(matches!(
         missing_err,
@@ -2877,7 +2450,7 @@ fn store_tdd_batched_writes_fail_atomically_on_mid_batch_domain_oversize_and_pos
                 oversize_task,
             ],
             lead.clone(),
-            t0.checked_add_secs(12).unwrap(),
+            at(12),
         )
         .unwrap_err();
     assert!(matches!(oversize_err, StoreError::Io(_)));
@@ -2895,7 +2468,7 @@ fn store_tdd_batched_writes_fail_atomically_on_mid_batch_domain_oversize_and_pos
     seed_inputs[1].depends_on.clear();
     seed_inputs[2].depends_on.clear();
     store
-        .create_tasks_batch(seed_inputs, lead.clone(), t0.checked_add_secs(15).unwrap())
+        .create_tasks_batch(seed_inputs, lead.clone(), at(15))
         .unwrap();
     let log_after_seed = fs::read(store.events_log_path()).unwrap();
     let (seq_after_seed, _) = store.verify_head_parity().unwrap();
@@ -2916,11 +2489,7 @@ fn store_tdd_batched_writes_fail_atomically_on_mid_batch_domain_oversize_and_pos
         });
     }
     let trans_err = store
-        .transition_tasks_batch(
-            bad_transitions,
-            lead.clone(),
-            t0.checked_add_secs(20).unwrap(),
-        )
+        .transition_tasks_batch(bad_transitions, lead.clone(), at(20))
         .unwrap_err();
     assert!(matches!(
         trans_err,
@@ -2963,11 +2532,7 @@ fn store_tdd_batched_writes_fail_atomically_on_mid_batch_domain_oversize_and_pos
         item.depends_on.clear();
     }
     let post_err = store
-        .create_tasks_batch(
-            post_fsync_batch,
-            lead.clone(),
-            t0.checked_add_secs(30).unwrap(),
-        )
+        .create_tasks_batch(post_fsync_batch, lead.clone(), at(30))
         .unwrap_err();
     assert!(
         post_err
@@ -2992,11 +2557,7 @@ fn store_tdd_batched_writes_fail_atomically_on_mid_batch_domain_oversize_and_pos
 
     // Subsequent unrelated writes continue succeeding immediately without divergence!
     let ok_ev = store
-        .create_task(
-            make_task_input(&prd_id, 99),
-            lead,
-            t0.checked_add_secs(31).unwrap(),
-        )
+        .create_task(make_task_input(&prd_id, 99), lead, at(31))
         .unwrap();
     assert_eq!(ok_ev.seq, seq_after_seed + 1);
     let (recovered, report) = Store::replay_from_empty(dir.path()).unwrap();
@@ -3012,6 +2573,7 @@ fn store_tdd_batched_writes_fail_atomically_on_mid_batch_domain_oversize_and_pos
 fn store_tdd_batched_submit_with_attempts_preserves_replay_parity_lossless_gate_failures_and_atomicity()
  {
     let t0 = ts("2026-12-08T10:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
     let lead = actor("human:lead");
     let worker = actor("agent:worker");
     let prd_id = PrdId::new("PRD-default").unwrap();
@@ -3019,92 +2581,40 @@ fn store_tdd_batched_submit_with_attempts_preserves_replay_parity_lossless_gate_
     let claim_id = ClaimId::new("CLM-001").unwrap();
 
     let setup_in_progress = |dir: &std::path::Path| -> Store {
-        let store = Store::init(
-            dir,
-            ProjectId::new("submit-batch").unwrap(),
-            "Submit Batch Test",
+        let store = test_store(dir, "submit-batch", "Submit Batch Test", lead.clone(), t0);
+        approved_prd(
+            &store,
+            &prd_id,
+            "Submit Batch PRD",
+            sha256_hex(b"submit-batch-prd"),
             lead.clone(),
-            t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
-        store
-            .create_prd(
-                prd_id.clone(),
-                "Submit Batch PRD",
-                sha256_hex(b"submit-batch-prd"),
-                lead.clone(),
-                t0.checked_add_secs(1).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Reviewed,
-                None,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(2).unwrap(),
-            )
-            .unwrap();
-        let prd_authority = ApprovalAuthority::human_confirmed(lead.clone());
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Approved,
-                None,
-                Some(&prd_authority),
-                lead.clone(),
-                t0.checked_add_secs(3).unwrap(),
-            )
-            .unwrap();
+            [at(1), at(2), at(3)],
+        );
         store
             .create_task(
                 CreateTaskInput {
-                    task_id: task_id.clone(),
-                    prd_id: prd_id.clone(),
-                    title: "Verify batched submit".to_owned(),
-                    acceptance_criteria: vec!["All required commands pass".to_owned()],
                     conflict_files: vec!["src/lib.rs".to_owned()],
-                    conflict_groups: vec![],
-                    depends_on: vec![],
-                    verification_contract: VerificationContract {
-                        required_commands: vec!["cargo test".to_owned(), "cargo clippy".to_owned()],
-                        ..VerificationContract::default()
-                    },
+                    verification_contract: check_commands(&["cargo test", "cargo clippy"]),
+                    ..task_input(
+                        &task_id,
+                        &prd_id,
+                        "Verify batched submit",
+                        "All required commands pass",
+                    )
                 },
                 lead.clone(),
-                t0.checked_add_secs(4).unwrap(),
+                at(4),
             )
             .unwrap();
+        ready_task(&store, &task_id, lead.clone(), at(5), at(6));
         store
-            .transition_task(
+            .claim_task(claim_input(
                 &task_id,
-                TaskStatus::Reviewed,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(5).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_task(
-                &task_id,
-                TaskStatus::Ready,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(6).unwrap(),
-            )
-            .unwrap();
-        store
-            .claim_task(ClaimTaskInput {
-                claim_id: claim_id.clone(),
-                task_id: task_id.clone(),
-                holder: worker.clone(),
-                lease_ttl_secs: 600,
-                max_claim_age_secs: 1800,
-                identity: ClaimIdentity::default(),
-                now: t0.checked_add_secs(7).unwrap(),
-            })
+                &claim_id,
+                &worker,
+                (600, 1800),
+                at(7),
+            ))
             .unwrap();
         store
             .record_progress(RecordProgressInput {
@@ -3116,13 +2626,13 @@ fn store_tdd_batched_submit_with_attempts_preserves_replay_parity_lossless_gate_
                 files_touched: vec!["src/lib.rs".to_owned()],
                 expected_generation: Some(1),
                 session_id: None,
-                now: t0.checked_add_secs(8).unwrap(),
+                now: at(8),
             })
             .unwrap();
         store
     };
 
-    let t_sub = t0.checked_add_secs(10).unwrap();
+    let t_sub = at(10);
     let make_attempt =
         |suffix: &str, cmd: &str, exit_code: i32| anvil_store::RecordEvidenceAttemptInput {
             attempt_id: ProofId::new(format!("PRF-att-{suffix}")).unwrap(),
@@ -3317,52 +2827,48 @@ fn store_tdd_batched_submit_with_attempts_preserves_replay_parity_lossless_gate_
     );
 }
 
+fn batch_revision(input: ReviseTaskInput) -> BatchMutation {
+    BatchMutation::ReviseTask(TaskRevisedData {
+        task_id: input.task_id,
+        revision: input.expected_revision + 1,
+        title: input.title,
+        description: input.description,
+        priority: input.priority,
+        task_type: None,
+        acceptance_criteria: input.acceptance_criteria,
+        verification_commands: input.verification_commands,
+        conflict_files: input.likely_files,
+        depends_on: None,
+        approved_prd_revision: None,
+        resubmission_required_revision: None,
+        note: input.note,
+    })
+}
+
 #[test]
 fn task_revised_optimistic_cas_persists_metadata_and_replays_identically() {
     let dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
     let lead = actor("human:lead");
     let worker = actor("agent:rust-builder-2");
 
-    let store = Store::init(
+    let store = test_store(
         dir.path(),
-        ProjectId::new("anvil-v03-revise").unwrap(),
+        "anvil-v03-revise",
         "Anvil v0.3 Revise",
         lead.clone(),
         t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
     let prd_id = PrdId::new("PRD-001").unwrap();
-    store
-        .create_prd(
-            prd_id.clone(),
-            "Web Port",
-            sha256_hex(b"prd-v03"),
-            lead.clone(),
-            t0.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&ApprovalAuthority::human_confirmed(lead.clone())),
-            lead.clone(),
-            t0.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
+    approved_prd(
+        &store,
+        &prd_id,
+        "Web Port",
+        sha256_hex(b"prd-v03"),
+        lead.clone(),
+        [at(1), at(2), at(3)],
+    );
 
     // 1. Create T001 with explicit metadata & custom VerificationContract settings
     let t1_id = TaskId::new("T001").unwrap();
@@ -3376,19 +2882,14 @@ fn task_revised_optimistic_cas_persists_metadata_and_replays_identically() {
     store
         .create_task_with_metadata(
             CreateTaskInput {
-                task_id: t1_id.clone(),
-                prd_id: prd_id.clone(),
-                title: "Initial Title".to_owned(),
-                acceptance_criteria: vec!["AC1".to_owned()],
                 conflict_files: vec!["crates/anvil-core/src/models.rs".to_owned()],
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
                 verification_contract: custom_contract.clone(),
+                ..task_input(&t1_id, &prd_id, "Initial Title", "AC1")
             },
             "Initial description".to_owned(),
             TaskPriority::Low,
             lead.clone(),
-            t0.checked_add_secs(4).unwrap(),
+            at(4),
         )
         .unwrap();
 
@@ -3399,31 +2900,44 @@ fn task_revised_optimistic_cas_persists_metadata_and_replays_identically() {
     assert_eq!(t1_initial.closure_resolution, None);
 
     // 2. Revise drafted task with matching expected_revision / expected_status / expected_updated_at
+    let patch = ReviseTaskInput {
+        task_id: t1_id.clone(),
+        expected_revision: 1,
+        expected_status: Some(TaskStatus::Drafted),
+        expected_updated_at: Some(t1_initial.updated_at),
+        title: Some("  Revised Draft Title  ".to_owned()),
+        description: Some("Detailed multi-line\ndescription for v0.3".to_owned()),
+        priority: Some(TaskPriority::High),
+        acceptance_criteria: Some(vec!["  AC1 updated ".to_owned(), "AC2 added".to_owned()]),
+        verification_commands: Some(vec![
+            "  cargo test --locked -p anvil-core -p anvil-store  ".to_owned(),
+        ]),
+        likely_files: Some(vec![
+            "./crates/anvil-store//src/store.rs".to_owned(),
+            "crates/anvil-core/src/models.rs".to_owned(),
+            "crates/anvil-core/src/models.rs".to_owned(),
+        ]),
+        note: Some("  Tightened acceptance contract ".to_owned()),
+    };
+    let batch_dir = tempfile::tempdir().unwrap();
+    let batch_log = batch_dir.path().join(EVENTS_LOG_FILENAME);
+    fs::copy(store.events_log_path(), &batch_log).unwrap();
+    let (batch_store, _) = Store::replay_from_empty(batch_dir.path()).unwrap();
     let rev2_event = store
-        .revise_task(
-            ReviseTaskInput {
-                task_id: t1_id.clone(),
-                expected_revision: 1,
-                expected_status: Some(TaskStatus::Drafted),
-                expected_updated_at: Some(t1_initial.updated_at),
-                title: Some("  Revised Draft Title  ".to_owned()),
-                description: Some("Detailed multi-line\ndescription for v0.3".to_owned()),
-                priority: Some(TaskPriority::High),
-                acceptance_criteria: Some(vec!["AC1 updated".to_owned(), "AC2 added".to_owned()]),
-                verification_commands: Some(vec![
-                    "cargo test --locked -p anvil-core -p anvil-store".to_owned(),
-                ]),
-                likely_files: Some(vec![
-                    "./crates/anvil-store//src/store.rs".to_owned(),
-                    "crates/anvil-core/src/models.rs".to_owned(),
-                    "crates/anvil-core/src/models.rs".to_owned(),
-                ]),
-                note: Some("Tightened acceptance contract".to_owned()),
-            },
-            lead.clone(),
-            t0.checked_add_secs(5).unwrap(),
-        )
+        .revise_task(patch.clone(), lead.clone(), at(5))
         .unwrap();
+    batch_store
+        .append_events_batch(vec![batch_revision(patch)], lead.clone(), at(5))
+        .unwrap();
+    assert_eq!(
+        fs::read(batch_log).unwrap(),
+        fs::read(store.events_log_path()).unwrap()
+    );
+    assert!(matches!(
+        &rev2_event.payload,
+        anvil_core::EventPayload::TaskRevised(data)
+            if data.note.as_deref() == Some("Tightened acceptance contract")
+    ));
     assert_eq!(rev2_event.payload.action_name(), "task_revised");
 
     let t1_rev2 = store.get_task(&t1_id).unwrap();
@@ -3455,48 +2969,25 @@ fn task_revised_optimistic_cas_persists_metadata_and_replays_identically() {
     );
 
     // 3. Promote to ready and revise again (`ready` is editable; revision bumps 2 -> 3)
-    store
-        .transition_task(
-            &t1_id,
-            TaskStatus::Reviewed,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(6).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_task(
-            &t1_id,
-            TaskStatus::Ready,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(7).unwrap(),
-        )
-        .unwrap();
+    ready_task(&store, &t1_id, lead.clone(), at(6), at(7));
     let t1_ready = store.get_task(&t1_id).unwrap();
     assert_eq!(t1_ready.revision, 2);
 
     store
         .revise_task(
             ReviseTaskInput {
-                task_id: t1_id.clone(),
-                expected_revision: 2,
                 expected_status: Some(TaskStatus::Ready),
                 expected_updated_at: Some(t1_ready.updated_at),
-                title: None,
-                description: None,
                 priority: Some(TaskPriority::Critical),
-                acceptance_criteria: None,
                 verification_commands: Some(vec![
                     "cargo test --locked -p anvil-core -p anvil-store".to_owned(),
                     "cargo clippy --locked -p anvil-core -p anvil-store --all-targets -- -D warnings"
                         .to_owned(),
                 ]),
-                likely_files: None,
-                note: None,
+                ..revision_input(t1_id.clone(), 2)
             },
             lead.clone(),
-            t0.checked_add_secs(8).unwrap(),
+            at(8),
         )
         .unwrap();
     let t1_rev3 = store.get_task(&t1_id).unwrap();
@@ -3509,15 +3000,7 @@ fn task_revised_optimistic_cas_persists_metadata_and_replays_identically() {
     let claim_id = ClaimId::new("CLM-BRANCH-1").unwrap();
     store
         .claim_task_with_branch(
-            ClaimTaskInput {
-                task_id: t1_id.clone(),
-                claim_id: claim_id.clone(),
-                holder: worker.clone(),
-                lease_ttl_secs: 600,
-                max_claim_age_secs: 1800,
-                identity: ClaimIdentity::default(),
-                now: t0.checked_add_secs(9).unwrap(),
-            },
+            claim_input(&t1_id, &claim_id, &worker, (600, 1800), at(9)),
             Some("feat/v03-t003-1-task-revised-store".to_owned()),
         )
         .unwrap();
@@ -3531,18 +3014,9 @@ fn task_revised_optimistic_cas_persists_metadata_and_replays_identically() {
     let t2_id = TaskId::new("T002").unwrap();
     store
         .create_task(
-            CreateTaskInput {
-                task_id: t2_id.clone(),
-                prd_id: prd_id.clone(),
-                title: "Duplicate task".to_owned(),
-                acceptance_criteria: vec!["AC".to_owned()],
-                conflict_files: Vec::new(),
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract::default(),
-            },
+            task_input(&t2_id, &prd_id, "Duplicate task", "AC"),
             lead.clone(),
-            t0.checked_add_secs(10).unwrap(),
+            at(10),
         )
         .unwrap();
 
@@ -3570,7 +3044,7 @@ fn task_revised_optimistic_cas_persists_metadata_and_replays_identically() {
             },
             "Superseded by T001".to_owned(),
             lead.clone(),
-            t0.checked_add_secs(12).unwrap(),
+            at(12),
         )
         .unwrap();
     let t2_closed = store.get_task(&t2_id).unwrap();
@@ -3614,6 +3088,7 @@ fn task_revised_optimistic_cas_persists_metadata_and_replays_identically() {
 fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
     let lead = actor("human:lead");
     let worker = actor("agent:worker");
     let reviewer = actor("human:reviewer");
@@ -3631,57 +3106,31 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
     )
     .unwrap();
     let prd_id = PrdId::new("PRD-001").unwrap();
-    store
-        .create_prd(
-            prd_id.clone(),
-            "Guards PRD",
-            sha256_hex(b"guards"),
-            lead.clone(),
-            t0.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&ApprovalAuthority::human_confirmed(lead.clone())),
-            lead.clone(),
-            t0.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
+    approved_prd(
+        &store,
+        &prd_id,
+        "Guards PRD",
+        sha256_hex(b"guards"),
+        lead.clone(),
+        [at(1), at(2), at(3)],
+    );
 
     let make_task = |id: &str, secs: i64| {
         let tid = TaskId::new(id).unwrap();
         store
             .create_task(
                 CreateTaskInput {
-                    task_id: tid.clone(),
-                    prd_id: prd_id.clone(),
-                    title: format!("Task {id}"),
-                    acceptance_criteria: vec!["AC1".to_owned()],
                     conflict_files: vec![format!("src/{id}.rs")],
-                    conflict_groups: Vec::new(),
-                    depends_on: Vec::new(),
                     verification_contract: VerificationContract {
                         required_commands: vec!["cargo test".to_owned()],
                         require_independent_verification: false,
                         require_diff_proof: false,
                         ..VerificationContract::default()
                     },
+                    ..task_input(&tid, &prd_id, format!("Task {id}"), "AC1")
                 },
                 lead.clone(),
-                t0.checked_add_secs(secs).unwrap(),
+                at(secs),
             )
             .unwrap();
         tid
@@ -3693,84 +3142,34 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
     let t_closed = make_task("T004", 7);
 
     // Promote T001 to ready
-    store
-        .transition_task(
-            &t_cas,
-            TaskStatus::Reviewed,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(8).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_task(
-            &t_cas,
-            TaskStatus::Ready,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(9).unwrap(),
-        )
-        .unwrap();
+    ready_task(&store, &t_cas, lead.clone(), at(8), at(9));
     let t_cas_view = store.get_task(&t_cas).unwrap();
     let bytes_before = fs::read(store.events_log_path()).unwrap();
 
     // 1. Stale expected_revision (0 and 2), wrong expected_status, wrong expected_updated_at
     for bad_input in [
         ReviseTaskInput {
-            task_id: t_cas.clone(),
-            expected_revision: 0,
-            expected_status: None,
-            expected_updated_at: None,
             title: Some("Nope".to_owned()),
-            description: None,
-            priority: None,
-            acceptance_criteria: None,
-            verification_commands: None,
-            likely_files: None,
-            note: None,
+            ..revision_input(t_cas.clone(), 0)
         },
         ReviseTaskInput {
-            task_id: t_cas.clone(),
-            expected_revision: 2,
-            expected_status: None,
-            expected_updated_at: None,
             title: Some("Nope".to_owned()),
-            description: None,
-            priority: None,
-            acceptance_criteria: None,
-            verification_commands: None,
-            likely_files: None,
-            note: None,
+            ..revision_input(t_cas.clone(), 2)
         },
         ReviseTaskInput {
-            task_id: t_cas.clone(),
-            expected_revision: 1,
             expected_status: Some(TaskStatus::Drafted),
-            expected_updated_at: None,
             title: Some("Nope".to_owned()),
-            description: None,
-            priority: None,
-            acceptance_criteria: None,
-            verification_commands: None,
-            likely_files: None,
-            note: None,
+            ..revision_input(t_cas.clone(), 1)
         },
         ReviseTaskInput {
-            task_id: t_cas.clone(),
-            expected_revision: 1,
             expected_status: Some(TaskStatus::Ready),
             expected_updated_at: Some(t0),
             title: Some("Nope".to_owned()),
-            description: None,
-            priority: None,
-            acceptance_criteria: None,
-            verification_commands: None,
-            likely_files: None,
-            note: None,
+            ..revision_input(t_cas.clone(), 1)
         },
     ] {
         let err = store
-            .revise_task(bad_input, lead.clone(), t0.checked_add_secs(10).unwrap())
+            .revise_task(bad_input, lead.clone(), at(10))
             .unwrap_err();
         assert!(
             matches!(err, StoreError::TaskRevisionConflict { .. }),
@@ -3780,116 +3179,81 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
 
     // 2. Validation failures: empty patch, note-only patch, blank title, secret literal, bidi char,
     //    clearing readiness contract on Ready task
+    let empty = revision_input(t_cas.clone(), 1);
+    for patch in [
+        empty.clone(),
+        ReviseTaskInput {
+            note: Some("note without editable fields".to_owned()),
+            ..empty
+        },
+    ] {
+        assert!(matches!(
+            store.revise_task(patch, lead.clone(), at(11)),
+            Err(StoreError::InvalidTaskRevision { .. })
+        ));
+    }
     let invalid_inputs = [
         ReviseTaskInput {
-            task_id: t_cas.clone(),
-            expected_revision: 1,
-            expected_status: None,
-            expected_updated_at: None,
-            title: None,
-            description: None,
-            priority: None,
-            acceptance_criteria: None,
-            verification_commands: None,
-            likely_files: None,
-            note: Some("note without editable fields".to_owned()),
-        },
-        ReviseTaskInput {
-            task_id: t_cas.clone(),
-            expected_revision: 1,
-            expected_status: None,
-            expected_updated_at: None,
             title: Some("   ".to_owned()),
-            description: None,
-            priority: None,
-            acceptance_criteria: None,
-            verification_commands: None,
-            likely_files: None,
-            note: None,
+            ..revision_input(t_cas.clone(), 1)
         },
         ReviseTaskInput {
-            task_id: t_cas.clone(),
-            expected_revision: 1,
-            expected_status: None,
-            expected_updated_at: None,
-            title: None,
             description: Some("token=ghp_1234567890abcdefghijklmnopqrstuvwxyz".to_owned()),
-            priority: None,
-            acceptance_criteria: None,
-            verification_commands: None,
-            likely_files: None,
-            note: None,
+            ..revision_input(t_cas.clone(), 1)
         },
         ReviseTaskInput {
-            task_id: t_cas.clone(),
-            expected_revision: 1,
-            expected_status: None,
-            expected_updated_at: None,
             title: Some("Title with \u{202E}bidi".to_owned()),
-            description: None,
-            priority: None,
-            acceptance_criteria: None,
-            verification_commands: None,
-            likely_files: None,
-            note: None,
+            ..revision_input(t_cas.clone(), 1)
         },
         ReviseTaskInput {
-            task_id: t_cas.clone(),
-            expected_revision: 1,
-            expected_status: None,
-            expected_updated_at: None,
-            title: None,
-            description: None,
-            priority: None,
             acceptance_criteria: Some(Vec::new()),
-            verification_commands: None,
-            likely_files: None,
-            note: None,
+            ..revision_input(t_cas.clone(), 1)
         },
         ReviseTaskInput {
-            task_id: t_cas.clone(),
-            expected_revision: 1,
-            expected_status: None,
-            expected_updated_at: None,
-            title: None,
-            description: None,
-            priority: None,
-            acceptance_criteria: None,
             verification_commands: Some(Vec::new()),
-            likely_files: None,
-            note: None,
+            ..revision_input(t_cas.clone(), 1)
+        },
+        ReviseTaskInput {
+            acceptance_criteria: Some(vec!["  ".to_owned()]),
+            ..revision_input(t_cas.clone(), 1)
+        },
+        ReviseTaskInput {
+            verification_commands: Some(vec!["cargo test\n".to_owned()]),
+            ..revision_input(t_cas.clone(), 1)
+        },
+        ReviseTaskInput {
+            title: Some("Edited".to_owned()),
+            note: Some("invalid\u{202E}note".to_owned()),
+            ..revision_input(t_cas.clone(), 1)
         },
     ];
     for bad in invalid_inputs {
-        let err = store
-            .revise_task(bad, lead.clone(), t0.checked_add_secs(11).unwrap())
+        let direct = store
+            .revise_task(bad.clone(), lead.clone(), at(11))
             .unwrap_err();
-        assert!(
-            matches!(err, StoreError::InvalidTaskRevision { .. }),
-            "expected InvalidTaskRevision, got {err:?}"
-        );
+        let batch = store
+            .append_events_batch(vec![batch_revision(bad)], lead.clone(), at(11))
+            .unwrap_err();
+        for err in [direct, batch] {
+            assert!(
+                matches!(err, StoreError::InvalidTaskRevision { .. }),
+                "expected InvalidTaskRevision, got {err:?}"
+            );
+        }
     }
 
-    // Path traversal in likely_files fails closed
+    let invalid_path = ReviseTaskInput {
+        likely_files: Some(vec!["../escape.rs".to_owned()]),
+        ..revision_input(t_cas.clone(), 1)
+    };
     assert!(
         store
-            .revise_task(
-                ReviseTaskInput {
-                    task_id: t_cas.clone(),
-                    expected_revision: 1,
-                    expected_status: None,
-                    expected_updated_at: None,
-                    title: None,
-                    description: None,
-                    priority: None,
-                    acceptance_criteria: None,
-                    verification_commands: None,
-                    likely_files: Some(vec!["../escape.rs".to_owned()]),
-                    note: None,
-                },
-                lead.clone(),
-                t0.checked_add_secs(12).unwrap(),
-            )
+            .revise_task(invalid_path.clone(), lead.clone(), at(12))
+            .is_err()
+    );
+    assert!(
+        store
+            .append_events_batch(vec![batch_revision(invalid_path)], lead.clone(), at(12))
             .is_err()
     );
 
@@ -3922,31 +3286,14 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
     ));
 
     // 3. Non-editable statuses: blocked, closed, claimed, in_progress, needs_review, accepted, done
-    store
-        .transition_task(
-            &t_blocked,
-            TaskStatus::Reviewed,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(14).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_task(
-            &t_blocked,
-            TaskStatus::Ready,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(14).unwrap(),
-        )
-        .unwrap();
+    ready_task(&store, &t_blocked, lead.clone(), at(14), at(14));
     store
         .transition_task(
             &t_blocked,
             TaskStatus::Blocked,
             Some("waiting on upstream".to_owned()),
             lead.clone(),
-            t0.checked_add_secs(14).unwrap(),
+            at(14),
         )
         .unwrap();
     store
@@ -3955,27 +3302,18 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
             TaskStatus::Closed,
             Some("no longer needed".to_owned()),
             lead.clone(),
-            t0.checked_add_secs(15).unwrap(),
+            at(15),
         )
         .unwrap();
     for tid in [&t_blocked, &t_closed] {
         let err = store
             .revise_task(
                 ReviseTaskInput {
-                    task_id: tid.clone(),
-                    expected_revision: 1,
-                    expected_status: None,
-                    expected_updated_at: None,
                     title: Some("Blocked edit".to_owned()),
-                    description: None,
-                    priority: None,
-                    acceptance_criteria: None,
-                    verification_commands: None,
-                    likely_files: None,
-                    note: None,
+                    ..revision_input(tid.clone(), 1)
                 },
                 lead.clone(),
-                t0.checked_add_secs(16).unwrap(),
+                at(16),
             )
             .unwrap_err();
         assert!(matches!(err, StoreError::TaskNotEditable { .. }));
@@ -3983,34 +3321,17 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
 
     let claim_id = ClaimId::new("CLM-LOCK").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            task_id: t_cas.clone(),
-            claim_id: claim_id.clone(),
-            holder: worker.clone(),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 1800,
-            identity: ClaimIdentity::default(),
-            now: t0.checked_add_secs(17).unwrap(),
-        })
+        .claim_task(claim_input(&t_cas, &claim_id, &worker, (600, 1800), at(17)))
         .unwrap();
     let assert_not_editable = |tid: &TaskId, secs: i64| {
         let err = store
             .revise_task(
                 ReviseTaskInput {
-                    task_id: tid.clone(),
-                    expected_revision: 1,
-                    expected_status: None,
-                    expected_updated_at: None,
                     title: Some("Should fail".to_owned()),
-                    description: None,
-                    priority: None,
-                    acceptance_criteria: None,
-                    verification_commands: None,
-                    likely_files: None,
-                    note: None,
+                    ..revision_input(tid.clone(), 1)
                 },
                 lead.clone(),
-                t0.checked_add_secs(secs).unwrap(),
+                at(secs),
             )
             .unwrap_err();
         assert!(
@@ -4032,7 +3353,7 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
             phase: "green".to_owned(),
             summary: "implemented".to_owned(),
             files_touched: vec!["src/T001.rs".to_owned()],
-            now: t0.checked_add_secs(19).unwrap(),
+            now: at(19),
         })
         .unwrap();
     assert_not_editable(&t_cas, 20);
@@ -4053,24 +3374,12 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
         assertion_proofs: Vec::new(),
     };
     store
-        .submit_evidence(
-            &t_cas,
-            &claim_id,
-            bundle.clone(),
-            worker.clone(),
-            t0.checked_add_secs(22).unwrap(),
-        )
+        .submit_evidence(&t_cas, &claim_id, bundle.clone(), worker.clone(), at(22))
         .unwrap();
     assert_not_editable(&t_cas, 23);
 
     // Accepted & Done
-    record_passing_checks_for_task(
-        &store,
-        &t_cas,
-        &claim_id,
-        None,
-        t0.checked_add_secs(24).unwrap(),
-    );
+    record_passing_checks_for_task(&store, &t_cas, &claim_id, None, at(24));
     let proof = AcceptanceProof {
         id: ProofId::new("PRF-ACC-1").unwrap(),
         project_id: ProjectId::new("anvil-v03-guards").unwrap(),
@@ -4079,7 +3388,7 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
         claim_id: claim_id.clone(),
         decision: AcceptanceDecision::Approved,
         reviewer_id: reviewer.clone(),
-        accepted_at: t0.checked_add_secs(24).unwrap(),
+        accepted_at: at(24),
         evidence_digest: bundle.digest().unwrap(),
         verified_proof_id: None,
         rationale: Some("lgtm".to_owned()),
@@ -4090,128 +3399,75 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
     };
     let reviewer_auth = ApprovalAuthority::human_confirmed(reviewer.clone());
     store
-        .apply_review(
-            proof,
-            Some(&reviewer_auth),
-            reviewer.clone(),
-            t0.checked_add_secs(25).unwrap(),
-        )
+        .apply_review(proof, Some(&reviewer_auth), reviewer.clone(), at(25))
         .unwrap();
     assert_not_editable(&t_cas, 26);
 
     store
-        .complete_task(
-            &t_cas,
-            &claim_id,
-            lead.clone(),
-            t0.checked_add_secs(27).unwrap(),
-        )
+        .complete_task(&t_cas, &claim_id, lead.clone(), at(27))
         .unwrap();
     assert_not_editable(&t_cas, 28);
 
     // 4. An ordinary lease blocks edits until released by its holder.
-    store
-        .transition_task(
-            &t_released,
-            TaskStatus::Reviewed,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(29).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_task(
-            &t_released,
-            TaskStatus::Ready,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(30).unwrap(),
-        )
-        .unwrap();
+    ready_task(&store, &t_released, lead.clone(), at(29), at(30));
     let release_id = ClaimId::new("CLM-RELEASE").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            task_id: t_released.clone(),
-            claim_id: release_id.clone(),
-            holder: worker.clone(),
-            identity: ClaimIdentity::default(),
-            lease_ttl_secs: 300,
-            max_claim_age_secs: 600,
-            now: t0.checked_add_secs(31).unwrap(),
-        })
+        .claim_task(claim_input(
+            &t_released,
+            &release_id,
+            &worker,
+            (300, 600),
+            at(31),
+        ))
         .unwrap();
     assert_not_editable(&t_released, 32);
 
     store
-        .release_claim(
-            &release_id,
-            "edit task",
-            worker,
-            t0.checked_add_secs(33).unwrap(),
-        )
+        .release_claim(&release_id, "edit task", worker, at(33))
         .unwrap();
     store
         .revise_task(
             ReviseTaskInput {
-                task_id: t_released.clone(),
-                expected_revision: 1,
                 expected_status: Some(TaskStatus::Ready),
-                expected_updated_at: None,
                 title: Some("Editable after release".to_owned()),
-                description: None,
-                priority: None,
-                acceptance_criteria: None,
-                verification_commands: None,
-                likely_files: None,
-                note: None,
+                ..revision_input(t_released.clone(), 1)
             },
             lead.clone(),
-            t0.checked_add_secs(34).unwrap(),
+            at(34),
         )
         .unwrap();
     assert_eq!(store.get_task(&t_released).unwrap().revision, 2);
 
     // 5. Tampered events.jsonl with illegal TaskRevised (revision gap) fails replay closed
     let tamper_dir = tempfile::tempdir().unwrap();
-    let tamper_store = Store::init(
+    let tamper_store = test_store(
         tamper_dir.path(),
-        ProjectId::new("anvil-v03-tamper").unwrap(),
+        "anvil-v03-tamper",
         "Tamper",
         lead.clone(),
         t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
     tamper_store
         .create_prd(
             prd_id.clone(),
             "Tamper PRD",
             sha256_hex(b"tamper"),
             lead.clone(),
-            t0.checked_add_secs(1).unwrap(),
+            at(1),
         )
         .unwrap();
     let tid = TaskId::new("T001").unwrap();
     let created_ev = tamper_store
         .create_task(
-            CreateTaskInput {
-                task_id: tid.clone(),
-                prd_id: prd_id.clone(),
-                title: "Initial".to_owned(),
-                acceptance_criteria: vec!["AC1".to_owned()],
-                conflict_files: Vec::new(),
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract::default(),
-            },
+            task_input(&tid, &prd_id, "Initial", "AC1"),
             lead.clone(),
-            t0.checked_add_secs(2).unwrap(),
+            at(2),
         )
         .unwrap();
     let bad_rev_event = anvil_core::Event::new(
         created_ev.seq + 1,
         Some(created_ev.id),
-        t0.checked_add_secs(3).unwrap(),
+        at(3),
         lead,
         anvil_core::EventPayload::TaskRevised(TaskRevisedData {
             task_id: tid,
@@ -4248,14 +3504,15 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
 fn pre_v03_event_log_and_sqlite_projection_replay_and_upgrade_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
-    let t1 = t0.checked_add_secs(1).unwrap();
-    let t2 = t0.checked_add_secs(2).unwrap();
-    let t3 = t0.checked_add_secs(3).unwrap();
-    let t4 = t0.checked_add_secs(4).unwrap();
-    let t5 = t0.checked_add_secs(5).unwrap();
-    let t6 = t0.checked_add_secs(6).unwrap();
-    let t_exp = t0.checked_add_secs(600).unwrap();
-    let t_max = t0.checked_add_secs(1800).unwrap();
+    let at = |offset| seconds_after(t0, offset);
+    let t1 = at(1);
+    let t2 = at(2);
+    let t3 = at(3);
+    let t4 = at(4);
+    let t5 = at(5);
+    let t6 = at(6);
+    let t_exp = at(600);
+    let t_max = at(1800);
 
     // Build an authentic pre-v0.3 events.jsonl using raw pre-v0.3 JSON objects
     // (no description, no priority, no closure_resolution, no branch, zero task_revised events).
@@ -4615,20 +3872,14 @@ fn pre_v03_event_log_and_sqlite_projection_replay_and_upgrade_cleanly() {
     upgraded_store
         .revise_task(
             ReviseTaskInput {
-                task_id: TaskId::new("T002").unwrap(),
-                expected_revision: 1,
                 expected_status: Some(TaskStatus::Drafted),
-                expected_updated_at: None,
-                title: None,
                 description: Some("Upgraded task description".to_owned()),
                 priority: Some(TaskPriority::High),
-                acceptance_criteria: None,
-                verification_commands: None,
-                likely_files: None,
                 note: Some("First v0.3 revision after upgrade".to_owned()),
+                ..revision_input(TaskId::new("T002").unwrap(), 1)
             },
             actor("human:lead"),
-            t0.checked_add_secs(20).unwrap(),
+            at(20),
         )
         .unwrap();
     let upgraded_t2 = upgraded_store
@@ -4647,24 +3898,23 @@ fn pre_v03_event_log_and_sqlite_projection_replay_and_upgrade_cleanly() {
 fn t103_store_task_writes_enforce_shared_d001_input_rule_consistently() {
     let dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-13T10:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
     let lead = actor("human:lead");
     let prd_id = PrdId::new("PRD-default").unwrap();
-    let store = Store::init(
+    let store = test_store(
         dir.path(),
-        ProjectId::new("d001-store").unwrap(),
+        "d001-store",
         "D001 Store Test",
         lead.clone(),
         t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
     store
         .create_prd(
             prd_id.clone(),
             "D001 PRD",
             sha256_hex(b"d001-prd"),
             lead.clone(),
-            t0.checked_add_secs(1).unwrap(),
+            at(1),
         )
         .unwrap();
 
@@ -4678,22 +3928,22 @@ fn t103_store_task_writes_enforce_shared_d001_input_rule_consistently() {
     store
         .create_task_with_metadata(
             CreateTaskInput {
-                task_id: task_id.clone(),
-                prd_id: prd_id.clone(),
-                title: allowed_title.to_owned(),
-                acceptance_criteria: vec![allowed_ac.clone()],
                 conflict_files: vec!["src/auth.rs".to_owned()],
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
                 verification_contract: VerificationContract {
                     required_commands: vec![allowed_cmd.clone()],
                     ..VerificationContract::default()
                 },
+                ..task_input(
+                    &task_id,
+                    &prd_id,
+                    allowed_title.to_owned(),
+                    allowed_ac.clone(),
+                )
             },
             allowed_desc.to_owned(),
             TaskPriority::High,
             lead.clone(),
-            t0.checked_add_secs(2).unwrap(),
+            at(2),
         )
         .unwrap();
 
@@ -4724,7 +3974,7 @@ fn t103_store_task_writes_enforce_shared_d001_input_rule_consistently() {
                 note: Some(allowed_note.to_owned()),
             },
             lead.clone(),
-            t0.checked_add_secs(3).unwrap(),
+            at(3),
         )
         .unwrap();
 
@@ -4744,20 +3994,11 @@ fn t103_store_task_writes_enforce_shared_d001_input_rule_consistently() {
         let bad_id = TaskId::new(format!("T{:03}", 10 + idx)).unwrap();
         let err_create = store
             .create_task_with_metadata(
-                CreateTaskInput {
-                    task_id: bad_id.clone(),
-                    prd_id: prd_id.clone(),
-                    title: format!("Bad task {secret}"),
-                    acceptance_criteria: vec!["ok".to_owned()],
-                    conflict_files: Vec::new(),
-                    conflict_groups: Vec::new(),
-                    depends_on: Vec::new(),
-                    verification_contract: VerificationContract::default(),
-                },
+                task_input(&bad_id, &prd_id, format!("Bad task {secret}"), "ok"),
                 String::new(),
                 TaskPriority::Medium,
                 lead.clone(),
-                t0.checked_add_secs(10 + idx as i64).unwrap(),
+                at(10 + idx as i64),
             )
             .unwrap_err();
         assert!(!err_create.to_string().contains(secret), "{err_create}");
@@ -4775,7 +4016,7 @@ fn t103_store_task_writes_enforce_shared_d001_input_rule_consistently() {
                     verification_contract: VerificationContract::default(),
                 }],
                 lead.clone(),
-                t0.checked_add_secs(20 + idx as i64).unwrap(),
+                at(20 + idx as i64),
             )
             .unwrap_err();
         assert!(!err_batch.to_string().contains(secret), "{err_batch}");
@@ -4783,20 +4024,12 @@ fn t103_store_task_writes_enforce_shared_d001_input_rule_consistently() {
         let err_rev = store
             .revise_task(
                 ReviseTaskInput {
-                    task_id: task_id.clone(),
-                    expected_revision: 2,
                     expected_status: Some(TaskStatus::Drafted),
-                    expected_updated_at: None,
-                    title: None,
                     description: Some(format!("Leaked {secret}")),
-                    priority: None,
-                    acceptance_criteria: None,
-                    verification_commands: None,
-                    likely_files: None,
-                    note: None,
+                    ..revision_input(task_id.clone(), 2)
                 },
                 lead.clone(),
-                t0.checked_add_secs(30 + idx as i64).unwrap(),
+                at(30 + idx as i64),
             )
             .unwrap_err();
         assert!(!err_rev.to_string().contains(secret), "{err_rev}");
@@ -4807,7 +4040,7 @@ fn t103_store_task_writes_enforce_shared_d001_input_rule_consistently() {
                 TaskStatus::Blocked,
                 Some(format!("Blocked on {secret}")),
                 lead.clone(),
-                t0.checked_add_secs(40 + idx as i64).unwrap(),
+                at(40 + idx as i64),
             )
             .unwrap_err();
         assert!(!err_reason.to_string().contains(secret), "{err_reason}");
@@ -4822,100 +4055,57 @@ fn t103_store_task_writes_enforce_shared_d001_input_rule_consistently() {
 
 #[test]
 fn t106_store_claim_and_release_reject_u061c_and_controls_without_mutating_prior_claim() {
-    use anvil_core::ApprovalAuthority;
     use anvil_store::ClaimTaskInput;
 
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join(".anvil-rs");
     let t0 = ts("2026-12-13T18:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
     let lead = actor("human:lead");
     let worker = actor("agent:worker");
-    let store = Store::init(
+    let store = test_store(
         &state_dir,
-        ProjectId::new("proj-t106").unwrap(),
+        "proj-t106",
         "T106 Policy".to_owned(),
         lead.clone(),
         t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
     let prd_id = PrdId::new("PRD-t106").unwrap();
-    store
-        .create_prd(
-            prd_id.clone(),
-            "T106 PRD".to_owned(),
-            "a".repeat(64),
-            lead.clone(),
-            t0.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    let authority = ApprovalAuthority::human_confirmed(lead.clone());
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&authority),
-            lead.clone(),
-            t0.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
+    approved_prd(
+        &store,
+        &prd_id,
+        "T106 PRD",
+        "a".repeat(64),
+        lead.clone(),
+        [at(1), at(2), at(3)],
+    );
 
     let task_id = TaskId::new("T001").unwrap();
     store
         .create_task(
             CreateTaskInput {
-                task_id: task_id.clone(),
-                prd_id: prd_id.clone(),
-                title: "Clean claimable task".to_owned(),
-                acceptance_criteria: vec!["Check policy".to_owned()],
                 conflict_files: vec!["src/lib.rs".to_owned()],
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract {
-                    required_commands: vec!["cargo test".to_owned()],
-                    ..VerificationContract::default()
-                },
+                verification_contract: check_commands(&["cargo test"]),
+                ..task_input(&task_id, &prd_id, "Clean claimable task", "Check policy")
             },
             lead.clone(),
-            t0.checked_add_secs(4).unwrap(),
+            at(4),
         )
         .unwrap();
     for to in [TaskStatus::Reviewed, TaskStatus::Ready] {
         store
-            .transition_task(
-                &task_id,
-                to,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(5).unwrap(),
-            )
+            .transition_task(&task_id, to, None, lead.clone(), at(5))
             .unwrap();
     }
 
     let claim_id = ClaimId::new("CLM-t106").unwrap();
     store
         .claim_task(ClaimTaskInput {
-            task_id: task_id.clone(),
-            claim_id: claim_id.clone(),
-            holder: worker.clone(),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 1800,
             identity: ClaimIdentity {
                 session_tag: Some("sess-t106".to_owned()),
                 ..ClaimIdentity::default()
             },
-            now: t0.checked_add_secs(6).unwrap(),
+            ..claim_input(&task_id, &claim_id, &worker, (600, 1800), at(6))
         })
         .unwrap();
     let events_after_claim = std::fs::read(store.events_log_path()).unwrap();
@@ -4961,54 +4151,31 @@ fn gap_state_14_stored_byte_event_hashing_decodes_additive_unknown_fields_and_re
 
     let dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T16:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
     let lead = actor("human:lead");
-    let store = Store::init(
+    let store = test_store(
         dir.path(),
-        ProjectId::new("stored-byte-hash").unwrap(),
+        "stored-byte-hash",
         "Stored Byte Hash",
         lead.clone(),
         t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
     let prd_id = PrdId::new("PRD-001").unwrap();
-    store
-        .create_prd(
-            prd_id.clone(),
-            "Stored Byte PRD",
-            sha256_hex(b"prd"),
-            lead.clone(),
-            t0.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    let authority = ApprovalAuthority::human_confirmed(lead.clone());
-    let head = store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&authority),
-            lead.clone(),
-            t0.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
+    let head = approved_prd(
+        &store,
+        &prd_id,
+        "Stored Byte PRD",
+        sha256_hex(b"prd"),
+        lead.clone(),
+        [at(1), at(2), at(3)],
+    );
 
     // Synthesize a future-version event line carrying additive unknown fields at both the
     // top level and inside `payload.data`, with its `id` hashed over the exact stored JSON bytes.
     let base_ev = Event::new(
         head.seq + 1,
         Some(head.id.clone()),
-        t0.checked_add_secs(4).unwrap(),
+        at(4),
         lead.clone(),
         EventPayload::TaskCreated(anvil_core::TaskCreatedData {
             task_id: TaskId::new("T001").unwrap(),
@@ -5021,10 +4188,7 @@ fn gap_state_14_stored_byte_event_hashing_decodes_additive_unknown_fields_and_re
             conflict_files: vec!["src/lib.rs".to_owned()],
             conflict_groups: Vec::new(),
             depends_on: Vec::new(),
-            verification_contract: VerificationContract {
-                required_commands: vec!["cargo test".to_owned()],
-                ..VerificationContract::default()
-            },
+            verification_contract: check_commands(&["cargo test"]),
             approved_prd_revision: None,
             task_type: None,
         }),
@@ -5079,7 +4243,7 @@ fn gap_state_14_stored_byte_event_hashing_decodes_additive_unknown_fields_and_re
             TaskStatus::Reviewed,
             None,
             lead.clone(),
-            t0.checked_add_secs(5).unwrap(),
+            at(5),
         )
         .unwrap();
     assert_eq!(next_ev.parent_id.as_ref(), Some(&stored_id));
@@ -5104,233 +4268,260 @@ fn gap_state_14_stored_byte_event_hashing_decodes_additive_unknown_fields_and_re
     );
 }
 
-#[test]
-fn t101_replay_pending_checks_and_proof_results_and_reject_missing_reuse_inputs() {
-    use anvil_core::{
-        CheckCompletedData, CheckOutcomeKind, CheckQueuedData, CheckReuseInputs, PendingCheckStatus,
-    };
-    use std::collections::BTreeMap;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let t0 = ts("2026-12-13T10:00:00Z");
-    let lead = actor("human:lead");
+fn replaced_checks(
+    dir: &std::path::Path,
+    lead: &ActorId,
+    now: Timestamp,
+) -> (Store, CheckQueuedData, CheckQueuedData) {
+    let store = test_store(dir, "ap-t101", "AP T101", lead.clone(), now);
     let prd_id = PrdId::new("PRD-001").unwrap();
     let task_id = TaskId::new("T001").unwrap();
-
-    let store = Store::init(
-        tmp.path(),
-        ProjectId::new("ap-t101").unwrap(),
-        "AP T101",
-        lead.clone(),
-        t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    let at = |offset| seconds_after(now, offset);
     store
         .create_prd(
             prd_id.clone(),
             "Auto Proof",
             sha256_hex(b"ap"),
             lead.clone(),
-            t0.checked_add_secs(1).unwrap(),
+            at(1),
         )
         .unwrap();
+    let contract = check_commands(&["cargo test", "cargo test --lib"]);
+    let commands = contract.required_commands.clone();
     store
         .create_task(
             CreateTaskInput {
-                task_id: task_id.clone(),
-                prd_id,
-                title: "Check replay".to_owned(),
-                acceptance_criteria: vec!["Replays cleanly".to_owned()],
-                conflict_files: Vec::new(),
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract {
-                    required_commands: vec!["cargo test".to_owned()],
-                    ..VerificationContract::default()
-                },
+                verification_contract: contract,
+                ..task_input(&task_id, &prd_id, "Check replay", "Replays cleanly")
             },
             lead.clone(),
-            t0.checked_add_secs(2).unwrap(),
+            at(2),
         )
         .unwrap();
-
-    let commit_1 = "1".repeat(40);
-    let tree_1 = "a".repeat(40);
-    let commit_2 = "2".repeat(40);
-    let tree_2 = "b".repeat(40);
-
-    // 1. Queue a check, then queue a second check for the same task (coalesces older to superseded).
+    let first = CheckQueuedData {
+        check_id: "CHK-0001".to_owned(),
+        task_id,
+        claim_id: None,
+        commit_sha: "1".repeat(40),
+        tree_sha: "a".repeat(40),
+        commands,
+        status: PendingCheckStatus::Queued,
+        worker_attempts: 0,
+        worker_pid: None,
+        fresh: false,
+    };
+    let replacement = CheckQueuedData {
+        check_id: "CHK-0002".to_owned(),
+        commit_sha: "2".repeat(40),
+        tree_sha: "b".repeat(40),
+        ..first.clone()
+    };
     store
-        .record_check_queued(
-            CheckQueuedData {
-                check_id: "CHK-0001".to_owned(),
-                task_id: task_id.clone(),
-                claim_id: None,
-                commit_sha: commit_1.clone(),
-                tree_sha: tree_1.clone(),
-                commands: vec!["cargo test".to_owned()],
-                status: PendingCheckStatus::Queued,
-                worker_attempts: 0,
-                worker_pid: None,
-                fresh: false,
-            },
-            lead.clone(),
-            t0.checked_add_secs(3).unwrap(),
-        )
+        .record_check_queued(first.clone(), lead.clone(), at(3))
         .unwrap();
     store
-        .record_check_queued(
-            CheckQueuedData {
-                check_id: "CHK-0002".to_owned(),
-                task_id: task_id.clone(),
-                claim_id: None,
-                commit_sha: commit_2.clone(),
-                tree_sha: tree_2.clone(),
-                commands: vec!["cargo test".to_owned()],
-                status: PendingCheckStatus::Queued,
-                worker_attempts: 0,
-                worker_pid: None,
-                fresh: false,
-            },
-            lead.clone(),
-            t0.checked_add_secs(4).unwrap(),
-        )
+        .record_check_queued(replacement.clone(), lead.clone(), at(4))
         .unwrap();
+    (store, first, replacement)
+}
 
-    // 2. Complete CHK-0002 with full R004 reuse inputs.
-    let mut env_map = BTreeMap::new();
-    env_map.insert("RUSTFLAGS".to_owned(), "-Dwarnings".to_owned());
+fn passing_result(check: &CheckQueuedData, command: &str, result_id: &str) -> CheckCompletedData {
     let reuse_inputs = CheckReuseInputs {
-        tree: tree_2.clone(),
-        command: "cargo test".to_owned(),
+        tree: check.tree_sha.clone(),
+        command: command.to_owned(),
         working_dir_rel: ".".to_owned(),
         os: "linux-x86_64".to_owned(),
         program_version: "rustc 1.98.1".to_owned(),
         setup_commands: vec!["npm ci".to_owned()],
-        check_env: env_map,
+        check_env: [("RUSTFLAGS".to_owned(), "-Dwarnings".to_owned())].into(),
     };
-    let reuse_key = reuse_inputs.reuse_key().unwrap();
+    CheckCompletedData {
+        result_id: result_id.to_owned(),
+        check_id: Some(check.check_id.clone()),
+        task_id: check.task_id.clone(),
+        claim_id: check.claim_id.clone(),
+        commit_sha: Some(check.commit_sha.clone()),
+        reuse_key: reuse_inputs.reuse_key().unwrap(),
+        reuse_inputs,
+        outcome: CheckOutcomeKind::Passed,
+        exit_code: Some(0),
+        attempt_count: 1,
+        test_count: Some(12),
+        output_extract: "12 passed; 0 failed".to_owned(),
+        next_step: None,
+        reused_from_result_id: None,
+        duration_ms: 420,
+        host_id: None,
+        os: None,
+        arch: None,
+    }
+}
+
+#[test]
+fn late_check_results_cannot_revive_replaced_checks_or_publish_cancelled_passes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = ts("2026-12-13T10:00:00Z");
+    let lead = actor("human:lead");
+    let (store, first, mut replacement) = replaced_checks(tmp.path(), &lead, now);
+    let reject = |check: &CheckQueuedData, outcome: CheckOutcomeKind| {
+        let before = fs::read(store.events_log_path()).unwrap();
+        let mut result = passing_result(check, "cargo test", "CHKRES-late");
+        result.outcome = outcome;
+        result.exit_code = Some(if outcome.is_reusable_pass() { 0 } else { 1 });
+        let error = store
+            .record_check_completed(result.clone(), lead.clone(), seconds_after(now, 5))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            StoreError::Transition(TransitionError::EvidenceGateFailed { .. })
+        ));
+        assert_eq!(fs::read(store.events_log_path()).unwrap(), before);
+        assert!(
+            store
+                .find_reusable_pass(&result.reuse_key)
+                .unwrap()
+                .is_none()
+        );
+    };
+    reject(&first, CheckOutcomeKind::Passed);
+    reject(&first, CheckOutcomeKind::PassedFlaky);
+    // Even a failed result would change Superseded back to Completed.
+    reject(&first, CheckOutcomeKind::CheckFailed);
+
+    replacement.status = PendingCheckStatus::Cancelled;
     store
-        .record_check_completed(
-            CheckCompletedData {
-                result_id: "CHKRES-0002".to_owned(),
-                check_id: Some("CHK-0002".to_owned()),
-                task_id: task_id.clone(),
-                claim_id: None,
-                commit_sha: Some(commit_2.clone()),
-                reuse_inputs: reuse_inputs.clone(),
-                reuse_key: reuse_key.clone(),
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
-                test_count: Some(12),
-                output_extract: "12 passed; 0 failed".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
-                duration_ms: 420,
-                host_id: None,
-                os: None,
-                arch: None,
-            },
-            lead.clone(),
-            t0.checked_add_secs(5).unwrap(),
-        )
+        .record_check_queued(replacement.clone(), lead.clone(), seconds_after(now, 5))
         .unwrap();
+    reject(&replacement, CheckOutcomeKind::Passed);
+    reject(&replacement, CheckOutcomeKind::PassedFlaky);
+    assert!(store.list_check_results(None).unwrap().is_empty());
 
-    // 3. Reject a completed result missing its checked tree or required reuse input without
-    //    publishing a reusable pass.
-    let events_before = fs::read(store.events_log_path()).unwrap();
-    let bad_missing_tree = CheckReuseInputs {
-        tree: "".to_owned(),
-        ..reuse_inputs.clone()
+    // The worker reports an interruption after recording its cancellation.
+    let interrupted = CheckCompletedData {
+        outcome: CheckOutcomeKind::CouldNotRun,
+        exit_code: None,
+        test_count: None,
+        output_extract: "Background check process stopped twice".to_owned(),
+        ..passing_result(&replacement, "cargo test", "CHKRES-interrupted")
     };
-    let bad_err = store
-        .record_check_completed(
-            CheckCompletedData {
-                result_id: "CHKRES-BAD1".to_owned(),
-                check_id: None,
-                task_id: task_id.clone(),
-                claim_id: None,
-                commit_sha: Some(commit_2.clone()),
-                reuse_key: bad_missing_tree.reuse_key().unwrap(),
-                reuse_inputs: bad_missing_tree,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
-                test_count: Some(1),
-                output_extract: "ok".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
-                duration_ms: 10,
-                host_id: None,
-                os: None,
-                arch: None,
-            },
-            lead.clone(),
-            t0.checked_add_secs(6).unwrap(),
-        )
-        .unwrap_err();
-    assert!(matches!(bad_err, StoreError::InvalidCheckResult { .. }));
-
-    let bad_missing_ver = CheckReuseInputs {
-        program_version: "   ".to_owned(),
-        ..reuse_inputs.clone()
-    };
-    let bad_err2 = store
-        .record_check_completed(
-            CheckCompletedData {
-                result_id: "CHKRES-BAD2".to_owned(),
-                check_id: None,
-                task_id: task_id.clone(),
-                claim_id: None,
-                commit_sha: Some(commit_2.clone()),
-                reuse_key: bad_missing_ver.reuse_key().unwrap(),
-                reuse_inputs: bad_missing_ver,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
-                test_count: Some(1),
-                output_extract: "ok".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
-                duration_ms: 10,
-                host_id: None,
-                os: None,
-                arch: None,
-            },
-            lead.clone(),
-            t0.checked_add_secs(7).unwrap(),
-        )
-        .unwrap_err();
-    assert!(matches!(bad_err2, StoreError::InvalidCheckResult { .. }));
-    assert_eq!(
-        fs::read(store.events_log_path()).unwrap(),
-        events_before,
-        "rejected invalid check results must not append to events.jsonl"
-    );
-
-    // 4. Replay from empty preserves both original pending-check identities AND completed result!
-    let live_snap = store.canonical_snapshot().unwrap();
-    let (replayed, _) = Store::replay_from_empty(tmp.path()).unwrap();
-    let replayed_snap = replayed.canonical_snapshot().unwrap();
-    assert_eq!(replayed_snap.state_sha256, live_snap.state_sha256);
-
-    let pending = replayed.list_pending_checks(Some(&task_id)).unwrap();
-    assert_eq!(pending.len(), 2);
-    assert_eq!(pending[0].check_id, "CHK-0001");
+    store
+        .record_check_completed(interrupted, lead, seconds_after(now, 7))
+        .unwrap();
+    let pending = store.list_pending_checks(None).unwrap();
     assert_eq!(pending[0].status, PendingCheckStatus::Superseded);
-    assert_eq!(pending[1].check_id, "CHK-0002");
+    assert_eq!(pending[1].status, PendingCheckStatus::Cancelled);
+    assert_eq!(
+        store.list_check_results(None).unwrap()[0].outcome,
+        CheckOutcomeKind::CouldNotRun
+    );
+}
+
+#[test]
+fn legacy_late_check_results_still_replay_without_rewriting_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = ts("2026-12-13T10:00:00Z");
+    let lead = actor("human:lead");
+    let (store, first, _) = replaced_checks(tmp.path(), &lead, now);
+    let head = store.status().unwrap();
+    let passed = passing_result(&first, "cargo test", "CHKRES-legacy");
+    let historical = anvil_core::Event::new(
+        head.last_event_seq + 1,
+        head.last_event_id,
+        seconds_after(now, 5),
+        lead,
+        anvil_core::EventPayload::CheckCompleted(passed.clone()),
+    )
+    .unwrap();
+    let mut log = fs::read(store.events_log_path()).unwrap();
+    log.extend(canonical_json_bytes(&historical).unwrap());
+    log.push(b'\n');
+    let legacy = tempfile::tempdir().unwrap();
+    fs::write(legacy.path().join(EVENTS_LOG_FILENAME), &log).unwrap();
+    let (replayed, _) = Store::replay_from_empty(legacy.path()).unwrap();
+    assert_eq!(fs::read(replayed.events_log_path()).unwrap(), log);
+    assert_eq!(
+        replayed
+            .find_reusable_pass(&passed.reuse_key)
+            .unwrap()
+            .unwrap()
+            .result_id,
+        passed.result_id
+    );
+    let checks = replayed.list_pending_checks(None).unwrap();
+    let original = checks
+        .iter()
+        .find(|row| row.check_id == first.check_id)
+        .unwrap();
+    assert_eq!(original.status, PendingCheckStatus::Completed);
+}
+
+#[test]
+fn t101_replay_pending_checks_and_proof_results_and_reject_missing_reuse_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = ts("2026-12-13T10:00:00Z");
+    let lead = actor("human:lead");
+    let (store, first, replacement) = replaced_checks(tmp.path(), &lead, now);
+    let passed = passing_result(&replacement, "cargo test", "CHKRES-0002");
+    let second = passing_result(&replacement, "cargo test --lib", "CHKRES-lib");
+    for result in [&passed, &second] {
+        store
+            .record_check_completed(result.clone(), lead.clone(), seconds_after(now, 5))
+            .unwrap();
+    }
+    let before = fs::read(store.events_log_path()).unwrap();
+    for reuse_inputs in [
+        CheckReuseInputs {
+            tree: String::new(),
+            ..passed.reuse_inputs.clone()
+        },
+        CheckReuseInputs {
+            program_version: "   ".to_owned(),
+            ..passed.reuse_inputs.clone()
+        },
+    ] {
+        let invalid = CheckCompletedData {
+            result_id: "CHKRES-bad".to_owned(),
+            check_id: None,
+            reuse_key: reuse_inputs.reuse_key().unwrap(),
+            reuse_inputs,
+            ..passed.clone()
+        };
+        let error = store
+            .record_check_completed(invalid, lead.clone(), seconds_after(now, 6))
+            .unwrap_err();
+        assert!(matches!(error, StoreError::InvalidCheckResult { .. }));
+    }
+    assert_eq!(fs::read(store.events_log_path()).unwrap(), before);
+    let live = store.canonical_snapshot().unwrap();
+    let (replayed, _) = Store::replay_from_empty(tmp.path()).unwrap();
+    assert_eq!(replayed.canonical_snapshot().unwrap(), live);
+
+    let pending = replayed
+        .list_pending_checks(Some(&replacement.task_id))
+        .unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].check_id, first.check_id);
+    assert_eq!(pending[0].status, PendingCheckStatus::Superseded);
+    assert_eq!(pending[1].check_id, replacement.check_id);
     assert_eq!(pending[1].status, PendingCheckStatus::Completed);
 
-    let results = replayed.list_check_results(Some(&task_id)).unwrap();
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].result_id, "CHKRES-0002");
-    assert_eq!(results[0].tree_sha, tree_2);
-    assert_eq!(results[0].outcome, CheckOutcomeKind::Passed);
-
-    let reused = replayed.find_reusable_pass(&reuse_key).unwrap().unwrap();
-    assert_eq!(reused.result_id, "CHKRES-0002");
+    let results = replayed
+        .list_check_results(Some(&replacement.task_id))
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    for (result, expected) in results.iter().zip([passed, second]) {
+        assert_eq!(result.result_id, expected.result_id);
+        assert_eq!(result.tree_sha, replacement.tree_sha);
+        assert_eq!(result.outcome, CheckOutcomeKind::Passed);
+        assert_eq!(
+            replayed
+                .find_reusable_pass(&expected.reuse_key)
+                .unwrap()
+                .unwrap()
+                .result_id,
+            expected.result_id
+        );
+    }
 }
 
 #[test]
@@ -5343,87 +4534,45 @@ fn t110_r2_accept_failed_task_guards_status_zero_failures_cancels_pending_and_ca
 
     let tmp = tempdir().unwrap();
     let t0 = ts("2026-12-14T00:00:00Z");
+    let at = |offset| seconds_after(t0, offset);
     let lead = actor("owner-alice");
     let prd_id = PrdId::new("PRD-default").unwrap();
     let task_id = TaskId::new("T001").unwrap();
 
-    let store = Store::init(
+    let store = test_store(
         tmp.path(),
-        ProjectId::new("accept-fail-guards").unwrap(),
+        "accept-fail-guards",
         "Accept Failure Guards",
         lead.clone(),
         t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
-    store
-        .create_prd(
-            prd_id.clone(),
-            "Main",
-            sha256_hex(b"main"),
-            lead.clone(),
-            t0.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&ApprovalAuthority::human_confirmed(lead.clone())),
-            lead.clone(),
-            t0.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
+    );
+    approved_prd(
+        &store,
+        &prd_id,
+        "Main",
+        sha256_hex(b"main"),
+        lead.clone(),
+        [at(1), at(2), at(3)],
+    );
     store
         .create_task(
             CreateTaskInput {
-                task_id: task_id.clone(),
-                prd_id: prd_id.clone(),
-                title: "Guard accept_failed_task".to_owned(),
-                acceptance_criteria: vec!["ok".to_owned()],
-                conflict_files: Vec::new(),
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract {
-                    required_commands: vec!["cargo test --features a,b".to_owned()],
-                    ..Default::default()
-                },
+                verification_contract: check_commands(&["cargo test --features a,b"]),
+                ..task_input(&task_id, &prd_id, "Guard accept_failed_task", "ok")
             },
             lead.clone(),
-            t0.checked_add_secs(4).unwrap(),
+            at(4),
         )
         .unwrap();
     for st in [TaskStatus::Reviewed, TaskStatus::Ready] {
         store
-            .transition_task(
-                &task_id,
-                st,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(5).unwrap(),
-            )
+            .transition_task(&task_id, st, None, lead.clone(), at(5))
             .unwrap();
     }
 
     // 1. Rejects Ready status (even before checking results).
     let err_ready = store
-        .accept_failed_task(
-            &task_id,
-            "should fail",
-            lead.clone(),
-            t0.checked_add_secs(6).unwrap(),
-        )
+        .accept_failed_task(&task_id, "should fail", lead.clone(), at(6))
         .unwrap_err();
     assert!(matches!(err_ready, StoreError::Transition(_)));
 
@@ -5434,16 +4583,11 @@ fn t110_r2_accept_failed_task_guards_status_zero_failures_cancels_pending_and_ca
             TaskStatus::Blocked,
             Some("Blocked without failed check".to_owned()),
             lead.clone(),
-            t0.checked_add_secs(7).unwrap(),
+            at(7),
         )
         .unwrap();
     let err_zero = store
-        .accept_failed_task(
-            &task_id,
-            "no failures",
-            lead.clone(),
-            t0.checked_add_secs(8).unwrap(),
-        )
+        .accept_failed_task(&task_id, "no failures", lead.clone(), at(8))
         .unwrap_err();
     assert!(matches!(err_zero, StoreError::InvalidCheckResult { .. }));
 
@@ -5463,7 +4607,7 @@ fn t110_r2_accept_failed_task_guards_status_zero_failures_cancels_pending_and_ca
                 fresh: false,
             },
             lead.clone(),
-            t0.checked_add_secs(9).unwrap(),
+            at(9),
         )
         .unwrap();
 
@@ -5508,19 +4652,14 @@ fn t110_r2_accept_failed_task_guards_status_zero_failures_cancels_pending_and_ca
                     arch: None,
                 },
                 lead.clone(),
-                t0.checked_add_secs(10 + i).unwrap(),
+                at(10 + i),
             )
             .unwrap();
     }
 
     // 4. Succeeds cleanly: cancels Running pending check, deduplicates & caps <= 2048 bytes, and transitions to Done.
     let events = store
-        .accept_failed_task(
-            &task_id,
-            "Accepting known flake",
-            lead.clone(),
-            t0.checked_add_secs(60).unwrap(),
-        )
+        .accept_failed_task(&task_id, "Accepting known flake", lead.clone(), at(60))
         .unwrap();
     assert_eq!(
         events.len(),
@@ -5581,7 +4720,7 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
             "Default".to_owned(),
             sha256_hex(b"prd"),
             lead.clone(),
-            t0.checked_add_secs(1).unwrap(),
+            seconds_after(t0, 1),
         )
         .unwrap();
     let lead_auth = ApprovalAuthority::human_confirmed(lead.clone());
@@ -5592,7 +4731,7 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
             None,
             Some(&lead_auth),
             lead.clone(),
-            t0.checked_add_secs(2).unwrap(),
+            seconds_after(t0, 2),
         )
         .unwrap();
     let cmd = "cargo test --locked".to_owned();
@@ -5616,27 +4755,16 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
                 conflict_groups: Vec::new(),
             },
             lead.clone(),
-            t0.checked_add_secs(3).unwrap(),
+            seconds_after(t0, 3),
         )
         .unwrap();
-    store
-        .transition_task(
-            &task_id,
-            TaskStatus::Reviewed,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(4).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_task(
-            &task_id,
-            TaskStatus::Ready,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(5).unwrap(),
-        )
-        .unwrap();
+    ready_task(
+        &store,
+        &task_id,
+        lead.clone(),
+        seconds_after(t0, 4),
+        seconds_after(t0, 5),
+    );
 
     let commit_a = "1111111111111111111111111111111111111111";
     let commit_b = "2222222222222222222222222222222222222222";
@@ -5712,29 +4840,27 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
     // Claim 1: commit A passes locally, then commit B is submitted unchecked -> MUST be refused.
     let clm1 = ClaimId::new("CLM-108-1").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            task_id: task_id.clone(),
-            claim_id: clm1.clone(),
-            holder: worker1.clone(),
-            identity: ClaimIdentity::default(),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 2400,
-            now: t0.checked_add_secs(10).unwrap(),
-        })
+        .claim_task(claim_input(
+            &task_id,
+            &clm1,
+            &worker1,
+            (600, 2400),
+            seconds_after(t0, 10),
+        ))
         .unwrap();
     record_check(
         "CHK-C1-A",
         &clm1,
         commit_a,
         CheckOutcomeKind::Passed,
-        t0.checked_add_secs(11).unwrap(),
+        seconds_after(t0, 11),
     );
     // Submit captured evidence with `commit_sha: Some(commit_b)` and EMPTY `diff_proofs`
     // (as in Git `submit --cmd` without `--diff-file`): commit A's earlier pass MUST NOT
     // authorize unchecked commit B (`F2`).
     let prd_view = store.get_prd(&prd_id).unwrap();
     let clm1_view = store.get_claim(&clm1).unwrap();
-    let ev_b_no_diff = make_bundle("PRF-C1-B-NODIFF", None, t0.checked_add_secs(12).unwrap());
+    let ev_b_no_diff = make_bundle("PRF-C1-B-NODIFF", None, seconds_after(t0, 12));
     store
         .submit_captured_evidence(
             &prd_view,
@@ -5744,7 +4870,7 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
             ev_b_no_diff.clone(),
             Some(commit_b.to_owned()),
             worker1.clone(),
-            t0.checked_add_secs(12).unwrap(),
+            seconds_after(t0, 12),
         )
         .unwrap();
     let acc_b = AcceptanceProof {
@@ -5755,7 +4881,7 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
         claim_id: clm1.clone(),
         decision: AcceptanceDecision::Approved,
         reviewer_id: reviewer.clone(),
-        accepted_at: t0.checked_add_secs(13).unwrap(),
+        accepted_at: seconds_after(t0, 13),
         evidence_digest: ev_b_no_diff.digest().unwrap(),
         verified_proof_id: None,
         rationale: Some("attempt approve unchecked commit B".to_owned()),
@@ -5785,7 +4911,7 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
         &clm1,
         commit_b,
         CheckOutcomeKind::CheckFailed,
-        t0.checked_add_secs(14).unwrap(),
+        seconds_after(t0, 14),
     );
     assert!(
         matches!(
@@ -5812,7 +4938,7 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
         claim_id: clm1.clone(),
         decision: AcceptanceDecision::Rejected,
         reviewer_id: reviewer.clone(),
-        accepted_at: t0.checked_add_secs(16).unwrap(),
+        accepted_at: seconds_after(t0, 16),
         evidence_digest: ev_b_no_diff.digest().unwrap(),
         verified_proof_id: None,
         rationale: Some("commit B failed".to_owned()),
@@ -5822,12 +4948,7 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
         signature: String::new(),
     };
     store
-        .apply_review(
-            rej_c1,
-            None,
-            reviewer.clone(),
-            t0.checked_add_secs(16).unwrap(),
-        )
+        .apply_review(rej_c1, None, reviewer.clone(), seconds_after(t0, 16))
         .unwrap();
     store
         .transition_task(
@@ -5835,48 +4956,35 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
             TaskStatus::Drafted,
             None,
             lead.clone(),
-            t0.checked_add_secs(17).unwrap(),
+            seconds_after(t0, 17),
         )
         .unwrap();
-    store
-        .transition_task(
-            &task_id,
-            TaskStatus::Reviewed,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(18).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_task(
-            &task_id,
-            TaskStatus::Ready,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(19).unwrap(),
-        )
-        .unwrap();
+    ready_task(
+        &store,
+        &task_id,
+        lead.clone(),
+        seconds_after(t0, 18),
+        seconds_after(t0, 19),
+    );
 
     let clm2 = ClaimId::new("CLM-108-2").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            task_id: task_id.clone(),
-            claim_id: clm2.clone(),
-            holder: worker2.clone(),
-            identity: ClaimIdentity::default(),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 2400,
-            now: t0.checked_add_secs(20).unwrap(),
-        })
+        .claim_task(claim_input(
+            &task_id,
+            &clm2,
+            &worker2,
+            (600, 2400),
+            seconds_after(t0, 20),
+        ))
         .unwrap();
-    let ev_c2 = make_bundle("PRF-C2-A", Some(commit_a), t0.checked_add_secs(21).unwrap());
+    let ev_c2 = make_bundle("PRF-C2-A", Some(commit_a), seconds_after(t0, 21));
     store
         .submit_evidence(
             &task_id,
             &clm2,
             ev_c2.clone(),
             worker2,
-            t0.checked_add_secs(21).unwrap(),
+            seconds_after(t0, 21),
         )
         .unwrap();
     let acc_c2 = AcceptanceProof {
@@ -5887,7 +4995,7 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
         claim_id: clm2.clone(),
         decision: AcceptanceDecision::Approved,
         reviewer_id: reviewer.clone(),
-        accepted_at: t0.checked_add_secs(22).unwrap(),
+        accepted_at: seconds_after(t0, 22),
         evidence_digest: ev_c2.digest().unwrap(),
         verified_proof_id: None,
         rationale: Some("attempt reuse claim 1 check on claim 2".to_owned()),
@@ -5917,18 +5025,18 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
         &clm2,
         commit_a,
         CheckOutcomeKind::Passed,
-        t0.checked_add_secs(23).unwrap(),
+        seconds_after(t0, 23),
     );
     store
         .apply_review(
             acc_c2,
             Some(&reviewer_auth),
             reviewer.clone(),
-            t0.checked_add_secs(24).unwrap(),
+            seconds_after(t0, 24),
         )
         .unwrap();
     store
-        .complete_task(&task_id, &clm2, reviewer, t0.checked_add_secs(25).unwrap())
+        .complete_task(&task_id, &clm2, reviewer, seconds_after(t0, 25))
         .unwrap();
     assert_eq!(store.get_task(&task_id).unwrap().status, TaskStatus::Done);
 }
@@ -5948,6 +5056,7 @@ fn t101_closing_review_records_result_attempts_findings_tests_decisions_and_repl
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join(".anvil-rs");
     let t0 = Timestamp::parse_rfc3339_z("2026-12-15T10:00:00Z").unwrap();
+    let at = |offset| seconds_after(t0, offset);
     let lead = ActorId::new("human:lead").unwrap();
     let runner = ActorId::new("anvil:closing-runner").unwrap();
     let project_id = ProjectId::new("closing-t101").unwrap();
@@ -5968,7 +5077,7 @@ fn t101_closing_review_records_result_attempts_findings_tests_decisions_and_repl
             "Delivery Closing",
             "a".repeat(64),
             lead.clone(),
-            t0.checked_add_secs(1).unwrap(),
+            at(1),
         )
         .unwrap();
     let t1 = TaskId::new("T001").unwrap();
@@ -5976,18 +5085,14 @@ fn t101_closing_review_records_result_attempts_findings_tests_decisions_and_repl
     for (idx, tid) in [&t1, &t2].into_iter().enumerate() {
         store
             .create_task(
-                CreateTaskInput {
-                    task_id: tid.clone(),
-                    prd_id: prd_id.clone(),
-                    title: format!("Task {}", idx + 1),
-                    acceptance_criteria: vec!["Meets requirement".to_owned()],
-                    conflict_files: Vec::new(),
-                    conflict_groups: Vec::new(),
-                    depends_on: Vec::new(),
-                    verification_contract: VerificationContract::default(),
-                },
+                task_input(
+                    tid,
+                    &prd_id,
+                    format!("Task {}", idx + 1),
+                    "Meets requirement",
+                ),
                 lead.clone(),
-                t0.checked_add_secs(2 + idx as i64).unwrap(),
+                at(2 + idx as i64),
             )
             .unwrap();
     }
@@ -6026,7 +5131,7 @@ fn t101_closing_review_records_result_attempts_findings_tests_decisions_and_repl
                 requirement_results: Vec::new(),
             },
             runner.clone(),
-            t0.checked_add_secs(10).unwrap(),
+            at(10),
         )
         .unwrap();
     assert!(ev_due.is_some());
@@ -6048,7 +5153,7 @@ fn t101_closing_review_records_result_attempts_findings_tests_decisions_and_repl
                 requirement_results: Vec::new(),
             },
             runner.clone(),
-            t0.checked_add_secs(11).unwrap(),
+            at(11),
         )
         .unwrap();
     assert!(
@@ -6070,7 +5175,7 @@ fn t101_closing_review_records_result_attempts_findings_tests_decisions_and_repl
                 detail: Some("nonzero exit on attempt 1".to_owned()),
             },
             runner.clone(),
-            t0.checked_add_secs(12).unwrap(),
+            at(12),
         )
         .unwrap();
     store
@@ -6085,7 +5190,7 @@ fn t101_closing_review_records_result_attempts_findings_tests_decisions_and_repl
                 detail: None,
             },
             runner.clone(),
-            t0.checked_add_secs(15).unwrap(),
+            at(15),
         )
         .unwrap();
 
@@ -6110,7 +5215,7 @@ fn t101_closing_review_records_result_attempts_findings_tests_decisions_and_repl
                 disputed_reason: None,
             },
             runner.clone(),
-            t0.checked_add_secs(16).unwrap(),
+            at(16),
         )
         .unwrap();
     store
@@ -6131,7 +5236,7 @@ fn t101_closing_review_records_result_attempts_findings_tests_decisions_and_repl
                 disputed_reason: None,
             },
             runner.clone(),
-            t0.checked_add_secs(17).unwrap(),
+            at(17),
         )
         .unwrap();
 
@@ -6153,7 +5258,7 @@ fn t101_closing_review_records_result_attempts_findings_tests_decisions_and_repl
                     duration_ms: 250,
                 },
                 runner.clone(),
-                t0.checked_add_secs(17 + i64::from(run_number)).unwrap(),
+                at(17 + i64::from(run_number)),
             )
             .unwrap();
     }
@@ -6169,7 +5274,7 @@ fn t101_closing_review_records_result_attempts_findings_tests_decisions_and_repl
                 created_task_id: None,
             },
             lead.clone(),
-            t0.checked_add_secs(21).unwrap(),
+            at(21),
         )
         .unwrap();
 
@@ -6205,7 +5310,7 @@ fn t101_closing_review_records_result_attempts_findings_tests_decisions_and_repl
                 ],
             },
             runner,
-            t0.checked_add_secs(22).unwrap(),
+            at(22),
         )
         .unwrap();
 
@@ -6270,6 +5375,7 @@ fn t101_closing_review_supersedes_on_contributing_task_change_and_ignores_unrela
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join(".anvil-rs");
     let t0 = Timestamp::parse_rfc3339_z("2026-12-15T11:00:00Z").unwrap();
+    let at = |offset| seconds_after(t0, offset);
     let lead = ActorId::new("human:lead").unwrap();
     let runner = ActorId::new("anvil:closing-runner").unwrap();
     let project_id = ProjectId::new("closing-supersede").unwrap();
@@ -6295,7 +5401,7 @@ fn t101_closing_review_supersedes_on_contributing_task_change_and_ignores_unrela
                 title,
                 "b".repeat(64),
                 lead.clone(),
-                t0.checked_add_secs(1 + idx as i64).unwrap(),
+                at(1 + idx as i64),
             )
             .unwrap();
     }
@@ -6303,34 +5409,16 @@ fn t101_closing_review_supersedes_on_contributing_task_change_and_ignores_unrela
     let t_other = TaskId::new("T999").unwrap();
     store
         .create_task(
-            CreateTaskInput {
-                task_id: t1.clone(),
-                prd_id: prd_id.clone(),
-                title: "Contributing task".to_owned(),
-                acceptance_criteria: vec!["Works".to_owned()],
-                conflict_files: Vec::new(),
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract::default(),
-            },
+            task_input(&t1, &prd_id, "Contributing task", "Works"),
             lead.clone(),
-            t0.checked_add_secs(3).unwrap(),
+            at(3),
         )
         .unwrap();
     store
         .create_task(
-            CreateTaskInput {
-                task_id: t_other.clone(),
-                prd_id: other_prd,
-                title: "Unrelated task".to_owned(),
-                acceptance_criteria: vec!["Unrelated".to_owned()],
-                conflict_files: Vec::new(),
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract::default(),
-            },
+            task_input(&t_other, &other_prd, "Unrelated task", "Unrelated"),
             lead.clone(),
-            t0.checked_add_secs(4).unwrap(),
+            at(4),
         )
         .unwrap();
 
@@ -6360,7 +5448,7 @@ fn t101_closing_review_supersedes_on_contributing_task_change_and_ignores_unrela
                 requirement_results: Vec::new(),
             },
             runner.clone(),
-            t0.checked_add_secs(10).unwrap(),
+            at(10),
         )
         .unwrap();
 
@@ -6368,20 +5456,12 @@ fn t101_closing_review_supersedes_on_contributing_task_change_and_ignores_unrela
     store
         .revise_task(
             ReviseTaskInput {
-                task_id: t_other,
-                expected_revision: 1,
                 expected_status: Some(TaskStatus::Drafted),
-                expected_updated_at: None,
                 title: Some("Unrelated task edited".to_owned()),
-                description: None,
-                priority: None,
-                acceptance_criteria: None,
-                verification_commands: None,
-                likely_files: None,
-                note: None,
+                ..revision_input(t_other, 1)
             },
             lead.clone(),
-            t0.checked_add_secs(11).unwrap(),
+            at(11),
         )
         .unwrap();
     assert_eq!(
@@ -6398,20 +5478,12 @@ fn t101_closing_review_supersedes_on_contributing_task_change_and_ignores_unrela
     store
         .revise_task(
             ReviseTaskInput {
-                task_id: t1.clone(),
-                expected_revision: 1,
                 expected_status: Some(TaskStatus::Drafted),
-                expected_updated_at: None,
                 title: Some("Contributing task revised".to_owned()),
-                description: None,
-                priority: None,
-                acceptance_criteria: None,
-                verification_commands: None,
-                likely_files: None,
-                note: None,
+                ..revision_input(t1.clone(), 1)
             },
             lead.clone(),
-            t0.checked_add_secs(12).unwrap(),
+            at(12),
         )
         .unwrap();
     assert!(
@@ -6452,7 +5524,7 @@ fn t101_closing_review_supersedes_on_contributing_task_change_and_ignores_unrela
                 requirement_results: Vec::new(),
             },
             runner,
-            t0.checked_add_secs(13).unwrap(),
+            at(13),
         )
         .unwrap();
     assert_eq!(
@@ -6497,7 +5569,7 @@ fn t101_closing_review_supersedes_on_contributing_task_change_and_ignores_unrela
                 arch: None,
             },
             lead,
-            t0.checked_add_secs(14).unwrap(),
+            at(14),
         )
         .unwrap();
     assert!(store.current_closing_review(&prd_id).unwrap().is_none());
@@ -6531,6 +5603,7 @@ fn t101_closing_review_enforces_composite_finding_scope_identity_hygiene_and_prd
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join(".anvil-rs");
     let t0 = Timestamp::parse_rfc3339_z("2026-12-15T12:00:00Z").unwrap();
+    let at = |offset| seconds_after(t0, offset);
     let lead = ActorId::new("human:lead").unwrap();
     let runner = ActorId::new("anvil:closing-runner").unwrap();
     let project_id = ProjectId::new("closing-invariants").unwrap();
@@ -6558,7 +5631,7 @@ fn t101_closing_review_enforces_composite_finding_scope_identity_hygiene_and_prd
                 md.as_bytes(),
                 anvil_store::ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
                 lead.clone(),
-                t0.checked_add_secs(1 + off).unwrap(),
+                at(1 + off),
             )
             .unwrap();
         store
@@ -6568,7 +5641,7 @@ fn t101_closing_review_enforces_composite_finding_scope_identity_hygiene_and_prd
                 Some("reviewed".to_owned()),
                 None,
                 lead.clone(),
-                t0.checked_add_secs(2 + off).unwrap(),
+                at(2 + off),
             )
             .unwrap();
         let auth = anvil_core::ApprovalAuthority::human_confirmed(lead.clone());
@@ -6579,7 +5652,7 @@ fn t101_closing_review_enforces_composite_finding_scope_identity_hygiene_and_prd
                 Some("approved".to_owned()),
                 Some(&auth),
                 lead.clone(),
-                t0.checked_add_secs(3 + off).unwrap(),
+                at(3 + off),
             )
             .unwrap();
     }
@@ -6660,7 +5733,7 @@ fn t101_closing_review_enforces_composite_finding_scope_identity_hygiene_and_prd
                 requirement_results: Vec::new(),
             },
             runner.clone(),
-            t0.checked_add_secs(11).unwrap(),
+            at(11),
         )
         .unwrap();
     store
@@ -6678,7 +5751,7 @@ fn t101_closing_review_enforces_composite_finding_scope_identity_hygiene_and_prd
                 requirement_results: Vec::new(),
             },
             runner.clone(),
-            t0.checked_add_secs(12).unwrap(),
+            at(12),
         )
         .unwrap();
 
@@ -6784,7 +5857,7 @@ fn t101_closing_review_enforces_composite_finding_scope_identity_hygiene_and_prd
                     disputed_reason: None,
                 },
                 runner.clone(),
-                t0.checked_add_secs(15).unwrap(),
+                at(15),
             )
             .unwrap();
     }
@@ -6833,7 +5906,7 @@ fn t101_closing_review_enforces_composite_finding_scope_identity_hygiene_and_prd
                 duration_ms: 42,
             },
             runner.clone(),
-            t0.checked_add_secs(17).unwrap(),
+            at(17),
         )
         .unwrap();
     store
@@ -6853,7 +5926,7 @@ fn t101_closing_review_enforces_composite_finding_scope_identity_hygiene_and_prd
                 duration_ms: 15,
             },
             runner,
-            t0.checked_add_secs(18).unwrap(),
+            at(18),
         )
         .unwrap();
 
@@ -6880,7 +5953,7 @@ fn t101_closing_review_enforces_composite_finding_scope_identity_hygiene_and_prd
                 created_task_id: None,
             },
             lead.clone(),
-            t0.checked_add_secs(19).unwrap(),
+            at(19),
         )
         .unwrap();
     assert_eq!(
@@ -6901,7 +5974,7 @@ fn t101_closing_review_enforces_composite_finding_scope_identity_hygiene_and_prd
             revised_md.as_bytes(),
             anvil_store::ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v2),
             lead,
-            t0.checked_add_secs(20).unwrap(),
+            at(20),
         )
         .unwrap();
     assert!(store.current_closing_review(&prd_a).unwrap().is_none());
@@ -6960,15 +6033,14 @@ fn t103_task_questions_replay_with_and_without_assumption_and_empty_history() {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = dir.path().join(".anvil-rs");
     let t0 = ts("2026-12-20T12:00:00Z");
-    let store = Store::init(
+    let at = |offset| seconds_after(t0, offset);
+    let store = test_store(
         &state_dir,
-        ProjectId::new("qa-replay").unwrap(),
+        "qa-replay",
         "QA Replay",
         actor("human:owner"),
         t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
 
     // Create one task and verify legacy/empty question history retains task history & reports 0 questions.
     let tid = store
@@ -6994,15 +6066,13 @@ fn t103_task_questions_replay_with_and_without_assumption_and_empty_history() {
     // Claim task so we can bind claim_id on the asked questions.
     let claim_id = ClaimId::new("CLM-qa-001").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            claim_id: claim_id.clone(),
-            task_id: tid.clone(),
-            holder: actor("agent:dev"),
-            now: t0.checked_add_secs(1).unwrap(),
-            lease_ttl_secs: 3600,
-            max_claim_age_secs: 7200,
-            identity: ClaimIdentity::default(),
-        })
+        .claim_task(claim_input(
+            &tid,
+            &claim_id,
+            &actor("agent:dev"),
+            (3600, 7200),
+            at(1),
+        ))
         .unwrap();
 
     // 1. Question WITH assumption, answered with owner disagreement and follow-up task ID.
@@ -7019,7 +6089,7 @@ fn t103_task_questions_replay_with_and_without_assumption_and_empty_history() {
                 branch: Some("feat/retry".to_owned()),
             },
             actor("agent:dev"),
-            t0.checked_add_secs(2).unwrap(),
+            at(2),
         )
         .unwrap();
     store
@@ -7032,7 +6102,7 @@ fn t103_task_questions_replay_with_and_without_assumption_and_empty_history() {
                 follow_up_task_id: Some(follow_up_id.clone()),
             },
             actor("human:owner"),
-            t0.checked_add_secs(3).unwrap(),
+            at(3),
         )
         .unwrap();
 
@@ -7049,7 +6119,7 @@ fn t103_task_questions_replay_with_and_without_assumption_and_empty_history() {
                 branch: Some("feat/retry".to_owned()),
             },
             actor("agent:dev"),
-            t0.checked_add_secs(4).unwrap(),
+            at(4),
         )
         .unwrap();
     assert_eq!(store.list_unanswered_questions().unwrap().len(), 1);
@@ -7068,7 +6138,7 @@ fn t103_task_questions_replay_with_and_without_assumption_and_empty_history() {
                 follow_up_task_id: None,
             },
             actor("human:owner"),
-            t0.checked_add_secs(5).unwrap(),
+            at(5),
         )
         .unwrap();
 

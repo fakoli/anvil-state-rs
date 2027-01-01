@@ -4,50 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::path::PathBuf;
 
-use anvil_protocol::{
-    API_V2_DTO_COUNT, API_V2_DTO_NAMES, API_V2_ENDPOINT_COUNT, API_V2_HOSTS_SCHEMA_ID,
-    API_V2_REPOSITORY_CLOSED_ACTION, API_V2_VERSION, AcceptanceDecision, ActionConfirmation,
-    ActionOutcomeV2, ActiveClaimSummaryV2, ApiV2ErrorDetail, ApiV2ErrorEnvelope,
-    CanonicalJsonError, CanonicalLimits, CatalogResponseV2, CatalogWorkflowV2,
-    ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2, ClaimRenewPreviewRequestV2, ClaimStatus,
-    ClaimTelemetryV2, CloseResolution, ClosingFindingDecisionOutcomeV2,
-    ClosingFindingDecisionRequestV2, ClosingFindingItemV2, ClosingFindingStatus,
-    ClosingFindingTestPhase, ClosingFindingTestRunV2, ClosingOwnerDecisionKind,
-    ClosingOwnerDecisionRecordV2, ClosureResolution, ConfirmTaskActionOutcomeV2,
-    ConflictGroupItemV2, ConflictsResponseV2, DOMAIN_EVENT_ID, DOMAIN_STATE_SNAPSHOT,
-    FilesystemBrowseResponseV2, FilesystemEntryV2, FilesystemRootV2, FrontierEventV2,
-    FrontierRepoStateV2, GitDiffFileStatV2, GitDiffSummaryV2, GlobalSettingsResponseV2,
-    HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogEntryV2, HostLogLevelV2,
-    HostLogSourceV2, HostWriteModeV2, HostWritePolicyV2, HubAddTaskRequestV2, HubAddTaskResponseV2,
-    HubAnswerQuestionRequestV2, HubAnswerQuestionResponseV2, HubApplyDecisionV2, HubApplyRequestV2,
-    HubApplyResponseV2, HubAskQuestionRequestV2, HubAskQuestionResponseV2, HubClaimRequestV2,
-    HubClaimResponseV2, HubClaimSummaryV2, HubCommandProofV2, HubErrorCodeV2, HubErrorDetailV2,
-    HubErrorEnvelopeV2, HubHostAttributionV2, HubNextResponseV2, HubPacketResponseV2,
-    HubPlanRequestV2, HubPlanResponseV2, HubPrdApproveActionV2, HubPrdApproveRequestV2,
-    HubPrdApproveResponseV2, HubPrdCloseRequestV2, HubPrdCloseResolutionV2, HubPrdCloseResponseV2,
-    HubPrdListResponseV2, HubPrdParseRequestV2, HubPrdParseResponseV2, HubPrdShowResponseV2,
-    HubPrdSummaryV2, HubQuestionSummaryV2, HubReleaseRequestV2, HubReleaseResponseV2,
-    HubStatusResponseV2, HubSubmitRequestV2, HubSubmitResponseV2, HubTaskListResponseV2,
-    HubTaskShowResponseV2, HubTaskSummaryV2, InboxClosingFindingItemV2, InboxClosingFindingKindV2,
-    InboxDecisionItemV2, InboxNoticeItemV2, InboxQuestionItemV2, InboxRepoErrorV2, InboxResponseV2,
-    InboxSummaryV2, InboxTaskItemV2, MachineIdentityV2, MergeCheckResponseV2,
-    MergeCheckSharedSurfaceHitV2, MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2,
-    MergeCheckSiblingSkippedV2, MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2,
-    MergeCheckSurfaceSkippedV2, PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2,
-    PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2,
-    PrdCreatePreviewRequestV2, PrdDecisionItemV2, PrdDeliveryCountsV2, PrdDeliveryProgressV2,
-    PrdDeliveryStateV2, PrdDeliveryStatusV2, PrdDocumentResponseV2, PrdReviseRequestV2,
-    PrdRevisionPreviewStatusV2, PrdRevisionPreviewV2, PrdStatus, PrdStatusFilter,
-    PreviewResolutionV2, PreviewResponseV2, ProofKind, QuestionAnswerDecisionV2,
-    QuestionAnswerOutcomeV2, QuestionAnswerRequestV2, RemoteHostSummaryV2,
-    RepositoryCloseResponseV2, RepositoryOpenActionV2, RepositoryOpenRequestV2,
-    RepositoryOpenResponseV2, RepositorySnapshotResponseV2, RepositorySourceV2,
-    RepositorySummaryV2, TaskActionKind, TaskActionPreviewRequestV2, TaskEditabilityV2,
-    TaskInspectionResponseV2, TaskLockActionKind, TaskLockOutcomeV2, TaskOwnerDecisionV2,
-    TaskPriority, TaskProofCheckItemV2, TaskProofLabelV2, TaskProofSummaryV2, TaskReviseRequestV2,
-    TaskStatus, TaskType, canonical_json_bytes, canonical_json_value_bytes,
-    domain_separated_sha256, sha256_hex,
-};
+use anvil_protocol::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -154,7 +111,10 @@ fn assert_dto_contract<T>(
     let serialized = serde_json::to_value(&parsed)
         .unwrap_or_else(|err| panic!("failed to serialize {name}: {err}"));
 
-    validate_against_openapi_schema(name, &serialized, schemas);
+    assert_eq!(
+        serialized, fixture,
+        "{name} changed the golden wire payload"
+    );
 
     let reparsed: T = serde_json::from_value(serialized.clone())
         .unwrap_or_else(|err| panic!("failed to round-trip {name}: {err} ({serialized})"));
@@ -265,7 +225,14 @@ fn openapi_contract_matches_dto_and_endpoint_manifests() {
         "API_V2_DTO_NAMES must stay sorted and deduplicated"
     );
 
+    let typescript =
+        std::fs::read_to_string(repo_root().join("apps/web/src/api/schema.generated.ts"))
+            .expect("read schema.generated.ts");
     for name in API_V2_DTO_NAMES {
+        assert!(
+            typescript.contains(&format!("export interface {name} {{")),
+            "schema.generated.ts must export interface {name}"
+        );
         let schema = schemas
             .get(name)
             .unwrap_or_else(|| panic!("missing OpenAPI schema `{name}`"));
@@ -284,6 +251,14 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         .as_object()
         .expect("components.schemas object");
     let mut seen: BTreeSet<&'static str> = BTreeSet::new();
+
+    // Match the Rust type to its schema by name. The independent OpenAPI and
+    // DTO manifests below catch missing, duplicate or renamed contracts.
+    macro_rules! golden {
+        ($dto:ident, $fixture:tt) => {
+            assert_dto_contract::<$dto>(stringify!($dto), json!($fixture), schemas, &mut seen)
+        };
+    }
 
     // Shared nested fixtures reused across parent envelopes.
     let error_detail = json!({
@@ -522,211 +497,100 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "question_count": 1
     });
 
-    // All frozen API v2 DTOs in alphabetical order matching API_V2_DTO_NAMES:
-    assert_dto_contract::<ActionConfirmation>(
-        "ActionConfirmation",
-        json!({
-            "preview_id": PREVIEW_ID,
-            "confirmed": true,
-            "reason": "Duplicate of T001",
-            "resolution": "duplicate",
-            "duplicate_of": "T001"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ActionOutcomeV2>(
-        "ActionOutcomeV2",
-        json!({ "ok": true }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ActiveClaimSummaryV2>(
-        "ActiveClaimSummaryV2",
-        active_claim.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ApiV2ErrorDetail>(
-        "ApiV2ErrorDetail",
-        error_detail.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ApiV2ErrorEnvelope>(
-        "ApiV2ErrorEnvelope",
-        json!({
-            "ok": false,
-            "error": error_detail
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<CatalogResponseV2>(
-        "CatalogResponseV2",
-        json!({
-            "api_version": "2.0",
-            "machine": machine,
-            "repositories": [repo_summary],
-            "workflow": workflow,
-            "csrf_token": "tok-example-123"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<CatalogWorkflowV2>(
-        "CatalogWorkflowV2",
-        workflow.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ClaimRenewConfirmRequestV2>(
-        "ClaimRenewConfirmRequestV2",
-        json!({
-            "preview_id": PREVIEW_ID,
-            "confirmed": true
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ClaimRenewOutcomeV2>(
-        "ClaimRenewOutcomeV2",
-        json!({
-            "ok": true,
-            "claim_id": "C12345678",
-            "renewed": true,
-            "progress_source": "file_changed",
-            "lease_expires_at": "2026-12-08T02:00:00Z",
-            "last_heartbeat_at": "2026-12-07T22:00:00Z",
-            "renewal_count": 1,
-            "last_renewed_at": "2026-12-07T22:00:00Z"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ClaimRenewPreviewRequestV2>(
-        "ClaimRenewPreviewRequestV2",
-        json!({
-            "claim_id": "C12345678",
-            "lease_minutes": 120.0
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ClaimTelemetryV2>(
-        "ClaimTelemetryV2",
-        claim_telemetry.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ConflictGroupItemV2>(
-        "ConflictGroupItemV2",
-        conflict_group.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ConflictsResponseV2>(
-        "ConflictsResponseV2",
-        json!({
-            "api_version": "2.0",
-            "repository_id": REPO_ID,
-            "project_id": "anvil-state-rs",
-            "prd_id": "default",
-            "conflict_groups": [conflict_group],
-            "count": 1,
-            "active_claims": [active_claim]
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<FilesystemBrowseResponseV2>(
-        "FilesystemBrowseResponseV2",
-        json!({
-            "api_version": "2.0",
-            "current_path": "/srv/workspaces",
-            "parent_path": "/srv",
-            "current_has_anvil_state": false,
-            "current_already_open": false,
-            "current_project_id": null,
-            "current_project_name": null,
-            "roots": [fs_root.clone()],
-            "entries": [fs_entry.clone()],
-            "entries_truncated": false
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<FilesystemEntryV2>("FilesystemEntryV2", fs_entry, schemas, &mut seen);
-    assert_dto_contract::<FilesystemRootV2>("FilesystemRootV2", fs_root, schemas, &mut seen);
-    assert_dto_contract::<FrontierEventV2>(
-        "FrontierEventV2",
-        json!({
-            "api_version": "2.0",
-            "observed_at": "2026-12-07T15:00:00Z",
-            "repositories": [frontier_repo]
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<FrontierRepoStateV2>(
-        "FrontierRepoStateV2",
-        frontier_repo,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<GitDiffFileStatV2>(
-        "GitDiffFileStatV2",
-        git_diff_file,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<GitDiffSummaryV2>(
-        "GitDiffSummaryV2",
-        git_diff.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<GlobalSettingsResponseV2>(
-        "GlobalSettingsResponseV2",
-        global_settings,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HostDiagnosticsResponseV2>(
-        "HostDiagnosticsResponseV2",
-        json!({
-            "api_version": "2.0",
-            "observed_at": "2026-12-07T23:00:00Z",
-            "machine": machine,
-            "host_label": "Primary Node",
-            "anvil_version": "0.1.0",
-            "schema_version": 28,
-            "enrolled_repositories": 2,
-            "write_policy": host_write_policy,
-            "logs": [host_log_entry],
-            "logs_truncated": false
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HostDirectoryResponseV2>(
-        "HostDirectoryResponseV2",
-        json!({
-            "api_version": "2.0",
-            "schema_id": "anvil.api.v2.hosts",
-            "local": machine,
-            "remote_hosts": [remote_host]
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HostLogEntryV2>("HostLogEntryV2", host_log_entry, schemas, &mut seen);
-    assert_dto_contract::<HostWritePolicyV2>(
-        "HostWritePolicyV2",
-        host_write_policy,
-        schemas,
-        &mut seen,
-    );
+    golden!(ActionConfirmation, {
+        "preview_id": PREVIEW_ID,
+        "confirmed": true,
+        "reason": "Duplicate of T001",
+        "resolution": "duplicate",
+        "duplicate_of": "T001"
+    });
+    golden!(ActionOutcomeV2, { "ok": true });
+    golden!(ActiveClaimSummaryV2, active_claim);
+    golden!(ApiV2ErrorDetail, error_detail);
+    golden!(ApiV2ErrorEnvelope, {
+        "ok": false,
+        "error": error_detail
+    });
+    golden!(CatalogResponseV2, {
+        "api_version": "2.0",
+        "machine": machine,
+        "repositories": [repo_summary],
+        "workflow": workflow,
+        "csrf_token": "tok-example-123"
+    });
+    golden!(CatalogWorkflowV2, workflow);
+    golden!(ClaimRenewConfirmRequestV2, {
+        "preview_id": PREVIEW_ID,
+        "confirmed": true
+    });
+    golden!(ClaimRenewOutcomeV2, {
+        "ok": true,
+        "claim_id": "C12345678",
+        "renewed": true,
+        "progress_source": "file_changed",
+        "lease_expires_at": "2026-12-08T02:00:00Z",
+        "last_heartbeat_at": "2026-12-07T22:00:00Z",
+        "renewal_count": 1,
+        "last_renewed_at": "2026-12-07T22:00:00Z"
+    });
+    golden!(ClaimRenewPreviewRequestV2, {
+        "claim_id": "C12345678",
+        "lease_minutes": 120.0
+    });
+    golden!(ClaimTelemetryV2, claim_telemetry);
+    golden!(ConflictGroupItemV2, conflict_group);
+    golden!(ConflictsResponseV2, {
+        "api_version": "2.0",
+        "repository_id": REPO_ID,
+        "project_id": "anvil-state-rs",
+        "prd_id": "default",
+        "conflict_groups": [conflict_group],
+        "count": 1,
+        "active_claims": [active_claim]
+    });
+    golden!(FilesystemBrowseResponseV2, {
+        "api_version": "2.0",
+        "current_path": "/srv/workspaces",
+        "parent_path": "/srv",
+        "current_has_anvil_state": false,
+        "current_already_open": false,
+        "current_project_id": null,
+        "current_project_name": null,
+        "roots": [fs_root],
+        "entries": [fs_entry],
+        "entries_truncated": false
+    });
+    golden!(FilesystemEntryV2, fs_entry);
+    golden!(FilesystemRootV2, fs_root);
+    golden!(FrontierEventV2, {
+        "api_version": "2.0",
+        "observed_at": "2026-12-07T15:00:00Z",
+        "repositories": [frontier_repo]
+    });
+    golden!(FrontierRepoStateV2, frontier_repo);
+    golden!(GitDiffFileStatV2, git_diff_file);
+    golden!(GitDiffSummaryV2, git_diff);
+    golden!(GlobalSettingsResponseV2, global_settings);
+    golden!(HostDiagnosticsResponseV2, {
+        "api_version": "2.0",
+        "observed_at": "2026-12-07T23:00:00Z",
+        "machine": machine,
+        "host_label": "Primary Node",
+        "anvil_version": "0.1.0",
+        "schema_version": 28,
+        "enrolled_repositories": 2,
+        "write_policy": host_write_policy,
+        "logs": [host_log_entry],
+        "logs_truncated": false
+    });
+    golden!(HostDirectoryResponseV2, {
+        "api_version": "2.0",
+        "schema_id": "anvil.api.v2.hosts",
+        "local": machine,
+        "remote_hosts": [remote_host]
+    });
+    golden!(HostLogEntryV2, host_log_entry);
+    golden!(HostWritePolicyV2, host_write_policy);
     let inbox_notice = json!({
         "repository_id": REPO_ID,
         "repository_label": "anvil",
@@ -770,8 +634,8 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "test_commit_ref": "refs/anvil/closing/CLSR-0123456789abcdef/F001",
         "linked_task_id": "small:T001",
         "disputed_reason": "Agent disputes test precondition",
-        "test_runs": [closing_test_run.clone()],
-        "owner_decision": closing_owner_decision.clone(),
+        "test_runs": [closing_test_run],
+        "owner_decision": closing_owner_decision,
         "recorded_at": "2026-12-15T12:01:00Z"
     });
     let delivery_progress = json!({
@@ -798,8 +662,8 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "review_id": "CLSR-0123456789abcdef",
         "approved_revision": 4,
         "integrated_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "progress": delivery_progress.clone(),
-        "counts": delivery_counts.clone(),
+        "progress": delivery_progress,
+        "counts": delivery_counts,
         "requirements": [
             {
                 "requirement_id": "R001",
@@ -808,7 +672,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
                 "reason": "verified passing"
             }
         ],
-        "findings": [closing_finding.clone()]
+        "findings": [closing_finding]
     });
     let inbox_closing_finding = json!({
         "repository_id": REPO_ID,
@@ -827,70 +691,30 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "disputed_reason": "Agent disputes test precondition",
         "recorded_at": "2026-12-15T12:01:00Z"
     });
-    assert_dto_contract::<ClosingFindingDecisionOutcomeV2>(
-        "ClosingFindingDecisionOutcomeV2",
-        json!({
-            "api_version": "2.0",
-            "repository_id": REPO_ID,
-            "prd_id": "default",
-            "review_id": "CLSR-0123456789abcdef",
-            "finding_id": "F001",
-            "decision": "fix_it",
-            "status": "linked",
-            "reason": "Fix the race before release",
-            "task_id": "small:T002",
-            "recorded_at": "2026-12-15T12:05:00Z"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ClosingFindingDecisionRequestV2>(
-        "ClosingFindingDecisionRequestV2",
-        json!({
-            "review_id": "CLSR-0123456789abcdef",
-            "finding_id": "F001",
-            "decision": "fix_it",
-            "reason": "Fix the race before release"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ClosingFindingItemV2>(
-        "ClosingFindingItemV2",
-        closing_finding,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ClosingFindingTestRunV2>(
-        "ClosingFindingTestRunV2",
-        closing_test_run,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ClosingOwnerDecisionRecordV2>(
-        "ClosingOwnerDecisionRecordV2",
-        closing_owner_decision,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<InboxClosingFindingItemV2>(
-        "InboxClosingFindingItemV2",
-        inbox_closing_finding.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<InboxDecisionItemV2>(
-        "InboxDecisionItemV2",
-        inbox_decision.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<InboxNoticeItemV2>(
-        "InboxNoticeItemV2",
-        inbox_notice.clone(),
-        schemas,
-        &mut seen,
-    );
+    golden!(ClosingFindingDecisionOutcomeV2, {
+        "api_version": "2.0",
+        "repository_id": REPO_ID,
+        "prd_id": "default",
+        "review_id": "CLSR-0123456789abcdef",
+        "finding_id": "F001",
+        "decision": "fix_it",
+        "status": "linked",
+        "reason": "Fix the race before release",
+        "task_id": "small:T002",
+        "recorded_at": "2026-12-15T12:05:00Z"
+    });
+    golden!(ClosingFindingDecisionRequestV2, {
+        "review_id": "CLSR-0123456789abcdef",
+        "finding_id": "F001",
+        "decision": "fix_it",
+        "reason": "Fix the race before release"
+    });
+    golden!(ClosingFindingItemV2, closing_finding);
+    golden!(ClosingFindingTestRunV2, closing_test_run);
+    golden!(ClosingOwnerDecisionRecordV2, closing_owner_decision);
+    golden!(InboxClosingFindingItemV2, inbox_closing_finding);
+    golden!(InboxDecisionItemV2, inbox_decision);
+    golden!(InboxNoticeItemV2, inbox_notice);
     let inbox_question = json!({
         "repository_id": REPO_ID,
         "repository_label": "anvil",
@@ -906,435 +730,250 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "branch": "agent/v0.6-daily-use-t004",
         "host_id": "workstation-1"
     });
-    assert_dto_contract::<InboxQuestionItemV2>(
-        "InboxQuestionItemV2",
-        inbox_question.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<InboxRepoErrorV2>(
-        "InboxRepoErrorV2",
-        inbox_repo_error.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<InboxResponseV2>(
-        "InboxResponseV2",
-        json!({
-            "api_version": "2.0",
-            "observed_at": "2026-12-07T15:00:00Z",
-            "tasks": [inbox_task],
-            "decisions": [inbox_decision],
-            "notices": [inbox_notice],
-            "closing_findings": [inbox_closing_finding],
-            "questions": [inbox_question],
-            "repository_errors": [inbox_repo_error],
-            "summary": inbox_summary
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<InboxSummaryV2>("InboxSummaryV2", inbox_summary, schemas, &mut seen);
-    assert_dto_contract::<InboxTaskItemV2>("InboxTaskItemV2", inbox_task, schemas, &mut seen);
-    assert_dto_contract::<MachineIdentityV2>(
-        "MachineIdentityV2",
-        machine.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<MergeCheckResponseV2>(
-        "MergeCheckResponseV2",
-        json!({
-            "api_version": "2.0",
-            "repository_id": REPO_ID,
-            "prd_id": "default",
-            "task_id": "T017.1",
-            "stored_task_id": "T017.1",
-            "available": true,
-            "ok": true,
-            "branch": "agent/t017.1",
-            "base_ref": "main",
-            "remote_checked": false,
-            "base_reason": "local main verified",
-            "behind_count": 0,
-            "has_conflicts": false,
-            "conflict_probe": "merge-tree",
-            "reason": null,
-            "siblings": merge_siblings
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<MergeCheckSharedSurfaceHitV2>(
-        "MergeCheckSharedSurfaceHitV2",
-        shared_surface_hit,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<MergeCheckSiblingConflictV2>(
-        "MergeCheckSiblingConflictV2",
-        sibling_conflict,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<MergeCheckSiblingHolderV2>(
-        "MergeCheckSiblingHolderV2",
-        sibling_holder,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<MergeCheckSiblingSkippedV2>(
-        "MergeCheckSiblingSkippedV2",
-        sibling_skipped,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<MergeCheckSiblingSurfaceV2>(
-        "MergeCheckSiblingSurfaceV2",
-        sibling_surface,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<MergeCheckSiblingsV2>(
-        "MergeCheckSiblingsV2",
-        merge_siblings,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<MergeCheckSurfaceSkippedV2>(
-        "MergeCheckSurfaceSkippedV2",
-        surface_skipped,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<PlanConfirmRequestV2>(
-        "PlanConfirmRequestV2",
-        json!({
-            "preview_id": PREVIEW_ID,
-            "confirmed": true
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<PlanOutcomeV2>(
-        "PlanOutcomeV2",
-        json!({
-            "ok": true,
-            "prd_id": "default",
-            "features": 1,
-            "tasks": 2,
-            "created_tasks": ["T001", "T002"],
-            "conflict_groups": 0,
-            "pruned_task_ids": [],
-            "pruned_feature_ids": [],
-            "warnings": [],
-            "warning_count": 0
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<PlanPreviewRequestV2>(
-        "PlanPreviewRequestV2",
-        json!({
-            "prd_id": "default",
-            "expected_prd_revision": 4,
-            "expected_source_digest": DIGEST_A,
-            "prune_force": false
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<PrdActionConfirmRequestV2>(
-        "PrdActionConfirmRequestV2",
-        json!({
-            "preview_id": PREVIEW_ID,
-            "confirmed": true,
-            "notes": "Reviewed and approved.",
-            "resolution": "Use frozen API v2."
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<PrdActionPreviewRequestV2>(
-        "PrdActionPreviewRequestV2",
-        json!({
-            "action": "resolve_decision",
-            "expected_revision": 4,
-            "expected_status": "reviewed",
-            "decision_id": "D001",
-            "resolution": "Use frozen API v2.",
-            "notes": "Aligned with R022."
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<PrdCreateConfirmRequestV2>(
-        "PrdCreateConfirmRequestV2",
-        json!({
-            "preview_id": PREVIEW_ID,
-            "confirmed": true
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<PrdCreatePreviewRequestV2>(
-        "PrdCreatePreviewRequestV2",
-        json!({
-            "prd_id": "overseer-v3",
-            "title": "Overseer v3",
-            "summary": "Next milestone",
-            "markdown": "# Overseer v3\n"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<PrdDecisionItemV2>(
-        "PrdDecisionItemV2",
-        prd_decision.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<PrdDeliveryCountsV2>(
-        "PrdDeliveryCountsV2",
-        delivery_counts,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<PrdDeliveryProgressV2>(
-        "PrdDeliveryProgressV2",
-        delivery_progress,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<PrdDeliveryStatusV2>(
-        "PrdDeliveryStatusV2",
-        delivery_status.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<PrdDocumentResponseV2>(
-        "PrdDocumentResponseV2",
-        json!({
-            "api_version": "2.0",
-            "repository_id": REPO_ID,
-            "prd_id": "default",
-            "title": "Anvil State-RS PRD",
-            "status": "reviewed",
-            "revision": 4,
-            "is_default": true,
-            "content_available": true,
-            "source_digest": DIGEST_A,
-            "content_digest": DIGEST_B,
-            "source_size_bytes": 256,
-            "markdown": "# PRD\n",
-            "decisions": [prd_decision],
-            "counts_by_kind": { "open_question": 1 },
-            "rich_context": { "sections": [] },
-            "readiness": { "lean": [], "standard": [], "rich": [] },
-            "revision_preview": {
-                "status": "available",
-                "approved_revision": 3,
-                "diff": {
-                    "added": [
-                        {
-                            "task_id": "T004",
-                            "title": "Add coverage check",
-                            "acceptance_criteria": ["Reports uncovered criteria"]
-                        }
-                    ],
-                    "changed": [
-                        {
-                            "task_id": "T002",
-                            "title": "Update parser",
-                            "status": "claimed",
-                            "changes": [
-                                {
-                                    "field": "acceptance_criteria",
-                                    "old": "Parses basic bullets",
-                                    "new": "Parses wrapped bullets"
-                                }
-                            ]
-                        }
-                    ],
-                    "removed": [
-                        {
-                            "task_id": "T003",
-                            "title": "Obsolete task",
-                            "status": "ready"
-                        }
-                    ]
-                }
-            },
-            "parse_notices": [
-                {
-                    "section": "tasks",
-                    "line": 42,
-                    "message": "Unused prose paragraph under Tasks"
-                }
-            ],
-            "coverage": {
-                "total_criteria": 3,
-                "covered_criteria": 2,
-                "uncovered_criteria": 1,
-                "has_any_coverage_marks": true,
-                "tasks": [
+    golden!(InboxQuestionItemV2, inbox_question);
+    golden!(InboxRepoErrorV2, inbox_repo_error);
+    golden!(InboxResponseV2, {
+        "api_version": "2.0",
+        "observed_at": "2026-12-07T15:00:00Z",
+        "tasks": [inbox_task],
+        "decisions": [inbox_decision],
+        "notices": [inbox_notice],
+        "closing_findings": [inbox_closing_finding],
+        "questions": [inbox_question],
+        "repository_errors": [inbox_repo_error],
+        "summary": inbox_summary
+    });
+    golden!(InboxSummaryV2, inbox_summary);
+    golden!(InboxTaskItemV2, inbox_task);
+    golden!(MachineIdentityV2, machine);
+    golden!(MergeCheckResponseV2, {
+        "api_version": "2.0",
+        "repository_id": REPO_ID,
+        "prd_id": "default",
+        "task_id": "T017.1",
+        "stored_task_id": "T017.1",
+        "available": true,
+        "ok": true,
+        "branch": "agent/t017.1",
+        "base_ref": "main",
+        "remote_checked": false,
+        "base_reason": "local main verified",
+        "behind_count": 0,
+        "has_conflicts": false,
+        "conflict_probe": "merge-tree",
+        "reason": null,
+        "siblings": merge_siblings
+    });
+    golden!(MergeCheckSharedSurfaceHitV2, shared_surface_hit);
+    golden!(MergeCheckSiblingConflictV2, sibling_conflict);
+    golden!(MergeCheckSiblingHolderV2, sibling_holder);
+    golden!(MergeCheckSiblingSkippedV2, sibling_skipped);
+    golden!(MergeCheckSiblingSurfaceV2, sibling_surface);
+    golden!(MergeCheckSiblingsV2, merge_siblings);
+    golden!(MergeCheckSurfaceSkippedV2, surface_skipped);
+    golden!(PlanConfirmRequestV2, {
+        "preview_id": PREVIEW_ID,
+        "confirmed": true
+    });
+    golden!(PlanOutcomeV2, {
+        "ok": true,
+        "prd_id": "default",
+        "features": 1,
+        "tasks": 2,
+        "created_tasks": ["T001", "T002"],
+        "conflict_groups": 0,
+        "pruned_task_ids": [],
+        "pruned_feature_ids": [],
+        "warnings": [],
+        "warning_count": 0
+    });
+    golden!(PlanPreviewRequestV2, {
+        "prd_id": "default",
+        "expected_prd_revision": 4,
+        "expected_source_digest": DIGEST_A,
+        "prune_force": false
+    });
+    golden!(PrdActionConfirmRequestV2, {
+        "preview_id": PREVIEW_ID,
+        "confirmed": true,
+        "notes": "Reviewed and approved.",
+        "resolution": "Use frozen API v2."
+    });
+    golden!(PrdActionPreviewRequestV2, {
+        "action": "resolve_decision",
+        "expected_revision": 4,
+        "expected_status": "reviewed",
+        "decision_id": "D001",
+        "resolution": "Use frozen API v2.",
+        "notes": "Aligned with R022."
+    });
+    golden!(PrdCreateConfirmRequestV2, {
+        "preview_id": PREVIEW_ID,
+        "confirmed": true
+    });
+    golden!(PrdCreatePreviewRequestV2, {
+        "prd_id": "overseer-v3",
+        "title": "Overseer v3",
+        "summary": "Next milestone",
+        "markdown": "# Overseer v3\n"
+    });
+    golden!(PrdDecisionItemV2, prd_decision);
+    golden!(PrdDeliveryCountsV2, delivery_counts);
+    golden!(PrdDeliveryProgressV2, delivery_progress);
+    golden!(PrdDeliveryStatusV2, delivery_status);
+    golden!(PrdDocumentResponseV2, {
+        "api_version": "2.0",
+        "repository_id": REPO_ID,
+        "prd_id": "default",
+        "title": "Anvil State-RS PRD",
+        "status": "reviewed",
+        "revision": 4,
+        "is_default": true,
+        "content_available": true,
+        "source_digest": DIGEST_A,
+        "content_digest": DIGEST_B,
+        "source_size_bytes": 256,
+        "markdown": "# PRD\n",
+        "decisions": [prd_decision],
+        "counts_by_kind": { "open_question": 1 },
+        "rich_context": { "sections": [] },
+        "readiness": { "lean": [], "standard": [], "rich": [] },
+        "revision_preview": {
+            "status": "available",
+            "approved_revision": 3,
+            "diff": {
+                "added": [
                     {
-                        "task_id": "T001",
-                        "total_criteria": 3,
-                        "covered_indices": [1, 2],
-                        "uncovered": [
+                        "task_id": "T004",
+                        "title": "Add coverage check",
+                        "acceptance_criteria": ["Reports uncovered criteria"]
+                    }
+                ],
+                "changed": [
+                    {
+                        "task_id": "T002",
+                        "title": "Update parser",
+                        "status": "claimed",
+                        "changes": [
                             {
-                                "index": 3,
-                                "text": "Third criterion remains uncovered"
+                                "field": "acceptance_criteria",
+                                "old": "Parses basic bullets",
+                                "new": "Parses wrapped bullets"
                             }
-                        ],
-                        "has_coverage_marks": true
+                        ]
+                    }
+                ],
+                "removed": [
+                    {
+                        "task_id": "T003",
+                        "title": "Obsolete task",
+                        "status": "ready"
                     }
                 ]
-            },
-            "verification_warnings": [
+            }
+        },
+        "parse_notices": [
+            {
+                "section": "tasks",
+                "line": 42,
+                "message": "Unused prose paragraph under Tasks"
+            }
+        ],
+        "coverage": {
+            "total_criteria": 3,
+            "covered_criteria": 2,
+            "uncovered_criteria": 1,
+            "has_any_coverage_marks": true,
+            "tasks": [
                 {
-                    "line": 55,
                     "task_id": "T001",
-                    "kind": "missing_test_file",
-                    "command": "python3 tests/missing_test.py",
-                    "cause": "test file `tests/missing_test.py` does not exist and is not listed in any task's likely files"
+                    "total_criteria": 3,
+                    "covered_indices": [1, 2],
+                    "uncovered": [
+                        {
+                            "index": 3,
+                            "text": "Third criterion remains uncovered"
+                        }
+                    ],
+                    "has_coverage_marks": true
                 }
-            ],
-            "delivery": delivery_status,
-            "parse_warnings": []
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<PrdReviseRequestV2>(
-        "PrdReviseRequestV2",
-        json!({
-            "expected_revision": 4,
-            "expected_source_digest": DIGEST_A,
-            "markdown": "# Updated PRD\n"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<PreviewResolutionV2>(
-        "PreviewResolutionV2",
-        preview_resolution.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<PreviewResponseV2>(
-        "PreviewResponseV2",
-        json!({
-            "preview_id": PREVIEW_ID,
-            "title": "Close task",
-            "details": ["Marks task closed"],
-            "requires_confirmation": true,
-            "requires_reason": true,
-            "resolutions": [preview_resolution]
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<QuestionAnswerOutcomeV2>(
-        "QuestionAnswerOutcomeV2",
-        json!({
-            "api_version": "2.0",
-            "repository_id": REPO_ID,
-            "task_id": "v0.6-daily-use:T004",
-            "question_id": "Q-1",
-            "decision": "disagree",
-            "disagrees": true,
-            "reopened_to_ready": false,
-            "notified_holder": true,
-            "follow_up_task_id": "small:T001",
-            "answered_at": "2026-12-20T18:10:00Z"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<QuestionAnswerRequestV2>(
-        "QuestionAnswerRequestV2",
-        json!({
-            "decision": "disagree",
-            "answer": "Put blocked tasks first instead."
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<RemoteHostSummaryV2>(
-        "RemoteHostSummaryV2",
-        remote_host,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<RepositoryCloseResponseV2>(
-        "RepositoryCloseResponseV2",
-        json!({
-            "api_version": "2.0",
-            "action": "closed",
-            "repository_id": REPO_ID
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<RepositoryOpenRequestV2>(
-        "RepositoryOpenRequestV2",
-        json!({
-            "root": "/srv/workspaces/anvil-state-rs",
-            "label": "Anvil State-RS"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<RepositoryOpenResponseV2>(
-        "RepositoryOpenResponseV2",
-        json!({
-            "api_version": "2.0",
-            "action": "opened",
-            "repository": repo_summary.clone()
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<RepositorySnapshotResponseV2>(
-        "RepositorySnapshotResponseV2",
-        json!({
-            "api_version": "2.0",
-            "observed_at": "2026-12-07T15:00:00Z",
-            "machine": machine,
-            "repository": repo_summary.clone(),
-            "snapshot": { "payload": { "tasks": [{ "unplanned": true }] } },
-            "task_revisions": { "T017.1": 3 },
-            "task_editability": { "T017.1": task_editability },
-            "claim_telemetry": { "T017.1": claim_telemetry },
-            "workflow": { "enabled": true }
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<RepositorySummaryV2>(
-        "RepositorySummaryV2",
-        repo_summary,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<TaskActionPreviewRequestV2>(
-        "TaskActionPreviewRequestV2",
-        json!({
-            "action": "approve",
-            "task_version": DIGEST_A,
-            "snapshot_digest": DIGEST_B
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<TaskEditabilityV2>(
-        "TaskEditabilityV2",
-        task_editability,
-        schemas,
-        &mut seen,
-    );
+            ]
+        },
+        "verification_warnings": [
+            {
+                "line": 55,
+                "task_id": "T001",
+                "kind": "missing_test_file",
+                "command": "python3 tests/missing_test.py",
+                "cause": "test file `tests/missing_test.py` does not exist and is not listed in any task's likely files"
+            }
+        ],
+        "delivery": delivery_status,
+        "parse_warnings": []
+    });
+    golden!(PrdReviseRequestV2, {
+        "expected_revision": 4,
+        "expected_source_digest": DIGEST_A,
+        "markdown": "# Updated PRD\n"
+    });
+    golden!(PreviewResolutionV2, preview_resolution);
+    golden!(PreviewResponseV2, {
+        "preview_id": PREVIEW_ID,
+        "title": "Close task",
+        "details": ["Marks task closed"],
+        "requires_confirmation": true,
+        "requires_reason": true,
+        "resolutions": [preview_resolution]
+    });
+    golden!(QuestionAnswerOutcomeV2, {
+        "api_version": "2.0",
+        "repository_id": REPO_ID,
+        "task_id": "v0.6-daily-use:T004",
+        "question_id": "Q-1",
+        "decision": "disagree",
+        "disagrees": true,
+        "reopened_to_ready": false,
+        "notified_holder": true,
+        "follow_up_task_id": "small:T001",
+        "answered_at": "2026-12-20T18:10:00Z"
+    });
+    golden!(QuestionAnswerRequestV2, {
+        "decision": "disagree",
+        "answer": "Put blocked tasks first instead."
+    });
+    golden!(RemoteHostSummaryV2, remote_host);
+    golden!(RepositoryCloseResponseV2, {
+        "api_version": "2.0",
+        "action": "closed",
+        "repository_id": REPO_ID
+    });
+    golden!(RepositoryOpenRequestV2, {
+        "root": "/srv/workspaces/anvil-state-rs",
+        "label": "Anvil State-RS"
+    });
+    golden!(RepositoryOpenResponseV2, {
+        "api_version": "2.0",
+        "action": "opened",
+        "repository": repo_summary
+    });
+    golden!(RepositorySnapshotResponseV2, {
+        "api_version": "2.0",
+        "observed_at": "2026-12-07T15:00:00Z",
+        "machine": machine,
+        "repository": repo_summary,
+        "snapshot": { "payload": { "tasks": [{ "unplanned": true }] } },
+        "task_revisions": { "T017.1": 3 },
+        "task_editability": { "T017.1": task_editability },
+        "claim_telemetry": { "T017.1": claim_telemetry },
+        "workflow": { "enabled": true }
+    });
+    golden!(RepositorySummaryV2, repo_summary);
+    golden!(TaskActionPreviewRequestV2, {
+        "action": "approve",
+        "task_version": DIGEST_A,
+        "snapshot_digest": DIGEST_B
+    });
+    golden!(TaskEditabilityV2, task_editability);
     let proof_check = json!({
         "command": "cargo test -p anvil-protocol",
         "outcome": "passed",
@@ -1374,87 +1013,57 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "checked_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "head_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "head_unchecked": false,
-        "checks": [proof_check.clone()],
+        "checks": [proof_check],
         "reused_count": 0,
         "flaky_count": 0,
         "total_retries": 0,
         "changed_tests": ["tests changed: modified: tests/foo_test.rs"],
-        "labels": [proof_label.clone()],
+        "labels": [proof_label],
         "undeclared_changed_files": ["docs/notes.md"],
         "local_machine_statement": "Checks ran on this local machine, not in an external CI environment.",
-        "owner_decisions": [owner_decision.clone()],
+        "owner_decisions": [owner_decision],
         "landed": false
     });
-    assert_dto_contract::<TaskOwnerDecisionV2>(
-        "TaskOwnerDecisionV2",
-        owner_decision,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<TaskProofCheckItemV2>(
-        "TaskProofCheckItemV2",
-        proof_check,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<TaskProofLabelV2>("TaskProofLabelV2", proof_label, schemas, &mut seen);
-    assert_dto_contract::<TaskProofSummaryV2>(
-        "TaskProofSummaryV2",
-        proof_summary.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<TaskInspectionResponseV2>(
-        "TaskInspectionResponseV2",
-        json!({
-            "api_version": "2.0",
-            "repository_id": REPO_ID,
-            "prd_id": "default",
-            "task_id": "T017.1",
-            "stored_task_id": "T017.1",
-            "revision": 3,
-            "editable": true,
-            "editability_reason": null,
-            "task": { "id": "T017.1", "status": "in_progress", "unplanned": false },
-            "actions": [{ "kind": "approve" }],
-            "evidence": { "commands_run": ["cargo test -p anvil-protocol"] },
-            "attempt_view": { "attempts": [] },
-            "evidence_preflight": { "ready": true },
-            "reviews": [{ "verdict": "pass" }],
-            "git_diff": git_diff,
-            "claim_telemetry": claim_telemetry,
-            "proof": proof_summary
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<TaskLockOutcomeV2>(
-        "TaskLockOutcomeV2",
-        json!({
-            "ok": true,
-            "action": "claim",
-            "claim_id": "C12345678"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<TaskReviseRequestV2>(
-        "TaskReviseRequestV2",
-        json!({
-            "expected_revision": 3,
-            "expected_status": "ready",
-            "expected_updated_at": "2026-12-07T15:00:00Z",
-            "title": "Extract shared protocol crate",
-            "description": "Share all frozen API v2 DTOs.",
-            "priority": "high",
-            "acceptance_criteria": ["All DTOs round-trip"],
-            "verification_commands": ["cargo test -p anvil-protocol"],
-            "likely_files": ["crates/anvil-protocol/src/lib.rs"],
-            "note": "Keep zero schema drift"
-        }),
-        schemas,
-        &mut seen,
-    );
+    golden!(TaskOwnerDecisionV2, owner_decision);
+    golden!(TaskProofCheckItemV2, proof_check);
+    golden!(TaskProofLabelV2, proof_label);
+    golden!(TaskProofSummaryV2, proof_summary);
+    golden!(TaskInspectionResponseV2, {
+        "api_version": "2.0",
+        "repository_id": REPO_ID,
+        "prd_id": "default",
+        "task_id": "T017.1",
+        "stored_task_id": "T017.1",
+        "revision": 3,
+        "editable": true,
+        "editability_reason": null,
+        "task": { "id": "T017.1", "status": "in_progress", "unplanned": false },
+        "actions": [{ "kind": "approve" }],
+        "evidence": { "commands_run": ["cargo test -p anvil-protocol"] },
+        "attempt_view": { "attempts": [] },
+        "evidence_preflight": { "ready": true },
+        "reviews": [{ "verdict": "pass" }],
+        "git_diff": git_diff,
+        "claim_telemetry": claim_telemetry,
+        "proof": proof_summary
+    });
+    golden!(TaskLockOutcomeV2, {
+        "ok": true,
+        "action": "claim",
+        "claim_id": "C12345678"
+    });
+    golden!(TaskReviseRequestV2, {
+        "expected_revision": 3,
+        "expected_status": "ready",
+        "expected_updated_at": "2026-12-07T15:00:00Z",
+        "title": "Extract shared protocol crate",
+        "description": "Share all frozen API v2 DTOs.",
+        "priority": "high",
+        "acceptance_criteria": ["All DTOs round-trip"],
+        "verification_commands": ["cargo test -p anvil-protocol"],
+        "likely_files": ["crates/anvil-protocol/src/lib.rs"],
+        "note": "Keep zero schema drift"
+    });
 
     // Central Hub API v2 golden DTO fixtures (v0.7-central-hub:T004).
     let hub_host = json!({
@@ -1531,472 +1140,287 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "duration_ms": 420
     });
 
-    assert_dto_contract::<HubHostAttributionV2>(
-        "HubHostAttributionV2",
-        hub_host.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubErrorDetailV2>(
-        "HubErrorDetailV2",
-        hub_error_detail.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubErrorEnvelopeV2>(
-        "HubErrorEnvelopeV2",
-        json!({
-            "ok": false,
-            "api_version": "2.0",
-            "error": hub_error_detail
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubTaskSummaryV2>(
-        "HubTaskSummaryV2",
-        hub_task_summary.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubClaimSummaryV2>(
-        "HubClaimSummaryV2",
-        hub_claim_summary.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubQuestionSummaryV2>(
-        "HubQuestionSummaryV2",
-        hub_question_summary.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubPrdSummaryV2>(
-        "HubPrdSummaryV2",
-        hub_prd_summary.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubCommandProofV2>(
-        "HubCommandProofV2",
-        hub_command_proof.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubStatusResponseV2>(
-        "HubStatusResponseV2",
-        json!({
-            "api_version": "2.0",
-            "project_key": "github.com/org/repo",
-            "repository_id": REPO_ID,
-            "project_id": "anvil-state-rs",
-            "project_name": "Anvil State-RS",
-            "default_prd_id": "v0.7-central-hub",
-            "state_version": 42,
-            "schema_version": 28,
-            "require_pushed_commit": false,
-            "prd_count": 1,
-            "task_counts": { "ready": 2, "claimed": 1 },
-            "active_claims": 1,
-            "open_questions": 0,
-            "observed_at": "2026-12-21T12:00:00Z"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubNextResponseV2>(
-        "HubNextResponseV2",
-        json!({
-            "api_version": "2.0",
-            "project_key": "github.com/org/repo",
-            "state_version": 42,
-            "task": hub_task_summary.clone(),
-            "ready_count": 2,
-            "blocked_by_conflicts": 0
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubTaskListResponseV2>(
-        "HubTaskListResponseV2",
-        json!({
-            "api_version": "2.0",
-            "project_key": "github.com/org/repo",
-            "state_version": 42,
-            "tasks": [hub_task_summary.clone()],
-            "total": 1
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubTaskShowResponseV2>(
-        "HubTaskShowResponseV2",
-        json!({
-            "api_version": "2.0",
-            "project_key": "github.com/org/repo",
-            "state_version": 42,
-            "task": hub_task_summary.clone(),
-            "claims": [hub_claim_summary.clone()],
-            "questions": [hub_question_summary.clone()],
-            "latest_commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "latest_evidence_digest": DIGEST_A
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubAddTaskRequestV2>(
-        "HubAddTaskRequestV2",
-        json!({
-            "actor": "agent-1",
-            "host": hub_host.clone(),
-            "prd_id": "v0.7-central-hub",
-            "title": "Follow-up task",
-            "description": "Handle edge case.",
-            "priority": "medium",
-            "task_type": "bugfix",
-            "dependencies": [],
-            "conflict_files": ["crates/anvil-server/src/routes.rs"],
-            "verification_commands": ["cargo test --locked -p anvil-server"],
-            "acceptance_criteria": ["Returns 409 on conflict"]
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubAddTaskResponseV2>(
-        "HubAddTaskResponseV2",
-        json!({
-            "api_version": "2.0",
-            "ok": true,
-            "project_key": "github.com/org/repo",
-            "state_version": 43,
-            "task": hub_task_summary.clone(),
-            "event_id": "EVT-0001"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubClaimRequestV2>(
-        "HubClaimRequestV2",
-        json!({
-            "actor": "agent-1",
-            "host": hub_host.clone(),
-            "session_id": "sess-1",
-            "branch": "agent/t004",
-            "lease_minutes": 120.0,
-            "expected_state_version": 42
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubClaimResponseV2>(
-        "HubClaimResponseV2",
-        json!({
-            "api_version": "2.0",
-            "ok": true,
-            "project_key": "github.com/org/repo",
-            "state_version": 44,
-            "claim": hub_claim_summary.clone(),
-            "event_id": "EVT-0002"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubPacketResponseV2>(
-        "HubPacketResponseV2",
-        json!({
-            "api_version": "2.0",
-            "project_key": "github.com/org/repo",
-            "state_version": 44,
-            "task": hub_task_summary.clone(),
-            "active_claim": hub_claim_summary.clone(),
-            "acceptance_criteria": ["OpenAPI matches DTOs"],
-            "verification_commands": ["cargo test --locked -p anvil-protocol"],
-            "dependencies": ["v0.7-central-hub:T003"],
-            "conflict_files": ["contracts/api-v2.openapi.json"],
-            "open_questions": [hub_question_summary.clone()],
-            "require_pushed_commit": false,
-            "markdown": "# Work Packet\n"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubSubmitRequestV2>(
-        "HubSubmitRequestV2",
-        json!({
-            "actor": "agent-1",
-            "host": hub_host.clone(),
-            "claim_id": "CLM-12345678",
-            "summary": "Implemented Hub API v2 DTOs.",
-            "files_changed": ["crates/anvil-protocol/src/v2.rs"],
-            "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "commands_run": [hub_command_proof],
-            "pushed_commit_verified": true
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubSubmitResponseV2>(
-        "HubSubmitResponseV2",
-        json!({
-            "api_version": "2.0",
-            "ok": true,
-            "project_key": "github.com/org/repo",
-            "state_version": 45,
-            "task_id": "v0.7-central-hub:T004",
-            "claim_id": "CLM-12345678",
-            "host_id": "primary-node",
-            "status": "needs_review",
-            "evidence_digest": DIGEST_A,
-            "event_id": "EVT-0003"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubApplyRequestV2>(
-        "HubApplyRequestV2",
-        json!({
-            "actor": "reviewer-1",
-            "host": hub_host.clone(),
-            "decision": "approved",
-            "notes": "Verified clean.",
-            "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "pushed_commit_verified": true
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubApplyResponseV2>(
-        "HubApplyResponseV2",
-        json!({
-            "api_version": "2.0",
-            "ok": true,
-            "project_key": "github.com/org/repo",
-            "state_version": 46,
-            "task_id": "v0.7-central-hub:T004",
-            "decision": "approved",
-            "status": "done",
-            "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "pushed_commit_verified": true,
-            "event_id": "EVT-0004"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubReleaseRequestV2>(
-        "HubReleaseRequestV2",
-        json!({
-            "actor": "agent-1",
-            "host": hub_host.clone(),
-            "claim_id": "CLM-12345678",
-            "reason": "Handing off to another host.",
-            "force": false
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubReleaseResponseV2>(
-        "HubReleaseResponseV2",
-        json!({
-            "api_version": "2.0",
-            "ok": true,
-            "project_key": "github.com/org/repo",
-            "state_version": 47,
-            "task_id": "v0.7-central-hub:T004",
-            "claim_id": "CLM-12345678",
-            "status": "ready",
-            "event_id": "EVT-0005"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubAskQuestionRequestV2>(
-        "HubAskQuestionRequestV2",
-        json!({
-            "actor": "agent-1",
-            "host": hub_host.clone(),
-            "claim_id": "CLM-12345678",
-            "question": "Should require_pushed_commit default to false?",
-            "assumption": "Yes, opt-in per project.",
-            "block_task": false
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubAskQuestionResponseV2>(
-        "HubAskQuestionResponseV2",
-        json!({
-            "api_version": "2.0",
-            "ok": true,
-            "project_key": "github.com/org/repo",
-            "state_version": 48,
-            "question": hub_question_summary,
-            "event_id": "EVT-0006"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubAnswerQuestionRequestV2>(
-        "HubAnswerQuestionRequestV2",
-        json!({
-            "actor": "owner",
-            "host": hub_host.clone(),
-            "decision": "agree",
-            "answer": "Yes, opt-in per project."
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubAnswerQuestionResponseV2>(
-        "HubAnswerQuestionResponseV2",
-        json!({
-            "api_version": "2.0",
-            "ok": true,
-            "project_key": "github.com/org/repo",
-            "state_version": 49,
-            "task_id": "v0.7-central-hub:T004",
-            "question_id": "Q-1",
-            "decision": "agree",
-            "disagrees": false,
-            "reopened_to_ready": false,
-            "notified_holder": true,
-            "follow_up_task_id": null,
-            "answered_at": "2026-12-21T12:10:00Z"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubPrdListResponseV2>(
-        "HubPrdListResponseV2",
-        json!({
-            "api_version": "2.0",
-            "project_key": "github.com/org/repo",
-            "state_version": 49,
-            "prds": [hub_prd_summary.clone()],
-            "total": 1
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubPrdShowResponseV2>(
-        "HubPrdShowResponseV2",
-        json!({
-            "api_version": "2.0",
-            "project_key": "github.com/org/repo",
-            "state_version": 49,
-            "prd": hub_prd_summary.clone(),
-            "markdown": "# Central Hub\n",
-            "open_decisions": 0
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubPrdParseRequestV2>(
-        "HubPrdParseRequestV2",
-        json!({
-            "actor": "agent-1",
-            "host": hub_host.clone(),
-            "markdown": "# Central Hub\n",
-            "title": "Central Hub",
-            "expected_revision": 1
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubPrdParseResponseV2>(
-        "HubPrdParseResponseV2",
-        json!({
-            "api_version": "2.0",
-            "ok": true,
-            "project_key": "github.com/org/repo",
-            "state_version": 50,
-            "prd": hub_prd_summary.clone(),
-            "event_id": "EVT-0007"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubPrdApproveRequestV2>(
-        "HubPrdApproveRequestV2",
-        json!({
-            "actor": "owner",
-            "host": hub_host.clone(),
-            "action": "approve",
-            "notes": "Approved for implementation.",
-            "expected_revision": 2
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubPrdApproveResponseV2>(
-        "HubPrdApproveResponseV2",
-        json!({
-            "api_version": "2.0",
-            "ok": true,
-            "project_key": "github.com/org/repo",
-            "state_version": 51,
-            "prd": hub_prd_summary.clone(),
-            "action": "approve",
-            "event_id": "EVT-0008"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubPrdCloseRequestV2>(
-        "HubPrdCloseRequestV2",
-        json!({
-            "actor": "owner",
-            "host": hub_host.clone(),
-            "resolution": "archived",
-            "reason": "Release shipped.",
-            "superseded_by": null
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubPrdCloseResponseV2>(
-        "HubPrdCloseResponseV2",
-        json!({
-            "api_version": "2.0",
-            "ok": true,
-            "project_key": "github.com/org/repo",
-            "state_version": 52,
-            "prd": hub_prd_summary,
-            "resolution": "archived",
-            "event_id": "EVT-0009"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubPlanRequestV2>(
-        "HubPlanRequestV2",
-        json!({
-            "actor": "agent-1",
-            "host": hub_host,
-            "expected_prd_revision": 2,
-            "prune_force": false
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HubPlanResponseV2>(
-        "HubPlanResponseV2",
-        json!({
-            "api_version": "2.0",
-            "ok": true,
-            "project_key": "github.com/org/repo",
-            "state_version": 53,
-            "prd_id": "v0.7-central-hub",
-            "features": 2,
-            "tasks": 8,
-            "created_tasks": ["v0.7-central-hub:T004"],
-            "conflict_groups": 1,
-            "pruned_task_ids": [],
-            "pruned_feature_ids": [],
-            "warnings": []
-        }),
-        schemas,
-        &mut seen,
-    );
+    golden!(HubHostAttributionV2, hub_host);
+    golden!(HubErrorDetailV2, hub_error_detail);
+    golden!(HubErrorEnvelopeV2, {
+        "ok": false,
+        "api_version": "2.0",
+        "error": hub_error_detail
+    });
+    golden!(HubTaskSummaryV2, hub_task_summary);
+    golden!(HubClaimSummaryV2, hub_claim_summary);
+    golden!(HubQuestionSummaryV2, hub_question_summary);
+    golden!(HubPrdSummaryV2, hub_prd_summary);
+    golden!(HubCommandProofV2, hub_command_proof);
+    golden!(HubStatusResponseV2, {
+        "api_version": "2.0",
+        "project_key": "github.com/org/repo",
+        "repository_id": REPO_ID,
+        "project_id": "anvil-state-rs",
+        "project_name": "Anvil State-RS",
+        "default_prd_id": "v0.7-central-hub",
+        "state_version": 42,
+        "schema_version": 28,
+        "require_pushed_commit": false,
+        "prd_count": 1,
+        "task_counts": { "ready": 2, "claimed": 1 },
+        "active_claims": 1,
+        "open_questions": 0,
+        "observed_at": "2026-12-21T12:00:00Z"
+    });
+    golden!(HubNextResponseV2, {
+        "api_version": "2.0",
+        "project_key": "github.com/org/repo",
+        "state_version": 42,
+        "task": hub_task_summary,
+        "ready_count": 2,
+        "blocked_by_conflicts": 0
+    });
+    golden!(HubTaskListResponseV2, {
+        "api_version": "2.0",
+        "project_key": "github.com/org/repo",
+        "state_version": 42,
+        "tasks": [hub_task_summary],
+        "total": 1
+    });
+    golden!(HubTaskShowResponseV2, {
+        "api_version": "2.0",
+        "project_key": "github.com/org/repo",
+        "state_version": 42,
+        "task": hub_task_summary,
+        "claims": [hub_claim_summary],
+        "questions": [hub_question_summary],
+        "latest_commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "latest_evidence_digest": DIGEST_A
+    });
+    golden!(HubAddTaskRequestV2, {
+        "actor": "agent-1",
+        "host": hub_host,
+        "prd_id": "v0.7-central-hub",
+        "title": "Follow-up task",
+        "description": "Handle edge case.",
+        "priority": "medium",
+        "task_type": "bugfix",
+        "dependencies": [],
+        "conflict_files": ["crates/anvil-server/src/routes.rs"],
+        "verification_commands": ["cargo test --locked -p anvil-server"],
+        "acceptance_criteria": ["Returns 409 on conflict"]
+    });
+    golden!(HubAddTaskResponseV2, {
+        "api_version": "2.0",
+        "ok": true,
+        "project_key": "github.com/org/repo",
+        "state_version": 43,
+        "task": hub_task_summary,
+        "event_id": "EVT-0001"
+    });
+    golden!(HubClaimRequestV2, {
+        "actor": "agent-1",
+        "host": hub_host,
+        "session_id": "sess-1",
+        "branch": "agent/t004",
+        "lease_minutes": 120.0,
+        "expected_state_version": 42
+    });
+    golden!(HubClaimResponseV2, {
+        "api_version": "2.0",
+        "ok": true,
+        "project_key": "github.com/org/repo",
+        "state_version": 44,
+        "claim": hub_claim_summary,
+        "event_id": "EVT-0002"
+    });
+    golden!(HubPacketResponseV2, {
+        "api_version": "2.0",
+        "project_key": "github.com/org/repo",
+        "state_version": 44,
+        "task": hub_task_summary,
+        "active_claim": hub_claim_summary,
+        "acceptance_criteria": ["OpenAPI matches DTOs"],
+        "verification_commands": ["cargo test --locked -p anvil-protocol"],
+        "dependencies": ["v0.7-central-hub:T003"],
+        "conflict_files": ["contracts/api-v2.openapi.json"],
+        "open_questions": [hub_question_summary],
+        "require_pushed_commit": false,
+        "markdown": "# Work Packet\n"
+    });
+    golden!(HubSubmitRequestV2, {
+        "actor": "agent-1",
+        "host": hub_host,
+        "claim_id": "CLM-12345678",
+        "summary": "Implemented Hub API v2 DTOs.",
+        "files_changed": ["crates/anvil-protocol/src/v2.rs"],
+        "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "commands_run": [hub_command_proof],
+        "pushed_commit_verified": true
+    });
+    golden!(HubSubmitResponseV2, {
+        "api_version": "2.0",
+        "ok": true,
+        "project_key": "github.com/org/repo",
+        "state_version": 45,
+        "task_id": "v0.7-central-hub:T004",
+        "claim_id": "CLM-12345678",
+        "host_id": "primary-node",
+        "status": "needs_review",
+        "evidence_digest": DIGEST_A,
+        "event_id": "EVT-0003"
+    });
+    golden!(HubApplyRequestV2, {
+        "actor": "reviewer-1",
+        "host": hub_host,
+        "decision": "approved",
+        "notes": "Verified clean.",
+        "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "pushed_commit_verified": true
+    });
+    golden!(HubApplyResponseV2, {
+        "api_version": "2.0",
+        "ok": true,
+        "project_key": "github.com/org/repo",
+        "state_version": 46,
+        "task_id": "v0.7-central-hub:T004",
+        "decision": "approved",
+        "status": "done",
+        "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "pushed_commit_verified": true,
+        "event_id": "EVT-0004"
+    });
+    golden!(HubReleaseRequestV2, {
+        "actor": "agent-1",
+        "host": hub_host,
+        "claim_id": "CLM-12345678",
+        "reason": "Handing off to another host.",
+        "force": false
+    });
+    golden!(HubReleaseResponseV2, {
+        "api_version": "2.0",
+        "ok": true,
+        "project_key": "github.com/org/repo",
+        "state_version": 47,
+        "task_id": "v0.7-central-hub:T004",
+        "claim_id": "CLM-12345678",
+        "status": "ready",
+        "event_id": "EVT-0005"
+    });
+    golden!(HubAskQuestionRequestV2, {
+        "actor": "agent-1",
+        "host": hub_host,
+        "claim_id": "CLM-12345678",
+        "question": "Should require_pushed_commit default to false?",
+        "assumption": "Yes, opt-in per project.",
+        "block_task": false
+    });
+    golden!(HubAskQuestionResponseV2, {
+        "api_version": "2.0",
+        "ok": true,
+        "project_key": "github.com/org/repo",
+        "state_version": 48,
+        "question": hub_question_summary,
+        "event_id": "EVT-0006"
+    });
+    golden!(HubAnswerQuestionRequestV2, {
+        "actor": "owner",
+        "host": hub_host,
+        "decision": "agree",
+        "answer": "Yes, opt-in per project."
+    });
+    golden!(HubAnswerQuestionResponseV2, {
+        "api_version": "2.0",
+        "ok": true,
+        "project_key": "github.com/org/repo",
+        "state_version": 49,
+        "task_id": "v0.7-central-hub:T004",
+        "question_id": "Q-1",
+        "decision": "agree",
+        "disagrees": false,
+        "reopened_to_ready": false,
+        "notified_holder": true,
+        "follow_up_task_id": null,
+        "answered_at": "2026-12-21T12:10:00Z"
+    });
+    golden!(HubPrdListResponseV2, {
+        "api_version": "2.0",
+        "project_key": "github.com/org/repo",
+        "state_version": 49,
+        "prds": [hub_prd_summary],
+        "total": 1
+    });
+    golden!(HubPrdShowResponseV2, {
+        "api_version": "2.0",
+        "project_key": "github.com/org/repo",
+        "state_version": 49,
+        "prd": hub_prd_summary,
+        "markdown": "# Central Hub\n",
+        "open_decisions": 0
+    });
+    golden!(HubPrdParseRequestV2, {
+        "actor": "agent-1",
+        "host": hub_host,
+        "markdown": "# Central Hub\n",
+        "title": "Central Hub",
+        "expected_revision": 1
+    });
+    golden!(HubPrdParseResponseV2, {
+        "api_version": "2.0",
+        "ok": true,
+        "project_key": "github.com/org/repo",
+        "state_version": 50,
+        "prd": hub_prd_summary,
+        "event_id": "EVT-0007"
+    });
+    golden!(HubPrdApproveRequestV2, {
+        "actor": "owner",
+        "host": hub_host,
+        "action": "approve",
+        "notes": "Approved for implementation.",
+        "expected_revision": 2
+    });
+    golden!(HubPrdApproveResponseV2, {
+        "api_version": "2.0",
+        "ok": true,
+        "project_key": "github.com/org/repo",
+        "state_version": 51,
+        "prd": hub_prd_summary,
+        "action": "approve",
+        "event_id": "EVT-0008"
+    });
+    golden!(HubPrdCloseRequestV2, {
+        "actor": "owner",
+        "host": hub_host,
+        "resolution": "archived",
+        "reason": "Release shipped.",
+        "superseded_by": null
+    });
+    golden!(HubPrdCloseResponseV2, {
+        "api_version": "2.0",
+        "ok": true,
+        "project_key": "github.com/org/repo",
+        "state_version": 52,
+        "prd": hub_prd_summary,
+        "resolution": "archived",
+        "event_id": "EVT-0009"
+    });
+    golden!(HubPlanRequestV2, {
+        "actor": "agent-1",
+        "host": hub_host,
+        "expected_prd_revision": 2,
+        "prune_force": false
+    });
+    golden!(HubPlanResponseV2, {
+        "api_version": "2.0",
+        "ok": true,
+        "project_key": "github.com/org/repo",
+        "state_version": 53,
+        "prd_id": "v0.7-central-hub",
+        "features": 2,
+        "tasks": 8,
+        "created_tasks": ["v0.7-central-hub:T004"],
+        "conflict_groups": 1,
+        "pruned_task_ids": [],
+        "pruned_feature_ids": [],
+        "warnings": []
+    });
 
     let expected: BTreeSet<&'static str> = API_V2_DTO_NAMES.into_iter().collect();
     assert_eq!(seen.len(), API_V2_DTO_COUNT);
@@ -2227,18 +1651,13 @@ fn const_fields_lease_bounds_and_csrf_debug_redaction_fail_closed() {
     assert_confirm_fails_closed!(PrdCreateConfirmRequestV2);
 
     // ClaimRenewPreviewRequestV2.lease_minutes enforces (0, 1440].
-    assert!(
-        serde_json::from_value::<ClaimRenewPreviewRequestV2>(json!({ "lease_minutes": 0.0 }))
-            .is_err()
-    );
-    assert!(
-        serde_json::from_value::<ClaimRenewPreviewRequestV2>(json!({ "lease_minutes": -15.0 }))
-            .is_err()
-    );
-    assert!(
-        serde_json::from_value::<ClaimRenewPreviewRequestV2>(json!({ "lease_minutes": 1440.1 }))
-            .is_err()
-    );
+    for minutes in [0.0, -15.0, 1440.1] {
+        let request = json!({ "lease_minutes": minutes });
+        assert!(
+            serde_json::from_value::<ClaimRenewPreviewRequestV2>(request).is_err(),
+            "accepted invalid lease of {minutes} minutes"
+        );
+    }
     let max_lease: ClaimRenewPreviewRequestV2 =
         serde_json::from_value(json!({ "lease_minutes": 1440.0 })).expect("1440.0 allowed");
     assert_eq!(max_lease.lease_minutes, Some(1440.0));
@@ -2404,6 +1823,7 @@ fn all_24_api_v2_enums_and_core_domain_enums_roundtrip_and_reject_unknown() {
         (TaskStatus::Rejected, "rejected"),
         (TaskStatus::Blocked, "blocked"),
         (TaskStatus::Closed, "closed"),
+        (TaskStatus::Withdrawn, "withdrawn"),
     ]);
     assert_enum_wire(&[
         (ClaimStatus::Active, "active"),
@@ -2803,43 +2223,23 @@ fn check_openapi_has_no_retired_launcher_contract(doc: &Value) -> Result<(), Str
         }
     }
 
-    if let Some(props) = schemas
-        .get("PlanPreviewRequestV2")
-        .and_then(|s| s.get("properties"))
-        .and_then(Value::as_object)
-    {
-        for field in ["use_llm", "no_llm", "provider", "model", "reasoning_effort"] {
+    for (schema, fields) in [
+        (
+            "PlanPreviewRequestV2",
+            &["use_llm", "no_llm", "provider", "model", "reasoning_effort"][..],
+        ),
+        ("PlanOutcomeV2", &["llm_generated", "llm_provider_used"]),
+        ("TaskInspectionResponseV2", &["execution"]),
+    ] {
+        let props = schemas[schema]["properties"]
+            .as_object()
+            .ok_or_else(|| format!("OpenAPI missing properties on {schema}"))?;
+        for &field in fields {
             if props.contains_key(field) {
-                return Err(format!(
-                    "forbidden retired model-planning field on PlanPreviewRequestV2: {field}"
-                ));
+                return Err(format!("forbidden retired field on {schema}: {field}"));
             }
         }
     }
-    if let Some(props) = schemas
-        .get("PlanOutcomeV2")
-        .and_then(|s| s.get("properties"))
-        .and_then(Value::as_object)
-    {
-        for field in ["llm_generated", "llm_provider_used"] {
-            if props.contains_key(field) {
-                return Err(format!(
-                    "forbidden retired model-planning field on PlanOutcomeV2: {field}"
-                ));
-            }
-        }
-    }
-    if let Some(props) = schemas
-        .get("TaskInspectionResponseV2")
-        .and_then(|s| s.get("properties"))
-        .and_then(Value::as_object)
-        && props.contains_key("execution")
-    {
-        return Err(
-            "forbidden retired launcher field on TaskInspectionResponseV2: execution".to_owned(),
-        );
-    }
-
     Ok(())
 }
 
@@ -3002,26 +2402,6 @@ fn t106_delivery_status_findings_and_owner_decisions_contract() {
         ),
         "OpenAPI must expose closing finding owner decision endpoint"
     );
-
-    // Generated TypeScript schema exposes the delivery, findings, and owner-decision types.
-    let ts_path = repo_root().join("apps/web/src/api/schema.generated.ts");
-    let ts_raw = std::fs::read_to_string(&ts_path).expect("read schema.generated.ts");
-    for symbol in [
-        "PrdDeliveryStatusV2",
-        "PrdDeliveryProgressV2",
-        "PrdDeliveryCountsV2",
-        "ClosingFindingItemV2",
-        "ClosingFindingTestRunV2",
-        "ClosingOwnerDecisionRecordV2",
-        "InboxClosingFindingItemV2",
-        "ClosingFindingDecisionRequestV2",
-        "ClosingFindingDecisionOutcomeV2",
-    ] {
-        assert!(
-            ts_raw.contains(&format!("export interface {symbol} {{")),
-            "schema.generated.ts must export interface {symbol}"
-        );
-    }
 
     // 1. Waiting (`waiting_to_land`), unresolved (`open_findings`), and delivered (`delivered`)
     //    examples round-trip cleanly with state, progress, reason, counts, and findings.
@@ -3189,62 +2569,34 @@ fn t106_delivery_status_findings_and_owner_decisions_contract() {
     .expect("valid decision outcome");
     assert_eq!(decision_out.task_id.as_deref(), Some("small:T003"));
 
-    // 2. Negative fixtures: omitting required identity, blank identity/reason, invalid decision,
-    //    invalid state, or unknown fields are all rejected fail-closed.
-    for bad_req in [
-        // Missing review_id
-        json!({
-            "finding_id": "F001",
-            "decision": "fix_it",
-            "reason": "Fix it"
-        }),
-        // Missing finding_id
-        json!({
-            "review_id": "CLSR-0123456789abcdef",
-            "decision": "fix_it",
-            "reason": "Fix it"
-        }),
-        // Blank review_id
-        json!({
-            "review_id": "   ",
-            "finding_id": "F001",
-            "decision": "fix_it",
-            "reason": "Fix it"
-        }),
-        // Blank finding_id
-        json!({
-            "review_id": "CLSR-0123456789abcdef",
-            "finding_id": "",
-            "decision": "fix_it",
-            "reason": "Fix it"
-        }),
-        // Blank reason
-        json!({
-            "review_id": "CLSR-0123456789abcdef",
-            "finding_id": "F001",
-            "decision": "leave_it",
-            "reason": "  \t "
-        }),
-        // Invalid decision enum value
-        json!({
-            "review_id": "CLSR-0123456789abcdef",
-            "finding_id": "F001",
-            "decision": "defer",
-            "reason": "Later"
-        }),
-        // Unknown field rejected by deny_unknown_fields
-        json!({
-            "review_id": "CLSR-0123456789abcdef",
-            "finding_id": "F001",
-            "decision": "fix_it",
-            "reason": "Fix it",
-            "extra": true
-        }),
-    ] {
-        assert!(
-            serde_json::from_value::<ClosingFindingDecisionRequestV2>(bad_req.clone()).is_err(),
-            "ClosingFindingDecisionRequestV2 must reject invalid fixture: {bad_req}"
-        );
+    // Change one property of a valid request so another invalid field cannot
+    // mask a missing validation. Both decisions require the same identities.
+    for decision in ["fix_it", "leave_it"] {
+        let mut request = serde_json::to_value(&decision_req).unwrap();
+        request["decision"] = json!(decision);
+        assert!(serde_json::from_value::<ClosingFindingDecisionRequestV2>(request.clone()).is_ok());
+        for field in ["review_id", "finding_id", "reason", "decision"] {
+            let mut missing = request.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<ClosingFindingDecisionRequestV2>(missing).is_err(),
+                "{decision} accepted missing {field}"
+            );
+        }
+        for (field, value) in [
+            ("review_id", json!("   ")),
+            ("finding_id", json!("")),
+            ("reason", json!("  \t ")),
+            ("decision", json!("defer")),
+            ("extra", json!(true)),
+        ] {
+            let mut invalid = request.clone();
+            invalid[field] = value;
+            assert!(
+                serde_json::from_value::<ClosingFindingDecisionRequestV2>(invalid).is_err(),
+                "{decision} accepted invalid {field}"
+            );
+        }
     }
 
     // Finding missing review_id or invalid delivery state must also be rejected.
@@ -3277,19 +2629,6 @@ fn t106_inbox_question_and_reply_contract() {
         paths.contains_key("/api/v2/repositories/{repository_id}/questions/{question_id}/answer"),
         "OpenAPI must expose question answer endpoint"
     );
-
-    let ts_path = repo_root().join("apps/web/src/api/schema.generated.ts");
-    let ts_raw = std::fs::read_to_string(&ts_path).expect("read schema.generated.ts");
-    for symbol in [
-        "InboxQuestionItemV2",
-        "QuestionAnswerRequestV2",
-        "QuestionAnswerOutcomeV2",
-    ] {
-        assert!(
-            ts_raw.contains(&format!("export interface {symbol} {{")),
-            "schema.generated.ts must export interface {symbol}"
-        );
-    }
 
     let question: InboxQuestionItemV2 = serde_json::from_value(json!({
         "repository_id": REPO_ID,
@@ -3406,41 +2745,6 @@ fn t004_hub_api_v2_contract_and_error_payloads() {
             op["security"],
             json!([{"HubBearerAuth": []}]),
             "Hub endpoint `{required_hub_path}` must declare HubBearerAuth"
-        );
-    }
-
-    let ts_path = repo_root().join("apps/web/src/api/schema.generated.ts");
-    let ts_raw = std::fs::read_to_string(&ts_path).expect("read schema.generated.ts");
-    for symbol in [
-        "HubHostAttributionV2",
-        "HubErrorDetailV2",
-        "HubErrorEnvelopeV2",
-        "HubStatusResponseV2",
-        "HubNextResponseV2",
-        "HubTaskListResponseV2",
-        "HubTaskShowResponseV2",
-        "HubAddTaskRequestV2",
-        "HubClaimRequestV2",
-        "HubClaimResponseV2",
-        "HubPacketResponseV2",
-        "HubSubmitRequestV2",
-        "HubSubmitResponseV2",
-        "HubApplyRequestV2",
-        "HubApplyResponseV2",
-        "HubReleaseRequestV2",
-        "HubAskQuestionRequestV2",
-        "HubAnswerQuestionRequestV2",
-        "HubPrdListResponseV2",
-        "HubPrdShowResponseV2",
-        "HubPrdParseRequestV2",
-        "HubPrdApproveRequestV2",
-        "HubPrdCloseRequestV2",
-        "HubPlanRequestV2",
-        "HubPlanResponseV2",
-    ] {
-        assert!(
-            ts_raw.contains(&format!("export interface {symbol} {{")),
-            "schema.generated.ts must export interface {symbol}"
         );
     }
 

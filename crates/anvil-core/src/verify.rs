@@ -4,7 +4,7 @@
 //! scrubbed child environments, hard wall-clock timeouts, and bounded output capture.
 
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Child;
@@ -146,13 +146,6 @@ const READER_DRAIN_GRACE: Duration = Duration::from_millis(250);
 const PGID_REAP_GRACE: Duration = Duration::from_millis(250);
 
 type BoundedOutput = (Vec<u8>, bool);
-type ReaderReceiver = mpsc::Receiver<std::io::Result<BoundedOutput>>;
-
-struct PipeReader {
-    rx: ReaderReceiver,
-    handle: thread::JoinHandle<()>,
-}
-
 /// Bounded command execution request passed to a [`CommandRunner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSpec {
@@ -238,144 +231,13 @@ impl LocalCommandRunner {
         for (key, value) in overrides {
             cmd.env(key, value);
         }
-        cmd.current_dir(&spec.cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-
-        let mut child = ManagedChild::spawn(cmd).map_err(|source| VerifyError::CommandIo {
-            command: redact_text(&spec.command),
-            source,
-        })?;
-        let pgid = child.id();
-
-        let max_bytes = spec.max_output_bytes.min(MAX_OUTPUT_BYTES);
-        let mut stdout_reader = child
-            .take_stdout()
-            .map(|reader| spawn_bounded_reader(reader, max_bytes));
-        let mut stderr_reader = child
-            .take_stderr()
-            .map(|reader| spawn_bounded_reader(reader, max_bytes));
-
-        let mut timed_out = false;
-        let mut poll_interval = INITIAL_POLL_INTERVAL;
-        let exit_status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        timed_out = true;
-                        terminate_process_tree(&mut child, pgid);
-                        break child.wait().ok();
-                    }
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    thread::sleep(remaining.min(poll_interval));
-                    poll_interval = poll_interval.saturating_mul(2).min(POLL_INTERVAL);
-                }
-                Err(source) => {
-                    terminate_process_tree(&mut child, pgid);
-                    #[allow(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort reap after kill while returning original try_wait IO error"
-                    )]
-                    let _ = child.wait();
-                    wait_for_process_group_exit(pgid);
-                    return Err(VerifyError::CommandIo {
-                        command: redact_text(&spec.command),
-                        source,
-                    });
-                }
+        cmd.current_dir(&spec.cwd);
+        run_bounded_since(cmd, start, deadline, spec.max_output_bytes).map_err(|error| {
+            let (CommandError::Spawn(source) | CommandError::Io(source)) = error;
+            VerifyError::CommandIo {
+                command: redact_text(&spec.command),
+                source,
             }
-        };
-
-        let mut stdout_out: Option<BoundedOutput> = None;
-        let mut stderr_out: Option<BoundedOutput> = None;
-
-        // Collect output streams within the remaining wall-clock deadline. If a background
-        // descendant still holds stdout/stderr open after the direct child exits, hitting
-        // `deadline` triggers process-group termination and marks `timed_out = true`.
-        if !timed_out {
-            if let Some(reader) = stdout_reader.take() {
-                match collect_reader_until(reader, deadline, &spec.command)? {
-                    ReaderWait::Done(out) => stdout_out = Some(out),
-                    ReaderWait::TimedOut(pending) => {
-                        stdout_reader = Some(pending);
-                        timed_out = true;
-                    }
-                }
-            }
-            if !timed_out && let Some(reader) = stderr_reader.take() {
-                match collect_reader_until(reader, deadline, &spec.command)? {
-                    ReaderWait::Done(out) => stderr_out = Some(out),
-                    ReaderWait::TimedOut(pending) => {
-                        stderr_reader = Some(pending);
-                        timed_out = true;
-                    }
-                }
-            }
-            if timed_out {
-                terminate_process_tree(&mut child, pgid);
-                #[cfg(windows)]
-                {
-                    #[allow(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort job-object reap after reader-timeout termination"
-                    )]
-                    let _ = child.wait();
-                }
-            }
-        }
-
-        // After timeout SIGKILL, drain readers within a short bounded grace window so
-        // captured output flushes cleanly while detached `setsid` survivors can never hang us.
-        if timed_out {
-            let drain_deadline = Instant::now()
-                .checked_add(READER_DRAIN_GRACE)
-                .unwrap_or_else(Instant::now);
-            if stdout_out.is_none()
-                && let Some(reader) = stdout_reader.take()
-            {
-                stdout_out = Some(drain_reader_after_kill(
-                    reader,
-                    drain_deadline,
-                    &spec.command,
-                )?);
-            }
-            if stderr_out.is_none()
-                && let Some(reader) = stderr_reader.take()
-            {
-                stderr_out = Some(drain_reader_after_kill(
-                    reader,
-                    drain_deadline,
-                    &spec.command,
-                )?);
-            }
-            wait_for_process_group_exit(pgid);
-        }
-
-        let (stdout, stdout_truncated) = stdout_out.unwrap_or_else(|| (Vec::new(), false));
-        let (stderr, stderr_truncated) = stderr_out.unwrap_or_else(|| (Vec::new(), false));
-
-        let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let exit_code = if timed_out {
-            -1
-        } else {
-            exit_status.and_then(|s| s.code()).unwrap_or(-1)
-        };
-
-        Ok(CommandExecution {
-            exit_code,
-            stdout,
-            stderr,
-            duration_ms,
-            timed_out,
-            truncated: stdout_truncated || stderr_truncated,
         })
     }
 }
@@ -386,107 +248,154 @@ impl CommandRunner for LocalCommandRunner {
     }
 }
 
-enum ReaderWait {
-    Done(BoundedOutput),
-    TimedOut(PipeReader),
+/// A command that failed to start is distinct from one interrupted during execution.
+#[derive(Debug, thiserror::Error)]
+pub enum CommandError {
+    /// No child was started.
+    #[error("failed to spawn command: {0}")]
+    Spawn(#[source] io::Error),
+    /// Waiting for the child or capturing its output failed.
+    #[error(transparent)]
+    Io(#[from] io::Error),
 }
 
-fn spawn_bounded_reader<R: Read + Send + 'static>(reader: R, max_bytes: usize) -> PipeReader {
-    let (tx, rx) = mpsc::sync_channel(1);
-    let handle = thread::spawn(move || {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "receiver may already be dropped after timeout drain grace window"
-        )]
-        let _ = tx.send(read_bounded(reader, max_bytes));
-    });
-    PipeReader { rx, handle }
-}
-
-fn collect_reader_until(
-    reader: PipeReader,
+/// Run a configured command in its own process tree with a shared deadline for the
+/// leader and both output streams. Callers own the arguments and environment policy.
+/// Stdin is closed and each captured stream is capped at [`MAX_OUTPUT_BYTES`].
+pub fn run_bounded_command(
+    command: Command,
     deadline: Instant,
-    command: &str,
-) -> Result<ReaderWait, VerifyError> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    match reader.rx.recv_timeout(remaining) {
-        Ok(Ok(out)) => {
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "reader thread already sent output; join only reaps thread handle"
-            )]
-            let _ = reader.handle.join();
-            Ok(ReaderWait::Done(out))
-        }
-        Ok(Err(source)) => {
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "reader thread already sent IO error; join only reaps thread handle"
-            )]
-            let _ = reader.handle.join();
-            Err(VerifyError::CommandIo {
-                command: redact_text(command),
-                source,
-            })
-        }
-        Err(mpsc::RecvTimeoutError::Timeout) => Ok(ReaderWait::TimedOut(reader)),
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "reader channel disconnected; returning reader_panic_error after reaping thread"
-            )]
-            let _ = reader.handle.join();
-            Err(reader_panic_error(command))
-        }
-    }
+    max_output_bytes: usize,
+) -> Result<CommandExecution, CommandError> {
+    run_bounded_since(command, Instant::now(), deadline, max_output_bytes)
 }
 
-fn drain_reader_after_kill(
-    reader: PipeReader,
-    drain_deadline: Instant,
-    command: &str,
-) -> Result<BoundedOutput, VerifyError> {
-    let remaining = drain_deadline.saturating_duration_since(Instant::now());
-    match reader.rx.recv_timeout(remaining) {
-        Ok(Ok(out)) => {
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "reader thread already sent drained output; join only reaps thread handle"
-            )]
-            let _ = reader.handle.join();
-            Ok(out)
-        }
-        Ok(Err(source)) => {
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "reader thread already sent IO error; join only reaps thread handle"
-            )]
-            let _ = reader.handle.join();
-            Err(VerifyError::CommandIo {
-                command: redact_text(command),
-                source,
-            })
-        }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            // Detach the blocked reader handle (e.g. a hostile `setsid` survivor holding
-            // the write end of the pipe) so verification never hangs indefinitely.
-            Ok((Vec::new(), true))
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "reader channel disconnected; returning reader_panic_error after reaping thread"
-            )]
-            let _ = reader.handle.join();
-            Err(reader_panic_error(command))
-        }
+fn run_bounded_since(
+    mut command: Command,
+    start: Instant,
+    deadline: Instant,
+    max_output_bytes: usize,
+) -> Result<CommandExecution, CommandError> {
+    if Instant::now() >= deadline {
+        return Ok(CommandExecution {
+            exit_code: -1,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            timed_out: true,
+            truncated: false,
+        });
     }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = ManagedChild::spawn(command).map_err(CommandError::Spawn)?;
+    let pgid = child.id();
+    let max_bytes = max_output_bytes.min(MAX_OUTPUT_BYTES);
+    let mut stdout = PipeReader::spawn(child.take_stdout(), max_bytes);
+    let mut stderr = PipeReader::spawn(child.take_stderr(), max_bytes);
+    let mut poll_interval = INITIAL_POLL_INTERVAL;
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= deadline => break None,
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(remaining.min(poll_interval));
+                poll_interval = poll_interval.saturating_mul(2).min(POLL_INTERVAL);
+            }
+            Err(source) => {
+                terminate_process_tree(&mut child, pgid);
+                drop(child.wait());
+                wait_for_process_group_exit(pgid);
+                return Err(source.into());
+            }
+        }
+    };
+
+    // Descendants can inherit the pipes even if the leader exits successfully.
+    let timed_out = exit_status.is_none()
+        || !stdout.collect_until(deadline)?
+        || !stderr.collect_until(deadline)?;
+    if timed_out {
+        terminate_process_tree(&mut child, pgid);
+        if exit_status.is_none() || cfg!(windows) {
+            drop(child.wait());
+        }
+        // Drain both streams within one grace period. A detached survivor must
+        // never hold a reader open indefinitely.
+        let drain_deadline = Instant::now()
+            .checked_add(READER_DRAIN_GRACE)
+            .unwrap_or_else(Instant::now);
+        for pipe in [&mut stdout, &mut stderr] {
+            if !pipe.collect_until(drain_deadline)? {
+                pipe.truncated = true;
+            }
+        }
+        wait_for_process_group_exit(pgid);
+    }
+
+    Ok(CommandExecution {
+        exit_code: exit_status
+            .filter(|_| !timed_out)
+            .and_then(|s| s.code())
+            .unwrap_or(-1),
+        stdout: stdout.bytes,
+        stderr: stderr.bytes,
+        duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        timed_out,
+        truncated: stdout.truncated || stderr.truncated,
+    })
 }
 
-fn reader_panic_error(command: &str) -> VerifyError {
-    VerifyError::CommandIo {
-        command: redact_text(command),
-        source: std::io::Error::other("output reader thread terminated unexpectedly"),
+type ReaderReceiver = mpsc::Receiver<io::Result<BoundedOutput>>;
+
+#[derive(Default)]
+struct PipeReader {
+    pending: Option<(ReaderReceiver, thread::JoinHandle<()>)>,
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl PipeReader {
+    fn spawn<R: Read + Send + 'static>(pipe: Option<R>, max_bytes: usize) -> Self {
+        let pending = pipe.map(|reader| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let handle = thread::spawn(move || {
+                // The receiver may have gone away after the drain deadline.
+                drop(tx.send(read_bounded(reader, max_bytes)));
+            });
+            (rx, handle)
+        });
+        Self {
+            pending,
+            ..Self::default()
+        }
+    }
+
+    /// A timeout leaves the reader pending for one final drain after termination.
+    fn collect_until(&mut self, deadline: Instant) -> io::Result<bool> {
+        let Some((rx, _)) = &self.pending else {
+            return Ok(true);
+        };
+        let result = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(output) => output,
+            Err(mpsc::RecvTimeoutError::Timeout) => return Ok(false),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
+                "output reader thread terminated unexpectedly",
+            )),
+        };
+        if let Some((_, handle)) = self.pending.take() {
+            drop(handle.join());
+        }
+        (self.bytes, self.truncated) = result?;
+        Ok(true)
     }
 }
 
@@ -711,16 +620,9 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<Bou
         if n == 0 {
             break;
         }
-        let remaining = max_bytes.saturating_sub(captured.len());
-        if remaining > 0 {
-            let take = remaining.min(n);
-            captured.extend_from_slice(&buf[..take]);
-            if take < n {
-                truncated = true;
-            }
-        } else {
-            truncated = true;
-        }
+        let take = max_bytes.saturating_sub(captured.len()).min(n);
+        captured.extend_from_slice(&buf[..take]);
+        truncated |= take < n;
     }
 
     Ok((captured, truncated))

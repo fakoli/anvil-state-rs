@@ -403,9 +403,11 @@
   function wireInstallTabs() {
     Array.prototype.forEach.call(document.querySelectorAll("[data-install-picker]"), function (picker) {
       var tabs = Array.prototype.slice.call(picker.querySelectorAll("[data-install-tab]"));
+      var panel = picker.querySelector('[role="tabpanel"]');
+      var windowsSetup = picker.querySelector("#windows-setup");
       var cmdEl = picker.querySelector("[data-install-cmd]");
       var copyBtn = picker.querySelector("[data-copy]");
-      if (!tabs.length || !cmdEl) return;
+      if (!tabs.length || !panel || !windowsSetup || !cmdEl) return;
 
       function select(tab, focusTab) {
         tabs.forEach(function (item) {
@@ -414,9 +416,20 @@
           item.setAttribute("aria-selected", active ? "true" : "false");
           item.setAttribute("tabindex", active ? "0" : "-1");
         });
+        panel.setAttribute("aria-labelledby", tab.id);
+        windowsSetup.hidden = tab.getAttribute("data-install-tab") !== "windows";
         var value = tab.getAttribute("data-install-value") || "";
         var prompt = tab.getAttribute("data-install-prompt") || "$";
-        cmdEl.textContent = value;
+        // Wrap long commands between options, keeping each flag intact on narrow screens.
+        var command = document.createElement("span");
+        value.split(/(--[\w-]+)/).forEach(function (part) {
+          if (!part.startsWith("--")) return command.append(part);
+          var flag = document.createElement("span");
+          flag.className = "install__flag";
+          flag.textContent = part;
+          command.appendChild(flag);
+        });
+        cmdEl.replaceChildren(command);
         cmdEl.setAttribute("data-prompt", prompt);
         if (copyBtn) copyBtn.setAttribute("data-copy", value);
         if (focusTab) tab.focus();

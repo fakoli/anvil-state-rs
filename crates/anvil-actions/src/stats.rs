@@ -175,246 +175,196 @@ pub fn compute_stats_from_backend(
     Ok(compute_stats_from_events(&events, period))
 }
 
+/// A later event can name a specific historical claim even after the task is reclaimed.
+#[derive(Default)]
+struct ClaimTiming {
+    started: Option<Timestamp>,
+    submitted: Option<Timestamp>,
+    passed: Option<Timestamp>,
+}
+
+#[derive(Default)]
+struct CurrentAttempt<'a> {
+    claim: Option<&'a ClaimId>,
+    timing: ClaimTiming,
+    owner_accepted_failure: bool,
+}
+
 /// Compute daily-use metrics directly from an ordered slice of events.
 #[must_use]
 pub fn compute_stats_from_events(events: &[Event], period: StatsPeriod) -> StatsReport {
     let mut events_in_period = 0u64;
-    let mut completed_task_ids: BTreeSet<TaskId> = BTreeSet::new();
+    let mut completed = BTreeSet::new();
     let mut refused_submits = 0u64;
     let mut tests_changed_labels = 0u64;
-    let mut question_ids: BTreeSet<String> = BTreeSet::new();
-    let mut unplanned_task_ids: BTreeSet<TaskId> = BTreeSet::new();
+    let mut question_ids = BTreeSet::new();
+    let mut unplanned_task_ids = BTreeSet::new();
 
-    let mut claim_times: BTreeMap<(TaskId, ClaimId), Timestamp> = BTreeMap::new();
-    let mut latest_claim_for_task: BTreeMap<TaskId, (ClaimId, Timestamp)> = BTreeMap::new();
-    let mut submit_times: BTreeMap<(TaskId, ClaimId), Timestamp> = BTreeMap::new();
-    let mut latest_submit_for_task: BTreeMap<TaskId, (Option<ClaimId>, Timestamp)> =
-        BTreeMap::new();
-    let mut latest_passing_check: BTreeMap<(TaskId, ClaimId), Timestamp> = BTreeMap::new();
-    let mut latest_passing_check_for_task: BTreeMap<TaskId, Timestamp> = BTreeMap::new();
-    let mut owner_accepted_failure_tasks: BTreeSet<TaskId> = BTreeSet::new();
-    let mut done_times_for_task: BTreeMap<TaskId, Timestamp> = BTreeMap::new();
-    let mut classic_completed_at: BTreeMap<TaskId, Timestamp> = BTreeMap::new();
+    let mut history = BTreeMap::<(&TaskId, &ClaimId), ClaimTiming>::new();
+    let mut current = BTreeMap::<&TaskId, CurrentAttempt>::new();
+    let mut done_at = BTreeMap::new();
+    let mut classic_completed_at = BTreeMap::new();
 
-    let mut claim_to_submit_ms: Vec<i64> = Vec::new();
-    let mut submit_to_done_ms: Vec<i64> = Vec::new();
-    let mut done_to_landed_ms: Vec<i64> = Vec::new();
+    let mut claim_to_submit = Vec::new();
+    let mut submit_to_done = Vec::new();
+    let mut done_to_landed = Vec::new();
+    let sample = |samples: &mut Vec<i64>, start: Option<Timestamp>, end| {
+        if period.contains(end)
+            && let Some(ms) = start.and_then(|ts| elapsed_ms_non_negative(ts, end))
+        {
+            samples.push(ms);
+        }
+    };
 
     for event in events {
         let ts = event.timestamp;
         let in_period = period.contains(ts);
-        if in_period {
-            events_in_period = events_in_period.saturating_add(1);
-        }
+        events_in_period += u64::from(in_period);
+        let mut end_claim = |task: &TaskId, claim: &ClaimId| {
+            if current.get(task).and_then(|attempt| attempt.claim) == Some(claim) {
+                current.remove(task);
+            }
+        };
+        let mut completion = None;
 
         match &event.payload {
-            EventPayload::TaskCreated(data) => {
-                if in_period && data.origin == Some(TaskOrigin::Unplanned) {
-                    unplanned_task_ids.insert(data.task_id.clone());
-                }
+            EventPayload::TaskCreated(data)
+                if in_period && data.origin == Some(TaskOrigin::Unplanned) =>
+            {
+                unplanned_task_ids.insert(&data.task_id);
             }
             EventPayload::TaskClaimed(data) => {
-                claim_times.insert((data.task_id.clone(), data.claim_id.clone()), ts);
-                latest_claim_for_task.insert(data.task_id.clone(), (data.claim_id.clone(), ts));
-                latest_submit_for_task.remove(&data.task_id);
-                latest_passing_check_for_task.remove(&data.task_id);
-                owner_accepted_failure_tasks.remove(&data.task_id);
+                history
+                    .entry((&data.task_id, &data.claim_id))
+                    .or_default()
+                    .started = Some(ts);
+                current.insert(
+                    &data.task_id,
+                    CurrentAttempt {
+                        claim: Some(&data.claim_id),
+                        timing: ClaimTiming {
+                            started: Some(ts),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                );
             }
-            EventPayload::ClaimReleased(data) => {
-                if latest_claim_for_task
-                    .get(&data.task_id)
-                    .is_some_and(|(cid, _)| cid == &data.claim_id)
-                {
-                    latest_claim_for_task.remove(&data.task_id);
-                    latest_submit_for_task.remove(&data.task_id);
-                    latest_passing_check_for_task.remove(&data.task_id);
-                    owner_accepted_failure_tasks.remove(&data.task_id);
-                }
-            }
-            EventPayload::ClaimReaped(data) => {
-                if latest_claim_for_task
-                    .get(&data.task_id)
-                    .is_some_and(|(cid, _)| cid == &data.claim_id)
-                {
-                    latest_claim_for_task.remove(&data.task_id);
-                    latest_submit_for_task.remove(&data.task_id);
-                    latest_passing_check_for_task.remove(&data.task_id);
-                    owner_accepted_failure_tasks.remove(&data.task_id);
-                }
-            }
+            EventPayload::ClaimReleased(data) => end_claim(&data.task_id, &data.claim_id),
+            EventPayload::ClaimReaped(data) => end_claim(&data.task_id, &data.claim_id),
             EventPayload::EvidenceSubmitted(data) => {
-                let claim_ts = claim_times
-                    .get(&(data.task_id.clone(), data.claim_id.clone()))
-                    .copied()
-                    .or_else(|| latest_claim_for_task.get(&data.task_id).map(|(_, t)| *t));
-                submit_times.insert((data.task_id.clone(), data.claim_id.clone()), ts);
-                latest_submit_for_task
-                    .insert(data.task_id.clone(), (Some(data.claim_id.clone()), ts));
-                if in_period
-                    && let Some(start) = claim_ts
-                    && let Some(ms) = elapsed_ms_non_negative(start, ts)
-                {
-                    claim_to_submit_ms.push(ms);
-                }
+                let claim = history.entry((&data.task_id, &data.claim_id)).or_default();
+                let attempt = current.entry(&data.task_id).or_default();
+                claim.submitted = Some(ts);
+                attempt.timing.submitted = Some(ts);
+                sample(
+                    &mut claim_to_submit,
+                    claim.started.or(attempt.timing.started),
+                    ts,
+                );
             }
-            EventPayload::CheckCompleted(data) => match data.outcome {
-                CheckOutcomeKind::Passed | CheckOutcomeKind::PassedFlaky => {
-                    if let Some(ref cid) = data.claim_id {
-                        latest_passing_check.insert((data.task_id.clone(), cid.clone()), ts);
+            EventPayload::CheckCompleted(data) => {
+                let passed = match data.outcome {
+                    CheckOutcomeKind::Passed | CheckOutcomeKind::PassedFlaky => Some(ts),
+                    CheckOutcomeKind::CouldNotRun => continue,
+                    CheckOutcomeKind::CheckFailed
+                    | CheckOutcomeKind::NoTestsRan
+                    | CheckOutcomeKind::TimedOut
+                    | CheckOutcomeKind::UncommittedChanges => {
+                        refused_submits += u64::from(in_period);
+                        // A failure invalidates any earlier partial pass.
+                        None
                     }
-                    latest_passing_check_for_task.insert(data.task_id.clone(), ts);
+                };
+                if let Some(claim) = &data.claim_id {
+                    history.entry((&data.task_id, claim)).or_default().passed = passed;
                 }
-                CheckOutcomeKind::CheckFailed
-                | CheckOutcomeKind::NoTestsRan
-                | CheckOutcomeKind::TimedOut
-                | CheckOutcomeKind::UncommittedChanges => {
-                    if in_period {
-                        refused_submits = refused_submits.saturating_add(1);
+                current.entry(&data.task_id).or_default().timing.passed = passed;
+            }
+            EventPayload::TaskLabelRecorded(data) => match data.label.as_str() {
+                OWNER_ACCEPT_FAILURE_LABEL => {
+                    let attempt = current.entry(&data.task_id).or_default();
+                    attempt.owner_accepted_failure = true;
+                    attempt.timing.passed = None;
+                    if let Some(claim) = attempt.claim {
+                        history.entry((&data.task_id, claim)).or_default().passed = None;
                     }
-                    // Clear any earlier partial pass so a later failure cannot leave
-                    // a stale passing check timestamp to synthesize a submit time.
-                    if let Some(ref cid) = data.claim_id {
-                        latest_passing_check.remove(&(data.task_id.clone(), cid.clone()));
-                    }
-                    latest_passing_check_for_task.remove(&data.task_id);
                 }
-                CheckOutcomeKind::CouldNotRun => {}
+                TESTS_CHANGED_LABEL | TESTS_CHANGED_NOT_REVIEWED_LABEL if in_period => {
+                    tests_changed_labels += 1
+                }
+                REVIEW_REJECTED_LABEL if in_period => refused_submits += 1,
+                _ => {}
             },
-            EventPayload::TaskLabelRecorded(data) => {
-                if data.label == OWNER_ACCEPT_FAILURE_LABEL {
-                    owner_accepted_failure_tasks.insert(data.task_id.clone());
-                    if let Some((cid, _)) = latest_claim_for_task.get(&data.task_id) {
-                        latest_passing_check.remove(&(data.task_id.clone(), cid.clone()));
-                    }
-                    latest_passing_check_for_task.remove(&data.task_id);
-                } else if in_period {
-                    if data.label == TESTS_CHANGED_LABEL
-                        || data.label == TESTS_CHANGED_NOT_REVIEWED_LABEL
-                    {
-                        tests_changed_labels = tests_changed_labels.saturating_add(1);
-                    } else if data.label == REVIEW_REJECTED_LABEL {
-                        refused_submits = refused_submits.saturating_add(1);
-                    }
-                }
-            }
             EventPayload::TaskCompleted(data) => {
-                let submit_ts = submit_times
-                    .get(&(data.task_id.clone(), data.claim_id.clone()))
-                    .copied()
-                    .or_else(|| latest_submit_for_task.get(&data.task_id).map(|(_, t)| *t));
-                if in_period {
-                    completed_task_ids.insert(data.task_id.clone());
-                    if let Some(start) = submit_ts
-                        && let Some(ms) = elapsed_ms_non_negative(start, ts)
-                    {
-                        submit_to_done_ms.push(ms);
-                    }
-                }
-                done_times_for_task.insert(data.task_id.clone(), ts);
-                classic_completed_at.insert(data.task_id.clone(), ts);
-                latest_claim_for_task.remove(&data.task_id);
-                latest_submit_for_task.remove(&data.task_id);
-                latest_passing_check_for_task.remove(&data.task_id);
-                owner_accepted_failure_tasks.remove(&data.task_id);
+                let attempt = current.remove(&data.task_id).unwrap_or_default();
+                let submitted = history
+                    .get(&(&data.task_id, &data.claim_id))
+                    .and_then(|claim| claim.submitted)
+                    .or(attempt.timing.submitted);
+                classic_completed_at.insert(&data.task_id, ts);
+                completion = Some((&data.task_id, submitted));
             }
             EventPayload::TaskStatusChanged(data) if data.to == TaskStatus::Done => {
-                // Avoid double-counting if a synthetic fixture also emitted TaskCompleted
-                // at the exact same timestamp for this task.
+                // The classic completion above may also have recorded a Done transition.
                 if classic_completed_at.get(&data.task_id) == Some(&ts) {
                     continue;
                 }
-                let active_claim = latest_claim_for_task.get(&data.task_id).cloned();
-                let explicit_submit = latest_submit_for_task
-                    .get(&data.task_id)
-                    .map(|(_, submit_ts)| *submit_ts);
-                let owner_accepted_failure = owner_accepted_failure_tasks.remove(&data.task_id);
-
-                // Keep submission timestamp optional so owner-accepted `Done` transitions
-                // without a submission or valid passing check never synthesize fake timing samples.
-                let effective_submit_ts: Option<Timestamp> = if owner_accepted_failure {
+                let attempt = current.remove(&data.task_id).unwrap_or_default();
+                let passed = attempt
+                    .claim
+                    .and_then(|id| history.get_mut(&(&data.task_id, id)))
+                    .and_then(|claim| claim.passed.take())
+                    .or(attempt.timing.passed);
+                // Automatic proof uses a passing check only in the absence of explicit proof.
+                // Accepting a failure never creates a synthetic submission.
+                let submitted = if attempt.owner_accepted_failure {
                     None
-                } else if let Some(submit_ts) = explicit_submit {
-                    Some(submit_ts)
+                } else if let Some(explicit) = attempt.timing.submitted {
+                    Some(explicit)
                 } else {
-                    let check_ts = active_claim
-                        .as_ref()
-                        .and_then(|(cid, _)| {
-                            latest_passing_check
-                                .get(&(data.task_id.clone(), cid.clone()))
-                                .copied()
-                        })
-                        .or_else(|| latest_passing_check_for_task.get(&data.task_id).copied());
-                    if let (Some((_, claim_ts)), Some(pass_ts)) = (&active_claim, check_ts)
-                        && period.contains(pass_ts)
-                        && let Some(ms) = elapsed_ms_non_negative(*claim_ts, pass_ts)
-                    {
-                        claim_to_submit_ms.push(ms);
+                    if let Some(end) = passed {
+                        sample(&mut claim_to_submit, attempt.timing.started, end);
                     }
-                    check_ts
+                    passed
                 };
-
-                if in_period {
-                    completed_task_ids.insert(data.task_id.clone());
-                    if let Some(submit_ts) = effective_submit_ts
-                        && let Some(ms) = elapsed_ms_non_negative(submit_ts, ts)
-                    {
-                        submit_to_done_ms.push(ms);
-                    }
-                }
-                done_times_for_task.insert(data.task_id.clone(), ts);
-                if let Some((cid, _)) = active_claim {
-                    latest_passing_check.remove(&(data.task_id.clone(), cid));
-                }
-                latest_claim_for_task.remove(&data.task_id);
-                latest_submit_for_task.remove(&data.task_id);
-                latest_passing_check_for_task.remove(&data.task_id);
+                completion = Some((&data.task_id, submitted));
             }
             EventPayload::TaskLandedRecorded(data) => {
-                if in_period
-                    && let Some(done_ts) = done_times_for_task.get(&data.task_id).copied()
-                    && let Some(ms) = elapsed_ms_non_negative(done_ts, ts)
-                {
-                    done_to_landed_ms.push(ms);
-                }
+                sample(&mut done_to_landed, done_at.get(&data.task_id).copied(), ts);
             }
-            EventPayload::TaskQuestionAsked(data) => {
-                if in_period {
-                    question_ids.insert(data.question_id.clone());
-                }
+            // Replies do not count as new questions.
+            EventPayload::TaskQuestionAsked(data) if in_period => {
+                question_ids.insert(&data.question_id);
             }
-            // Replies are deliberately excluded from question counts (R003 AC).
-            EventPayload::TaskQuestionAnswered(_) => {}
             _ => {}
+        }
+
+        if let Some((task, submitted)) = completion {
+            done_at.insert(task, ts);
+            if in_period {
+                completed.insert(task);
+                sample(&mut submit_to_done, submitted, ts);
+            }
         }
     }
 
-    let empty_period = events_in_period == 0;
-    let completed_tasks = u64::try_from(completed_task_ids.len()).unwrap_or(u64::MAX);
-    let (
-        claim_to_submit_median_secs,
-        claim_to_submit_samples,
-        submit_to_done_median_secs,
-        submit_to_done_samples,
-        done_to_landed_median_secs,
-        done_to_landed_samples,
-    ) = if completed_tasks == 0 {
-        (None, 0, None, 0, None, 0)
-    } else {
-        (
-            median_secs(&mut claim_to_submit_ms),
-            u64::try_from(claim_to_submit_ms.len()).unwrap_or(u64::MAX),
-            median_secs(&mut submit_to_done_ms),
-            u64::try_from(submit_to_done_ms.len()).unwrap_or(u64::MAX),
-            median_secs(&mut done_to_landed_ms),
-            u64::try_from(done_to_landed_ms.len()).unwrap_or(u64::MAX),
-        )
+    let summarize = |samples: &mut [i64]| {
+        if completed.is_empty() {
+            (None, 0)
+        } else {
+            (median_secs(samples), samples.len() as u64)
+        }
     };
+    let (claim_to_submit_median_secs, claim_to_submit_samples) = summarize(&mut claim_to_submit);
+    let (submit_to_done_median_secs, submit_to_done_samples) = summarize(&mut submit_to_done);
+    let (done_to_landed_median_secs, done_to_landed_samples) = summarize(&mut done_to_landed);
 
     StatsReport {
         period,
         events_in_period,
-        empty_period,
-        completed_tasks,
+        empty_period: events_in_period == 0,
+        completed_tasks: completed.len() as u64,
         claim_to_submit_median_secs,
         claim_to_submit_samples,
         submit_to_done_median_secs,
@@ -423,8 +373,8 @@ pub fn compute_stats_from_events(events: &[Event], period: StatsPeriod) -> Stats
         done_to_landed_samples,
         refused_submits,
         tests_changed_labels,
-        questions: u64::try_from(question_ids.len()).unwrap_or(u64::MAX),
-        unplanned_tasks: u64::try_from(unplanned_task_ids.len()).unwrap_or(u64::MAX),
+        questions: question_ids.len() as u64,
+        unplanned_tasks: unplanned_task_ids.len() as u64,
     }
 }
 

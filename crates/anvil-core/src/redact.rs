@@ -22,6 +22,7 @@
 //!   sequences and uses zero `unwrap`/`expect`/`panic`.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use serde_json::{Map, Value};
 
@@ -48,7 +49,7 @@ const MAX_PEM_LABEL_BYTES: usize = 40;
 const MAX_KEY_NAME_BYTES: usize = 128;
 const MAX_ENV_VAR_NAME_BYTES: usize = 128;
 const MAX_SCHEME_BYTES: usize = 32;
-const MAX_SENSITIVE_SUFFIX_BYTES: usize = 16;
+const MAX_SENSITIVE_KEY_BYTES: usize = 32;
 
 const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
 const PEM_END_PREFIX: &str = "-----END ";
@@ -139,11 +140,14 @@ pub fn redact_text_cow(input: &str) -> Cow<'_, str> {
         return Cow::Borrowed(input);
     }
 
-    let step1 = redact_pem_blocks(input);
-    let step2 = apply_pass(step1, redact_url_userinfo);
-    let step3 = apply_pass(step2, redact_auth_and_bearer);
-    let step4 = apply_pass(step3, redact_assignments_and_flags);
-    apply_pass(step4, redact_token_shapes)
+    let text = redact_ranges(input, private_key_ranges(input));
+    let text = apply_pass(text, |s| redact_ranges(s, url_userinfo_ranges(s)));
+    let text = apply_pass(text, |s| redact_ranges(s, authorization_ranges(s)));
+    let text = apply_pass(text, |s| {
+        let values = assignment_ranges(s, AssignmentPolicy::Output).map(|(_, range)| range);
+        redact_ranges(s, values)
+    });
+    apply_pass(text, |s| redact_ranges(s, token_ranges(s)))
 }
 
 /// Return `true` iff `input` contains a disallowed literal secret under the syntax-aware
@@ -169,11 +173,22 @@ pub fn contains_secret_literal(input: &str) -> bool {
     if input.is_empty() {
         return false;
     }
-    matches!(redact_pem_blocks(input), Cow::Owned(_))
-        || contains_url_password_credential(input)
-        || contains_auth_or_bearer_secret(input)
-        || contains_explicit_secret_assignment_or_flag(input)
-        || matches!(redact_token_shapes(input), Cow::Owned(_))
+    private_key_ranges(input).next().is_some()
+        || url_userinfo_ranges(input).any(|range| {
+            input
+                .get(range)
+                .and_then(|userinfo| userinfo.split_once(':'))
+                .is_some_and(|(_, password)| {
+                    !password.is_empty() && !is_already_redacted_or_env_ref(password)
+                })
+        })
+        || authorization_ranges(input).next().is_some()
+        || assignment_ranges(input, AssignmentPolicy::Input).any(|(key, range)| {
+            input
+                .get(range)
+                .is_some_and(|value| !is_allowed_input_assignment_value(key, value))
+        })
+        || token_ranges(input).next().is_some()
 }
 
 /// Return `true` if `key` names a sensitive credential/secret field (case- and hyphen-insensitive).
@@ -182,44 +197,27 @@ pub fn contains_secret_literal(input: &str) -> bool {
 /// `_api_key`, `_secret`, `_token`, `_password`, etc. never fail open.
 #[must_use]
 pub fn is_sensitive_key(key: &str) -> bool {
-    let trimmed = key.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-
-    // Exact match check (all exact names are ASCII and <= 21 bytes).
-    if trimmed.len() <= 32 && trimmed.is_ascii() {
-        let mut buf = [0u8; 32];
-        for (dst, &b) in buf.iter_mut().zip(trimmed.as_bytes()) {
-            *dst = if b == b'-' {
-                b'_'
-            } else {
-                b.to_ascii_lowercase()
-            };
-        }
-        if let Ok(norm) = std::str::from_utf8(&buf[..trimmed.len()])
-            && EXACT_SENSITIVE_KEYS.contains(&norm)
-        {
-            return true;
-        }
-    }
-
-    // Tail suffix check using a bounded 16-byte stack buffer (handles arbitrarily long keys).
-    let bytes = trimmed.as_bytes();
-    let tail_len = bytes.len().min(MAX_SENSITIVE_SUFFIX_BYTES);
-    let tail = &bytes[bytes.len() - tail_len..];
-    let mut norm_tail = [0u8; MAX_SENSITIVE_SUFFIX_BYTES];
-    for (dst, &b) in norm_tail.iter_mut().zip(tail) {
-        *dst = if b == b'-' {
+    // All exact names and suffixes fit in the same small buffer. Compare
+    // suffixes as bytes because the buffer may begin mid-codepoint.
+    let bytes = key.trim().as_bytes();
+    let start = bytes.len().saturating_sub(MAX_SENSITIVE_KEY_BYTES);
+    let mut normalized = [0; MAX_SENSITIVE_KEY_BYTES];
+    let tail = &bytes[start..];
+    for (output, &byte) in normalized.iter_mut().zip(tail) {
+        *output = if byte == b'-' {
             b'_'
         } else {
-            b.to_ascii_lowercase()
+            byte.to_ascii_lowercase()
         };
     }
-    let norm_slice = &norm_tail[..tail_len];
-    SENSITIVE_KEY_SUFFIXES
-        .iter()
-        .any(|suffix| norm_slice.ends_with(suffix.as_bytes()))
+    let normalized = &normalized[..tail.len()];
+    (start == 0
+        && EXACT_SENSITIVE_KEYS
+            .iter()
+            .any(|key| normalized == key.as_bytes()))
+        || SENSITIVE_KEY_SUFFIXES
+            .iter()
+            .any(|suffix| normalized.ends_with(suffix.as_bytes()))
 }
 
 /// Return `true` iff `val` is an exact redaction placeholder sentinel.
@@ -368,6 +366,27 @@ fn redact_json_recursive(
     }
 }
 
+/// All passes yield ordered, non-overlapping byte ranges. Delay allocation until
+/// the first match so clean output remains borrowed.
+fn redact_ranges(input: &str, mut ranges: impl Iterator<Item = Range<usize>>) -> Cow<'_, str> {
+    let Some(first) = ranges.next() else {
+        return Cow::Borrowed(input);
+    };
+    let mut output = String::with_capacity(input.len());
+    let mut emitted = 0;
+    for range in std::iter::once(first).chain(ranges) {
+        if let Some(prefix) = input.get(emitted..range.start) {
+            output.push_str(prefix);
+        }
+        output.push_str(REDACTED);
+        emitted = range.end;
+    }
+    if let Some(tail) = input.get(emitted..) {
+        output.push_str(tail);
+    }
+    Cow::Owned(output)
+}
+
 fn apply_pass<'a>(prev: Cow<'a, str>, pass: for<'b> fn(&'b str) -> Cow<'b, str>) -> Cow<'a, str> {
     match prev {
         Cow::Borrowed(s) => pass(s),
@@ -426,41 +445,18 @@ fn find_pem_marker(input: &str, from: usize, prefix: &str) -> Option<(usize, usi
     None
 }
 
-fn redact_pem_blocks(input: &str) -> Cow<'_, str> {
-    if !input.contains("PRIVATE KEY") {
-        return Cow::Borrowed(input);
-    }
-
-    let mut out: Option<String> = None;
-    let mut pos = 0;
-
-    while pos < input.len() {
-        let Some((begin_start, begin_end)) = find_pem_marker(input, pos, PEM_BEGIN_PREFIX) else {
-            if let Some(buf) = out.as_mut()
-                && let Some(tail) = input.get(pos..)
-            {
-                buf.push_str(tail);
-            }
-            break;
-        };
-
-        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
-        if let Some(prefix) = input.get(pos..begin_start) {
-            buf.push_str(prefix);
-        }
-        buf.push_str(REDACTED);
-
-        // Unclosed/truncated PEM blocks redact through EOF so partial key material never leaks.
-        match find_pem_marker(input, begin_end, PEM_END_PREFIX) {
-            Some((_end_start, end_end)) => pos = end_end,
-            None => break,
-        }
-    }
-
-    match out {
-        Some(buf) => Cow::Owned(buf),
-        None => Cow::Borrowed(input),
-    }
+fn private_key_ranges(input: &str) -> impl Iterator<Item = Range<usize>> {
+    let mut cursor = if input.contains("PRIVATE KEY") {
+        0
+    } else {
+        input.len()
+    };
+    std::iter::from_fn(move || {
+        let (start, body) = find_pem_marker(input, cursor, PEM_BEGIN_PREFIX)?;
+        // Truncated blocks include the entire remainder of the input.
+        cursor = find_pem_marker(input, body, PEM_END_PREFIX).map_or(input.len(), |(_, end)| end);
+        Some(start..cursor)
+    })
 }
 
 // ============================================================================
@@ -514,129 +510,51 @@ fn is_authority_terminator(b: u8) -> bool {
         )
 }
 
-fn redact_url_userinfo(input: &str) -> Cow<'_, str> {
-    if !input.contains("://") || !input.contains('@') {
-        return Cow::Borrowed(input);
-    }
-
+fn url_userinfo_ranges(input: &str) -> impl Iterator<Item = Range<usize>> {
     let bytes = input.as_bytes();
-    let mut out: Option<String> = None;
-    let mut emitted = 0usize;
-    let mut cursor = 0usize;
-
-    while cursor < bytes.len() {
-        let Some(rel) = input.get(cursor..).and_then(|s| s.find("://")) else {
-            break;
-        };
-        let sep = cursor + rel;
-        let auth_start = sep + 3;
-
-        if !has_valid_url_scheme(bytes, sep) {
-            cursor = auth_start;
-            continue;
-        }
-
-        // Scan the entire authority once up to a delimiter (strictly O(N) since `cursor`
-        // advances past `scan`), tracking the LAST '@' so passwords containing '@'
-        // (e.g. `user:p@ss@host`) and arbitrarily long tokens are redacted in full.
-        // Note: allow `]` inside authority when userinfo starts with `[` (for `[REDACTED]`
-        // or `[REDACTED]admin:pass@host`) so prefix-bypass attacks cannot terminate early!
-        let allow_brackets = bytes.get(auth_start) == Some(&b'[');
-        let mut scan = auth_start;
-        let mut last_at: Option<usize> = None;
-        while scan < bytes.len() {
-            let b = bytes[scan];
-            if is_authority_terminator(b) && !(allow_brackets && b == b']') {
-                break;
+    let mut cursor = if input.contains("://") && input.contains('@') {
+        0
+    } else {
+        input.len()
+    };
+    std::iter::from_fn(move || {
+        loop {
+            let separator = cursor + input.get(cursor..)?.find("://")?;
+            cursor = separator + 3;
+            if !has_valid_url_scheme(bytes, separator) {
+                continue;
             }
-            if b == b'@' {
-                last_at = Some(scan);
-            }
-            scan += 1;
-        }
 
-        if let Some(at_idx) = last_at
-            && at_idx > auth_start
-            && let Some(userinfo) = input.get(auth_start..at_idx)
-            && !is_exact_redacted_sentinel(userinfo)
-        {
-            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
-            if let Some(chunk) = input.get(emitted..auth_start) {
-                buf.push_str(chunk);
+            // Take the last @ in each authority, as passwords can contain @.
+            // Keep a leading [REDACTED] and any following userinfo in one span.
+            let start = cursor;
+            let allow_brackets = bytes.get(start) == Some(&b'[');
+            let mut last_at = None;
+            while let Some(&byte) = bytes.get(cursor) {
+                if is_authority_terminator(byte) && !(allow_brackets && byte == b']') {
+                    break;
+                }
+                if byte == b'@' {
+                    last_at = Some(cursor);
+                }
+                cursor += 1;
             }
-            buf.push_str(REDACTED);
-            buf.push('@');
-            emitted = at_idx + 1;
-            cursor = scan.max(emitted);
-        } else {
-            cursor = scan.max(auth_start);
-        }
-    }
-
-    match out {
-        Some(mut buf) => {
-            if let Some(tail) = input.get(emitted..) {
-                buf.push_str(tail);
+            if let Some(end) = last_at
+                && end > start
+                && let Some(userinfo) = input.get(start..end)
+                && !is_exact_redacted_sentinel(userinfo)
+            {
+                return Some(start..end);
             }
-            Cow::Owned(buf)
         }
-        None => Cow::Borrowed(input),
-    }
-}
-
-/// Narrow D001 URL credential detector: rejects `scheme://user:pass@host` (non-empty password
-/// that is not an exact sentinel or strict env-var ref), while allowing user-only SSH/HTTPS
-/// URLs such as `ssh://git@example.test/repo.git`.
-fn contains_url_password_credential(input: &str) -> bool {
-    if !input.contains("://") || !input.contains('@') {
-        return false;
-    }
-    let bytes = input.as_bytes();
-    let mut cursor = 0usize;
-
-    while cursor < bytes.len() {
-        let Some(rel) = input.get(cursor..).and_then(|s| s.find("://")) else {
-            break;
-        };
-        let sep = cursor + rel;
-        let auth_start = sep + 3;
-        if !has_valid_url_scheme(bytes, sep) {
-            cursor = auth_start;
-            continue;
-        }
-        let allow_brackets = bytes.get(auth_start) == Some(&b'[');
-        let mut scan = auth_start;
-        let mut last_at: Option<usize> = None;
-        while scan < bytes.len() {
-            let b = bytes[scan];
-            if is_authority_terminator(b) && !(allow_brackets && b == b']') {
-                break;
-            }
-            if b == b'@' {
-                last_at = Some(scan);
-            }
-            scan += 1;
-        }
-        if let Some(at_idx) = last_at
-            && at_idx > auth_start
-            && let Some(userinfo) = input.get(auth_start..at_idx)
-            && !is_exact_redacted_sentinel(userinfo)
-            && let Some((_user, pass)) = userinfo.split_once(':')
-            && !pass.is_empty()
-            && !is_already_redacted_or_env_ref(pass)
-        {
-            return true;
-        }
-        cursor = scan.max(auth_start);
-    }
-    false
+    })
 }
 
 // ============================================================================
 // Pass 3: Authorization Headers & Bare Bearer Tokens (strictly O(N))
 // ============================================================================
 
-fn is_word_boundary_char(b: u8) -> bool {
+fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
@@ -878,46 +796,28 @@ fn looks_like_basic_credential(tok: &str) -> bool {
                 .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'_')))
 }
 
-fn redact_auth_and_bearer(input: &str) -> Cow<'_, str> {
+fn authorization_ranges(input: &str) -> impl Iterator<Item = Range<usize>> {
     let bytes = input.as_bytes();
-    let mut out: Option<String> = None;
-    let mut emitted = 0usize;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        let at_boundary = i == 0 || !is_word_boundary_char(bytes[i - 1]);
-        if at_boundary
-            && matches!(b, b'a' | b'A' | b'p' | b'P' | b'b' | b'B')
-            && let Some((val_start, val_end)) = try_match_auth_header(input, i)
-                .or_else(|| try_match_bare_scheme(input, i, b"bearer", looks_like_bearer_token))
-                .or_else(|| try_match_bare_scheme(input, i, b"basic", looks_like_basic_credential))
-        {
-            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
-            if let Some(prefix) = input.get(emitted..val_start) {
-                buf.push_str(prefix);
+    let mut cursor = 0;
+    std::iter::from_fn(move || {
+        while let Some(&byte) = bytes.get(cursor) {
+            if (cursor == 0 || !is_token_char(bytes[cursor - 1]))
+                && matches!(byte, b'a' | b'A' | b'p' | b'P' | b'b' | b'B')
+                && let Some((start, end)) = try_match_auth_header(input, cursor)
+                    .or_else(|| {
+                        try_match_bare_scheme(input, cursor, b"bearer", looks_like_bearer_token)
+                    })
+                    .or_else(|| {
+                        try_match_bare_scheme(input, cursor, b"basic", looks_like_basic_credential)
+                    })
+            {
+                cursor = end;
+                return Some(start..end);
             }
-            buf.push_str(REDACTED);
-            emitted = val_end;
-            i = val_end;
-            continue;
+            cursor += 1;
         }
-        i += 1;
-    }
-
-    match out {
-        Some(mut buf) => {
-            if let Some(tail) = input.get(emitted..) {
-                buf.push_str(tail);
-            }
-            Cow::Owned(buf)
-        }
-        None => Cow::Borrowed(input),
-    }
-}
-
-fn contains_auth_or_bearer_secret(input: &str) -> bool {
-    matches!(redact_auth_and_bearer(input), Cow::Owned(_))
+        None
+    })
 }
 
 fn is_env_var_selector_key(raw_key: &str) -> bool {
@@ -1000,150 +900,10 @@ fn is_numeric_token_limit(raw_key: &str, val: &str) -> bool {
 
 fn is_allowed_input_assignment_value(raw_key: &str, raw_val: &str) -> bool {
     let trimmed = raw_val.trim().trim_end_matches('`');
-    if is_already_redacted_or_env_ref(trimmed) || is_non_secret_sentinel(trimmed) {
-        return true;
-    }
-    if is_env_var_selector_key(raw_key) && is_bare_env_var_name(trimmed) {
-        return true;
-    }
-    if is_numeric_token_limit(raw_key, trimmed) {
-        return true;
-    }
-    false
-}
-
-/// Narrow D001 assignment & CLI flag detector: rejects explicit `key=secret_value`
-/// assignments, quoted JSON `"secret_key": "value"` pairs, and sensitive CLI flags with
-/// non-placeholder values, while allowing Markdown prose colons (`Auth policy: ...`,
-/// `Token limit: 4096`, `password: hashed before storage`), `-env` flags naming uppercase
-/// env vars (`--token-env ANTHROPIC_API_KEY`), and numeric token limits (`max_tokens=4096`).
-fn contains_explicit_secret_assignment_or_flag(input: &str) -> bool {
-    let bytes = input.as_bytes();
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-
-        // 1. CLI secret flags (`--token=val`, `--token val`, `--api-key val`, `-password val`).
-        if b == b'-' && (i == 0 || !is_word_boundary_char(bytes[i - 1])) {
-            let mut flag_end = i + 1;
-            if flag_end < bytes.len() && bytes[flag_end] == b'-' {
-                flag_end += 1;
-            }
-            let name_start = flag_end;
-            let name_limit = name_start
-                .saturating_add(MAX_KEY_NAME_BYTES)
-                .min(bytes.len());
-            while flag_end < name_limit && is_word_boundary_char(bytes[flag_end]) {
-                flag_end += 1;
-            }
-            if flag_end > name_start
-                && let Some(flag_name) = input.get(name_start..flag_end)
-                && key_has_sensitive_keyword(flag_name)
-            {
-                if bytes.get(flag_end) == Some(&b'=')
-                    && bytes.get(flag_end + 1) != Some(&b'=')
-                    && let Some((rs, re, next)) = scan_secret_value(input, flag_end + 1, true)
-                {
-                    if rs < re
-                        && let Some(val) = input.get(rs..re)
-                        && !is_allowed_input_assignment_value(flag_name, val)
-                    {
-                        return true;
-                    }
-                    i = next;
-                    continue;
-                }
-                let (val_start, spaces) = skip_spaces_tabs(bytes, flag_end, 4);
-                if spaces > 0
-                    && let Some((rs, re, next)) = scan_secret_value(input, val_start, false)
-                {
-                    if rs < re
-                        && let Some(val) = input.get(rs..re)
-                        && !is_allowed_input_assignment_value(flag_name, val)
-                    {
-                        return true;
-                    }
-                    i = next;
-                    continue;
-                }
-            }
-            i = flag_end.max(i + 1);
-            continue;
-        }
-
-        // 2. Explicit `=` assignments (`KEY=val`, `"key"="val"`) and quoted JSON `"key": "val"`.
-        //    Unquoted Markdown prose colons (`password: hashed before storage`, `Token limit: 4096`)
-        //    are intentionally NOT treated as secret assignments.
-        let (opening_quote, key_start) = if matches!(b, b'"' | b'\'') {
-            (Some(b), i + 1)
-        } else if is_key_char(b) && (i == 0 || !is_key_char(bytes[i - 1])) {
-            (None, i)
-        } else {
-            i += 1;
-            continue;
-        };
-
-        let mut key_end = key_start;
-        while key_end < bytes.len() && is_key_char(bytes[key_end]) {
-            key_end += 1;
-        }
-        if key_end == key_start {
-            i += 1;
-            continue;
-        }
-
-        let mut sep_pos = key_end;
-        let key_was_quoted = if let Some(q) = opening_quote {
-            if bytes.get(sep_pos) == Some(&q) {
-                sep_pos += 1;
-                true
-            } else {
-                i += 1;
-                continue;
-            }
-        } else {
-            false
-        };
-
-        let Some(raw_key) = input.get(key_start..key_end) else {
-            i = key_end.max(i + 1);
-            continue;
-        };
-        if !key_has_sensitive_keyword(raw_key) {
-            i = sep_pos.max(i + 1);
-            continue;
-        }
-
-        let (after_pre_ws, _) = skip_spaces_tabs(bytes, sep_pos, 4);
-        let val_start_opt = match bytes.get(after_pre_ws) {
-            Some(&b'=') if bytes.get(after_pre_ws + 1) != Some(&b'=') => {
-                let (vs, _) = skip_spaces_tabs(bytes, after_pre_ws + 1, 4);
-                Some(vs)
-            }
-            Some(&b':') if key_was_quoted && bytes.get(after_pre_ws + 1) != Some(&b':') => {
-                let (vs, _) = skip_spaces_tabs(bytes, after_pre_ws + 1, 4);
-                Some(vs)
-            }
-            _ => None,
-        };
-
-        if let Some(val_start) = val_start_opt
-            && let Some((rs, re, next)) = scan_secret_value(input, val_start, true)
-        {
-            if rs < re
-                && let Some(val) = input.get(rs..re)
-                && !is_allowed_input_assignment_value(raw_key, val)
-            {
-                return true;
-            }
-            i = next;
-            continue;
-        }
-
-        i = sep_pos.max(i + 1);
-    }
-    false
+    is_already_redacted_or_env_ref(trimmed)
+        || is_non_secret_sentinel(trimmed)
+        || (is_env_var_selector_key(raw_key) && is_bare_env_var_name(trimmed))
+        || is_numeric_token_limit(raw_key, trimmed)
 }
 
 // ============================================================================
@@ -1208,8 +968,10 @@ fn is_auth_scheme_redacted(val: &str) -> bool {
 }
 
 fn is_non_secret_sentinel(val: &str) -> bool {
-    let lower = val.trim().to_ascii_lowercase();
-    NON_SECRET_SENTINELS.contains(&lower.as_str())
+    let trimmed = val.trim();
+    NON_SECRET_SENTINELS
+        .iter()
+        .any(|word| trimmed.eq_ignore_ascii_case(word))
 }
 
 /// Extract the next whitespace/header-delimited token starting at `start` (used to verify
@@ -1341,316 +1103,189 @@ fn scan_secret_value(
     Some((val_start, cursor, cursor))
 }
 
-fn redact_assignments_and_flags(input: &str) -> Cow<'_, str> {
+enum AssignmentPolicy {
+    /// Unquoted prose colons are valid D001 input, even after a sensitive word.
+    Input,
+    /// Also scrub unquoted keys followed by a colon and whitespace in logs.
+    Output,
+}
+
+/// Both policies scan flags, keys, quotes and delimiters in the same order.
+/// Leave input-only value exemptions (env selectors, numeric limits) to the caller.
+fn assignment_ranges(
+    input: &str,
+    policy: AssignmentPolicy,
+) -> impl Iterator<Item = (&str, Range<usize>)> {
     let bytes = input.as_bytes();
-    let mut out: Option<String> = None;
-    let mut emitted = 0usize;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-
-        // 1. CLI secret flags (`--token value`, `--api-key=value`, `-password value`).
-        if b == b'-' && (i == 0 || !is_word_boundary_char(bytes[i - 1])) {
-            let mut flag_end = i + 1;
-            if flag_end < bytes.len() && bytes[flag_end] == b'-' {
-                flag_end += 1;
-            }
-            let name_start = flag_end;
-            let name_limit = name_start
-                .saturating_add(MAX_KEY_NAME_BYTES)
-                .min(bytes.len());
-            while flag_end < name_limit && is_word_boundary_char(bytes[flag_end]) {
-                flag_end += 1;
-            }
-            if flag_end > name_start
-                && let Some(flag_name) = input.get(name_start..flag_end)
-                && key_has_sensitive_keyword(flag_name)
+    let mut cursor = 0;
+    std::iter::from_fn(move || {
+        while let Some(&byte) = bytes.get(cursor) {
+            let (key, value_start, allow_dash) = if byte == b'-'
+                && (cursor == 0 || !is_token_char(bytes[cursor - 1]))
             {
-                // `--flag=value`
-                if bytes.get(flag_end) == Some(&b'=')
-                    && bytes.get(flag_end + 1) != Some(&b'=')
-                    && let Some((rs, re, next)) = scan_secret_value(input, flag_end + 1, true)
-                {
-                    if rs < re {
-                        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
-                        if let Some(prefix) = input.get(emitted..rs) {
-                            buf.push_str(prefix);
-                        }
-                        buf.push_str(REDACTED);
-                        emitted = re;
-                    }
-                    i = next;
-                    continue;
+                // A CLI flag accepts either an equals sign or whitespace. Only the
+                // equals form can consume a value beginning with another dash.
+                cursor += 1;
+                if bytes.get(cursor) == Some(&b'-') {
+                    cursor += 1;
                 }
-                // `--flag value`
-                let (val_start, spaces) = skip_spaces_tabs(bytes, flag_end, 4);
-                if spaces > 0
-                    && let Some((rs, re, next)) = scan_secret_value(input, val_start, false)
-                {
-                    if rs < re {
-                        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
-                        if let Some(prefix) = input.get(emitted..rs) {
-                            buf.push_str(prefix);
-                        }
-                        buf.push_str(REDACTED);
-                        emitted = re;
-                    }
-                    i = next;
-                    continue;
+                let start = cursor;
+                let limit = start.saturating_add(MAX_KEY_NAME_BYTES).min(bytes.len());
+                while cursor < limit && is_token_char(bytes[cursor]) {
+                    cursor += 1;
                 }
-            }
-            i = flag_end.max(i + 1);
-            continue;
-        }
-
-        // 2. Key-value assignments (`KEY=val`, `KEY: val`, `"api_key":"val"`).
-        let (opening_quote, key_start) = if matches!(b, b'"' | b'\'') {
-            (Some(b), i + 1)
-        } else if is_key_char(b) && (i == 0 || !is_key_char(bytes[i - 1])) {
-            (None, i)
-        } else {
-            i += 1;
-            continue;
-        };
-
-        let mut key_end = key_start;
-        while key_end < bytes.len() && is_key_char(bytes[key_end]) {
-            key_end += 1;
-        }
-
-        if key_end == key_start {
-            i += 1;
-            continue;
-        }
-
-        let mut sep_pos = key_end;
-        let key_was_quoted = if let Some(q) = opening_quote {
-            if bytes.get(sep_pos) == Some(&q) {
-                sep_pos += 1;
-                true
-            } else {
-                // Quote did not close around the identifier (e.g. `"api_key=secret"`):
-                // advance past just the opening quote so `api_key=secret` is scanned next.
-                i += 1;
-                continue;
-            }
-        } else {
-            false
-        };
-
-        let Some(raw_key) = input.get(key_start..key_end) else {
-            i = key_end.max(i + 1);
-            continue;
-        };
-
-        if !key_has_sensitive_keyword(raw_key) {
-            i = sep_pos.max(i + 1);
-            continue;
-        }
-
-        // Check separator: `[ \t]{0,4}=(?!=)[ \t]{0,4}` or `:(?!:)[ \t]{1,4}` (or `{0,4}` if quoted).
-        let (after_pre_ws, _) = skip_spaces_tabs(bytes, sep_pos, 4);
-        let val_start_opt = match bytes.get(after_pre_ws) {
-            Some(&b'=') if bytes.get(after_pre_ws + 1) != Some(&b'=') => {
-                let (vs, _) = skip_spaces_tabs(bytes, after_pre_ws + 1, 4);
-                Some(vs)
-            }
-            Some(&b':') if bytes.get(after_pre_ws + 1) != Some(&b':') => {
-                let (vs, spaces) = skip_spaces_tabs(bytes, after_pre_ws + 1, 4);
-                if spaces > 0 || key_was_quoted {
-                    Some(vs)
+                let Some(key) = input
+                    .get(start..cursor)
+                    .filter(|s| key_has_sensitive_keyword(s))
+                else {
+                    continue;
+                };
+                if bytes.get(cursor) == Some(&b'=') && bytes.get(cursor + 1) != Some(&b'=') {
+                    (key, cursor + 1, true)
                 } else {
-                    None
+                    let (start, spaces) = skip_spaces_tabs(bytes, cursor, 4);
+                    if spaces == 0 {
+                        continue;
+                    }
+                    (key, start, false)
+                }
+            } else {
+                let quoted = matches!(byte, b'"' | b'\'');
+                if !quoted && (!is_key_char(byte) || (cursor > 0 && is_key_char(bytes[cursor - 1])))
+                {
+                    cursor += 1;
+                    continue;
+                }
+                let start = cursor + usize::from(quoted);
+                let mut end = start;
+                while end < bytes.len() && is_key_char(bytes[end]) {
+                    end += 1;
+                }
+                if end == start || (quoted && bytes.get(end) != Some(&byte)) {
+                    // Retry just after the opening quote for a quoted assignment
+                    // where the key itself is unquoted.
+                    cursor += 1;
+                    continue;
+                }
+                cursor = end + usize::from(quoted);
+                let Some(key) = input
+                    .get(start..end)
+                    .filter(|s| key_has_sensitive_keyword(s))
+                else {
+                    continue;
+                };
+                let (separator, _) = skip_spaces_tabs(bytes, cursor, 4);
+                let Some(&delimiter @ (b'=' | b':')) = bytes.get(separator) else {
+                    continue;
+                };
+                if bytes.get(separator + 1) == Some(&delimiter) {
+                    continue;
+                }
+                let (start, spaces) = skip_spaces_tabs(bytes, separator + 1, 4);
+                if delimiter == b':'
+                    && !quoted
+                    && (spaces == 0 || matches!(policy, AssignmentPolicy::Input))
+                {
+                    continue;
+                }
+                (key, start, true)
+            };
+
+            if let Some((start, end, next)) = scan_secret_value(input, value_start, allow_dash) {
+                cursor = next;
+                if start < end {
+                    return Some((key, start..end));
                 }
             }
-            _ => None,
-        };
-
-        if let Some(val_start) = val_start_opt
-            && let Some((rs, re, next)) = scan_secret_value(input, val_start, true)
-        {
-            if rs < re {
-                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
-                if let Some(prefix) = input.get(emitted..rs) {
-                    buf.push_str(prefix);
-                }
-                buf.push_str(REDACTED);
-                emitted = re;
-            }
-            i = next;
-            continue;
         }
-
-        i = sep_pos.max(i + 1);
-    }
-
-    match out {
-        Some(mut buf) => {
-            if let Some(tail) = input.get(emitted..) {
-                buf.push_str(tail);
-            }
-            Cow::Owned(buf)
-        }
-        None => Cow::Borrowed(input),
-    }
+        None
+    })
 }
 
 // ============================================================================
 // Pass 5: Standalone Provider Token Shapes & Compact JWTs (strictly O(N))
 // ============================================================================
 
-fn is_token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+fn token_end(bytes: &[u8], mut cursor: usize) -> usize {
+    while cursor < bytes.len() && is_token_char(bytes[cursor]) {
+        cursor += 1;
+    }
+    cursor
 }
 
-fn is_jwt_segment_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
-}
-
-fn match_jwt(bytes: &[u8], start: usize) -> Option<usize> {
-    if !bytes.get(start..start + 3).is_some_and(|s| s == b"eyJ") {
-        return None;
-    }
-    let mut pos = start + 3;
-    while pos < bytes.len() && is_jwt_segment_char(bytes[pos]) {
-        pos += 1;
-    }
-    if pos - (start + 3) < 6 || bytes.get(pos) != Some(&b'.') {
-        return None;
-    }
-    pos += 1;
-
-    let seg2_start = pos;
-    while pos < bytes.len() && is_jwt_segment_char(bytes[pos]) {
-        pos += 1;
-    }
-    if pos - seg2_start < 6 || bytes.get(pos) != Some(&b'.') {
-        return None;
-    }
-    pos += 1;
-
-    let seg3_start = pos;
-    while pos < bytes.len() && is_jwt_segment_char(bytes[pos]) {
-        pos += 1;
-    }
-    if pos - seg3_start < 6 {
-        return None;
-    }
-    if bytes.get(pos).is_some_and(|&b| is_token_char(b)) {
-        return None;
-    }
-    Some(pos)
-}
-
-fn match_prefixed_token(
-    bytes: &[u8],
-    start: usize,
-    prefix: &[u8],
-    min_body: usize,
-    max_body: Option<usize>,
-    allow_byte: fn(u8) -> bool,
-) -> Option<usize> {
-    if bytes.get(start..start.saturating_add(prefix.len())) != Some(prefix) {
-        return None;
-    }
-    let body_start = start + prefix.len();
-    let limit = match max_body {
-        Some(max) => body_start.saturating_add(max).min(bytes.len()),
-        None => bytes.len(),
-    };
-    let mut end = body_start;
-    while end < limit && allow_byte(bytes[end]) {
-        end += 1;
-    }
-    let body_len = end - body_start;
-    if body_len < min_body {
-        return None;
-    }
-    // Must end on a token boundary so longer non-matching runs don't partially redact.
-    if bytes.get(end).is_some_and(|&b| is_token_char(b)) {
-        return None;
+/// The first segment has already been scanned up to the first dot.
+fn jwt_end(bytes: &[u8], mut end: usize) -> Option<usize> {
+    for _ in 0..2 {
+        if bytes.get(end) != Some(&b'.') {
+            return None;
+        }
+        let start = end + 1;
+        end = token_end(bytes, start);
+        if end - start < 6 {
+            return None;
+        }
     }
     Some(end)
 }
 
-fn is_alnum_underscore(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn is_alnum_dash(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-'
-}
-
-fn is_aws_key_char(b: u8) -> bool {
-    b.is_ascii_uppercase() || b.is_ascii_digit()
-}
-
-fn match_standalone_token(bytes: &[u8], start: usize) -> Option<usize> {
-    match bytes.get(start).copied()? {
-        b'e' => match_jwt(bytes, start),
-        b'g' => match_prefixed_token(bytes, start, b"github_pat_", 6, None, is_alnum_underscore)
-            .or_else(|| match_prefixed_token(bytes, start, b"ghp_", 6, None, is_alnum_underscore))
-            .or_else(|| match_prefixed_token(bytes, start, b"gho_", 6, None, is_alnum_underscore))
-            .or_else(|| match_prefixed_token(bytes, start, b"ghu_", 6, None, is_alnum_underscore))
-            .or_else(|| match_prefixed_token(bytes, start, b"ghs_", 6, None, is_alnum_underscore))
-            .or_else(|| match_prefixed_token(bytes, start, b"ghr_", 6, None, is_alnum_underscore))
-            .or_else(|| match_prefixed_token(bytes, start, b"glpat-", 10, None, is_token_char)),
-        b's' => match_prefixed_token(bytes, start, b"sk-ant-", 8, None, is_token_char)
-            .or_else(|| match_prefixed_token(bytes, start, b"sk-proj-", 8, None, is_token_char))
-            .or_else(|| match_prefixed_token(bytes, start, b"sk_live_", 12, None, is_token_char))
-            .or_else(|| match_prefixed_token(bytes, start, b"sk_test_", 12, None, is_token_char))
-            .or_else(|| match_prefixed_token(bytes, start, b"sk-", 20, None, is_token_char)),
-        b'A' => match_prefixed_token(bytes, start, b"AKIA", 16, Some(16), is_aws_key_char)
-            .or_else(|| match_prefixed_token(bytes, start, b"ASIA", 16, Some(16), is_aws_key_char))
-            .or_else(|| match_prefixed_token(bytes, start, b"AROA", 16, Some(16), is_aws_key_char))
-            .or_else(|| match_prefixed_token(bytes, start, b"AIDA", 16, Some(16), is_aws_key_char))
-            .or_else(|| match_prefixed_token(bytes, start, b"AIza", 20, None, is_token_char)),
-        b'x' => match_prefixed_token(bytes, start, b"xoxb-", 10, None, is_alnum_dash)
-            .or_else(|| match_prefixed_token(bytes, start, b"xoxp-", 10, None, is_alnum_dash))
-            .or_else(|| match_prefixed_token(bytes, start, b"xoxa-", 10, None, is_alnum_dash))
-            .or_else(|| match_prefixed_token(bytes, start, b"xoxr-", 10, None, is_alnum_dash))
-            .or_else(|| match_prefixed_token(bytes, start, b"xoxs-", 10, None, is_alnum_dash))
-            .or_else(|| match_prefixed_token(bytes, start, b"xoxe-", 10, None, is_alnum_dash)),
-        _ => None,
+/// Input contains only ASCII alphanumerics, underscores and dashes. Match
+/// entire runs so a longer invalid token can never be partially replaced.
+fn is_provider_token(token: &str) -> bool {
+    let has_body = |prefixes: &[&str], minimum: usize| {
+        prefixes
+            .iter()
+            .any(|prefix| token.len() >= prefix.len() + minimum && token.starts_with(prefix))
+    };
+    match token.as_bytes().first() {
+        Some(b'g') => {
+            has_body(&["glpat-"], 10)
+                || (has_body(&["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"], 6)
+                    && !token.contains('-'))
+        }
+        Some(b's') => {
+            has_body(&["sk-ant-", "sk-proj-"], 8)
+                || has_body(&["sk_live_", "sk_test_"], 12)
+                || has_body(&["sk-"], 20)
+        }
+        Some(b'A') => {
+            has_body(&["AIza"], 20)
+                || (token.len() == 20
+                    && has_body(&["AKIA", "ASIA", "AROA", "AIDA"], 16)
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+        }
+        Some(b'x') => {
+            has_body(&["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-"], 10)
+                && !token.contains('_')
+        }
+        _ => false,
     }
 }
 
-fn redact_token_shapes(input: &str) -> Cow<'_, str> {
+fn token_ranges(input: &str) -> impl Iterator<Item = Range<usize>> {
     let bytes = input.as_bytes();
-    let mut out: Option<String> = None;
-    let mut emitted = 0usize;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if is_token_char(b) {
-            if let Some(end) = match_standalone_token(bytes, i) {
-                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
-                if let Some(prefix) = input.get(emitted..i) {
-                    buf.push_str(prefix);
-                }
-                buf.push_str(REDACTED);
-                emitted = end;
-                i = end;
+    let mut cursor = 0;
+    std::iter::from_fn(move || {
+        while let Some(&byte) = bytes.get(cursor) {
+            if !is_token_char(byte) {
+                cursor += 1;
                 continue;
             }
-            // Skip the entire non-matching token run in one jump so interior bytes are never re-tested.
-            while i < bytes.len() && is_token_char(bytes[i]) {
-                i += 1;
+            let start = cursor;
+            cursor = token_end(bytes, start);
+            let token = input.get(start..cursor)?;
+            if token.len() >= 9
+                && token.starts_with("eyJ")
+                && let Some(end) = jwt_end(bytes, cursor)
+            {
+                cursor = end;
+                return Some(start..end);
             }
-        } else {
-            i += 1;
-        }
-    }
-
-    match out {
-        Some(mut buf) => {
-            if let Some(tail) = input.get(emitted..) {
-                buf.push_str(tail);
+            if is_provider_token(token) {
+                return Some(start..cursor);
             }
-            Cow::Owned(buf)
         }
-        None => Cow::Borrowed(input),
-    }
+        None
+    })
 }

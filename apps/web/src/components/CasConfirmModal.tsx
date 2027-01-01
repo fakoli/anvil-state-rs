@@ -1,3 +1,4 @@
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { useEffect, useRef } from "react";
 
 export interface CasConflictState {
@@ -30,62 +31,12 @@ export function CasConfirmModal({
   onRetrySave,
   onClose,
 }: CasConfirmModalProps) {
-  const dialogRef = useRef<HTMLDivElement | null>(null);
   const primaryRef = useRef<HTMLButtonElement | null>(null);
-  const isOpen = conflict !== null;
+  const dialogRef = useDialogFocus(conflict !== null, busy ? undefined : onClose);
 
   useEffect(() => {
-    if (!isOpen) {
-      return;
-    }
-    const previousFocus =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    return () => {
-      if (previousFocus && previousFocus.isConnected) {
-        previousFocus.focus();
-      }
-    };
-  }, [isOpen]);
-
-  useEffect(() => {
-    if (!conflict) {
-      return;
-    }
-    primaryRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) {
-        event.preventDefault();
-        onClose();
-        return;
-      }
-      if (event.key === "Tab" && dialogRef.current) {
-        const focusable = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>(
-            'button:not(:disabled), [tabindex]:not([tabindex="-1"])',
-          ),
-        );
-        if (focusable.length === 0) {
-          event.preventDefault();
-          return;
-        }
-        const first = focusable[0]!;
-        const last = focusable[focusable.length - 1]!;
-        const active = document.activeElement as HTMLElement | null;
-        if (!active || active === dialogRef.current || !dialogRef.current.contains(active)) {
-          event.preventDefault();
-          (event.shiftKey ? last : first).focus();
-        } else if (event.shiftKey && active === first) {
-          event.preventDefault();
-          last.focus();
-        } else if (!event.shiftKey && active === last) {
-          event.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [conflict, busy, onClose]);
+    if (conflict && !busy) primaryRef.current?.focus();
+  }, [conflict, busy]);
 
   if (!conflict) {
     return null;

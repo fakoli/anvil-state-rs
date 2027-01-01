@@ -1343,6 +1343,24 @@ proptest! {
 // 9. T004 Bounded Subprocess Verification Engine & Structured Failure Reports
 // ============================================================================
 
+#[test]
+fn verify_expired_deadline_prevents_spawn_and_preserves_launch_errors() {
+    use anvil_core::verify::{CommandError, run_bounded_command};
+    use std::process::Command;
+    use std::time::Instant;
+
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("missing-executable");
+    let run = |deadline| run_bounded_command(Command::new(&missing), deadline, 1024);
+    let expired = run(Instant::now()).unwrap();
+    assert!(expired.timed_out);
+    assert_eq!(expired.exit_code, -1);
+    assert!(matches!(
+        run(Instant::now() + Duration::from_secs(5)),
+        Err(CommandError::Spawn(error)) if error.kind() == std::io::ErrorKind::NotFound
+    ));
+}
+
 /// Lets a loaded CI runner start a shell and record the grandchild PID before the deadline.
 /// Must stay well below the 5 s `sleep` that a broken kill would leave running.
 #[cfg(unix)]
@@ -1353,12 +1371,12 @@ const GRANDCHILD_KILL_LIMIT_MS: u64 = 3200;
 /// Lets a loaded Windows CI runner start PowerShell, spawn a grandchild `ping.exe`, and
 /// record PIDs before the timeout fires, while staying far below the 30 s grandchild sleep.
 #[cfg(windows)]
-const WINDOWS_GRANDCHILD_TIMEOUT: Duration = Duration::from_secs(5);
+const GRANDCHILD_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
-const WINDOWS_GRANDCHILD_KILL_LIMIT_MS: u64 = 12_000;
+const GRANDCHILD_KILL_LIMIT_MS: u64 = 12_000;
 
 #[cfg(windows)]
-fn assert_windows_process_terminated(pid: &str) {
+fn assert_process_terminated(pid: &str) {
     let pid_num: u32 = pid
         .parse()
         .unwrap_or_else(|err| panic!("expected numeric Windows PID, got {pid:?}: {err}"));
@@ -1398,7 +1416,7 @@ fn assert_windows_process_terminated(pid: &str) {
 }
 
 #[cfg(unix)]
-fn assert_unix_process_terminated(pid: &str) {
+fn assert_process_terminated(pid: &str) {
     // Under parallel CI load, a SIGKILL'd grandchild reparented to PID 1 can linger briefly
     // in EXIT_ZOMBIE (`Z`) while awaiting reap, during which `kill -0` still returns 0.
     // Poll up to 1.0s (far shorter than the 5s `sleep` lifetime) so any genuine survivor
@@ -1490,33 +1508,19 @@ fn verify_missing_pid_file_reports_incomplete_setup_and_never_counts_as_teardown
     let pid_file = dir.path().join("stalled.pid");
     let tmp_file = dir.path().join("stalled.pid.tmp");
 
-    // 1. Missing PID file with no tmp file reports incomplete setup (never Ready).
-    let missing = inspect_pid_fixture(&pid_file, &tmp_file, 2);
-    assert!(
-        matches!(
-            missing,
-            PidFixtureOutcome::IncompleteSetup {
-                ref partial_pids, ..
-            } if partial_pids.is_empty()
-        ),
-        "missing PID file must report IncompleteSetup, got {missing:?}"
-    );
-
-    // 2. Stalled write leaving only tmp file exposes partial PIDs for cleanup verification
-    //    while still reporting IncompleteSetup.
+    let incomplete = |expected: &[&str]| {
+        let outcome = inspect_pid_fixture(&pid_file, &tmp_file, 2);
+        assert!(
+            matches!(outcome, PidFixtureOutcome::IncompleteSetup { ref partial_pids, .. } if partial_pids == expected),
+            "expected incomplete setup with {expected:?}, got {outcome:?}"
+        );
+    };
+    incomplete(&[]);
     std::fs::write(&tmp_file, "4242").unwrap();
-    let partial = inspect_pid_fixture(&pid_file, &tmp_file, 2);
-    assert!(
-        matches!(
-            partial,
-            PidFixtureOutcome::IncompleteSetup {
-                ref partial_pids, ..
-            } if partial_pids == &["4242"]
-        ),
-        "partial tmp file must report IncompleteSetup with partial_pids, got {partial:?}"
-    );
+    incomplete(&["4242"]);
+    std::fs::write(&pid_file, "4321,not-a-pid").unwrap();
+    incomplete(&["4321"]);
 
-    // 3. Complete PID file with exact expected count reports Ready.
     std::fs::write(&pid_file, "4242,4243").unwrap();
     assert_eq!(
         inspect_pid_fixture(&pid_file, &tmp_file, 2),
@@ -1529,293 +1533,127 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
     let dir = tempfile::tempdir().unwrap();
     let runner = LocalCommandRunner;
 
-    // 1. Direct child exits 0 immediately while leaked background grandchild holds stdout open:
-    //    must hit wall-clock timeout, kill process group, and never hang pipe readers!
-    #[cfg(unix)]
-    {
-        let pid_file = dir.path().join("bg_stdout.pid");
-        let tmp_file = dir.path().join("bg_stdout.pid.tmp");
-        let cmd = format!(
-            "sleep 5 & echo $! > '{}' && mv '{}' '{}'; exit 0",
-            tmp_file.display(),
-            tmp_file.display(),
-            pid_file.display()
-        );
+    #[cfg(any(unix, windows))]
+    let run_timeout = |name: &str, command: String, expected_pids| {
         let exec = runner
             .run(&CommandSpec {
-                command: cmd,
+                command,
                 cwd: dir.path().to_path_buf(),
                 timeout: GRANDCHILD_TIMEOUT,
                 max_output_bytes: 1024,
             })
             .unwrap();
-        assert!(exec.timed_out);
-        assert_eq!(exec.exit_code, -1);
+        assert!(
+            exec.timed_out,
+            "{name} must time out (exit_code={}, stdout={}, stderr={})",
+            exec.exit_code,
+            String::from_utf8_lossy(&exec.stdout),
+            String::from_utf8_lossy(&exec.stderr)
+        );
+        assert_eq!(exec.exit_code, -1, "{name} must report exit -1");
         assert!(
             exec.duration_ms < GRANDCHILD_KILL_LIMIT_MS,
-            "leaked stdout grandchild must be terminated at deadline, took {}ms",
+            "{name} took {}ms",
             exec.duration_ms
         );
-        match inspect_pid_fixture(&pid_file, &tmp_file, 1) {
-            PidFixtureOutcome::Ready(pids) => assert_unix_process_terminated(&pids[0]),
+        let pid_file = dir.path().join(format!("{name}.pid"));
+        let tmp_file = dir.path().join(format!("{name}.pid.tmp"));
+        match inspect_pid_fixture(&pid_file, &tmp_file, expected_pids) {
+            PidFixtureOutcome::Ready(pids) => {
+                for pid in &pids {
+                    assert_process_terminated(pid);
+                }
+                (exec, pids.len())
+            }
             PidFixtureOutcome::IncompleteSetup {
                 reason,
                 partial_pids,
             } => {
                 for pid in &partial_pids {
-                    assert_unix_process_terminated(pid);
+                    assert_process_terminated(pid);
                 }
                 panic!(
-                    "incomplete_setup: stdout grandchild fixture stalled before recording PID ({reason}); verified cleanup of {} partial PID(s); missing PID file cannot pass teardown",
+                    "incomplete_setup: {name} stalled before recording PIDs ({reason}); verified cleanup of {} partial PID(s); missing PID file cannot pass teardown",
                     partial_pids.len()
                 );
             }
         }
+    };
 
-        // 2. Direct child exits 0 immediately while leaked background grandchild holds ONLY stderr open
-        let err_pid_file = dir.path().join("bg_stderr.pid");
-        let err_tmp_file = dir.path().join("bg_stderr.pid.tmp");
-        let err_cmd = format!(
-            "sleep 5 >/dev/null & echo $! > '{}' && mv '{}' '{}'; exit 0",
-            err_tmp_file.display(),
-            err_tmp_file.display(),
-            err_pid_file.display()
-        );
-        let err_exec = runner
-            .run(&CommandSpec {
-                command: err_cmd,
-                cwd: dir.path().to_path_buf(),
-                timeout: GRANDCHILD_TIMEOUT,
-                max_output_bytes: 1024,
-            })
-            .unwrap();
-        assert!(err_exec.timed_out);
-        assert_eq!(err_exec.exit_code, -1);
-        assert!(
-            err_exec.duration_ms < GRANDCHILD_KILL_LIMIT_MS,
-            "leaked stderr grandchild must be terminated at deadline, took {}ms",
-            err_exec.duration_ms
-        );
-        match inspect_pid_fixture(&err_pid_file, &err_tmp_file, 1) {
-            PidFixtureOutcome::Ready(pids) => assert_unix_process_terminated(&pids[0]),
-            PidFixtureOutcome::IncompleteSetup {
-                reason,
-                partial_pids,
-            } => {
-                for pid in &partial_pids {
-                    assert_unix_process_terminated(pid);
-                }
-                panic!(
-                    "incomplete_setup: stderr grandchild fixture stalled before recording PID ({reason}); verified cleanup of {} partial PID(s); missing PID file cannot pass teardown",
-                    partial_pids.len()
-                );
-            }
-        }
-
-        // 3. Repeated 5-iteration stress check ensuring deterministic grandchild PGID kill + reap
-        for iter in 0..5 {
-            let pfile = dir.path().join(format!("stress_{iter}.pid"));
-            let tfile = dir.path().join(format!("stress_{iter}.pid.tmp"));
-            let stress_cmd = format!(
-                "sleep 5 & echo $! > '{}' && mv '{}' '{}'; sleep 5",
-                tfile.display(),
-                tfile.display(),
-                pfile.display()
+    #[cfg(unix)]
+    {
+        let check_group = |name: &str, background: &str, parent: &str| {
+            let command = format!(
+                "{background} & echo $! > {name}.pid.tmp && mv {name}.pid.tmp {name}.pid; {parent}"
             );
-            let res = runner
-                .run(&CommandSpec {
-                    command: stress_cmd,
-                    cwd: dir.path().to_path_buf(),
-                    timeout: GRANDCHILD_TIMEOUT,
-                    max_output_bytes: 1024,
-                })
-                .unwrap();
-            assert!(res.timed_out, "iteration {iter} must time out");
-            assert_eq!(res.exit_code, -1, "iteration {iter} must report exit -1");
-            assert!(
-                res.duration_ms < GRANDCHILD_KILL_LIMIT_MS,
-                "iteration {iter} took {}ms",
-                res.duration_ms
-            );
-            match inspect_pid_fixture(&pfile, &tfile, 1) {
-                PidFixtureOutcome::Ready(pids) => assert_unix_process_terminated(&pids[0]),
-                PidFixtureOutcome::IncompleteSetup {
-                    reason,
-                    partial_pids,
-                } => {
-                    for pid in &partial_pids {
-                        assert_unix_process_terminated(pid);
-                    }
-                    panic!(
-                        "incomplete_setup: stress iteration {iter} stalled before recording PID ({reason}); verified cleanup of {} partial PID(s); missing PID file cannot pass teardown",
-                        partial_pids.len()
-                    );
-                }
-            }
+            run_timeout(name, command, 1);
+        };
+        // The shell has already exited when the grandchild holds the pipes open.
+        check_group("bg_stdout", "sleep 5", "exit 0");
+        check_group("bg_stderr", "sleep 5 >/dev/null", "exit 0");
+        for iteration in 0..5 {
+            check_group(&format!("stress_{iteration}"), "sleep 5", "sleep 5");
         }
     }
 
     #[cfg(windows)]
     {
         let ps_escape = |p: &std::path::Path| p.display().to_string().replace('\'', "''");
-
-        // 1. Live child + live grandchild: Job Object termination kills the entire process tree.
-        let pid_file = dir.path().join("win_tree.pid");
-        let tmp_file = dir.path().join("win_tree.pid.tmp");
-        let tree_script = dir.path().join("win_tree.ps1");
-        std::fs::write(
-            &tree_script,
-            format!(
-                "$ErrorActionPreference = 'Stop'\r\n\
-                 $gc = Start-Process -FilePath \"$env:SystemRoot\\System32\\ping.exe\" -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -PassThru\r\n\
-                 Set-Content -Path '{}' -Value \"$PID,$($gc.Id)\" -NoNewline\r\n\
-                 Move-Item -Force '{}' '{}'\r\n\
-                 Start-Sleep -Seconds 30\r\n",
-                ps_escape(&tmp_file),
-                ps_escape(&tmp_file),
-                ps_escape(&pid_file),
+        // Keep both Job Object scenarios and emit evidence only after verifying every PID.
+        for (name, scenario, pid_list, finish, expected_pids) in [
+            (
+                "win_tree",
+                "core_live_child_and_grandchild_timeout",
+                "$PID,$($gc.Id)",
+                "Start-Sleep -Seconds 30",
+                2,
             ),
-        )
-        .unwrap();
-        let tree_exec = runner
-            .run(&CommandSpec {
-                command: "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File win_tree.ps1".to_owned(),
-                cwd: dir.path().to_path_buf(),
-                timeout: WINDOWS_GRANDCHILD_TIMEOUT,
-                max_output_bytes: 1024,
-            })
-            .unwrap();
-        assert!(
-            tree_exec.timed_out,
-            "Windows live process tree must time out (exit_code={}, stdout={}, stderr={})",
-            tree_exec.exit_code,
-            String::from_utf8_lossy(&tree_exec.stdout),
-            String::from_utf8_lossy(&tree_exec.stderr)
-        );
-        assert_eq!(tree_exec.exit_code, -1);
-        assert!(
-            tree_exec.duration_ms < WINDOWS_GRANDCHILD_KILL_LIMIT_MS,
-            "Windows live process tree took {}ms",
-            tree_exec.duration_ms
-        );
-        match inspect_pid_fixture(&pid_file, &tmp_file, 2) {
-            PidFixtureOutcome::Ready(pid_list) => {
-                for pid in &pid_list {
-                    assert_windows_process_terminated(pid);
-                }
-                eprintln!(
-                    "WINDOWS_PROCESS_EVIDENCE_JSON={{\"scenario\":\"core_live_child_and_grandchild_timeout\",\"timed_out\":{},\"exit_code\":{},\"duration_ms\":{},\"pid_count\":{},\"setup_status\":\"complete\",\"survivor_count\":0}}",
-                    tree_exec.timed_out,
-                    tree_exec.exit_code,
-                    tree_exec.duration_ms,
-                    pid_list.len()
-                );
-            }
-            PidFixtureOutcome::IncompleteSetup {
-                reason,
-                partial_pids,
-            } => {
-                for pid in &partial_pids {
-                    assert_windows_process_terminated(pid);
-                }
-                panic!(
-                    "incomplete_setup: Windows live process tree fixture stalled before recording child and grandchild PIDs ({reason}); verified cleanup of {} partial PID(s); missing PID file cannot pass teardown",
-                    partial_pids.len()
-                );
-            }
-        }
-
-        // 2. Early-exiting direct child + surviving background grandchild:
-        //    Windows Job Object catches and terminates the orphaned grandchild even after `cmd.exe`
-        //    and `powershell.exe` have already exited.
-        let orphan_pid_file = dir.path().join("win_orphan.pid");
-        let orphan_tmp_file = dir.path().join("win_orphan.pid.tmp");
-        let orphan_script = dir.path().join("win_orphan.ps1");
-        std::fs::write(
-            &orphan_script,
-            format!(
-                "$ErrorActionPreference = 'Stop'\r\n\
-                 $gc = Start-Process -FilePath \"$env:SystemRoot\\System32\\ping.exe\" -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -PassThru\r\n\
-                 Set-Content -Path '{}' -Value \"$($gc.Id)\" -NoNewline\r\n\
-                 Move-Item -Force '{}' '{}'\r\n\
-                 exit 0\r\n",
-                ps_escape(&orphan_tmp_file),
-                ps_escape(&orphan_tmp_file),
-                ps_escape(&orphan_pid_file),
+            (
+                "win_orphan",
+                "core_orphaned_grandchild_timeout",
+                "$($gc.Id)",
+                "exit 0",
+                1,
             ),
-        )
-        .unwrap();
-        let orphan_exec = runner
-            .run(&CommandSpec {
-                command: "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File win_orphan.ps1".to_owned(),
-                cwd: dir.path().to_path_buf(),
-                timeout: WINDOWS_GRANDCHILD_TIMEOUT,
-                max_output_bytes: 1024,
-            })
+        ] {
+            let pid_file = ps_escape(&dir.path().join(format!("{name}.pid")));
+            let tmp_file = ps_escape(&dir.path().join(format!("{name}.pid.tmp")));
+            std::fs::write(
+                dir.path().join(format!("{name}.ps1")),
+                format!(
+                    "$ErrorActionPreference = 'Stop'\r\n\
+                     $gc = Start-Process -FilePath \"$env:SystemRoot\\System32\\ping.exe\" -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -PassThru\r\n\
+                     Set-Content -Path '{tmp_file}' -Value \"{pid_list}\" -NoNewline\r\n\
+                     Move-Item -Force '{tmp_file}' '{pid_file}'\r\n\
+                     {finish}\r\n"
+                ),
+            )
             .unwrap();
-        assert!(
-            orphan_exec.timed_out,
-            "Windows orphaned grandchild must trigger Job Object timeout (exit_code={}, stdout={}, stderr={})",
-            orphan_exec.exit_code,
-            String::from_utf8_lossy(&orphan_exec.stdout),
-            String::from_utf8_lossy(&orphan_exec.stderr)
-        );
-        assert_eq!(orphan_exec.exit_code, -1);
-        assert!(
-            orphan_exec.duration_ms < WINDOWS_GRANDCHILD_KILL_LIMIT_MS,
-            "Windows orphaned grandchild took {}ms",
-            orphan_exec.duration_ms
-        );
-        match inspect_pid_fixture(&orphan_pid_file, &orphan_tmp_file, 1) {
-            PidFixtureOutcome::Ready(pid_list) => {
-                assert_windows_process_terminated(&pid_list[0]);
-                eprintln!(
-                    "WINDOWS_PROCESS_EVIDENCE_JSON={{\"scenario\":\"core_orphaned_grandchild_timeout\",\"timed_out\":{},\"exit_code\":{},\"duration_ms\":{},\"pid_count\":{},\"setup_status\":\"complete\",\"survivor_count\":0}}",
-                    orphan_exec.timed_out,
-                    orphan_exec.exit_code,
-                    orphan_exec.duration_ms,
-                    pid_list.len()
-                );
-            }
-            PidFixtureOutcome::IncompleteSetup {
-                reason,
-                partial_pids,
-            } => {
-                for pid in &partial_pids {
-                    assert_windows_process_terminated(pid);
-                }
-                panic!(
-                    "incomplete_setup: Windows orphaned grandchild fixture stalled before recording PID ({reason}); verified cleanup of {} partial PID(s); missing PID file cannot pass teardown",
-                    partial_pids.len()
-                );
-            }
+            let command = format!(
+                "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {name}.ps1"
+            );
+            let (exec, pid_count) = run_timeout(name, command, expected_pids);
+            eprintln!(
+                "WINDOWS_PROCESS_EVIDENCE_JSON={{\"scenario\":\"{scenario}\",\"timed_out\":{},\"exit_code\":{},\"duration_ms\":{},\"pid_count\":{pid_count},\"setup_status\":\"complete\",\"survivor_count\":0}}",
+                exec.timed_out, exec.exit_code, exec.duration_ms,
+            );
         }
     }
 
-    // 4. Zero-byte capture cap drains stdout cleanly without hanging or SIGPIPE deadlock
-    let zero_cap_nonempty = runner
-        .run(&CommandSpec {
-            command: "printf '0123456789'".to_owned(),
-            cwd: dir.path().to_path_buf(),
-            timeout: Duration::from_secs(5),
-            max_output_bytes: 0,
-        })
-        .unwrap();
-    assert_eq!(zero_cap_nonempty.exit_code, 0);
-    assert!(zero_cap_nonempty.stdout.is_empty());
-    assert!(zero_cap_nonempty.truncated);
-
-    let zero_cap_empty = runner
-        .run(&CommandSpec {
-            command: "true".to_owned(),
-            cwd: dir.path().to_path_buf(),
-            timeout: Duration::from_secs(5),
-            max_output_bytes: 0,
-        })
-        .unwrap();
-    assert_eq!(zero_cap_empty.exit_code, 0);
-    assert!(zero_cap_empty.stdout.is_empty());
-    assert!(!zero_cap_empty.truncated);
+    // A zero-byte cap still drains non-empty stdout without hanging.
+    for (command, truncated) in [("echo 0123456789", true), ("exit 0", false)] {
+        let exec = runner
+            .run(&CommandSpec {
+                command: command.to_owned(),
+                cwd: dir.path().to_path_buf(),
+                timeout: Duration::from_secs(5),
+                max_output_bytes: 0,
+            })
+            .unwrap();
+        assert_eq!(exec.exit_code, 0);
+        assert!(exec.stdout.is_empty());
+        assert_eq!(exec.truncated, truncated, "{command}");
+    }
 }
 
 #[test]
@@ -1902,68 +1740,33 @@ fn verify_sanitize_verification_env_scrubs_overrides_and_preserves_toolchains_an
         );
     }
 
-    let mut raw_env: Vec<(OsString, OsString)> = must_scrub
+    let mut raw_env: Vec<_> = must_scrub
         .iter()
         .map(|k| (OsString::from(k), OsString::from("poisoned")))
         .collect();
-    for (k, v) in must_preserve {
-        raw_env.push((OsString::from(k), OsString::from(v)));
-    }
+    let expected = must_preserve.map(|(k, v)| (OsString::from(k), OsString::from(v)));
+    raw_env.extend(expected.iter().cloned());
 
     #[cfg(unix)]
-    {
+    let expected = {
         use std::os::unix::ffi::OsStringExt;
-        // Prefixed key with trailing non-UTF-8 byte is scrubbed; benign non-UTF-8 key/value survives.
+        // Match the prefix even on non-UTF-8 keys and preserve unrelated bytes.
         raw_env.push((
             OsString::from_vec(b"GIT_CONFIG_\xff".to_vec()),
             OsString::from("poisoned"),
         ));
-        raw_env.push((
+        let safe_pair = (
             OsString::from_vec(b"SAFE_NONUTF8_\xfe".to_vec()),
             OsString::from_vec(b"val_\xff".to_vec()),
-        ));
-    }
+        );
+        raw_env.push(safe_pair.clone());
+        let mut retained = expected.to_vec();
+        retained.push(safe_pair);
+        retained
+    };
 
-    let sanitized = sanitize_verification_env(raw_env);
-    for key in must_scrub {
-        assert!(
-            !sanitized.iter().any(|(k, _)| k == OsStr::new(key)),
-            "scrubbed key {key:?} leaked into sanitized child env"
-        );
-    }
-    for (k, v) in must_preserve {
-        assert!(
-            sanitized
-                .iter()
-                .any(|(ek, ev)| ek == OsStr::new(k) && ev == OsStr::new(v)),
-            "expected preserved pair ({k:?}, {v:?}) in sanitized env"
-        );
-    }
-    // Case-distinct non-scrubbed Unix keys both survive without case-folding collision.
-    assert!(
-        sanitized
-            .iter()
-            .any(|(k, v)| k == OsStr::new("ANVIL_CASE_KEY") && v == OsStr::new("upper-val"))
-    );
-    assert!(
-        sanitized
-            .iter()
-            .any(|(k, v)| k == OsStr::new("anvil_case_key") && v == OsStr::new("lower-val"))
-    );
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        assert!(
-            !sanitized
-                .iter()
-                .any(|(k, _)| *k == OsString::from_vec(b"GIT_CONFIG_\xff".to_vec()))
-        );
-        assert!(sanitized.iter().any(|(k, v)| {
-            *k == OsString::from_vec(b"SAFE_NONUTF8_\xfe".to_vec())
-                && *v == OsString::from_vec(b"val_\xff".to_vec())
-        }));
-    }
+    // Exact order, values and case-distinct keys are part of the contract.
+    assert_eq!(sanitize_verification_env(raw_env), expected);
 }
 
 #[cfg(unix)]
@@ -2014,50 +1817,28 @@ fn verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess() {
 
     if std::env::var_os(CHILD_SENTINEL).is_none() {
         let exe = std::env::current_exe().expect("resolve current test binary");
-        // Phase A: spawn with all poisoned overrides + explicit test CARGO_HOME/RUSTUP_HOME/VIRTUAL_ENV
-        // and case-distinct keys to verify exact env scrubbing & preservation via `env`.
-        let mut child_cmd = std::process::Command::new(&exe);
-        child_cmd
-            .arg("--exact")
-            .arg("verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess")
-            .arg("--nocapture")
-            .env(CHILD_SENTINEL, "env-probe");
-        for (k, v) in poisoned_pairs {
-            child_cmd.env(k, v);
+        for mode in ["env-probe", "cargo-probe"] {
+            let mut child = std::process::Command::new(&exe);
+            child
+                .args([
+                    "--exact",
+                    "verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess",
+                    "--nocapture",
+                ])
+                .env(CHILD_SENTINEL, mode)
+                .envs(poisoned_pairs);
+            // The cargo probe needs the real toolchain paths for offline execution.
+            if mode == "env-probe" {
+                child.envs(preserved_pairs);
+            }
+            let output = child.output().expect("spawn poisoned-parent subprocess");
+            assert!(
+                output.status.success(),
+                "poisoned-parent {mode} subprocess failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
-        for (k, v) in preserved_pairs {
-            child_cmd.env(k, v);
-        }
-        let output = child_cmd
-            .output()
-            .expect("spawn poisoned-parent env-probe subprocess");
-        assert!(
-            output.status.success(),
-            "poisoned-parent env-probe subprocess failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        // Phase B: spawn with all poisoned overrides while keeping real host CARGO_HOME / RUSTUP_HOME
-        // intact so `cargo --version` executes offline against the installed toolchain.
-        let mut cargo_child = std::process::Command::new(&exe);
-        cargo_child
-            .arg("--exact")
-            .arg("verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess")
-            .arg("--nocapture")
-            .env(CHILD_SENTINEL, "cargo-probe");
-        for (k, v) in poisoned_pairs {
-            cargo_child.env(k, v);
-        }
-        let cargo_out = cargo_child
-            .output()
-            .expect("spawn poisoned-parent cargo-probe subprocess");
-        assert!(
-            cargo_out.status.success(),
-            "poisoned-parent cargo-probe subprocess failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&cargo_out.stdout),
-            String::from_utf8_lossy(&cargo_out.stderr)
-        );
         return;
     }
 
@@ -2117,7 +1898,7 @@ fn verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess() {
             !child_keys
                 .iter()
                 .any(|k| k.eq_ignore_ascii_case(blocked_key)),
-            "poisoned override {blocked_key:?} leaked into child env:\n{env_stdout}"
+            "poisoned override {blocked_key:?} leaked into child env"
         );
     }
     assert!(
@@ -2128,7 +1909,7 @@ fn verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess() {
         let needle = format!("{kept_key}={kept_val}");
         assert!(
             env_stdout.lines().any(|line| line == needle),
-            "expected preserved env line {needle:?} in child env:\n{env_stdout}"
+            "expected preserved env line {needle:?} in child env"
         );
     }
 

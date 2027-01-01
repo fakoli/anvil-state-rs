@@ -123,7 +123,7 @@ pub fn handle_hook(
     let target_file = extract_file_path(payload);
     let target = match args.action {
         HookCommand::PreEdit | HookCommand::PostEdit => {
-            hook_file_directory(global, payload, target_file.as_deref())
+            hook_file_directory(global, payload, target_file)
         }
         _ => extract_payload_cwd(payload),
     };
@@ -140,87 +140,107 @@ pub fn handle_hook(
     if let Some(error) = config_error {
         return Err(error.into());
     }
-    match args.action {
-        HookCommand::Smoke => handle_smoke(global),
-        HookCommand::SessionStart => Ok(handle_session_start(&ws, payload, antigravity)),
-        HookCommand::PreEdit => Ok(handle_pre_edit(
-            &ws,
-            global,
-            &stdin_state,
-            payload,
-            target_file.as_deref(),
-            antigravity,
-            now,
-        )),
-        HookCommand::PostEdit => Ok(handle_post_edit(
-            &ws,
-            global,
-            &stdin_state,
-            payload,
-            target_file.as_deref(),
-            antigravity,
-            now,
-        )),
+    let (hook_name, operation) = match args.action {
+        HookCommand::Smoke => return handle_smoke(global),
+        HookCommand::SessionStart => return Ok(handle_session_start(&ws, payload, antigravity)),
         HookCommand::Heartbeat => {
             handle_heartbeat(&ws, global, payload, now);
-            Ok(hook_ack(antigravity, None))
+            return Ok(hook_ack(antigravity, None));
         }
-        HookCommand::StopGate => Ok(handle_stop_gate(
-            &ws,
-            global,
-            &stdin_state,
-            payload,
-            antigravity,
-            now,
-        )),
+        HookCommand::StopGate => {
+            return Ok(handle_stop_gate(
+                &ws,
+                global,
+                &stdin_state,
+                payload,
+                antigravity,
+                now,
+            ));
+        }
+        HookCommand::PreEdit => ("pre-edit", "conflict check"),
+        HookCommand::PostEdit => ("post-edit", "lease renewal"),
+    };
+
+    let agent = detect_hook_harness(payload, antigravity);
+    let actor = resolve_hook_actor(global, payload);
+    let pre_edit = matches!(args.action, HookCommand::PreEdit);
+    let acknowledge = if pre_edit { pre_edit_allow } else { hook_ack };
+    let notice = |code: &str, loss: String| {
+        let warning = record_hook_notice(&ws, hook_name, &agent, actor.as_ref(), code, loss, now);
+        acknowledge(antigravity, warning)
+    };
+    let skipped = |code: &str, reason: &str| {
+        notice(
+            code,
+            format!("Skipped {hook_name} {operation} for {agent}: {reason}."),
+        )
+    };
+    if stdin_state.is_malformed() {
+        return Ok(skipped(
+            "hook_malformed_payload",
+            "malformed or oversize stdin JSON payload",
+        ));
     }
+    let Some(raw_file) = target_file else {
+        return Ok(skipped(
+            "hook_missing_file_path",
+            "hook payload missing file_path/TargetFile",
+        ));
+    };
+    if !pre_edit && actor.is_none() {
+        return Ok(hook_ack(antigravity, None));
+    }
+    let base_dir =
+        extract_tool_or_payload_cwd(global, payload).unwrap_or_else(|| ws.working_dir.clone());
+    let Some(rel_path) =
+        normalize_file_within_workspace(raw_file, &base_dir, &ws.checkout_root, &ws.repo_root)
+    else {
+        // Files outside the repository neither conflict with nor renew a claim.
+        return Ok(acknowledge(antigravity, None));
+    };
+
+    if pre_edit {
+        return Ok(
+            check_edit_conflicts(&ws, actor.as_ref(), &rel_path, antigravity)
+                .unwrap_or_else(|reason| skipped("hook_store_unavailable", &reason)),
+        );
+    }
+
+    if let Some(actor) = actor.as_ref()
+        && let Err(PostEditOutcome::StoreFailure(detail)) =
+            run_coalesced_post_edit(&ws, global, payload, rel_path, &agent, actor, now)
+    {
+        return Ok(notice(
+            "hook_lease_renew_failed",
+            format!("Post-edit lease renewal failed for {agent}: {detail}"),
+        ));
+    }
+    Ok(hook_ack(antigravity, None))
 }
 
-fn hook_ack(antigravity: bool, stderr_warning: Option<String>) -> CommandOutput {
+fn hook_ack(antigravity: bool, raw_stderr: Option<String>) -> CommandOutput {
     if antigravity {
         CommandOutput {
-            text: "{}".to_owned(),
             data: json!({}),
-            exit_code: 0,
-            silent: false,
-            raw_stdout: true,
-            raw_stderr: stderr_warning,
-        }
-    } else if let Some(warn) = stderr_warning {
-        CommandOutput {
-            text: String::new(),
-            data: Value::Null,
-            exit_code: 0,
-            silent: true,
-            raw_stdout: false,
-            raw_stderr: Some(warn),
+            raw_stderr,
+            ..CommandOutput::raw("{}".to_owned(), 0)
         }
     } else {
-        CommandOutput::silent(0)
+        CommandOutput {
+            raw_stderr,
+            ..CommandOutput::silent(0)
+        }
     }
 }
 
-fn pre_edit_allow(antigravity: bool, stderr_warning: Option<String>) -> CommandOutput {
-    if antigravity {
-        CommandOutput {
-            text: r#"{"decision":"allow"}"#.to_owned(),
-            data: json!({"decision": "allow"}),
-            exit_code: 0,
-            silent: false,
-            raw_stdout: true,
-            raw_stderr: stderr_warning,
-        }
-    } else if let Some(warn) = stderr_warning {
-        CommandOutput {
-            text: String::new(),
-            data: Value::Null,
-            exit_code: 0,
-            silent: true,
-            raw_stdout: false,
-            raw_stderr: Some(warn),
-        }
-    } else {
-        CommandOutput::silent(0)
+fn pre_edit_allow(antigravity: bool, raw_stderr: Option<String>) -> CommandOutput {
+    if !antigravity {
+        return hook_ack(false, raw_stderr);
+    }
+    CommandOutput {
+        data: json!({"decision": "allow"}),
+        raw_stderr,
+        ..CommandOutput::raw(r#"{"decision":"allow"}"#.to_owned(), 0)
     }
 }
 
@@ -317,109 +337,32 @@ fn handle_session_start(
     }
 }
 
-fn handle_pre_edit(
+fn check_edit_conflicts(
     ws: &ResolvedWorkspace,
-    global: &GlobalOpts,
-    stdin_state: &HookStdin,
-    payload: &Map<String, Value>,
-    target_file: Option<&str>,
+    actor: Option<&ActorId>,
+    rel_path: &str,
     antigravity: bool,
-    now: Timestamp,
-) -> CommandOutput {
-    let agent = detect_hook_harness(payload, antigravity);
-    let actor = resolve_hook_actor(global, payload);
-
-    if stdin_state.is_malformed() {
-        let warn = record_hook_notice(
-            ws,
-            "pre-edit",
-            &agent,
-            actor.as_ref(),
-            "hook_malformed_payload",
-            format!(
-                "Skipped pre-edit conflict check for {agent}: malformed or oversize stdin JSON payload."
-            ),
-            now,
-        );
-        return pre_edit_allow(antigravity, warn);
-    }
-
-    let Some(raw_file) = target_file.map(str::trim).filter(|s| !s.is_empty()) else {
-        let warn = record_hook_notice(
-            ws,
-            "pre-edit",
-            &agent,
-            actor.as_ref(),
-            "hook_missing_file_path",
-            format!(
-                "Skipped pre-edit conflict check for {agent}: hook payload missing file_path/TargetFile."
-            ),
-            now,
-        );
-        return pre_edit_allow(antigravity, warn);
-    };
-
-    let base_dir =
-        extract_tool_or_payload_cwd(global, payload).unwrap_or_else(|| ws.working_dir.clone());
-    let Some(rel_path) =
-        normalize_file_within_workspace(raw_file, &base_dir, &ws.checkout_root, &ws.repo_root)
-    else {
-        // File outside this repository is not a claim conflict.
-        return pre_edit_allow(antigravity, None);
-    };
-
-    let ro = match ReadOnlyStore::open(&ws.state_dir) {
-        Ok(store) => store,
-        Err(err) => {
-            let warn = record_hook_notice(
-                ws,
-                "pre-edit",
-                &agent,
-                actor.as_ref(),
-                "hook_store_unavailable",
-                format!(
-                    "Skipped pre-edit conflict check for {agent}: state store unreadable ({err})."
-                ),
-                now,
-            );
-            return pre_edit_allow(antigravity, warn);
-        }
-    };
-
-    let active_claims = match ro.list_active_claims() {
-        Ok(claims) => claims,
-        Err(err) => {
-            let warn = record_hook_notice(
-                ws,
-                "pre-edit",
-                &agent,
-                actor.as_ref(),
-                "hook_store_unavailable",
-                format!(
-                    "Skipped pre-edit conflict check for {agent}: failed to read active claims ({err})."
-                ),
-                now,
-            );
-            return pre_edit_allow(antigravity, warn);
-        }
-    };
+) -> Result<CommandOutput, String> {
+    let store = ReadOnlyStore::open(&ws.state_dir)
+        .map_err(|err| format!("state store unreadable ({err})"))?;
+    let active_claims = store
+        .list_active_claims()
+        .map_err(|err| format!("failed to read active claims ({err})"))?;
 
     let conflicts: Vec<&ClaimView> = active_claims
         .iter()
         .filter(|claim| {
-            let is_other_holder = actor
-                .as_ref()
-                .is_none_or(|current| claim.holder != *current);
+            let is_other_holder = actor.is_none_or(|current| claim.holder != *current);
             is_other_holder
                 && claim
                     .conflict_files
                     .iter()
-                    .any(|claimed_path| claim_paths_overlap(&rel_path, claimed_path))
+                    .any(|claimed_path| claim_paths_overlap(rel_path, claimed_path))
         })
         .collect();
 
     if conflicts.is_empty() {
-        return pre_edit_allow(antigravity, None);
+        return Ok(pre_edit_allow(antigravity, None));
     }
 
     let summary_parts: Vec<String> = conflicts
@@ -451,78 +394,10 @@ fn handle_pre_edit(
         })
     };
 
-    match serde_json::to_string(&envelope) {
+    Ok(match serde_json::to_string(&envelope) {
         Ok(line) => CommandOutput::raw(line, 0),
         Err(_err) => pre_edit_allow(antigravity, Some(warning)),
-    }
-}
-
-fn handle_post_edit(
-    ws: &ResolvedWorkspace,
-    global: &GlobalOpts,
-    stdin_state: &HookStdin,
-    payload: &Map<String, Value>,
-    target_file: Option<&str>,
-    antigravity: bool,
-    now: Timestamp,
-) -> CommandOutput {
-    let agent = detect_hook_harness(payload, antigravity);
-    let actor = resolve_hook_actor(global, payload);
-
-    if stdin_state.is_malformed() {
-        let warn = record_hook_notice(
-            ws,
-            "post-edit",
-            &agent,
-            actor.as_ref(),
-            "hook_malformed_payload",
-            format!(
-                "Skipped post-edit lease renewal for {agent}: malformed or oversize stdin JSON payload."
-            ),
-            now,
-        );
-        return hook_ack(antigravity, warn);
-    }
-
-    let Some(raw_file) = target_file.map(str::trim).filter(|s| !s.is_empty()) else {
-        let warn = record_hook_notice(
-            ws,
-            "post-edit",
-            &agent,
-            actor.as_ref(),
-            "hook_missing_file_path",
-            format!(
-                "Skipped post-edit lease renewal for {agent}: hook payload missing file_path/TargetFile."
-            ),
-            now,
-        );
-        return hook_ack(antigravity, warn);
-    };
-
-    let warn = match actor.as_ref() {
-        None => None,
-        Some(resolved_actor) => match run_coalesced_post_edit(
-            ws,
-            global,
-            payload,
-            raw_file,
-            &agent,
-            resolved_actor,
-            now,
-        ) {
-            Ok(()) | Err(PostEditOutcome::NoMatchingClaim) => None,
-            Err(PostEditOutcome::StoreFailure(detail)) => record_hook_notice(
-                ws,
-                "post-edit",
-                &agent,
-                Some(resolved_actor),
-                "hook_lease_renew_failed",
-                format!("Post-edit lease renewal failed for {agent}: {detail}"),
-                now,
-            ),
-        },
-    };
-    hook_ack(antigravity, warn)
+    })
 }
 
 enum PostEditOutcome {
@@ -534,19 +409,11 @@ fn run_coalesced_post_edit(
     ws: &ResolvedWorkspace,
     global: &GlobalOpts,
     payload: &Map<String, Value>,
-    raw_file: &str,
+    rel_path: String,
     harness: &str,
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<(), PostEditOutcome> {
-    let base_dir =
-        extract_tool_or_payload_cwd(global, payload).unwrap_or_else(|| ws.working_dir.clone());
-    let Some(rel_path) =
-        normalize_file_within_workspace(raw_file, &base_dir, &ws.checkout_root, &ws.repo_root)
-    else {
-        return Err(PostEditOutcome::NoMatchingClaim);
-    };
-
     let session_id = extract_effective_session_id(payload);
     let ro = ReadOnlyStore::open(&ws.state_dir)
         .map_err(|err| PostEditOutcome::StoreFailure(err.to_string()))?;
@@ -676,12 +543,7 @@ fn is_stop_continuation(payload: &Map<String, Value>) -> bool {
 }
 
 fn is_non_normal_stop_termination(payload: &Map<String, Value>) -> bool {
-    payload
-        .get("terminationReason")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some_and(|reason| reason != "NO_TOOL_CALL")
+    first_field(payload, &["terminationReason"]).is_some_and(|reason| reason != "NO_TOOL_CALL")
 }
 
 fn load_stop_reminders(state_dir: &Path) -> Result<BTreeMap<String, String>, String> {
@@ -700,7 +562,7 @@ fn load_stop_reminders(state_dir: &Path) -> Result<BTreeMap<String, String>, Str
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(libc_o_nofollow());
+    opts.custom_flags(libc::O_NOFOLLOW);
     let file = opts.open(&path).map_err(|err| err.to_string())?;
     let mut buf = Vec::new();
     file.take(MAX_STOP_REMINDERS_BYTES.saturating_add(1))
@@ -713,19 +575,6 @@ fn load_stop_reminders(state_dir: &Path) -> Result<BTreeMap<String, String>, Str
         return Ok(BTreeMap::new());
     }
     serde_json::from_slice(&buf).map_err(|err| err.to_string())
-}
-
-#[cfg(unix)]
-const fn libc_o_nofollow() -> i32 {
-    // O_NOFOLLOW is 0x20000 on Linux x86_64/aarch64 and 0x100 on macOS/BSD.
-    #[cfg(target_os = "macos")]
-    {
-        0x0100
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        0x0002_0000
-    }
 }
 
 fn list_active_claim_keys_readonly(state_dir: &Path) -> Result<BTreeSet<String>, CliError> {
@@ -750,7 +599,7 @@ fn acquire_stop_reminders_lock(state_dir: &Path) -> Result<fs::File, String> {
     #[cfg(unix)]
     {
         opts.mode(0o600);
-        opts.custom_flags(libc_o_nofollow());
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
     let file = opts.open(&lock_path).map_err(|err| err.to_string())?;
     if !file.metadata().map_err(|err| err.to_string())?.is_file() {
@@ -817,22 +666,28 @@ fn handle_stop_gate(
     let agent = detect_hook_harness(payload, antigravity);
     let actor = resolve_hook_actor(global, payload);
 
-    if stdin_state.is_malformed() {
-        let warn = record_hook_notice(
+    let skipped = |operation: &str, code: &str, reason: &str| {
+        let warning = record_hook_notice(
             ws,
             "stop-gate",
             &agent,
             actor.as_ref(),
-            "hook_malformed_payload",
-            format!(
-                "Skipped stop-gate check for {agent}: malformed or oversize stdin JSON payload."
-            ),
+            code,
+            format!("Skipped stop-gate {operation} for {agent}: {reason}."),
             now,
         );
-        return hook_ack(antigravity, warn);
+        hook_ack(antigravity, warning)
+    };
+
+    if stdin_state.is_malformed() {
+        return skipped(
+            "check",
+            "hook_malformed_payload",
+            "malformed or oversize stdin JSON payload",
+        );
     }
 
-    let Some(actor) = actor else {
+    let Some(actor) = actor.as_ref() else {
         return hook_ack(antigravity, None);
     };
 
@@ -850,21 +705,14 @@ fn handle_stop_gate(
     };
 
     // Allow on read failure and record a notice so the stop hook cannot brick a session.
-    let incomplete = match evaluate_actor_gate_readonly(ws, &actor, prd_filter.as_ref()) {
+    let incomplete = match evaluate_actor_gate_readonly(ws, actor, prd_filter.as_ref()) {
         Ok(list) => list,
         Err(err) => {
-            let warn = record_hook_notice(
-                ws,
-                "stop-gate",
-                &agent,
-                Some(&actor),
+            return skipped(
+                "check",
                 "hook_store_unavailable",
-                format!(
-                    "Skipped stop-gate check for {agent}: state store missing or unreadable ({err})."
-                ),
-                now,
+                &format!("state store missing or unreadable ({err})"),
             );
-            return hook_ack(antigravity, warn);
         }
     };
     if incomplete.is_empty() {
@@ -876,35 +724,21 @@ fn handle_stop_gate(
     let _lock = match acquire_stop_reminders_lock(&ws.state_dir) {
         Ok(file) => file,
         Err(err) => {
-            let warn = record_hook_notice(
-                ws,
-                "stop-gate",
-                &agent,
-                Some(&actor),
+            return skipped(
+                "reminder",
                 "hook_stop_reminder_persist_failed",
-                format!(
-                    "Skipped stop-gate reminder for {agent}: could not lock reminder state ({err})."
-                ),
-                now,
+                &format!("could not lock reminder state ({err})"),
             );
-            return hook_ack(antigravity, warn);
         }
     };
     let mut reminders = match load_stop_reminders(&ws.state_dir) {
         Ok(map) => map,
         Err(err) => {
-            let warn = record_hook_notice(
-                ws,
-                "stop-gate",
-                &agent,
-                Some(&actor),
+            return skipped(
+                "reminder",
                 "hook_stop_reminder_state_unreadable",
-                format!(
-                    "Skipped stop-gate reminder for {agent}: {STOP_REMINDERS_FILENAME} unreadable ({err})."
-                ),
-                now,
+                &format!("{STOP_REMINDERS_FILENAME} unreadable ({err})"),
             );
-            return hook_ack(antigravity, warn);
         }
     };
     let unreminded: Vec<&IncompleteClaim> = incomplete
@@ -920,18 +754,11 @@ fn handle_stop_gate(
     let active_claim_keys = match list_active_claim_keys_readonly(&ws.state_dir) {
         Ok(keys) => keys,
         Err(err) => {
-            let warn = record_hook_notice(
-                ws,
-                "stop-gate",
-                &agent,
-                Some(&actor),
+            return skipped(
+                "reminder",
                 "hook_store_unavailable",
-                format!(
-                    "Skipped stop-gate reminder for {agent}: failed to refresh active claims ({err})."
-                ),
-                now,
+                &format!("failed to refresh active claims ({err})"),
             );
-            return hook_ack(antigravity, warn);
         }
     };
     reminders.retain(|key, _| active_claim_keys.contains(key));
@@ -940,18 +767,11 @@ fn handle_stop_gate(
         reminders.insert(item.reminder_key(), now_str.clone());
     }
     if let Err(err) = save_stop_reminders(&ws.state_dir, &reminders) {
-        let warn = record_hook_notice(
-            ws,
-            "stop-gate",
-            &agent,
-            Some(&actor),
+        return skipped(
+            "reminder",
             "hook_stop_reminder_persist_failed",
-            format!(
-                "Skipped stop-gate reminder for {agent}: could not persist reminder state ({err})."
-            ),
-            now,
+            &format!("could not persist reminder state ({err})"),
         );
-        return hook_ack(antigravity, warn);
     }
     drop(_lock);
 
@@ -972,40 +792,19 @@ fn handle_stop_gate(
         first.task_id, first.claim_id, actor, missing_summary, first.task_id, first.claim_id
     ));
 
-    if antigravity {
-        let stdout_json = redact_json_value(&json!({
-            "decision": "continue",
-            "reason": reason,
-        }));
-        let text = serde_json::to_string(&stdout_json).unwrap_or_else(|_err| {
-            r#"{"decision":"continue","reason":"Submit verification evidence before finishing."}"#
-                .to_owned()
-        });
-        CommandOutput {
-            text,
-            data: stdout_json,
-            exit_code: 0,
-            silent: false,
-            raw_stdout: true,
-            raw_stderr: None,
-        }
+    let (decision, exit_code) = if antigravity {
+        ("continue", 0)
     } else {
-        let stdout_json = redact_json_value(&json!({
-            "decision": "block",
-            "reason": reason,
-        }));
-        let text = serde_json::to_string(&stdout_json).unwrap_or_else(|_err| {
-            r#"{"decision":"block","reason":"Submit verification evidence before finishing."}"#
-                .to_owned()
-        });
-        CommandOutput {
-            text,
-            data: stdout_json,
-            exit_code: 2,
-            silent: false,
-            raw_stdout: true,
-            raw_stderr: Some(reason),
-        }
+        ("block", 2)
+    };
+    let data = redact_json_value(&json!({"decision": decision, "reason": reason}));
+    let text = serde_json::to_string(&data).unwrap_or_else(|_err| {
+        format!(r#"{{"decision":"{decision}","reason":"Submit verification evidence before finishing."}}"#)
+    });
+    CommandOutput {
+        data,
+        raw_stderr: (!antigravity).then_some(reason),
+        ..CommandOutput::raw(text, exit_code)
     }
 }
 
@@ -1239,81 +1038,49 @@ fn payload_tool_input(payload: &Map<String, Value>) -> Option<&Map<String, Value
     None
 }
 
-fn extract_tool_name(payload: &Map<String, Value>) -> String {
-    if let Some(name) = payload
-        .get("tool_name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return name.to_owned();
-    }
-    if let Some(name) = payload
-        .get("toolCall")
-        .and_then(|tc| tc.get("name"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return name.to_owned();
-    }
-    "edit".to_owned()
+fn nonempty_str(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn extract_file_path(payload: &Map<String, Value>) -> Option<String> {
-    let input = payload_tool_input(payload)?;
-    for key in [
-        "file_path",
-        "path",
-        "Path",
-        "TargetFile",
-        "AbsolutePath",
-        "notebook_path",
-    ] {
-        if let Some(s) = input
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(s.to_owned());
-        }
-    }
-    None
+fn first_field<'a>(payload: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| payload.get(*key).and_then(nonempty_str))
+}
+
+fn extract_tool_name(payload: &Map<String, Value>) -> &str {
+    first_field(payload, &["tool_name"])
+        .or_else(|| payload.get("toolCall")?.get("name").and_then(nonempty_str))
+        .unwrap_or("edit")
+}
+
+fn extract_file_path(payload: &Map<String, Value>) -> Option<&str> {
+    first_field(
+        payload_tool_input(payload)?,
+        &[
+            "file_path",
+            "path",
+            "Path",
+            "TargetFile",
+            "AbsolutePath",
+            "notebook_path",
+        ],
+    )
 }
 
 fn extract_tool_cwd(payload: &Map<String, Value>) -> Option<PathBuf> {
-    let input = payload_tool_input(payload)?;
-    for key in ["cwd", "Cwd", "working_dir"] {
-        if let Some(s) = input
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(PathBuf::from(s));
-        }
-    }
-    None
+    first_field(payload_tool_input(payload)?, &["cwd", "Cwd", "working_dir"]).map(PathBuf::from)
 }
 
 fn extract_payload_cwd(payload: &Map<String, Value>) -> Option<PathBuf> {
-    if let Some(s) = payload
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(PathBuf::from(s));
-    }
-    if let Some(Value::Array(items)) = payload.get("workspacePaths") {
-        for item in items {
-            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                return Some(PathBuf::from(s));
-            }
-        }
-    }
-    None
+    first_field(payload, &["cwd"])
+        .or_else(|| {
+            payload
+                .get("workspacePaths")?
+                .as_array()?
+                .iter()
+                .find_map(nonempty_str)
+        })
+        .map(PathBuf::from)
 }
 
 fn extract_tool_or_payload_cwd(
@@ -1327,17 +1094,7 @@ fn extract_tool_or_payload_cwd(
 }
 
 fn extract_payload_session_id(payload: &Map<String, Value>) -> Option<String> {
-    for key in ["session_id", "conversationId"] {
-        if let Some(s) = payload
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(s.to_owned());
-        }
-    }
-    None
+    first_field(payload, &["session_id", "conversationId"]).map(str::to_owned)
 }
 
 fn extract_effective_session_id(payload: &Map<String, Value>) -> Option<String> {
@@ -1349,7 +1106,7 @@ fn hook_file_directory(
     payload: &Map<String, Value>,
     target_file: Option<&str>,
 ) -> Option<PathBuf> {
-    if let Some(raw) = target_file.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw) = target_file {
         let p = PathBuf::from(raw);
         let full = if p.is_absolute() {
             p

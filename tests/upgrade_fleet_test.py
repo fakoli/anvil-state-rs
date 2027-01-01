@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import base64
 import copy
-import functools
-import hashlib
 import http.server
 import io
 import json
@@ -14,10 +11,11 @@ import pathlib
 import platform
 import subprocess
 import sys
-import tarfile
 import tempfile
-import threading
 import unittest
+from unittest import mock
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -29,65 +27,18 @@ FORBIDDEN_PUBLIC_TOKENS = ("/home/", "/Users/", "/data/", "localhost:", ".ts.net
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import install_smoke  # noqa: E402
 import upgrade_fleet  # noqa: E402
-
-
-def _decode_encoded_ps(argv: list[str]) -> str:
-    idx = argv.index("-EncodedCommand")
-    return base64.b64decode(argv[idx + 1]).decode("utf-16-le")
 
 
 def _synthetic_fleet_manifest() -> dict[str, Any]:
     return {
         "schema_version": 1,
-        "repo": "fakoli/anvil-state-rs",
         "hosts": [
-            {
-                "name": "linux-node-01",
-                "os": "linux",
-                "service_manager": "systemd",
-                "transport": "ssh",
-                "ssh_host": "operator@linux-node-01.example.test",
-                "install_dir": "$HOME/.local/bin",
-                "service_name": "anvil-web.service",
-                "healthz_port": 8780,
-            },
-            {
-                "name": "macos-node-01",
-                "os": "macos",
-                "service_manager": "launchd",
-                "transport": "ssh",
-                "ssh_host": "operator@macos-node-01.example.test",
-                "install_dir": "$HOME/.local/bin",
-                "service_name": "dev.anvil.web",
-                "healthz_port": 8780,
-            },
-            {
-                "name": "windows-node-01",
-                "os": "windows",
-                "service_manager": "schtasks",
-                "transport": "ssh",
-                "ssh_host": "operator@windows-node-01.example.test",
-                "install_dir": r"%USERPROFILE%\.local\bin",
-                "service_name": r"\Anvil\AnvilWebWorkbench",
-                "healthz_port": 8780,
-            },
+            {"name": f"{system}-node-01", "os": system, "ssh_host": f"operator@{system}-node-01.example.test"}
+            for system in ("linux", "macos")
         ],
     }
-
-
-def _detect_host_os_and_target() -> tuple[str, str]:
-    sys_name = platform.system()
-    machine = platform.machine().lower()
-    if sys_name == "Linux" and machine in ("x86_64", "amd64"):
-        return "linux", "x86_64-unknown-linux-gnu"
-    if sys_name == "Linux" and machine in ("aarch64", "arm64"):
-        return "linux", "aarch64-unknown-linux-gnu"
-    if sys_name == "Darwin" and machine in ("arm64", "aarch64"):
-        return "macos", "aarch64-apple-darwin"
-    if sys_name == "Darwin" and machine in ("x86_64", "amd64"):
-        return "macos", "x86_64-apple-darwin"
-    raise unittest.SkipTest(f"Unsupported local apply test host: {sys_name} {machine}")
 
 
 class _ReleaseAndHealthHandler(http.server.SimpleHTTPRequestHandler):
@@ -106,38 +57,6 @@ class _ReleaseAndHealthHandler(http.server.SimpleHTTPRequestHandler):
         return
 
 
-class _LocalTestServer:
-    def __init__(self, directory: pathlib.Path) -> None:
-        handler = functools.partial(_ReleaseAndHealthHandler, directory=str(directory))
-        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        self.host, self.port = self.httpd.server_address[:2]
-        self.base_url = f"http://{self.host}:{self.port}"
-        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
-
-    def __enter__(self) -> _LocalTestServer:
-        self._thread.start()
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        self.httpd.shutdown()
-        self.httpd.server_close()
-        self._thread.join(timeout=5.0)
-
-
-def _build_fake_release_archive(out_dir: pathlib.Path, version: str, target: str) -> tuple[str, str]:
-    archive_name = f"anvil-rs-{version}-{target}.tar.gz"
-    archive_path = out_dir / archive_name
-    payload = b'#!/bin/sh\necho "anvil-rs ' + version.encode("ascii") + b'"\n'
-    member_name = f"anvil-rs-{version}-{target}/anvil-rs"
-    with tarfile.open(archive_path, "w:gz") as tf:
-        info = tarfile.TarInfo(name=member_name)
-        info.size = len(payload)
-        info.mode = 0o755
-        tf.addfile(info, io.BytesIO(payload))
-    digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-    return archive_name, digest
-
-
 class UpgradeFleetTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -146,73 +65,93 @@ class UpgradeFleetTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def _run_upgrade(
+        self, manifest: pathlib.Path, *args: str, env: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        command = [
+            sys.executable, str(UPGRADE_SCRIPT), "--manifest", str(manifest),
+            "--version", "v0.2.0", *args, "--json",
+        ]
+        result = subprocess.run(command, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, msg=f"stdout={result.stdout}\nstderr={result.stderr}")
+        return json.loads(result.stdout)
+
     def test_script_and_runbook_have_no_private_defaults(self) -> None:
         script_text = UPGRADE_SCRIPT.read_text(encoding="utf-8")
         doc_text = FLEET_DOC.read_text(encoding="utf-8")
         for label, text in (("scripts/upgrade_fleet.py", script_text), ("docs/fleet-upgrade.md", doc_text)):
             for forbidden in FORBIDDEN_PUBLIC_TOKENS:
                 self.assertNotIn(forbidden, text, f"forbidden token {forbidden!r} found in {label}")
-        for required in ("systemd", "launchd", "schtasks", "install.sh", "install.ps1", "/api/v2/healthz", "--dry-run"):
+        for required in ("systemd", "launchd", "install.sh", "Linux container", "/api/v2/healthz", "--dry-run"):
             self.assertIn(required, doc_text)
 
-    def test_dry_run_plans_linux_macos_and_windows_with_zero_mutations(self) -> None:
+    def test_dry_run_plans_linux_and_macos_with_zero_mutations(self) -> None:
         manifest_path = self.tmp / "fleet.json"
         manifest_path.write_text(json.dumps(_synthetic_fleet_manifest(), indent=2), encoding="utf-8")
         before_files = sorted(p.name for p in self.tmp.iterdir())
 
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(UPGRADE_SCRIPT),
-                "--manifest",
-                str(manifest_path),
-                "--version",
-                "v0.2.0",
-                "--dry-run",
-                "--json",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        plan = self._run_upgrade(manifest_path, "--dry-run")
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), before_files)
-
-        plan = json.loads(proc.stdout)
         self.assertEqual(plan["mode"], "dry_run")
         self.assertEqual(plan["version"], "v0.2.0")
-        self.assertEqual([h["name"] for h in plan["hosts"]], ["linux-node-01", "macos-node-01", "windows-node-01"])
+        self.assertEqual([h["name"] for h in plan["hosts"]], ["linux-node-01", "macos-node-01"])
+        for host, restart in zip(plan["hosts"], [
+            "systemctl --user restart anvil-web.service",
+            'launchctl kickstart -k "gui/$(id -u)/dev.anvil.web"',
+        ]):
+            with self.subTest(host=host["name"]):
+                install, service, health = host["steps"]
+                self.assertEqual([step["kind"] for step in host["steps"]], ["install", "restart", "healthcheck"])
+                self.assertTrue(install["checksum_verified"])
+                for step in host["steps"]:
+                    self.assertEqual(step["argv"][:3], ["ssh", "--", f"operator@{host['name']}.example.test"])
+                self.assertIn("v0.2.0/install.sh", install["argv"][-1])
+                self.assertIn("--version v0.2.0", install["argv"][-1])
+                self.assertIn('"$HOME/".local/bin', install["argv"][-1])
+                self.assertIn(restart, service["argv"][-1])
+                self.assertEqual(health["url"], "http://127.0.0.1:8780/api/v2/healthz")
+                self.assertIn(health["url"], health["argv"][-1])
 
-        by_name = {h["name"]: h for h in plan["hosts"]}
+    def test_windows_host_rejected_before_planning_or_executing_any_host(self) -> None:
+        manifest = _synthetic_fleet_manifest()
+        plan = upgrade_fleet.build_upgrade_plan(manifest, version="v0.2.0")
+        manifest["hosts"][1]["os"] = "windows"
+        with self.assertRaisesRegex(upgrade_fleet.FleetValidationError, "Linux container"):
+            upgrade_fleet.build_upgrade_plan(manifest, version="v0.2.0")
 
-        linux_steps = {s["kind"]: s for s in by_name["linux-node-01"]["steps"]}
-        self.assertTrue(linux_steps["install"]["checksum_verified"])
-        self.assertIn("install.sh", " ".join(linux_steps["install"]["argv"]))
-        self.assertIn("--version v0.2.0", " ".join(linux_steps["install"]["argv"]))
-        self.assertIn('"$HOME/".local/bin', " ".join(linux_steps["install"]["argv"]))
-        self.assertIn("systemctl --user restart anvil-web.service", " ".join(linux_steps["restart"]["argv"]))
-        self.assertEqual(linux_steps["healthcheck"]["url"], "http://127.0.0.1:8780/api/v2/healthz")
+        # An older plan can still include a Windows host after a native one.
+        plan["hosts"][1]["os"] = "windows"
+        with mock.patch.object(upgrade_fleet, "_execute_step") as execute:
+            with self.assertRaisesRegex(upgrade_fleet.FleetValidationError, "Linux container"):
+                upgrade_fleet.execute_upgrade_plan(plan)
+            execute.assert_not_called()
 
-        macos_steps = {s["kind"]: s for s in by_name["macos-node-01"]["steps"]}
-        self.assertTrue(macos_steps["install"]["checksum_verified"])
-        self.assertIn("install.sh", " ".join(macos_steps["install"]["argv"]))
-        self.assertIn("launchctl kickstart -k", " ".join(macos_steps["restart"]["argv"]))
-        self.assertIn("dev.anvil.web", " ".join(macos_steps["restart"]["argv"]))
-        self.assertEqual(macos_steps["healthcheck"]["url"], "http://127.0.0.1:8780/api/v2/healthz")
+    def test_windows_cannot_run_a_local_upgrade_for_a_linux_manifest(self) -> None:
+        manifest = _synthetic_fleet_manifest()
+        manifest["hosts"][0]["transport"] = "local"
+        with mock.patch.object(upgrade_fleet.platform, "system", return_value="Windows"):
+            with self.assertRaisesRegex(upgrade_fleet.FleetValidationError, "Linux container"):
+                upgrade_fleet.build_upgrade_plan(manifest, version="v0.2.0")
 
-        win_steps = {s["kind"]: s for s in by_name["windows-node-01"]["steps"]}
-        self.assertTrue(win_steps["install"]["checksum_verified"])
-        self.assertIn("-EncodedCommand", win_steps["install"]["argv"])
-        win_install_ps = _decode_encoded_ps(win_steps["install"]["argv"])
-        self.assertIn("install.ps1", win_install_ps)
-        self.assertIn("-Version 'v0.2.0'", win_install_ps)
-        self.assertIn("[System.Environment]::ExpandEnvironmentVariables", win_install_ps)
-        win_restart_ps = _decode_encoded_ps(win_steps["restart"]["argv"])
-        self.assertIn("schtasks /End /TN", win_restart_ps)
-        self.assertIn("schtasks /Run /TN", win_restart_ps)
-        self.assertIn(r"\Anvil\AnvilWebWorkbench", win_restart_ps)
-        win_health_ps = _decode_encoded_ps(win_steps["healthcheck"]["argv"])
-        self.assertIn("http://127.0.0.1:8780/api/v2/healthz", win_health_ps)
+    def test_remote_download_must_succeed_before_running_installer(self) -> None:
+        plan = upgrade_fleet.build_upgrade_plan(_synthetic_fleet_manifest(), version="v0.2.0")
+        script = plan["hosts"][0]["steps"][0]["argv"][-1]
+        # Exercise the remote shell locally, including a failed download with partial content.
+        stub = 'curl() { printf "%s\\n" "$PAYLOAD"; return "$RESULT"; }\n'
+        for payload, code in [("echo partial", 22), ("", 0), ('printf "%s\\n" "$@"', 0)]:
+            with self.subTest(payload=payload):
+                result = subprocess.run(
+                    ["sh", "-c", stub + script], capture_output=True, text=True,
+                    env={"PAYLOAD": payload, "RESULT": str(code), "HOME": "/test user", "PATH": os.defpath},
+                )
+                if code or not payload:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), [
+                        "--version", "v0.2.0", "--repo", "fakoli/anvil-state-rs", "--install-dir", "/test user/.local/bin",
+                    ])
 
     def test_cli_only_skip_restart_defaults_to_skipping_healthcheck(self) -> None:
         manifest = _synthetic_fleet_manifest()
@@ -240,24 +179,26 @@ class UpgradeFleetTest(unittest.TestCase):
                     upgrade_fleet.build_upgrade_plan(base_manifest, version="v0.2.0", base_url=bad_base_url)
 
         invalid_manifest_cases = [
-            ("localhost healthz_host", lambda m: m["hosts"][0].__setitem__("healthz_host", "localhost")),
-            ("non-loopback healthz_host", lambda m: m["hosts"][0].__setitem__("healthz_host", "0.0.0.0")),
-            ("localhost ssh_host", lambda m: m["hosts"][0].__setitem__("ssh_host", "localhost")),
-            ("ssh option injection", lambda m: m["hosts"][0].__setitem__("ssh_host", "-oProxyCommand=id")),
-            ("shell injection in install_dir", lambda m: m["hosts"][0].__setitem__("install_dir", "/tmp/bin;id")),
-            ("command substitution in $HOME install_dir", lambda m: m["hosts"][0].__setitem__("install_dir", "$HOME/$(id)")),
-            ("leading slash in $HOME install_dir", lambda m: m["hosts"][0].__setitem__("install_dir", "$HOME//etc")),
-            ("path traversal in install_dir", lambda m: m["hosts"][0].__setitem__("install_dir", "/tmp/../bin")),
-            ("mismatched service_manager", lambda m: m["hosts"][0].__setitem__("service_manager", "launchd")),
-            ("bool healthz_port", lambda m: m["hosts"][0].__setitem__("healthz_port", True)),
-            ("unsafe systemd unit", lambda m: m["hosts"][0].__setitem__("service_name", "anvil.service;id")),
-            ("unhashable os list", lambda m: m["hosts"][0].__setitem__("os", ["linux"])),
-            ("unhashable transport dict", lambda m: m["hosts"][0].__setitem__("transport", {"kind": "ssh"})),
+            ("healthz_host", "localhost"),
+            ("healthz_host", "0.0.0.0"),
+            ("ssh_host", "localhost"),
+            ("ssh_host", "-oProxyCommand=id"),
+            ("install_dir", "/tmp/bin;id"),
+            ("install_dir", "$HOME/$(id)"),
+            ("install_dir", "$HOME//etc"),
+            ("install_dir", "/tmp/../bin"),
+            ("service_manager", "launchd"),
+            ("service_manager", "schtasks"),
+            ("os", "freebsd"),
+            ("healthz_port", True),
+            ("service_name", "anvil.service;id"),
+            ("os", ["linux"]),
+            ("transport", {"kind": "ssh"}),
         ]
-        for label, mutate in invalid_manifest_cases:
-            with self.subTest(label=label):
+        for field, invalid in invalid_manifest_cases:
+            with self.subTest(field=field, invalid=invalid):
                 candidate = copy.deepcopy(base_manifest)
-                mutate(candidate)
+                candidate["hosts"][0][field] = invalid
                 with self.assertRaises(upgrade_fleet.FleetValidationError):
                     upgrade_fleet.build_upgrade_plan(candidate, version="v0.2.0")
 
@@ -296,17 +237,83 @@ class UpgradeFleetTest(unittest.TestCase):
         self.assertEqual(res_to["hosts"][0]["steps"][0]["exit_code"], 1)
         self.assertIn("timed out", res_to["hosts"][0]["steps"][0]["stderr"].lower())
 
+    def test_loopback_healthchecks_ignore_ambient_http_proxy(self) -> None:
+        with (
+            install_smoke.local_release_server(self.tmp, _ReleaseAndHealthHandler) as server,
+            install_smoke.local_release_server(self.tmp) as proxy,
+            mock.patch.dict(os.environ, {
+                "HTTP_PROXY": proxy, "http_proxy": proxy, "HOME": str(self.tmp), "PATH": os.environ["PATH"],
+            }, clear=True),
+            mock.patch("urllib.request._opener", None),
+        ):
+            manifest = _synthetic_fleet_manifest()
+            manifest["hosts"][0]["transport"] = "local"
+            for host in manifest["hosts"]:
+                host["healthz_port"] = urlsplit(server).port
+            plan = upgrade_fleet.build_upgrade_plan(manifest, version="v0.2.0")
+            local, remote = [host["steps"][-1] for host in plan["hosts"]]
+            with self.subTest(transport="local"):
+                result = upgrade_fleet._execute_step(local, local=True, timeout_seconds=5)
+                self.assertEqual(result["exit_code"], 0, result)
+                self.assertTrue(json.loads(result["stdout"])["ok"])
+            with self.subTest(transport="ssh"):
+                # Run only the remote health probe against the local fixture.
+                probe = subprocess.run(["sh", "-c", remote["argv"][-1]], capture_output=True, text=True, timeout=10)
+                self.assertEqual(probe.returncode, 0, probe.stderr)
+                self.assertTrue(json.loads(probe.stdout)["ok"])
+
+    def test_failed_healthcheck_closes_error_response(self) -> None:
+        url = "http://127.0.0.1:8780/api/v2/healthz"
+        body = io.BytesIO(b"unavailable")
+        failure = HTTPError(url, 503, "Service Unavailable", {}, body)
+        self.addCleanup(failure.close)
+        host = {
+            "name": "maintenance", "os": "linux", "transport": "local",
+            "steps": [{"kind": "healthcheck", "url": url}],
+        }
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=failure):
+            report = upgrade_fleet.execute_upgrade_plan({"version": "v0.2.0", "repo": "example/tool", "hosts": [host]})
+        result = report["hosts"][0]["steps"][0]
+        self.assertEqual(result["exit_code"], 1)
+        self.assertIn("503", result["stderr"])
+        self.assertTrue(body.closed)
+
+    def test_failed_step_stops_its_host_and_continues_the_next_host(self) -> None:
+        with install_smoke.local_release_server(self.tmp, _ReleaseAndHealthHandler) as url:
+            health = {"kind": "healthcheck", "url": f"{url}/api/v2/healthz"}
+            missing = {"kind": "healthcheck", "url": f"{url}/missing"}
+            failed = {"kind": "install", "argv": [sys.executable, "-c", "raise SystemExit(4)"]}
+            hosts = [
+                {"name": name, "transport": "local", "os": "linux", "steps": steps}
+                for name, steps in [
+                    ("bad-exit", [failed, health]),
+                    ("bad-health", [missing, health]),
+                    ("ready", [health]),
+                ]
+            ]
+            result = upgrade_fleet.execute_upgrade_plan({"version": "v0.2.0", "repo": "example/tool", "hosts": hosts})
+        self.assertFalse(result["ok"])
+        self.assertEqual([host["status"] for host in result["hosts"]], ["failed", "failed", "passed"])
+        self.assertEqual([len(host["steps"]) for host in result["hosts"]], [1, 1, 1])
+        first, second, last = [host["steps"][0] for host in result["hosts"]]
+        self.assertEqual(first["exit_code"], 4)
+        self.assertEqual(second["exit_code"], 1)
+        self.assertIn("404", second["stderr"])
+        self.assertEqual(last["status_code"], 200)
+        self.assertTrue(json.loads(last["stdout"])["ok"])
+
     def test_local_apply_expands_default_home_install_dir_and_checks_healthz(self) -> None:
-        host_os, target = _detect_host_os_and_target()
+        target, _ = install_smoke.detect_target()
+        host_os = "linux" if platform.system() == "Linux" else "macos"
         serve_dir = self.tmp / "release"
-        serve_dir.mkdir()
         fake_home = self.tmp / "fake-home"
         fake_home.mkdir()
-
-        archive_name, digest = _build_fake_release_archive(serve_dir, "0.2.0", target)
+        binary = self.tmp / "anvil-rs"
+        binary.write_text('#!/bin/sh\necho "anvil-rs 0.2.0"\n', encoding="utf-8")
+        archive_name, digest = install_smoke.package_release_archive(binary, serve_dir, "0.2.0", target)
         (serve_dir / "SHA256SUMS.txt").write_text(f"{digest}  {archive_name}\n", encoding="utf-8")
 
-        with _LocalTestServer(serve_dir) as srv:
+        with install_smoke.local_release_server(serve_dir, _ReleaseAndHealthHandler) as url:
             manifest = {
                 "schema_version": 1,
                 "repo": "fakoli/anvil-state-rs",
@@ -316,7 +323,7 @@ class UpgradeFleetTest(unittest.TestCase):
                         "os": host_os,
                         "service_manager": "systemd" if host_os == "linux" else "launchd",
                         "transport": "local",
-                        "healthz_port": srv.port,
+                        "healthz_port": urlsplit(url).port,
                         "skip_restart": True,
                         "skip_healthcheck": False,
                     }
@@ -329,51 +336,14 @@ class UpgradeFleetTest(unittest.TestCase):
             env["HOME"] = str(fake_home)
 
             # Verify dry-run local healthcheck omits synthetic argv and formats cleanly
-            dry_proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(UPGRADE_SCRIPT),
-                    "--manifest",
-                    str(manifest_path),
-                    "--version",
-                    "v0.2.0",
-                    "--base-url",
-                    srv.base_url,
-                    "--dry-run",
-                    "--json",
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(dry_proc.returncode, 0, msg=dry_proc.stderr)
-            dry_plan = json.loads(dry_proc.stdout)
-            hc_step = [s for s in dry_plan["hosts"][0]["steps"] if s["kind"] == "healthcheck"][0]
+            dry_plan = self._run_upgrade(manifest_path, "--base-url", url, "--dry-run", env=env)
+            hc_step = next(step for step in dry_plan["hosts"][0]["steps"] if step["kind"] == "healthcheck")
             self.assertNotIn("argv", hc_step)
             self.assertEqual(hc_step["method"], "GET")
+            self.assertEqual(list(fake_home.iterdir()), [])
 
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(UPGRADE_SCRIPT),
-                    "--manifest",
-                    str(manifest_path),
-                    "--version",
-                    "v0.2.0",
-                    "--base-url",
-                    srv.base_url,
-                    "--apply",
-                    "--json",
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            result = self._run_upgrade(manifest_path, "--base-url", url, "--apply", env=env)
 
-        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
-        result = json.loads(proc.stdout)
         self.assertTrue(result["ok"])
         self.assertEqual(result["hosts"][0]["status"], "passed")
         installed = fake_home / ".local" / "bin" / "anvil-rs"

@@ -4,27 +4,17 @@
 //! outage fail-closed behavior, canonical remote identity, and public-safe docs
 //! parity suite (`v0.7-central-hub:T010`, `R008`, `R011`).
 
+use anvil_git::hub_identity::{derive_hub_project_key, normalize_git_remote_url};
 use std::fs;
-use std::net::SocketAddr;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 
-use anvil_core::{ActorId, EvidenceGatePolicy, ProjectId, Timestamp};
-use anvil_git::hub_identity::{derive_hub_project_key, normalize_git_remote_url};
-use anvil_server::{AnvilServer, ApiKeySecret, EnrolledRepository, ServerConfig, WebAuthMode};
-use anvil_store::Store;
-use serde_json::Value;
-use tempfile::TempDir;
-
-const HUB_API_KEY: &str = "anvil_multi_host_hub_key_0123456789abcdef012345";
-
-fn anvil_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_anvil-rs")
-}
+#[path = "support/command.rs"]
+pub mod command;
+#[path = "support/hub.rs"]
+pub mod hub;
+use command::CliCommand;
+use hub::{HUB_API_KEY, HubRepo, LiveHub, configure_satellite_home, run_git, satellite};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -34,92 +24,12 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn isolated_command(program: &str, home_dir: &Path) -> Command {
-    let mut cmd = Command::new(program);
-    cmd.env_clear()
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("HOME", home_dir)
-        .env("USERPROFILE", home_dir)
-        .env("GIT_AUTHOR_NAME", "Anvil MultiHost Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.test")
-        .env("GIT_COMMITTER_NAME", "Anvil MultiHost Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.test");
-    for key in ["PATH", "SYSTEMROOT", "TMPDIR", "TMP", "TEMP"] {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-    cmd
-}
-
-fn run_git(cwd: &Path, home_dir: &Path, args: &[&str]) -> String {
-    let out = isolated_command("git", home_dir)
-        .current_dir(cwd)
-        .args(args)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed in {}: stdout={} stderr={}",
-        cwd.display(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
-}
-
-fn run_anvil(home_dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
-    let mut cmd = isolated_command(anvil_bin(), home_dir);
-    cmd.args(args);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    cmd.output().expect("spawn anvil-rs")
-}
-
-fn parse_stdout_json(out: &Output) -> Value {
-    let text = String::from_utf8_lossy(&out.stdout);
-    serde_json::from_str(text.trim()).unwrap_or_else(|err| {
-        panic!(
-            "expected JSON stdout (exit={:?}): {err}\nstdout: {text}\nstderr: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr),
-        )
+fn satellite_homes(root: &Path, hub: &LiveHub) -> [PathBuf; 2] {
+    ["a", "b"].map(|suffix| {
+        let home = root.join(format!("home-{suffix}"));
+        configure_satellite_home(&home, &hub.origin, &format!("host-{suffix}"), None);
+        home
     })
-}
-
-fn write_restricted_key_file(path: &Path, secret: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create key parent dir");
-    }
-    fs::write(path, format!("{secret}\n")).expect("write key file");
-    #[cfg(unix)]
-    {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod 0600 key file");
-    }
-}
-
-fn configure_satellite_home(home_dir: &Path, origin: &str, host_id: &str) {
-    let cfg_dir = home_dir.join(".anvil-rs");
-    fs::create_dir_all(&cfg_dir).expect("create satellite ~/.anvil-rs");
-    let key_path = cfg_dir.join("hub.key");
-    write_restricted_key_file(&key_path, HUB_API_KEY);
-    let key_path_yaml = key_path.to_string_lossy().replace('\\', "/");
-    let cfg_path = cfg_dir.join("config.yaml");
-    fs::write(
-        &cfg_path,
-        format!(
-            "server: \"{origin}\"\napi_key_file: \"{key_path_yaml}\"\nhost_id: \"{host_id}\"\n"
-        ),
-    )
-    .expect("write satellite config.yaml");
-    #[cfg(unix)]
-    {
-        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))
-            .expect("chmod 0600 config.yaml");
-    }
 }
 
 fn multi_host_prd() -> &'static str {
@@ -162,124 +72,6 @@ fn multi_host_prd() -> &'static str {
      - Executes in parallel while T001 is claimed.\n\n\
      **Verification:**\n\n\
      - `test -f README.md`\n"
-}
-
-struct MultiHostHubServer {
-    _tmp: TempDir,
-    hub_repo: PathBuf,
-    origin: String,
-    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    server_thread: Option<thread::JoinHandle<()>>,
-}
-
-impl Drop for MultiHostHubServer {
-    fn drop(&mut self) {
-        self.stop_inner();
-    }
-}
-
-impl MultiHostHubServer {
-    fn start(
-        hub_project_key: &str,
-        require_pushed_commit: bool,
-        bare_remote: Option<&Path>,
-    ) -> Self {
-        let tmp = tempfile::tempdir().expect("create hub tempdir");
-        let hub_repo = tmp.path().join("hub-repo");
-        let hub_state = tmp.path().join("hub-state");
-        let hub_home = tmp.path().join("hub-home");
-        fs::create_dir_all(&hub_repo).expect("create hub repo");
-        fs::create_dir_all(&hub_state).expect("create hub state");
-        fs::create_dir_all(&hub_home).expect("create hub home");
-
-        if let Some(remote) = bare_remote {
-            run_git(
-                &hub_repo,
-                &hub_home,
-                &["clone", "-q", remote.to_str().unwrap(), "."],
-            );
-        } else {
-            run_git(&hub_repo, &hub_home, &["init", "-q", "-b", "main"]);
-            fs::write(hub_repo.join("README.md"), "# Hub Repo\n").expect("write README.md");
-            run_git(&hub_repo, &hub_home, &["add", "README.md"]);
-            run_git(&hub_repo, &hub_home, &["commit", "-q", "-m", "init"]);
-        }
-
-        let store = Store::init(
-            &hub_state,
-            ProjectId::new("multi-host-proj").unwrap(),
-            "Multi-Host Hub Project".to_owned(),
-            ActorId::new("hub-init").unwrap(),
-            Timestamp::now(),
-            EvidenceGatePolicy::default(),
-        )
-        .expect("init hub store");
-        drop(store);
-
-        let mut cfg_yaml = format!("hub_project: {hub_project_key}\n");
-        if require_pushed_commit {
-            cfg_yaml.push_str("require_pushed_commit: true\n");
-        }
-        fs::write(hub_state.join("config.yaml"), cfg_yaml).expect("write hub state config.yaml");
-
-        let enrolled = EnrolledRepository::new(
-            "Multi-Host Hub Project",
-            hub_repo.clone(),
-            hub_state,
-            "multi-host-proj",
-        );
-        let settings_path = tmp.path().join("hub-global-settings.yaml");
-        let mut cfg = ServerConfig::loopback(settings_path);
-        cfg.auth_mode = WebAuthMode::ApiKey;
-        cfg.api_key = Some(ApiKeySecret::new(HUB_API_KEY).expect("valid api key"));
-        cfg.allow_writes = true;
-        cfg.actor = Some(ActorId::new("hub-operator").unwrap());
-        cfg.repositories = vec![enrolled];
-        cfg.enable_fs_watcher = false;
-
-        let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-
-        let server_thread = thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .expect("build server runtime");
-            rt.block_on(async move {
-                let server = AnvilServer::new(cfg).expect("build AnvilServer");
-                let bound = server.bind().await.expect("bind loopback hub server");
-                let addr = bound.local_addr();
-                addr_tx.send(addr).expect("send bound addr");
-                bound
-                    .serve_with_graceful_shutdown(async move { if shutdown_rx.await.is_err() {} })
-                    .await
-                    .expect("serve hub cleanly");
-            });
-        });
-
-        let addr = addr_rx.recv().expect("receive bound addr");
-        Self {
-            _tmp: tmp,
-            hub_repo,
-            origin: format!("http://127.0.0.1:{}", addr.port()),
-            shutdown_tx: Some(shutdown_tx),
-            server_thread: Some(server_thread),
-        }
-    }
-
-    fn stop_inner(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take()
-            && tx.send(()).is_err()
-        {}
-        if let Some(handle) = self.server_thread.take() {
-            drop(handle.join());
-        }
-    }
-
-    fn stop(mut self) {
-        self.stop_inner();
-    }
 }
 
 fn init_satellite_clone(
@@ -330,83 +122,36 @@ fn seed_prd_via_cli(home: &Path, repo: &Path, prd_name: &str) {
     let prd_file = home.join(format!("{prd_name}.md"));
     fs::write(&prd_file, multi_host_prd()).expect("write prd markdown");
 
-    let parse_out = run_anvil(
-        home,
-        &[
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--actor",
-            "human:owner",
-            "prd",
-            "parse",
-            "--id",
-            prd_name,
-            "--file",
-            prd_file.to_str().unwrap(),
-            "--json",
-        ],
-        &[],
-    );
-    assert!(
-        parse_out.status.success(),
-        "prd parse failed: {}",
-        String::from_utf8_lossy(&parse_out.stdout)
-    );
+    satellite(home, repo).json(&[
+        "--actor",
+        "human:owner",
+        "prd",
+        "parse",
+        "--id",
+        prd_name,
+        "--file",
+        prd_file.to_str().unwrap(),
+    ]);
 
-    let approve_out = run_anvil(
-        home,
-        &[
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--actor",
-            "human:owner",
-            "prd",
-            "approve",
-            "--prd",
-            prd_name,
-            "--json",
-        ],
-        &[],
-    );
-    assert!(
-        approve_out.status.success(),
-        "prd approve failed: {}",
-        String::from_utf8_lossy(&approve_out.stdout)
-    );
+    satellite(home, repo).json(&[
+        "--actor",
+        "human:owner",
+        "prd",
+        "approve",
+        "--prd",
+        prd_name,
+    ]);
 
-    let plan_out = run_anvil(
-        home,
-        &[
-            "--cwd",
-            repo.to_str().unwrap(),
-            "--actor",
-            "human:owner",
-            "plan",
-            "--prd",
-            prd_name,
-            "--json",
-        ],
-        &[],
-    );
-    assert!(
-        plan_out.status.success(),
-        "plan failed: {}",
-        String::from_utf8_lossy(&plan_out.stdout)
-    );
+    satellite(home, repo).json(&["--actor", "human:owner", "plan", "--prd", prd_name]);
 }
 
 #[test]
 fn multi_host_concurrent_claim_race_conflict_refusal_parallel_work_and_custody_guard() {
     let project_key = "contend-proj";
-    let hub = MultiHostHubServer::start(project_key, false, None);
+    let hub = LiveHub::start(project_key, HubRepo::Git);
 
     let sat_tmp = tempfile::tempdir().expect("satellites tempdir");
-    let home_a = sat_tmp.path().join("home-a");
-    let home_b = sat_tmp.path().join("home-b");
-    fs::create_dir_all(&home_a).unwrap();
-    fs::create_dir_all(&home_b).unwrap();
-    configure_satellite_home(&home_a, &hub.origin, "host-a");
-    configure_satellite_home(&home_b, &hub.origin, "host-b");
+    let [home_a, home_b] = satellite_homes(sat_tmp.path(), &hub);
 
     let repo_a = init_satellite_clone(
         sat_tmp.path(),
@@ -426,56 +171,23 @@ fn multi_host_concurrent_claim_race_conflict_refusal_parallel_work_and_custody_g
     seed_prd_via_cli(&home_a, &repo_a, "contention");
 
     // 1. Barrier-synchronized simultaneous claim race on `contention:T001` from host-a & host-b.
-    let barrier = Arc::new(Barrier::new(2));
-    let b_a = Arc::clone(&barrier);
-    let b_b = Arc::clone(&barrier);
-    let ha = home_a.clone();
-    let hb = home_b.clone();
-    let ra = repo_a.clone();
-    let rb = repo_b.clone();
-
-    let handle_a = thread::spawn(move || {
-        b_a.wait();
-        run_anvil(
-            &ha,
-            &[
-                "--cwd",
-                ra.to_str().unwrap(),
-                "--actor",
-                "agent-a",
-                "claim",
-                "contention:T001",
-                "--json",
-            ],
-            &[],
-        )
+    let barrier = std::sync::Barrier::new(2);
+    let claim = |home: &Path, repo: &Path, actor: &str| {
+        barrier.wait();
+        let (ok, json, stdout, stderr) =
+            satellite(home, repo).run(&["--actor", actor, "claim", "contention:T001", "--json"]);
+        assert_eq!(json["ok"], ok, "{actor}: {stdout} {stderr}");
+        json
+    };
+    let (json_a, json_b) = thread::scope(|scope| {
+        let handle_a = scope.spawn(|| claim(&home_a, &repo_a, "agent-a"));
+        let json_b = claim(&home_b, &repo_b, "agent-b");
+        (handle_a.join().expect("join host-a race"), json_b)
     });
-    let handle_b = thread::spawn(move || {
-        b_b.wait();
-        run_anvil(
-            &hb,
-            &[
-                "--cwd",
-                rb.to_str().unwrap(),
-                "--actor",
-                "agent-b",
-                "claim",
-                "contention:T001",
-                "--json",
-            ],
-            &[],
-        )
-    });
-
-    let out_a = handle_a.join().expect("join host-a race");
-    let out_b = handle_b.join().expect("join host-b race");
-    let json_a = parse_stdout_json(&out_a);
-    let json_b = parse_stdout_json(&out_b);
-
-    let a_won = out_a.status.success() && json_a["ok"] == true;
-    let b_won = out_b.status.success() && json_b["ok"] == true;
+    let a_won = json_a["ok"] == true;
     assert_ne!(
-        a_won, b_won,
+        a_won,
+        json_b["ok"] == true,
         "exactly ONE satellite host must win the concurrent claim race (a={json_a}, b={json_b})"
     );
 
@@ -515,47 +227,21 @@ fn multi_host_concurrent_claim_race_conflict_refusal_parallel_work_and_custody_g
     );
 
     // 2. Conflicting task `contention:T002` (overlapping `src/shared.txt`) is refused fail-closed.
-    let conflict_out = run_anvil(
-        loser_home,
-        &[
-            "--cwd",
-            loser_repo.to_str().unwrap(),
-            "--actor",
-            loser_actor,
-            "claim",
-            "contention:T002",
-            "--json",
-        ],
-        &[],
-    );
-    assert!(
-        !conflict_out.status.success(),
-        "overlapping file claim must be refused"
-    );
-    let conflict_json = parse_stdout_json(&conflict_out);
-    assert_eq!(conflict_json["ok"], false);
+    let conflict_json = satellite(loser_home, loser_repo).refused(&[
+        "--actor",
+        loser_actor,
+        "claim",
+        "contention:T002",
+    ]);
     assert_eq!(conflict_json["error"]["code"], "conflict_locked");
 
     // 3. Independent task `contention:T003` (`src/independent.txt`) claims & runs in parallel on loser host!
-    let parallel_out = run_anvil(
-        loser_home,
-        &[
-            "--cwd",
-            loser_repo.to_str().unwrap(),
-            "--actor",
-            loser_actor,
-            "claim",
-            "contention:T003",
-            "--json",
-        ],
-        &[],
-    );
-    assert!(
-        parallel_out.status.success(),
-        "independent task must claim cleanly in parallel: {}",
-        String::from_utf8_lossy(&parallel_out.stdout)
-    );
-    let parallel_json = parse_stdout_json(&parallel_out);
+    let parallel_json = satellite(loser_home, loser_repo).json(&[
+        "--actor",
+        loser_actor,
+        "claim",
+        "contention:T003",
+    ]);
     let parallel_wt = PathBuf::from(
         parallel_json["data"]["worktree_root"]
             .as_str()
@@ -564,27 +250,14 @@ fn multi_host_concurrent_claim_race_conflict_refusal_parallel_work_and_custody_g
     assert!(parallel_wt.is_dir());
 
     // 4. Cross-host custody enforcement: loser host attempting to submit winner's `T001` fails closed!
-    let spoof_out = run_anvil(
-        loser_home,
-        &[
-            "--cwd",
-            loser_repo.to_str().unwrap(),
-            "--actor",
-            winner_actor,
-            "submit",
-            "contention:T001",
-            "--cmd",
-            "test -f README.md",
-            "--json",
-        ],
-        &[],
-    );
-    assert!(
-        !spoof_out.status.success(),
-        "cross-host submission with mismatched host_id must fail closed"
-    );
-    let spoof_json = parse_stdout_json(&spoof_out);
-    assert_eq!(spoof_json["ok"], false);
+    let spoof_json = satellite(loser_home, loser_repo).refused(&[
+        "--actor",
+        winner_actor,
+        "submit",
+        "contention:T001",
+        "--cmd",
+        "test -f README.md",
+    ]);
     assert_eq!(spoof_json["error"]["code"], "host_custody_mismatch");
 
     // 5. Both hosts commit locally in their isolated worktrees, submit proofs, and approve cleanly.
@@ -597,25 +270,12 @@ fn multi_host_concurrent_claim_race_conflict_refusal_parallel_work_and_custody_g
         &["commit", "-q", "-m", "complete T001"],
     );
 
-    let sub1 = run_anvil(
-        winner_home,
-        &[
-            "--cwd",
-            winner_wt.to_str().unwrap(),
-            "--actor",
-            winner_actor,
-            "submit",
-            "contention:T001",
-            "--json",
-        ],
-        &[],
-    );
-    assert!(
-        sub1.status.success(),
-        "winner submit failed: {}",
-        String::from_utf8_lossy(&sub1.stdout)
-    );
-    let sub1_json = parse_stdout_json(&sub1);
+    let sub1_json = satellite(winner_home, &winner_wt).json(&[
+        "--actor",
+        winner_actor,
+        "submit",
+        "contention:T001",
+    ]);
     assert_eq!(sub1_json["data"]["host_id"], winner_host);
 
     fs::create_dir_all(parallel_wt.join("src")).unwrap();
@@ -627,24 +287,12 @@ fn multi_host_concurrent_claim_race_conflict_refusal_parallel_work_and_custody_g
         &["commit", "-q", "-m", "complete T003"],
     );
 
-    let sub3 = run_anvil(
-        loser_home,
-        &[
-            "--cwd",
-            parallel_wt.to_str().unwrap(),
-            "--actor",
-            loser_actor,
-            "submit",
-            "contention:T003",
-            "--json",
-        ],
-        &[],
-    );
-    assert!(
-        sub3.status.success(),
-        "parallel submit failed: {}",
-        String::from_utf8_lossy(&sub3.stdout)
-    );
+    satellite(loser_home, &parallel_wt).json(&[
+        "--actor",
+        loser_actor,
+        "submit",
+        "contention:T003",
+    ]);
 
     // Zero local `.anvil-rs/state.db` or `events.jsonl` created on either satellite host.
     for dir in [winner_repo, loser_repo, &winner_wt, &parallel_wt] {
@@ -653,8 +301,6 @@ fn multi_host_concurrent_claim_race_conflict_refusal_parallel_work_and_custody_g
     }
     assert!(!home_a.join(".anvil-rs/workspaces").exists());
     assert!(!home_b.join(".anvil-rs/workspaces").exists());
-
-    hub.stop();
 }
 
 #[test]
@@ -694,14 +340,12 @@ fn multi_host_require_pushed_commit_blocks_unpushed_approval_and_allows_after_pu
         &["push", "-q", "-u", "origin", "main"],
     );
 
-    let hub = MultiHostHubServer::start("pushed-policy-proj", true, Some(&bare_remote));
+    let hub = LiveHub::start(
+        "pushed-policy-proj",
+        HubRepo::RequirePushedCommit(&bare_remote),
+    );
 
-    let home_a = git_tmp.path().join("home-a");
-    let home_b = git_tmp.path().join("home-b");
-    fs::create_dir_all(&home_a).unwrap();
-    fs::create_dir_all(&home_b).unwrap();
-    configure_satellite_home(&home_a, &hub.origin, "host-a");
-    configure_satellite_home(&home_b, &hub.origin, "host-b");
+    let [home_a, home_b] = satellite_homes(git_tmp.path(), &hub);
 
     let repo_a = init_satellite_clone(
         git_tmp.path(),
@@ -721,31 +365,12 @@ fn multi_host_require_pushed_commit_blocks_unpushed_approval_and_allows_after_pu
     seed_prd_via_cli(&home_a, &repo_a, "pushgate");
 
     // Verify status advertises `require_pushed_commit: true`.
-    let st_out = run_anvil(
-        &home_a,
-        &["--cwd", repo_a.to_str().unwrap(), "status", "--json"],
-        &[],
-    );
-    assert!(st_out.status.success());
-    let st_json = parse_stdout_json(&st_out);
+    let st_json = satellite(&home_a, &repo_a).json(&["status"]);
     assert_eq!(st_json["data"]["require_pushed_commit"], true);
 
     // host-a claims T001, commits locally WITHOUT pushing, and submits.
-    let claim_out = run_anvil(
-        &home_a,
-        &[
-            "--cwd",
-            repo_a.to_str().unwrap(),
-            "--actor",
-            "agent-a",
-            "claim",
-            "pushgate:T001",
-            "--json",
-        ],
-        &[],
-    );
-    assert!(claim_out.status.success());
-    let claim_json = parse_stdout_json(&claim_out);
+    let claim_json =
+        satellite(&home_a, &repo_a).json(&["--actor", "agent-a", "claim", "pushgate:T001"]);
     let wt_a = PathBuf::from(claim_json["data"]["worktree_root"].as_str().unwrap());
 
     fs::create_dir_all(wt_a.join("src")).unwrap();
@@ -753,49 +378,19 @@ fn multi_host_require_pushed_commit_blocks_unpushed_approval_and_allows_after_pu
     run_git(&wt_a, &home_a, &["add", "src/shared.txt"]);
     run_git(&wt_a, &home_a, &["commit", "-q", "-m", "unpushed commit"]);
 
-    let submit_out = run_anvil(
-        &home_a,
-        &[
-            "--cwd",
-            wt_a.to_str().unwrap(),
-            "--actor",
-            "agent-a",
-            "submit",
-            "pushgate:T001",
-            "--json",
-        ],
-        &[],
-    );
-    assert!(
-        submit_out.status.success(),
-        "submit failed: {}",
-        String::from_utf8_lossy(&submit_out.stdout)
-    );
+    satellite(&home_a, &wt_a).json(&["--actor", "agent-a", "submit", "pushgate:T001"]);
 
     // host-b tries to approve BEFORE host-a pushes -> MUST FAIL CLOSED with `commit_not_pushed`!
-    let reject_approve = run_anvil(
-        &home_b,
-        &[
-            "--cwd",
-            repo_b.to_str().unwrap(),
-            "--actor",
-            "human:reviewer",
-            "apply",
-            "pushgate:T001",
-            "--decision",
-            "approved",
-            "--rationale",
-            "checking push gate",
-            "--json",
-        ],
-        &[],
-    );
-    assert!(
-        !reject_approve.status.success(),
-        "unpushed commit approval must fail closed"
-    );
-    let reject_json = parse_stdout_json(&reject_approve);
-    assert_eq!(reject_json["ok"], false);
+    let reject_json = satellite(&home_b, &repo_b).refused(&[
+        "--actor",
+        "human:reviewer",
+        "apply",
+        "pushgate:T001",
+        "--decision",
+        "approved",
+        "--rationale",
+        "checking push gate",
+    ]);
     assert_eq!(reject_json["error"]["code"], "commit_not_pushed");
 
     // host-a pushes the branch to origin; reviewer (host-b) and Hub mirror fetch origin so
@@ -804,33 +399,17 @@ fn multi_host_require_pushed_commit_blocks_unpushed_approval_and_allows_after_pu
     run_git(&repo_b, &home_b, &["fetch", "-q", "origin"]);
     run_git(&hub.hub_repo, &seed_home, &["fetch", "-q", "origin"]);
 
-    let ok_approve = run_anvil(
-        &home_b,
-        &[
-            "--cwd",
-            repo_b.to_str().unwrap(),
-            "--actor",
-            "human:reviewer",
-            "apply",
-            "pushgate:T001",
-            "--decision",
-            "approved",
-            "--rationale",
-            "commit verified on remote",
-            "--json",
-        ],
-        &[],
-    );
-    assert!(
-        ok_approve.status.success(),
-        "approval after git push must succeed: {}",
-        String::from_utf8_lossy(&ok_approve.stdout)
-    );
-    let ok_json = parse_stdout_json(&ok_approve);
-    assert_eq!(ok_json["ok"], true);
+    let ok_json = satellite(&home_b, &repo_b).json(&[
+        "--actor",
+        "human:reviewer",
+        "apply",
+        "pushgate:T001",
+        "--decision",
+        "approved",
+        "--rationale",
+        "commit verified on remote",
+    ]);
     assert_eq!(ok_json["data"]["pushed_commit_verified"], true);
-
-    hub.stop();
 }
 
 #[test]
@@ -843,14 +422,9 @@ fn multi_host_canonical_remote_identity_outage_fail_closed_and_timeline_mode_gua
     assert_eq!(norm_ssh, norm_https);
     let canonical_key = derive_hub_project_key(&norm_ssh).unwrap();
 
-    let hub = MultiHostHubServer::start(canonical_key.as_str(), false, None);
+    let hub = LiveHub::start(canonical_key.as_str(), HubRepo::Git);
     let sat_tmp = tempfile::tempdir().expect("satellites tempdir");
-    let home_a = sat_tmp.path().join("home-a");
-    let home_b = sat_tmp.path().join("home-b");
-    fs::create_dir_all(&home_a).unwrap();
-    fs::create_dir_all(&home_b).unwrap();
-    configure_satellite_home(&home_a, &hub.origin, "host-a");
-    configure_satellite_home(&home_b, &hub.origin, "host-b");
+    let [home_a, home_b] = satellite_homes(sat_tmp.path(), &hub);
 
     // Two checkouts at unrelated paths with different remote URL styles and NO `hub_project` override.
     let repo_a = init_satellite_clone(
@@ -868,67 +442,26 @@ fn multi_host_canonical_remote_identity_outage_fail_closed_and_timeline_mode_gua
         None,
     );
 
-    let st_a = parse_stdout_json(&run_anvil(
-        &home_a,
-        &["--cwd", repo_a.to_str().unwrap(), "status", "--json"],
-        &[],
-    ));
-    let st_b = parse_stdout_json(&run_anvil(
-        &home_b,
-        &["--cwd", repo_b.to_str().unwrap(), "status", "--json"],
-        &[],
-    ));
-    assert_eq!(st_a["ok"], true);
-    assert_eq!(st_b["ok"], true);
+    let st_a = satellite(&home_a, &repo_a).json(&["status"]);
+    let st_b = satellite(&home_b, &repo_b).json(&["status"]);
     assert_eq!(st_a["data"]["project_key"], canonical_key.as_str());
     assert_eq!(st_b["data"]["project_key"], canonical_key.as_str());
 
     // 2. Timeline selection guard in Hub mode: `show --timeline` and `stats --timeline` fail closed
     //    cleanly instead of reading local disk.
-    let tl_show = run_anvil(
-        &home_a,
-        &[
-            "--cwd",
-            repo_a.to_str().unwrap(),
-            "show",
-            "T001",
-            "--timeline",
-            "--json",
-        ],
-        &[],
-    );
-    assert!(!tl_show.status.success());
-    let tl_show_json = parse_stdout_json(&tl_show);
-    assert_eq!(tl_show_json["ok"], false);
+    let tl_show_json = satellite(&home_a, &repo_a).refused(&["show", "T001", "--timeline"]);
+    assert_eq!(tl_show_json["error"]["code"], "invalid_input");
 
-    let tl_stats = run_anvil(
-        &home_a,
-        &[
-            "--cwd",
-            repo_a.to_str().unwrap(),
-            "stats",
-            "--timeline",
-            "T001",
-            "--json",
-        ],
-        &[],
-    );
-    assert!(!tl_stats.status.success());
-    let tl_stats_json = parse_stdout_json(&tl_stats);
-    assert_eq!(tl_stats_json["ok"], false);
+    let tl_stats_json = satellite(&home_a, &repo_a).refused(&["stats", "--timeline", "T001"]);
+    assert_eq!(tl_stats_json["error"]["code"], "invalid_input");
 
     // 3. Hub outage: stop the Central Hub server; both satellites fail closed with `hub_unreachable`
     //    and ZERO local `.anvil-rs` state creation!
-    hub.stop();
+    drop(hub);
 
     for (home, repo) in [(&home_a, &repo_a), (&home_b, &repo_b)] {
-        for subcmd in [vec!["status", "--json"], vec!["next", "--json"]] {
-            let mut args = vec!["--cwd", repo.to_str().unwrap()];
-            args.extend(subcmd);
-            let out = run_anvil(home, &args, &[]);
-            assert!(!out.status.success(), "outage must fail closed");
-            let env = parse_stdout_json(&out);
-            assert_eq!(env["ok"], false);
+        for subcmd in ["status", "next"] {
+            let env = satellite(home, repo).refused(&[subcmd]);
             assert_eq!(env["error"]["code"], "hub_unreachable");
             let msg = env["error"]["message"].as_str().unwrap_or_default();
             assert!(!msg.contains(HUB_API_KEY), "error must never leak API key");

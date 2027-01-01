@@ -23,9 +23,9 @@ use anvil_actions::workspace::normalize_prd_input;
 use anvil_core::verify::{CommandRunner, CommandSpec, LocalCommandRunner};
 use anvil_core::{
     ActorId, ConfigError, ConfigLayer, DEFAULT_LEASE_SECS, DEFAULT_MAX_COMMAND_TIMEOUT_SECS,
-    DEFAULT_MAX_OUTPUT_BYTES, GitProvenanceChecker, HostId, MAX_CONFIG_BYTES, MAX_PRD_BYTES,
-    ProjectId, RepoProvenanceChecker, TaskId, TaskPriority, TaskStatus, TaskType, YamlLimits,
-    load_config_layer_from_str, parse_prd, redact_text, sha256_hex,
+    DEFAULT_MAX_OUTPUT_BYTES, GitProvenanceChecker, HostId, MAX_CONFIG_BYTES, ProjectId,
+    RepoProvenanceChecker, TaskId, TaskPriority, TaskType, YamlLimits, load_config_layer_from_str,
+    redact_text, sha256_hex,
 };
 use anvil_git::{
     ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitRepo,
@@ -36,20 +36,16 @@ use anvil_protocol::v2::{
     HubClaimRequestV2, HubCommandProofV2, HubErrorCodeV2, HubErrorDetailV2, HubHostAttributionV2,
     HubPrdParseRequestV2, HubReleaseRequestV2, HubSubmitRequestV2, HubTaskSummaryV2,
 };
-use anvil_remote::{
-    HUB_API_KEY_ENV, HUB_API_KEY_FILE_ENV, HUB_SERVER_ENV, HubApiKey, HubClient, HubClientConfig,
-    HubOrigin, RemoteError,
-};
+use anvil_remote::{HUB_SERVER_ENV, HubApiKey, HubClient, HubClientConfig, HubOrigin, RemoteError};
 use serde_json::{Value, json};
 
 use crate::tools::{
     AddTaskParams, ApplyReviewDecisionParams, AskTaskParams, ClaimTaskParams, DecisionParam,
     EvidenceCategoryParam, GenerateWorkPacketParams, GetTaskParams, ListTasksParams, PrdFileParams,
     ProjectScopeParams, ReleaseTaskParams, SubmitCompletionEvidenceParams, ToolError,
+    configured_actor, read_and_parse_prd_file,
 };
 use crate::{AnvilMcpServer, EnvLookup};
-
-const DEFAULT_COMPACT_TASK_LIMIT: usize = 50;
 
 /// Resolved Central Hub context for a single MCP tool invocation.
 #[derive(Debug, Clone)]
@@ -133,7 +129,18 @@ pub fn resolve_mcp_hub_context(
     let origin_display = origin.origin.clone();
 
     // 5. Load operator-controlled API key (never from repo config).
-    let api_key = resolve_operator_api_key(server, env, &operator_layer)?;
+    let api_key = HubApiKey::from_operator(
+        server.config().api_key_file.as_deref(),
+        &operator_layer,
+        |name| {
+            env.get_os(name).or_else(|| {
+                // The MCP snapshot captures fixed names. A custom key variable is opt-in.
+                (operator_layer.api_key_env.as_deref().map(str::trim) == Some(name))
+                    .then(|| std::env::var_os(name))
+                    .flatten()
+            })
+        },
+    )?;
 
     // 6. Resolve stable `host_id`.
     let env_host_id = env.get("ANVIL_RS_HOST_ID");
@@ -397,69 +404,6 @@ fn same_path_or_canonical(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn resolve_operator_api_key(
-    server: &AnvilMcpServer,
-    env: &EnvLookup,
-    operator_layer: &ConfigLayer,
-) -> Result<HubApiKey, ToolError> {
-    if let Some(ref key_file) = server.config().api_key_file {
-        return Ok(HubApiKey::from_file(key_file)?);
-    }
-    if let Some(env_file) = env.get_os(HUB_API_KEY_FILE_ENV)
-        && !env_file.is_empty()
-    {
-        return Ok(HubApiKey::from_file(&PathBuf::from(env_file))?);
-    }
-    if let Some(raw_env) = env.get(HUB_API_KEY_ENV) {
-        let trimmed = raw_env.trim();
-        if !trimmed.is_empty() {
-            return Ok(HubApiKey::new(trimmed)?);
-        }
-    }
-    if let Some(ref cfg_file) = operator_layer.api_key_file {
-        let expanded = expand_tilde_path(cfg_file.trim(), env);
-        return Ok(HubApiKey::from_file(&expanded)?);
-    }
-    if let Some(ref cfg_env) = operator_layer.api_key_env {
-        let env_name = cfg_env.trim();
-        if !env_name.is_empty()
-            && let Some(val) = env.get(env_name).or_else(|| std::env::var(env_name).ok())
-        {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Ok(HubApiKey::new(trimmed)?);
-            }
-        }
-        return Err(RemoteError::HubAuthFailed {
-            status: 401,
-            message: format!(
-                "Central Hub API key environment variable '{env_name}' is not set or empty."
-            ),
-        }
-        .into());
-    }
-    Err(RemoteError::HubAuthFailed {
-        status: 401,
-        message: "No Central Hub API key configured; set --api-key-file, ANVIL_RS_API_KEY_FILE, ANVIL_RS_API_KEY, or api_key_file in ~/.anvil-rs/config.yaml.".to_owned(),
-    }
-    .into())
-}
-
-fn expand_tilde_path(raw: &str, env: &EnvLookup) -> PathBuf {
-    let home = env_home_dir(env);
-    if raw == "~"
-        && let Some(ref h) = home
-    {
-        return h.clone();
-    }
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
-        && let Some(ref h) = home
-    {
-        return h.join(rest);
-    }
-    PathBuf::from(raw)
-}
-
 fn resolve_host_id(
     explicit_host_id: Option<&str>,
     global_host_id: Option<&HostId>,
@@ -567,24 +511,10 @@ fn resolve_mcp_actor(
     param_actor: Option<&str>,
     fallback: &str,
 ) -> Result<ActorId, ToolError> {
-    if let Some(raw) = param_actor.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(ActorId::new(raw)?);
-    }
-    if let Some(ref cfg_actor) = server.config().actor {
-        let trimmed = cfg_actor.trim();
-        if !trimmed.is_empty() {
-            return Ok(ActorId::new(trimmed)?);
-        }
+    if let Some(actor) = configured_actor(server, param_actor)? {
+        return Ok(actor);
     }
     let env = server.env_lookup();
-    for key in ["ANVIL_ACTOR", "ANVIL_GATE_ACTOR"] {
-        if let Some(val) = env.get(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Ok(ActorId::new(trimmed)?);
-            }
-        }
-    }
     if let Some(user) = env.get("USER") {
         let trimmed = user.trim();
         if !trimmed.is_empty()
@@ -703,32 +633,13 @@ pub async fn hub_list_tasks(
     params: ListTasksParams,
 ) -> Result<Value, ToolError> {
     let prd_scope = resolve_mcp_prd_scope(server, params.prd.as_deref())?;
-    let status_filter = match params.status.as_deref() {
-        Some(raw) => Some(parse_task_status(raw)?),
-        None => None,
-    };
+    let status_filter = params.status_filter()?;
     let resp = hub
         .client
         .list_tasks(&hub.project_key, prd_scope.as_deref(), status_filter)
         .await?;
-    let mut tasks: Vec<HubTaskSummaryV2> = resp
-        .tasks
-        .into_iter()
-        .filter(|t| {
-            if params.open {
-                !matches!(t.status, TaskStatus::Done | TaskStatus::Closed)
-            } else {
-                true
-            }
-        })
-        .collect();
-    let total = tasks.len();
-    let limit = params
-        .limit
-        .or_else(|| (!params.full).then_some(DEFAULT_COMPACT_TASK_LIMIT));
-    if let Some(max) = limit {
-        tasks.truncate(max);
-    }
+    let mut tasks = resp.tasks;
+    let total = params.filter_open_and_limit(&mut tasks, |task| task.status);
     Ok(json!({
         "mode": "hub",
         "project_key": resp.project_key,
@@ -1245,17 +1156,7 @@ pub async fn hub_apply(
             "claim is not yet supported on Hub `apply` via Central Hub API v2.".to_owned(),
         ));
     }
-    let mut raw_ids = params.task_ids.clone();
-    if let Some(single) = params.task_id
-        && !single.trim().is_empty()
-    {
-        raw_ids.push(single);
-    }
-    if raw_ids.is_empty() {
-        return Err(ToolError::InvalidInput(
-            "provide task_id or task_ids for apply".to_owned(),
-        ));
-    }
+    let params = params.validated()?;
     let decision = if params.reopen {
         HubApplyDecisionV2::Reopened
     } else if params.reject {
@@ -1279,7 +1180,7 @@ pub async fn hub_apply(
     )?;
     let prd_scope = resolve_mcp_prd_scope(server, params.prd.as_deref())?;
     let mut results = Vec::new();
-    for raw_id in &raw_ids {
+    for raw_id in &params.task_ids {
         let task_id = resolve_hub_task_id(hub, raw_id, prd_scope.as_deref()).await?;
         let shown = hub.client.show_task(&hub.project_key, &task_id).await?;
         let pushed_verified = shown
@@ -1363,6 +1264,11 @@ pub async fn hub_release(
     hub: &McpHubContext,
     params: ReleaseTaskParams,
 ) -> Result<Value, ToolError> {
+    if params.blocked.is_some() {
+        return Err(ToolError::InvalidInput(
+            "`blocked` is unsupported in Hub mode. Hub release cannot block a task.".to_owned(),
+        ));
+    }
     let actor = resolve_mcp_actor(server, params.actor.as_deref(), "agent")?;
     let list = hub.client.list_tasks(&hub.project_key, None, None).await?;
     let target = list
@@ -1384,7 +1290,7 @@ pub async fn hub_release(
         actor: actor.as_str().to_owned(),
         host: hub.host.clone(),
         claim_id: Some(claim_id),
-        reason: params.reason.or(params.blocked),
+        reason: params.reason,
         force: params.force,
     };
     let resp = hub
@@ -1408,39 +1314,43 @@ pub async fn hub_parse_prd(
     hub: &McpHubContext,
     params: PrdFileParams,
 ) -> Result<Value, ToolError> {
+    if params.expected_digest.is_some()
+        || params.expected_workspace_key.is_some()
+        || params.expected_prd_id.is_some()
+    {
+        return Err(ToolError::InvalidInput(
+            "Hub mode cannot enforce `expected_digest`, `expected_workspace_key`, or `expected_prd_id`."
+                .to_owned(),
+        ));
+    }
+    let expected_revision = match (params.expect_absent, params.expected_revision) {
+        (true, Some(_)) => {
+            return Err(ToolError::InvalidInput(
+                "Cannot combine `expect_absent` with `expected_revision`.".to_owned(),
+            ));
+        }
+        // Hub revisions start at one, so zero requires an absent PRD.
+        (true, None) => Some(0),
+        (false, revision) => revision,
+    };
     let actor = resolve_mcp_actor(server, params.actor.as_deref(), "agent")?;
     let prd_id = match params.id.as_deref().or(params.prd.as_deref()) {
         Some(raw) => normalize_prd_input(raw)?.to_string(),
         None => resolve_mcp_prd_scope(server, None)?.unwrap_or_else(|| "PRD-default".to_owned()),
     };
-    let source_path = match params
+    let file = params
         .file
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(raw) => {
-            let p = PathBuf::from(raw);
-            if p.is_absolute() {
-                p
-            } else {
-                hub.working_dir.join(p)
-            }
-        }
-        None => hub.working_dir.join("prd.md"),
-    };
-    let markdown = read_bounded_prd_utf8(&source_path, MAX_PRD_BYTES)?;
-    let parsed = parse_prd(&markdown).map_err(|err| ToolError::PrdParseFailed {
-        count: err.diagnostics.len(),
-        summary: err.summary(),
-        diagnostics: serde_json::to_value(&err.diagnostics).unwrap_or(Value::Null),
-    })?;
+        .unwrap_or("prd.md");
+    let (markdown, parsed) = read_and_parse_prd_file(&hub.working_dir.join(file), "PRD ")?;
     let req = HubPrdParseRequestV2 {
         actor: actor.as_str().to_owned(),
         host: hub.host.clone(),
         markdown,
         title: Some(parsed.title),
-        expected_revision: params.expected_revision,
+        expected_revision,
     };
     let resp = hub
         .client
@@ -1495,25 +1405,6 @@ pub async fn hub_show_prd(
         "markdown": resp.markdown,
         "open_decisions": resp.open_decisions,
     }))
-}
-
-fn parse_task_status(raw: &str) -> Result<TaskStatus, ToolError> {
-    let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
-    match normalized.as_str() {
-        "drafted" => Ok(TaskStatus::Drafted),
-        "reviewed" => Ok(TaskStatus::Reviewed),
-        "ready" => Ok(TaskStatus::Ready),
-        "in_progress" => Ok(TaskStatus::InProgress),
-        "blocked" => Ok(TaskStatus::Blocked),
-        "needs_review" => Ok(TaskStatus::NeedsReview),
-        "accepted" => Ok(TaskStatus::Accepted),
-        "rejected" => Ok(TaskStatus::Rejected),
-        "done" => Ok(TaskStatus::Done),
-        "closed" => Ok(TaskStatus::Closed),
-        _ => Err(ToolError::InvalidInput(format!(
-            "unknown task status '{raw}'"
-        ))),
-    }
 }
 
 #[derive(Debug)]
@@ -1606,36 +1497,4 @@ fn bounded_tail_text(bytes: &[u8], max_bytes: usize) -> String {
         bytes
     };
     redact_text(String::from_utf8_lossy(slice).trim())
-}
-
-fn read_bounded_prd_utf8(path: &Path, max_bytes: usize) -> Result<String, ToolError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(ToolError::InvalidInput(format!(
-            "PRD path is not a regular file: {}",
-            path.display()
-        )));
-    }
-    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    if meta.len() > limit {
-        return Err(ToolError::InvalidInput(format!(
-            "PRD file exceeds maximum allowed size ({max_bytes} bytes): {}",
-            path.display()
-        )));
-    }
-    let mut buf = Vec::new();
-    file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(ToolError::InvalidInput(format!(
-            "PRD file exceeds maximum allowed size ({max_bytes} bytes): {}",
-            path.display()
-        )));
-    }
-    String::from_utf8(buf)
-        .map_err(|err| ToolError::InvalidInput(format!("PRD file is not valid UTF-8: {err}")))
 }

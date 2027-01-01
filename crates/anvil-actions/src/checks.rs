@@ -534,41 +534,111 @@ pub(crate) fn execute_check_locked_no_record(
     pending_check_id: Option<String>,
     wipe_clean_copy: bool,
 ) -> Result<PreparedCheckResult, CheckError> {
-    validate_request(req)?;
-    let (reuse_inputs, reuse_key) = build_reuse_inputs(&req.tree_sha, &req.command, config)?;
+    let lookup = lookup_check(store, req, config)?;
+    let execution = execute_locked(
+        lookup,
+        paths,
+        req,
+        config,
+        pending_check_id,
+        wipe_clean_copy,
+    )?;
+    Ok(execution.prepared)
+}
 
-    if !config.fresh
-        && let Some(existing) = store.find_reusable_pass(&reuse_key)?
-    {
-        let result_id = next_id("chkres", &req.task_id, &req.commit_sha);
-        let completed = CheckCompletedData {
-            result_id,
-            check_id: pending_check_id,
-            task_id: req.task_id.clone(),
-            claim_id: req.claim_id.clone(),
-            commit_sha: Some(req.commit_sha.trim().to_owned()),
-            reuse_inputs,
-            reuse_key,
-            outcome: existing.outcome,
-            exit_code: existing.exit_code,
-            attempt_count: existing.attempt_count,
-            test_count: existing.test_count,
-            output_extract: existing.output_extract,
-            next_step: existing.next_step,
-            reused_from_result_id: Some(existing.result_id),
-            duration_ms: 0,
-            host_id: config.host.host_id.clone(),
-            os: config.host.os.clone(),
-            arch: config.host.arch.clone(),
-        };
-        return Ok(PreparedCheckResult {
-            completed,
+struct CheckLookup {
+    inputs: (CheckReuseInputs, String),
+    cached: Option<CheckResultView>,
+}
+
+fn lookup_check(
+    store: &Store,
+    req: &CheckRequest,
+    config: &CheckRunnerConfig,
+) -> Result<CheckLookup, CheckError> {
+    validate_request(req)?;
+    let (inputs, key) = build_reuse_inputs(&req.tree_sha, &req.command, config)?;
+    let cached = if config.fresh {
+        None
+    } else {
+        store.find_reusable_pass(&key)?
+    };
+    Ok(CheckLookup {
+        inputs: (inputs, key),
+        cached,
+    })
+}
+
+impl PreparedCheckResult {
+    pub(crate) fn reused(
+        existing: CheckResultView,
+        (reuse_inputs, reuse_key): (CheckReuseInputs, String),
+        task_id: &TaskId,
+        claim_id: Option<ClaimId>,
+        commit: &str,
+        check_id: Option<String>,
+        config: &CheckRunnerConfig,
+    ) -> Self {
+        Self {
+            completed: CheckCompletedData {
+                result_id: next_id("chkres", task_id, commit),
+                check_id,
+                task_id: task_id.clone(),
+                claim_id,
+                commit_sha: Some(commit.trim().to_owned()),
+                reuse_inputs,
+                reuse_key,
+                outcome: existing.outcome,
+                exit_code: existing.exit_code,
+                attempt_count: existing.attempt_count,
+                test_count: existing.test_count,
+                output_extract: existing.output_extract,
+                next_step: existing.next_step,
+                reused_from_result_id: Some(existing.result_id),
+                duration_ms: 0,
+                host_id: config.host.host_id.clone(),
+                os: config.host.os.clone(),
+                arch: config.host.arch.clone(),
+            },
             reused: true,
             judgment: None,
+        }
+    }
+}
+
+// The caller controls persistence.
+struct LockedCheck {
+    prepared: PreparedCheckResult,
+    setup_ran: bool,
+    build_dir_cleared: bool,
+}
+
+fn execute_locked(
+    lookup: CheckLookup,
+    paths: &RunnerPaths,
+    req: &CheckRequest,
+    config: &CheckRunnerConfig,
+    pending_check_id: Option<String>,
+    wipe_clean_copy: bool,
+) -> Result<LockedCheck, CheckError> {
+    if let Some(existing) = lookup.cached {
+        return Ok(LockedCheck {
+            prepared: PreparedCheckResult::reused(
+                existing,
+                lookup.inputs,
+                &req.task_id,
+                req.claim_id.clone(),
+                &req.commit_sha,
+                pending_check_id,
+                config,
+            ),
+            setup_ran: false,
+            build_dir_cleared: false,
         });
     }
-
-    let _ = enforce_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
+    let (reuse_inputs, reuse_key) = lookup.inputs;
+    let mut build_dir_cleared =
+        enforce_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
     ensure_not_symlink(&paths.build_dir)
         .map_err(|err| CheckError::Io(format!("build_dir {}: {err}", paths.build_dir.display())))?;
     if !paths.build_dir.exists() {
@@ -577,7 +647,7 @@ pub(crate) fn execute_check_locked_no_record(
         })?;
     }
 
-    let _ = prepare_clean_copy(paths, req, config, wipe_clean_copy)?;
+    let setup_ran = prepare_clean_copy(paths, req, config, wipe_clean_copy)?;
 
     let exec_dir = if reuse_inputs.working_dir_rel == "." {
         paths.clean_copy_dir.clone()
@@ -625,7 +695,8 @@ pub(crate) fn execute_check_locked_no_record(
     });
     let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    let _ = enforce_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
+    // A recorded pass can close the queue entry. Finish all fallible build cleanup first.
+    build_dir_cleared |= enforce_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
 
     let result_id = next_id("chkres", &req.task_id, &req.commit_sha);
     let completed = CheckCompletedData {
@@ -648,10 +719,14 @@ pub(crate) fn execute_check_locked_no_record(
         os: config.host.os.clone(),
         arch: config.host.arch.clone(),
     };
-    Ok(PreparedCheckResult {
-        completed,
-        reused: false,
-        judgment: Some(judgment),
+    Ok(LockedCheck {
+        prepared: PreparedCheckResult {
+            completed,
+            reused: false,
+            judgment: Some(judgment),
+        },
+        setup_ran,
+        build_dir_cleared,
     })
 }
 
@@ -687,6 +762,55 @@ pub fn run_check(
     Ok(outcome)
 }
 
+pub(crate) fn pending_checks_in_order(
+    store: &Store,
+    status: PendingCheckStatus,
+    target: Option<&str>,
+) -> Result<Vec<PendingCheckView>, StoreError> {
+    let mut rows = store.list_pending_checks(None)?;
+    rows.retain(|row| row.status == status && target.is_none_or(|id| row.check_id == id));
+    rows.sort_by(|a, b| {
+        a.queued_at
+            .cmp(&b.queued_at)
+            .then(a.check_id.cmp(&b.check_id))
+    });
+    Ok(rows)
+}
+
+// An earlier iteration may have cancelled or superseded another row.
+pub(crate) fn current_pending_check(
+    store: &Store,
+    row: &PendingCheckView,
+) -> Result<Option<PendingCheckView>, StoreError> {
+    Ok(store
+        .list_pending_checks(Some(&row.task_id))?
+        .into_iter()
+        .find(|current| {
+            current.check_id == row.check_id
+                && current.status == row.status
+                && !current.commands.is_empty()
+        }))
+}
+
+pub(crate) fn worker_update(
+    row: &PendingCheckView,
+    status: PendingCheckStatus,
+    worker_attempts: u32,
+) -> CheckQueuedData {
+    CheckQueuedData {
+        check_id: row.check_id.clone(),
+        task_id: row.task_id.clone(),
+        claim_id: row.claim_id.clone(),
+        commands: row.commands.clone(),
+        commit_sha: row.commit_sha.clone(),
+        tree_sha: row.tree_sha.clone(),
+        status,
+        worker_attempts,
+        worker_pid: Some(std::process::id()),
+        fresh: row.fresh,
+    }
+}
+
 /// Drain all currently `Queued` pending checks in FIFO order, one at a time per project.
 ///
 /// Acquires `runner.lock` before reading/transitioning rows so concurrent callers cannot double-run
@@ -704,74 +828,23 @@ pub fn drain_queued_checks(
     let paths = RunnerPaths::for_state_dir(store.state_dir());
     let _lock = acquire_runner_lock(&paths)?;
 
-    let pending = store.list_pending_checks(None)?;
-    let mut queued: Vec<PendingCheckView> = pending
-        .into_iter()
-        .filter(|row| row.status == PendingCheckStatus::Queued)
-        .collect();
-    queued.sort_by(|a, b| {
-        a.queued_at
-            .cmp(&b.queued_at)
-            .then(a.check_id.cmp(&b.check_id))
-    });
+    let queued = pending_checks_in_order(store, PendingCheckStatus::Queued, None)?;
 
     let mut outcomes = Vec::new();
     let mut pr_updates: Vec<PrStatusUpdate> = Vec::new();
     for row in queued {
-        // Re-verify still queued under lock.
-        let fresh_rows = store.list_pending_checks(Some(&row.task_id))?;
-        let Some(current) = fresh_rows.into_iter().find(|r| r.check_id == row.check_id) else {
+        let Some(current) = current_pending_check(store, &row)? else {
             continue;
         };
-        if current.status != PendingCheckStatus::Queued || current.commands.is_empty() {
-            continue;
-        }
-
-        // Transition to Running with current PID and incremented attempt count.
-        let next_attempts = current.worker_attempts.saturating_add(1);
-        let running_data = CheckQueuedData {
-            check_id: current.check_id.clone(),
-            task_id: current.task_id.clone(),
-            claim_id: current.claim_id.clone(),
-            commands: current.commands.clone(),
-            commit_sha: current.commit_sha.clone(),
-            tree_sha: current.tree_sha.clone(),
-            status: PendingCheckStatus::Running,
-            worker_attempts: next_attempts,
-            worker_pid: Some(std::process::id()),
-            fresh: current.fresh,
-        };
-        match store.record_check_queued(running_data, actor.clone(), now) {
-            Ok(_) => {}
-            Err(anvil_store::StoreError::Transition(_)) => continue,
-            Err(err) => return Err(err.into()),
-        }
-
-        if let Some((outcome, executed_count)) = run_pending_row_or_record_could_not_run(
-            store,
-            &paths,
-            &current,
-            next_attempts,
-            source_repo_dir,
-            config,
-            actor,
-            now,
-        )? {
-            let persisted_seq = if outcome.reused {
-                crate::pr_status::latest_persisted_seq_for_task_commit(
-                    store,
-                    &current.task_id,
-                    &current.commit_sha,
-                )
-            } else {
-                Some(outcome.result.event_seq)
-            };
+        if let Some((outcome, executed_count)) =
+            run_pending_check(store, &paths, &current, source_repo_dir, config, actor, now)?
+        {
             pr_updates.push((
                 current.task_id.clone(),
                 current.commit_sha.clone(),
                 outcome.result.outcome.is_reusable_pass(),
                 executed_count,
-                persisted_seq,
+                Some(outcome.result.event_seq),
             ));
             outcomes.push(outcome);
         }
@@ -819,31 +892,14 @@ where
     let paths = RunnerPaths::for_state_dir(store.state_dir());
     let _lock = acquire_runner_lock(&paths)?;
 
-    let pending = store.list_pending_checks(None)?;
-    let mut running: Vec<PendingCheckView> = pending
-        .into_iter()
-        .filter(|row| row.status == PendingCheckStatus::Running)
-        .collect();
-    running.sort_by(|a, b| {
-        a.queued_at
-            .cmp(&b.queued_at)
-            .then(a.check_id.cmp(&b.check_id))
-    });
+    let running = pending_checks_in_order(store, PendingCheckStatus::Running, None)?;
 
     let mut recoveries = Vec::new();
     let mut pr_updates: Vec<PrStatusUpdate> = Vec::new();
     for row in running {
-        // Re-verify row state under lock.
-        let latest = store
-            .list_pending_checks(Some(&row.task_id))?
-            .into_iter()
-            .find(|r| r.check_id == row.check_id);
-        let Some(row) = latest else {
+        let Some(row) = current_pending_check(store, &row)? else {
             continue;
         };
-        if row.status != PendingCheckStatus::Running || row.commands.is_empty() {
-            continue;
-        }
         let alive = row.worker_pid.is_some_and(&is_pid_alive);
         if alive {
             continue;
@@ -851,50 +907,15 @@ where
 
         if row.worker_attempts < MAX_WORKER_ATTEMPTS {
             // First interruption: restart once on the same commit.
-            let next_attempt = row.worker_attempts.saturating_add(1);
-            let restart_data = CheckQueuedData {
-                check_id: row.check_id.clone(),
-                task_id: row.task_id.clone(),
-                claim_id: row.claim_id.clone(),
-                commands: row.commands.clone(),
-                commit_sha: row.commit_sha.clone(),
-                tree_sha: row.tree_sha.clone(),
-                status: PendingCheckStatus::Running,
-                worker_attempts: next_attempt,
-                worker_pid: Some(std::process::id()),
-                fresh: row.fresh,
-            };
-            match store.record_check_queued(restart_data, actor.clone(), now) {
-                Ok(_) => {}
-                Err(anvil_store::StoreError::Transition(_)) => continue,
-                Err(err) => return Err(err.into()),
-            }
-
-            if let Some((outcome, executed_count)) = run_pending_row_or_record_could_not_run(
-                store,
-                &paths,
-                &row,
-                next_attempt,
-                source_repo_dir,
-                config,
-                actor,
-                now,
-            )? {
-                let persisted_seq = if outcome.reused {
-                    crate::pr_status::latest_persisted_seq_for_task_commit(
-                        store,
-                        &row.task_id,
-                        &row.commit_sha,
-                    )
-                } else {
-                    Some(outcome.result.event_seq)
-                };
+            if let Some((outcome, executed_count)) =
+                run_pending_check(store, &paths, &row, source_repo_dir, config, actor, now)?
+            {
                 pr_updates.push((
                     row.task_id.clone(),
                     row.commit_sha.clone(),
                     outcome.result.outcome.is_reusable_pass(),
                     executed_count,
-                    persisted_seq,
+                    Some(outcome.result.event_seq),
                 ));
                 recoveries.push(PendingCheckRecovery {
                     check_id: row.check_id,
@@ -907,16 +928,8 @@ where
             // Second interruption on the same commit: mark Cancelled (preserved by projection)
             // and record CouldNotRun + submit --wait while keeping the task claimed.
             let cancel_data = CheckQueuedData {
-                check_id: row.check_id.clone(),
-                task_id: row.task_id.clone(),
-                claim_id: row.claim_id.clone(),
-                commands: row.commands.clone(),
-                commit_sha: row.commit_sha.clone(),
-                tree_sha: row.tree_sha.clone(),
-                status: PendingCheckStatus::Cancelled,
-                worker_attempts: row.worker_attempts,
                 worker_pid: row.worker_pid,
-                fresh: row.fresh,
+                ..worker_update(&row, PendingCheckStatus::Cancelled, row.worker_attempts)
             };
             store.record_check_queued(cancel_data, actor.clone(), now)?;
 
@@ -985,6 +998,13 @@ where
     Ok(recoveries)
 }
 
+#[derive(Clone, Copy)]
+struct PendingCommand<'a> {
+    check_id: &'a str,
+    running_seq: u64,
+    is_last: bool,
+}
+
 /// Execute all commands in a pending check row in order under `runner.lock` (`F002`).
 ///
 /// - On early non-passing command, transitions the pending row to `Completed` without emitting a
@@ -992,27 +1012,36 @@ where
 /// - On pre-execution error, records a `CouldNotRun` result; if the malformed row cannot even form
 ///   valid `CheckReuseInputs`, transitions the pending row to `Cancelled` so it is never stranded
 ///   in `Running` and subsequent queued tasks still run.
-#[allow(clippy::too_many_arguments)]
-fn run_pending_row_or_record_could_not_run(
+fn run_pending_check(
     store: &Store,
     paths: &RunnerPaths,
     row: &PendingCheckView,
-    worker_attempts: u32,
     source_repo_dir: &Path,
     config: &CheckRunnerConfig,
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<Option<(CheckRunOutcome, usize)>, CheckError> {
-    let mut row_cfg = config.clone();
-    if row.fresh {
-        row_cfg.fresh = true;
-    }
-    let total = row.commands.len();
-    let mut last_outcome: Option<CheckRunOutcome> = None;
-    let mut executed_count: usize = 0;
+    let worker_attempts = row.worker_attempts.saturating_add(1);
+    let running = worker_update(row, PendingCheckStatus::Running, worker_attempts);
+    let running_seq = match store.record_check_queued(running, actor.clone(), now) {
+        Ok(event) => event.seq,
+        Err(StoreError::Transition(_)) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
 
+    let mut row_cfg = config.clone();
+    row_cfg.fresh |= row.fresh;
     for (idx, command) in row.commands.iter().enumerate() {
-        let is_last = idx + 1 == total;
+        // Queue updates take state.lock, independently of the project runner lock.
+        if idx > 0 && !store.check_is_running(&row.task_id, &row.check_id, running_seq)? {
+            return Ok(None);
+        }
+        let executed_count = idx + 1;
+        let step = PendingCommand {
+            check_id: &row.check_id,
+            running_seq,
+            is_last: executed_count == row.commands.len(),
+        };
         let req = CheckRequest {
             task_id: row.task_id.clone(),
             claim_id: row.claim_id.clone(),
@@ -1023,71 +1052,23 @@ fn run_pending_row_or_record_could_not_run(
             actor: actor.clone(),
             now,
         };
-        let link_id = if is_last {
-            Some(row.check_id.clone())
-        } else {
-            None
-        };
         let wipe_clean_copy = row_cfg.fresh && idx == 0;
-        match run_check_locked(store, paths, &req, &row_cfg, link_id, wipe_clean_copy) {
+        match run_check_locked(store, paths, &req, &row_cfg, Some(step), wipe_clean_copy) {
             Ok(outcome) => {
-                executed_count = executed_count.saturating_add(1);
-                let passed = outcome.result.outcome.is_reusable_pass();
-                if !passed && !is_last {
-                    // `run_check_locked` already recorded the single `check_results` row; mark the
-                    // pending row `Completed` without duplicating `check_results` (`F002`).
-                    let completed_pending = CheckQueuedData {
-                        check_id: row.check_id.clone(),
-                        task_id: row.task_id.clone(),
-                        claim_id: row.claim_id.clone(),
-                        commands: row.commands.clone(),
-                        commit_sha: row.commit_sha.clone(),
-                        tree_sha: row.tree_sha.clone(),
-                        status: PendingCheckStatus::Completed,
-                        worker_attempts,
-                        worker_pid: Some(std::process::id()),
-                        fresh: row.fresh,
-                    };
-                    store.record_check_queued(completed_pending, actor.clone(), now)?;
-                }
-                last_outcome = Some(outcome);
-                if !passed {
-                    break;
+                if step.is_last || !outcome.result.outcome.is_reusable_pass() {
+                    return Ok(Some((outcome, executed_count)));
                 }
             }
+            Err(CheckError::Store(StoreError::Transition(_))) => return Ok(None),
             Err(err) => {
-                executed_count = executed_count.saturating_add(1);
-                let extract = redact_text(&format!(
-                    "Check could not run before command execution: {err}"
-                ));
-                match record_pending_terminal_result(
-                    store,
-                    paths,
-                    row,
-                    command,
-                    &row_cfg,
-                    actor,
-                    now,
-                    CheckOutcomeKind::CouldNotRun,
-                    extract,
-                    Some("anvil-rs submit --wait".to_owned()),
-                ) {
+                match record_pending_error(store, paths, &req, &row_cfg, step, &err) {
                     Ok(fallback) => return Ok(Some((fallback, executed_count))),
+                    Err(CheckError::Store(StoreError::Transition(_))) => return Ok(None),
                     Err(CheckError::InvalidInput(_)) => {
                         // Malformed pending row cannot produce valid R004 reuse inputs: cancel it
                         // so it is never stranded in `Running` or blocking other tasks (`F002`).
-                        let cancel_data = CheckQueuedData {
-                            check_id: row.check_id.clone(),
-                            task_id: row.task_id.clone(),
-                            claim_id: row.claim_id.clone(),
-                            commands: row.commands.clone(),
-                            commit_sha: row.commit_sha.clone(),
-                            tree_sha: row.tree_sha.clone(),
-                            status: PendingCheckStatus::Cancelled,
-                            worker_attempts,
-                            worker_pid: Some(std::process::id()),
-                            fresh: row.fresh,
-                        };
+                        let cancel_data =
+                            worker_update(row, PendingCheckStatus::Cancelled, worker_attempts);
                         store.record_check_queued(cancel_data, actor.clone(), now)?;
                         return Ok(None);
                     }
@@ -1097,56 +1078,47 @@ fn run_pending_row_or_record_could_not_run(
         }
     }
 
-    Ok(last_outcome.map(|o| (o, executed_count)))
+    Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_pending_terminal_result(
+fn record_pending_error(
     store: &Store,
     paths: &RunnerPaths,
-    row: &PendingCheckView,
-    command: &str,
+    req: &CheckRequest,
     config: &CheckRunnerConfig,
-    actor: &ActorId,
-    now: Timestamp,
-    outcome: CheckOutcomeKind,
-    output_extract: String,
-    next_step: Option<String>,
+    step: PendingCommand<'_>,
+    error: &CheckError,
 ) -> Result<CheckRunOutcome, CheckError> {
-    let (reuse_inputs, reuse_key) = build_reuse_inputs(&row.tree_sha, command, config)?;
-    let result_id = next_id("chkres", &row.task_id, &row.commit_sha);
+    let (reuse_inputs, reuse_key) = build_reuse_inputs(&req.tree_sha, &req.command, config)?;
+    let result_id = next_id("chkres", &req.task_id, &req.commit_sha);
     let completed = CheckCompletedData {
         result_id: result_id.clone(),
-        check_id: Some(row.check_id.clone()),
-        task_id: row.task_id.clone(),
-        claim_id: row.claim_id.clone(),
-        commit_sha: Some(row.commit_sha.clone()),
+        check_id: Some(step.check_id.to_owned()),
+        task_id: req.task_id.clone(),
+        claim_id: req.claim_id.clone(),
+        commit_sha: Some(req.commit_sha.clone()),
         reuse_inputs,
         reuse_key,
-        outcome,
+        outcome: CheckOutcomeKind::CouldNotRun,
         exit_code: None,
         attempt_count: 1,
         test_count: None,
-        output_extract,
-        next_step,
+        output_extract: redact_text(&format!("Check could not finish: {error}")),
+        next_step: Some("anvil-rs submit --wait".to_owned()),
         reused_from_result_id: None,
         duration_ms: 0,
         host_id: config.host.host_id.clone(),
         os: config.host.os.clone(),
         arch: config.host.arch.clone(),
     };
-    store.record_check_completed(completed, actor.clone(), now)?;
-    let stored = store
-        .list_check_results(Some(&row.task_id))?
-        .into_iter()
-        .find(|r| r.result_id == result_id)
-        .ok_or_else(|| {
-            CheckError::Io(format!(
-                "recorded check result `{result_id}` missing from projection"
-            ))
-        })?;
+    store.record_check_completed_checked(
+        completed,
+        Some((step.check_id, step.running_seq)),
+        req.actor.clone(),
+        req.now,
+    )?;
     Ok(CheckRunOutcome {
-        result: stored,
+        result: recorded_result(store, &req.task_id, &result_id)?,
         reused: false,
         judgment: None,
         setup_ran: false,
@@ -1288,40 +1260,14 @@ fn run_check_locked(
     paths: &RunnerPaths,
     req: &CheckRequest,
     config: &CheckRunnerConfig,
-    pending_check_id: Option<String>,
+    pending: Option<PendingCommand<'_>>,
     wipe_clean_copy: bool,
 ) -> Result<CheckRunOutcome, CheckError> {
-    validate_request(req)?;
-    let (reuse_inputs, reuse_key) = build_reuse_inputs(&req.tree_sha, &req.command, config)?;
-
-    // R004 reuse fast path (skipped when --fresh is requested).
-    if !config.fresh
-        && let Some(existing) = store.find_reusable_pass(&reuse_key)?
+    let lookup = lookup_check(store, req, config)?;
+    // Only the final cache hit needs a new event to complete a queued check.
+    if pending.is_none_or(|step| !step.is_last)
+        && let Some(existing) = lookup.cached
     {
-        if let Some(ref pid) = pending_check_id {
-            let result_id = next_id("chkres", &req.task_id, &req.commit_sha);
-            let completed = CheckCompletedData {
-                result_id,
-                check_id: Some(pid.clone()),
-                task_id: req.task_id.clone(),
-                claim_id: req.claim_id.clone(),
-                commit_sha: Some(req.commit_sha.clone()),
-                reuse_inputs,
-                reuse_key,
-                outcome: existing.outcome,
-                exit_code: existing.exit_code,
-                attempt_count: existing.attempt_count,
-                test_count: existing.test_count,
-                output_extract: existing.output_extract.clone(),
-                next_step: existing.next_step.clone(),
-                reused_from_result_id: Some(existing.result_id.clone()),
-                duration_ms: 0,
-                host_id: config.host.host_id.clone(),
-                os: config.host.os.clone(),
-                arch: config.host.arch.clone(),
-            };
-            store.record_check_completed(completed, req.actor.clone(), req.now)?;
-        }
         return Ok(CheckRunOutcome {
             result: existing,
             reused: true,
@@ -1333,114 +1279,50 @@ fn run_check_locked(
         });
     }
 
-    // Enforce build-dir size limit before running (rejecting symlinks).
-    let mut build_dir_cleared =
-        enforce_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
-    ensure_not_symlink(&paths.build_dir)
-        .map_err(|err| CheckError::Io(format!("build_dir {}: {err}", paths.build_dir.display())))?;
-    if !paths.build_dir.exists() {
-        create_private_dir(&paths.build_dir).map_err(|err| {
-            CheckError::Io(format!("create {}: {err}", paths.build_dir.display()))
-        })?;
+    let LockedCheck {
+        mut prepared,
+        setup_ran,
+        build_dir_cleared,
+    } = execute_locked(lookup, paths, req, config, None, wipe_clean_copy)?;
+    let result_id = prepared.completed.result_id.clone();
+    // A failure ends the queue entry even if more commands were planned. Earlier passes
+    // keep the queue running, but still need the same under-lock ownership check.
+    if let Some(step) = pending
+        && (step.is_last || !prepared.completed.outcome.is_reusable_pass())
+    {
+        prepared.completed.check_id = Some(step.check_id.to_owned());
     }
+    store.record_check_completed_checked(
+        prepared.completed,
+        pending.map(|step| (step.check_id, step.running_seq)),
+        req.actor.clone(),
+        req.now,
+    )?;
+    Ok(CheckRunOutcome {
+        result: recorded_result(store, &req.task_id, &result_id)?,
+        reused: prepared.reused,
+        judgment: prepared.judgment,
+        setup_ran,
+        build_dir_cleared,
+        clean_copy_dir: paths.clean_copy_dir.clone(),
+        build_dir: paths.build_dir.clone(),
+    })
+}
 
-    // Materialize exact committed tree into the single isolated clean copy.
-    let setup_ran = prepare_clean_copy(paths, req, config, wipe_clean_copy)?;
-
-    // Resolve and canonically contain `working_dir_rel` inside `clean_copy_dir` (blocks tracked symlinks).
-    let exec_dir = if reuse_inputs.working_dir_rel == "." {
-        paths.clean_copy_dir.clone()
-    } else {
-        paths.clean_copy_dir.join(&reuse_inputs.working_dir_rel)
-    };
-    if !exec_dir.is_dir() {
-        return Err(CheckError::InvalidInput(format!(
-            "working directory `{}` does not exist in committed tree",
-            reuse_inputs.working_dir_rel
-        )));
-    }
-    let canonical_clean_copy = fs::canonicalize(&paths.clean_copy_dir).map_err(|err| {
-        CheckError::Io(format!(
-            "canonicalize clean copy {}: {err}",
-            paths.clean_copy_dir.display()
-        ))
-    })?;
-    let canonical_exec_dir = fs::canonicalize(&exec_dir).map_err(|err| {
-        CheckError::Io(format!(
-            "canonicalize working directory {}: {err}",
-            exec_dir.display()
-        ))
-    })?;
-    if !canonical_exec_dir.starts_with(&canonical_clean_copy) {
-        return Err(CheckError::InvalidInput(format!(
-            "working directory `{}` escapes the isolated clean copy",
-            reuse_inputs.working_dir_rel
-        )));
-    }
-
-    let runner = LocalCommandRunner;
-    let spec = CommandSpec {
-        command: req.command.trim().to_owned(),
-        cwd: canonical_exec_dir,
-        timeout: Duration::from_secs(config.timeout_secs.max(1)),
-        max_output_bytes: config.max_output_bytes,
-    };
-    let overrides = build_env_overrides(&paths.build_dir, &req.source_repo_dir, &config.check_env);
-    let remove_keys = ["CARGO_TARGET_DIR"];
-
-    let start = std::time::Instant::now();
-    let judgment = judge_with_retry(&spec.command, || {
-        runner.run_with_env_overrides(&spec, &overrides, &remove_keys)
-    });
-    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-    let result_id = next_id("chkres", &req.task_id, &req.commit_sha);
-    let completed = CheckCompletedData {
-        result_id: result_id.clone(),
-        check_id: pending_check_id,
-        task_id: req.task_id.clone(),
-        claim_id: req.claim_id.clone(),
-        commit_sha: Some(req.commit_sha.trim().to_owned()),
-        reuse_inputs: reuse_inputs.clone(),
-        reuse_key: reuse_key.clone(),
-        outcome: judgment.outcome,
-        exit_code: judgment.exit_code,
-        attempt_count: judgment.attempt_count,
-        test_count: judgment.test_count,
-        output_extract: judgment.extract.clone(),
-        next_step: judgment.next_step.clone(),
-        reused_from_result_id: None,
-        duration_ms,
-        host_id: config.host.host_id.clone(),
-        os: config.host.os.clone(),
-        arch: config.host.arch.clone(),
-    };
-    store.record_check_completed(completed, req.actor.clone(), req.now)?;
-
-    // Also enforce build-dir limit post-run if the check itself pushed it over the cap.
-    if enforce_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)? {
-        build_dir_cleared = true;
-    }
-
-    let stored = store
-        .list_check_results(Some(&req.task_id))?
+fn recorded_result(
+    store: &Store,
+    task_id: &TaskId,
+    result_id: &str,
+) -> Result<CheckResultView, CheckError> {
+    store
+        .list_check_results(Some(task_id))?
         .into_iter()
         .find(|r| r.result_id == result_id)
         .ok_or_else(|| {
             CheckError::Io(format!(
                 "recorded check result `{result_id}` missing from projection"
             ))
-        })?;
-
-    Ok(CheckRunOutcome {
-        result: stored,
-        reused: false,
-        judgment: Some(judgment),
-        setup_ran,
-        build_dir_cleared,
-        clean_copy_dir: paths.clean_copy_dir.clone(),
-        build_dir: paths.build_dir.clone(),
-    })
+        })
 }
 
 fn prepare_clean_copy(
@@ -1774,6 +1656,7 @@ pub fn run_approved_checks_for_task(
     req: &ApprovedChecksRequest,
     config: &CheckRunnerConfig,
 ) -> Result<Vec<CheckRunOutcome>, CheckError> {
+    require_not_closing_check("checks:run_approved")?;
     let commands = resolve_approved_check_commands(store, &req.task_id)?;
     if commands.is_empty() {
         return Err(CheckError::InvalidInput(format!(

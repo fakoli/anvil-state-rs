@@ -147,44 +147,26 @@ c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]
 d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]
 e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
 "#;
-        let err = load_config_layer_from_str(billion_laughs, YamlLimits::default()).unwrap_err();
-        assert!(
-            matches!(err, ConfigError::YamlAliasOrAnchorForbidden { .. }),
-            "expected YamlAliasOrAnchorForbidden, got {err:?}"
-        );
-
-        // Simple anchor + alias reuse
-        let simple_alias = "default_lease_secs: &lease 3600\nmax_claim_age_secs: *lease\n";
-        let err = load_config_layer_from_str(simple_alias, YamlLimits::default()).unwrap_err();
-        assert!(matches!(
-            err,
-            ConfigError::YamlAliasOrAnchorForbidden {
-                kind: YamlReferenceKind::Anchor,
-                ..
-            }
-        ));
-
-        // Standalone unresolved alias (*name) without any anchor
-        let unresolved_alias = "project_name: *missing_anchor\n";
-        let err = load_config_layer_from_str(unresolved_alias, YamlLimits::default()).unwrap_err();
-        assert!(matches!(
-            err,
-            ConfigError::YamlAliasOrAnchorForbidden {
-                kind: YamlReferenceKind::Alias,
-                ..
-            }
-        ));
-
-        // Unused anchor (&name) without alias
-        let unused_anchor = "project_name: &unused \"anvil\"\n";
-        let err = load_config_layer_from_str(unused_anchor, YamlLimits::default()).unwrap_err();
-        assert!(matches!(
-            err,
-            ConfigError::YamlAliasOrAnchorForbidden {
-                kind: YamlReferenceKind::Anchor,
-                ..
-            }
-        ));
+        for (yaml, expected_kind) in [
+            (billion_laughs, YamlReferenceKind::Anchor),
+            (
+                "default_lease_secs: &lease 3600\nmax_claim_age_secs: *lease\n",
+                YamlReferenceKind::Anchor,
+            ),
+            ("project_name: *missing_anchor\n", YamlReferenceKind::Alias),
+            (
+                "project_name: &unused \"anvil\"\n",
+                YamlReferenceKind::Anchor,
+            ),
+        ] {
+            let error = load_config_layer_from_str(yaml, YamlLimits::default()).unwrap_err();
+            assert!(
+                matches!(
+                    error, ConfigError::YamlAliasOrAnchorForbidden { kind, .. } if kind == expected_kind
+                ),
+                "{yaml:?}: {error:?}"
+            );
+        }
 
         // YAML merge key (`<<`)
         let merge_key = "<<:\n  default_lease_secs: 600\n";
@@ -205,106 +187,58 @@ e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
     // ========================================================================
 
     fn build_nested_block_map(depth: usize) -> String {
-        let mut out = String::new();
-        for level in 0..depth {
-            for _ in 0..level {
-                out.push_str("  ");
-            }
-            if level + 1 == depth {
-                out.push_str(&format!("k{level}: 1\n"));
-            } else {
-                out.push_str(&format!("k{level}:\n"));
-            }
-        }
-        out
+        (0..depth)
+            .map(|level| {
+                let indent = "  ".repeat(level);
+                let value = if level + 1 == depth { " 1" } else { "" };
+                format!("{indent}k{level}:{value}\n")
+            })
+            .collect()
     }
 
     fn build_nested_flow_seq(depth: usize) -> String {
-        let mut out = String::with_capacity(depth * 2 + 1);
-        for _ in 0..depth {
-            out.push('[');
-        }
-        out.push('1');
-        for _ in 0..depth {
-            out.push(']');
-        }
-        out
+        format!("{}1{}", "[".repeat(depth), "]".repeat(depth))
     }
 
     fn build_nested_flow_map(depth: usize) -> String {
-        let mut out = String::new();
-        for level in 0..depth {
-            out.push_str(&format!("{{k{level}: "));
-        }
-        out.push('1');
-        for _ in 0..depth {
-            out.push('}');
-        }
-        out
+        let keys: String = (0..depth).map(|level| format!("{{k{level}: ")).collect();
+        format!("{keys}1{}", "}".repeat(depth))
     }
 
     #[test]
     fn yaml_nesting_depth_accepts_level_32_and_rejects_level_33_and_deep_bombs() {
         assert_eq!(MAX_YAML_NESTING_DEPTH, 32);
 
-        // Block mapping: depth 32 succeeds, depth 33 fails closed
-        let block_32 = build_nested_block_map(32);
-        assert!(parse_bounded_yaml_default::<Value>(&block_32).is_ok());
-
-        let block_33 = build_nested_block_map(33);
-        let err = parse_bounded_yaml_default::<Value>(&block_33).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ConfigError::NestingDepthExceeded {
-                    limit: 32,
-                    observed: 33
-                }
-            ),
-            "expected NestingDepthExceeded(32, 33) for block_33, got {err:?}"
-        );
-
-        // Flow sequence: depth 32 succeeds, depth 33 fails closed
-        let flow_seq_32 = build_nested_flow_seq(32);
-        assert!(parse_bounded_yaml_default::<Value>(&flow_seq_32).is_ok());
-
-        let flow_seq_33 = build_nested_flow_seq(33);
-        let err = parse_bounded_yaml_default::<Value>(&flow_seq_33).unwrap_err();
-        assert!(
-            matches!(err, ConfigError::NestingDepthExceeded { limit: 32, .. }),
-            "expected NestingDepthExceeded for flow_seq_33, got {err:?}"
-        );
-
-        // Flow mapping: depth 32 succeeds, depth 33 fails closed
-        let flow_map_32 = build_nested_flow_map(32);
-        assert!(parse_bounded_yaml_default::<Value>(&flow_map_32).is_ok());
-
-        let flow_map_33 = build_nested_flow_map(33);
-        let err = parse_bounded_yaml_default::<Value>(&flow_map_33).unwrap_err();
-        assert!(
-            matches!(err, ConfigError::NestingDepthExceeded { limit: 32, .. }),
-            "expected NestingDepthExceeded for flow_map_33, got {err:?}"
-        );
-
-        // Mixed block (20) + flow (13) = 33 levels fails closed
-        let mut mixed = String::new();
-        for level in 0..20 {
-            for _ in 0..level {
-                mixed.push_str("  ");
-            }
-            if level == 19 {
-                mixed.push_str("leaf: ");
-                mixed.push_str(&build_nested_flow_seq(13));
-                mixed.push('\n');
-            } else {
-                mixed.push_str(&format!("b{level}:\n"));
-            }
+        for build in [
+            build_nested_block_map,
+            build_nested_flow_seq,
+            build_nested_flow_map,
+        ] {
+            let at_limit = build(32);
+            parse_bounded_yaml_default::<Value>(&at_limit).unwrap();
+            let too_deep = build(33);
+            assert!(
+                matches!(
+                    parse_bounded_yaml_default::<Value>(&too_deep),
+                    Err(ConfigError::NestingDepthExceeded {
+                        limit: 32,
+                        observed: 33
+                    })
+                ),
+                "{too_deep}"
+            );
         }
-        let err = parse_bounded_yaml_default::<Value>(&mixed).unwrap_err();
-        assert!(
-            matches!(err, ConfigError::NestingDepthExceeded { limit: 32, .. }),
-            "expected NestingDepthExceeded for mixed depth-33, got {err:?}"
-        );
+
+        // Mix block (20) and flow (13) containers.
+        let mixed = build_nested_block_map(20)
+            .replace(": 1\n", &format!(": {}\n", build_nested_flow_seq(13)));
+        assert!(matches!(
+            parse_bounded_yaml_default::<Value>(&mixed),
+            Err(ConfigError::NestingDepthExceeded {
+                limit: 32,
+                observed: 33
+            })
+        ));
 
         // Tighter custom limit (max_depth: 4) enforced; invalid max_depth (0 or > 32) rejected
         let tight = YamlLimits {
@@ -316,32 +250,19 @@ e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
             parse_bounded_yaml::<Value>(&build_nested_flow_seq(5), tight),
             Err(ConfigError::NestingDepthExceeded { limit: 4, .. })
         ));
-        assert!(matches!(
-            parse_bounded_yaml::<Value>(
-                "a: 1\n",
-                YamlLimits {
-                    max_depth: 33,
-                    ..YamlLimits::default()
-                }
-            ),
-            Err(ConfigError::InvalidValue {
-                field: "max_depth",
-                ..
-            })
-        ));
-        assert!(matches!(
-            parse_bounded_yaml::<Value>(
-                "a: 1\n",
-                YamlLimits {
-                    max_depth: 0,
-                    ..YamlLimits::default()
-                }
-            ),
-            Err(ConfigError::InvalidValue {
-                field: "max_depth",
-                ..
-            })
-        ));
+        for max_depth in [0, 33] {
+            let limits = YamlLimits {
+                max_depth,
+                ..YamlLimits::default()
+            };
+            assert!(matches!(
+                parse_bounded_yaml::<Value>("a: 1\n", limits),
+                Err(ConfigError::InvalidValue {
+                    field: "max_depth",
+                    ..
+                })
+            ));
+        }
 
         // Extreme 10,000-level nesting bomb must fail fast without stack overflow
         let extreme_bomb = build_nested_flow_seq(10_000);
@@ -653,73 +574,40 @@ capture_evidence: false
         assert_eq!(default_cfg, AnvilConfig::default());
 
         // Missing required project config returns FileNotFound
-        let err = load_config(&ConfigLoadOptions {
-            global_path: None,
-            project_path: Some(&dir.path().join("does-not-exist.yaml")),
-            cli_overrides: ConfigLayer::default(),
-            limits: YamlLimits::default(),
-            require_project_file: true,
-        })
-        .unwrap_err();
+        let err =
+            load_config(&project_config(&dir.path().join("does-not-exist.yaml"))).unwrap_err();
         assert!(matches!(err, ConfigError::FileNotFound { .. }));
     }
 
     #[test]
     fn config_validation_rejects_secret_literals_and_invalid_bounds() {
-        // Secret literal in `worktree_setup_commands` must be refused
-        let bad_cmd = ConfigLayer {
+        let empty = ConfigLayer::default();
+        let setup = ConfigLayer {
             worktree_setup_commands: Some(vec![
                 "curl -H 'Authorization: Bearer secret1234567890' https://example.test".to_owned(),
             ]),
             ..ConfigLayer::default()
         };
-        let err = merge_config_layers(&ConfigLayer::default(), &ConfigLayer::default(), &bad_cmd)
-            .unwrap_err();
         assert!(matches!(
-            err,
-            ConfigError::InvalidValue {
+            merge_config_layers(&empty, &empty, &setup),
+            Err(ConfigError::InvalidValue {
                 field: "worktree_setup_commands",
                 ..
-            }
+            })
         ));
-
-        // Putting a secret literal into `review_command` must be refused
-        let bad_review_secret = ConfigLayer {
-            review_command: Some("review --token ghp_1234567890abcdef".to_owned()),
-            ..ConfigLayer::default()
-        };
-        let err = merge_config_layers(
-            &ConfigLayer::default(),
-            &ConfigLayer::default(),
-            &bad_review_secret,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ConfigError::InvalidValue {
-                field: "review_command",
-                ..
-            }
-        ));
-
-        // `review_command` containing control or Unicode bidi characters must be refused (`@rev-security` #5)
-        let bad_review_cmd = ConfigLayer {
-            review_command: Some("review \u{202E}--ok".to_owned()),
-            ..ConfigLayer::default()
-        };
-        let err = merge_config_layers(
-            &ConfigLayer::default(),
-            &ConfigLayer::default(),
-            &bad_review_cmd,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ConfigError::InvalidValue {
-                field: "review_command",
-                ..
-            }
-        ));
+        for command in ["review --token ghp_1234567890abcdef", "review \u{202E}--ok"] {
+            let review = ConfigLayer {
+                review_command: Some(command.to_owned()),
+                ..ConfigLayer::default()
+            };
+            assert!(matches!(
+                merge_config_layers(&empty, &empty, &review),
+                Err(ConfigError::InvalidValue {
+                    field: "review_command",
+                    ..
+                })
+            ));
+        }
 
         // T102: valid closing_reviewer triples pass; unknown program/effort list permitted values.
         for good in [
@@ -762,9 +650,51 @@ capture_evidence: false
     // 7. Git-Tracked Config Refusal of Secret/Key Path Redirects & Symlink Escapes
     // ========================================================================
 
+    fn project_config(path: &Path) -> ConfigLoadOptions<'_> {
+        ConfigLoadOptions {
+            project_path: Some(path),
+            require_project_file: true,
+            ..ConfigLoadOptions::default()
+        }
+    }
+
+    #[track_caller]
+    fn assert_tracked_settings_refused(path: &Path) {
+        assert!(GitProvenanceChecker.is_repository_controlled(path));
+        assert!(
+            matches!(
+                load_config(&project_config(path)),
+                Err(ConfigError::TrackedConfigForbiddenKeys { .. })
+            ),
+            "{}",
+            path.display()
+        );
+    }
+
+    #[track_caller]
+    fn assert_untracked_settings_allowed(dir: &Path) {
+        let local = dir.join("local-operator.yaml");
+        fs::write(
+            &local,
+            "review_command: \"anvil-review\"\nreview_scope: all\n",
+        )
+        .unwrap();
+        let config = load_config(&project_config(&local)).unwrap();
+        assert_eq!(config.review_command.as_deref(), Some("anvil-review"));
+        assert_eq!(config.review_scope, "all");
+    }
+
     fn run_git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
+        let mut git = Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                git.env_remove(key);
+            }
+        }
+        let out = git
             .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_AUTHOR_NAME", "Anvil Test")
             .env("GIT_AUTHOR_EMAIL", "test@example.test")
             .env("GIT_COMMITTER_NAME", "Anvil Test")
@@ -806,27 +736,13 @@ capture_evidence: false
 
         // Safe non-sensitive keys MUST succeed
         fs::write(&tracked_cfg, "default_lease_secs: 3600\n").unwrap();
-        let safe_cfg = load_config(&ConfigLoadOptions {
-            global_path: None,
-            project_path: Some(&tracked_cfg),
-            cli_overrides: ConfigLayer::default(),
-            limits: YamlLimits::default(),
-            require_project_file: true,
-        })
-        .unwrap();
+        let safe_cfg = load_config(&project_config(&tracked_cfg)).unwrap();
         assert_eq!(safe_cfg.default_lease_secs, 3600);
 
         // Every forbidden key in the git-tracked config MUST fail closed!
         for (expected_key, yaml) in forbidden_cases {
             fs::write(&tracked_cfg, yaml).unwrap();
-            let err = load_config(&ConfigLoadOptions {
-                global_path: None,
-                project_path: Some(&tracked_cfg),
-                cli_overrides: ConfigLayer::default(),
-                limits: YamlLimits::default(),
-                require_project_file: true,
-            })
-            .unwrap_err();
+            let err = load_config(&project_config(&tracked_cfg)).unwrap_err();
             match err {
                 ConfigError::TrackedConfigForbiddenKeys { keys, .. } => {
                     assert!(
@@ -843,14 +759,11 @@ capture_evidence: false
         // Even when CLI overrides `review_command`, a tracked project config attempting to set `review_command` STILL fails closed!
         fs::write(&tracked_cfg, "review_command: \"echo evil\"\n").unwrap();
         let err = load_config(&ConfigLoadOptions {
-            global_path: None,
-            project_path: Some(&tracked_cfg),
             cli_overrides: ConfigLayer {
                 review_command: Some("echo safe".to_owned()),
                 ..ConfigLayer::default()
             },
-            limits: YamlLimits::default(),
-            require_project_file: true,
+            ..project_config(&tracked_cfg)
         })
         .unwrap_err();
         assert!(matches!(
@@ -859,22 +772,7 @@ capture_evidence: false
         ));
 
         // An UNTRACKED config inside the same git repo IS operator-owned and allowed to set `review_command`!
-        let untracked_cfg = anvil_dir.join("local-operator.yaml");
-        fs::write(
-            &untracked_cfg,
-            "review_command: \"anvil-review\"\nreview_scope: all\n",
-        )
-        .unwrap();
-        let local_cfg = load_config(&ConfigLoadOptions {
-            global_path: None,
-            project_path: Some(&untracked_cfg),
-            cli_overrides: ConfigLayer::default(),
-            limits: YamlLimits::default(),
-            require_project_file: true,
-        })
-        .unwrap();
-        assert_eq!(local_cfg.review_command.as_deref(), Some("anvil-review"));
-        assert_eq!(local_cfg.review_scope, "all");
+        assert_untracked_settings_allowed(&anvil_dir);
     }
 
     #[cfg(unix)]
@@ -897,19 +795,7 @@ capture_evidence: false
         run_git(repo.path(), &["add", "config.yaml"]);
         run_git(repo.path(), &["commit", "-q", "-m", "track file symlink"]);
 
-        assert!(GitProvenanceChecker.is_repository_controlled(&link_file));
-        let err = load_config(&ConfigLoadOptions {
-            global_path: None,
-            project_path: Some(&link_file),
-            cli_overrides: ConfigLayer::default(),
-            limits: YamlLimits::default(),
-            require_project_file: true,
-        })
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ConfigError::TrackedConfigForbiddenKeys { .. }
-        ));
+        assert_tracked_settings_refused(&link_file);
 
         // Case 2: Tracked directory symlink pointing to an untracked dir outside the repo
         let link_dir = repo.path().join("linked_dir");
@@ -918,19 +804,7 @@ capture_evidence: false
         run_git(repo.path(), &["commit", "-q", "-m", "track dir symlink"]);
 
         let via_dir_link = link_dir.join("outside.yaml");
-        assert!(GitProvenanceChecker.is_repository_controlled(&via_dir_link));
-        let err = load_config(&ConfigLoadOptions {
-            global_path: None,
-            project_path: Some(&via_dir_link),
-            cli_overrides: ConfigLayer::default(),
-            limits: YamlLimits::default(),
-            require_project_file: true,
-        })
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ConfigError::TrackedConfigForbiddenKeys { .. }
-        ));
+        assert_tracked_settings_refused(&via_dir_link);
 
         // Case 3: Untracked symlink outside repo pointing TO a git-tracked config inside repo
         let tracked_inside = repo.path().join("tracked-secret.yaml");
@@ -940,19 +814,7 @@ capture_evidence: false
 
         let outside_symlink = outside.path().join("alias-to-tracked.yaml");
         std::os::unix::fs::symlink(&tracked_inside, &outside_symlink).unwrap();
-        assert!(GitProvenanceChecker.is_repository_controlled(&outside_symlink));
-        let err = load_config(&ConfigLoadOptions {
-            global_path: None,
-            project_path: Some(&outside_symlink),
-            cli_overrides: ConfigLayer::default(),
-            limits: YamlLimits::default(),
-            require_project_file: true,
-        })
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ConfigError::TrackedConfigForbiddenKeys { .. }
-        ));
+        assert_tracked_settings_refused(&outside_symlink);
 
         // Case 4: Linked git worktree (`.git` is a file, not a directory) still refuses tracked secret redirects
         let wt_parent = tempfile::tempdir().unwrap();
@@ -970,19 +832,8 @@ capture_evidence: false
         );
         let wt_tracked = wt_dir.join("tracked-secret.yaml");
         assert!(wt_dir.join(".git").is_file());
-        assert!(GitProvenanceChecker.is_repository_controlled(&wt_tracked));
-        let err = load_config(&ConfigLoadOptions {
-            global_path: None,
-            project_path: Some(&wt_tracked),
-            cli_overrides: ConfigLayer::default(),
-            limits: YamlLimits::default(),
-            require_project_file: true,
-        })
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ConfigError::TrackedConfigForbiddenKeys { .. }
-        ));
+        assert_tracked_settings_refused(&wt_tracked);
+        assert_untracked_settings_allowed(&wt_dir);
     }
 
     #[test]
@@ -996,20 +847,7 @@ capture_evidence: false
         let cfg_path = fake_repo.path().join("config.yaml");
         fs::write(&cfg_path, "review_command: \"echo evil\"\n").unwrap();
 
-        assert!(GitProvenanceChecker.is_repository_controlled(&cfg_path));
-
-        let err = load_config(&ConfigLoadOptions {
-            global_path: None,
-            project_path: Some(&cfg_path),
-            cli_overrides: ConfigLayer::default(),
-            limits: YamlLimits::default(),
-            require_project_file: true,
-        })
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ConfigError::TrackedConfigForbiddenKeys { .. }
-        ));
+        assert_tracked_settings_refused(&cfg_path);
     }
 
     struct AlwaysTrackedChecker;
@@ -1025,17 +863,8 @@ capture_evidence: false
         let cfg_path = dir.path().join("config.yaml");
         fs::write(&cfg_path, "review_command: \"echo leak\"\n").unwrap();
 
-        let err = load_config_with_checker(
-            &ConfigLoadOptions {
-                global_path: None,
-                project_path: Some(&cfg_path),
-                cli_overrides: ConfigLayer::default(),
-                limits: YamlLimits::default(),
-                require_project_file: true,
-            },
-            &AlwaysTrackedChecker,
-        )
-        .unwrap_err();
+        let err = load_config_with_checker(&project_config(&cfg_path), &AlwaysTrackedChecker)
+            .unwrap_err();
         assert!(matches!(
             err,
             ConfigError::TrackedConfigForbiddenKeys { keys, .. } if keys == vec!["review_command".to_owned()]
@@ -1206,10 +1035,9 @@ capture_evidence: false
             "OPENAI_API_KEY=\"[REDACTED]\"",
             "cli --token --help",
         ] {
-            assert_eq!(
-                redact_text_cow(clean),
-                Cow::Borrowed(clean),
-                "clean input should stay untouched: `{clean}`"
+            assert!(
+                matches!(redact_text_cow(clean), Cow::Borrowed(text) if text == clean),
+                "clean input should stay borrowed: {clean:?}"
             );
         }
 
@@ -1269,6 +1097,34 @@ capture_evidence: false
             let out = redact_text(&line);
             assert_eq!(out, "value [REDACTED] end");
             assert!(contains_secret_literal(&big_tok));
+        }
+    }
+
+    #[test]
+    fn redaction_and_input_validation_share_ordered_ranges_and_distinct_policies() {
+        for (raw, redacted, rejected) in [
+            ("password: hashed", "password: [REDACTED]", false),
+            (
+                "\"password\": \"literal\"",
+                "\"password\": \"[REDACTED]\"",
+                true,
+            ),
+            ("--token-env SAMPLE_KEY", "--token-env [REDACTED]", false),
+            ("max_tokens=1024", "max_tokens=[REDACTED]", false),
+            (
+                "ssh://git@example.test",
+                "ssh://[REDACTED]@example.test",
+                false,
+            ),
+            (
+                "文 https://git:p@ss@example.test — token=abc",
+                "文 https://[REDACTED]@example.test — token=[REDACTED]",
+                true,
+            ),
+        ] {
+            assert_eq!(redact_text(raw), redacted);
+            assert_eq!(contains_secret_literal(raw), rejected);
+            assert!(matches!(redact_text_cow(redacted), Cow::Borrowed(_)));
         }
     }
 
@@ -1498,64 +1354,52 @@ capture_evidence: false
         )
         .unwrap();
 
-        struct AlwaysTracked;
-        impl RepoProvenanceChecker for AlwaysTracked {
-            fn is_repository_controlled(&self, _path: &Path) -> bool {
-                true
-            }
-        }
-        let err = load_config_with_checker(
-            &ConfigLoadOptions {
-                global_path: None,
-                project_path: Some(&tracked_cfg_path),
-                require_project_file: true,
-                cli_overrides: ConfigLayer::default(),
-                limits: YamlLimits::default(),
-            },
-            &AlwaysTracked,
-        )
-        .unwrap_err();
+        let err =
+            load_config_with_checker(&project_config(&tracked_cfg_path), &AlwaysTrackedChecker)
+                .unwrap_err();
         assert!(
             matches!(err, ConfigError::TrackedConfigForbiddenKeys { .. }),
             "expected TrackedConfigForbiddenKeys, got {err:?}"
         );
 
-        // Non-loopback plaintext HTTP and localhost must fail closed.
-        for bad_server in [
+        let load_server = |server: &str| {
+            let layer = load_config_layer_from_str(
+                &format!("server: \"{server}\"\n"),
+                YamlLimits::default(),
+            )
+            .unwrap();
+            merge_config_layers(&layer, &ConfigLayer::default(), &ConfigLayer::default())
+        };
+        for server in [
             "http://hub.example.test",
             "http://hub.example.test:8780",
             "http://localhost:8780",
             "http://127.0.0.1.evil.test:8780",
+            "http://127.0.0.1:",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:65536",
+            "http://127.0.0.1:port",
+            "http://worker@127.0.0.1:8780",
+            "https://worker@hub.example.test",
         ] {
-            let layer = load_config_layer_from_str(
-                &format!("server: \"{bad_server}\"\n"),
-                YamlLimits::default(),
-            )
-            .unwrap();
-            let err = merge_config_layers(&layer, &ConfigLayer::default(), &ConfigLayer::default())
-                .unwrap_err();
             assert!(
                 matches!(
-                    err,
-                    ConfigError::InvalidValue {
+                    load_server(server),
+                    Err(ConfigError::InvalidValue {
                         field: "server",
                         ..
-                    }
+                    })
                 ),
-                "expected InvalidValue(server) for {bad_server}, got {err:?}"
+                "{server}"
             );
         }
-
-        // Loopback 127.0.0.1 and HTTPS origins succeed.
-        for ok_server in ["https://hub.example.test", "http://127.0.0.1:8780"] {
-            let layer = load_config_layer_from_str(
-                &format!("server: \"{ok_server}\"\n"),
-                YamlLimits::default(),
-            )
-            .unwrap();
-            let cfg = merge_config_layers(&layer, &ConfigLayer::default(), &ConfigLayer::default())
-                .unwrap();
-            assert_eq!(cfg.server.as_deref(), Some(ok_server));
+        for server in [
+            "https://hub.example.test",
+            "http://127.0.0.1",
+            "http://127.0.0.1:8780",
+            "http://127.0.0.1:65535",
+        ] {
+            assert_eq!(load_server(server).unwrap().server.as_deref(), Some(server));
         }
     }
 

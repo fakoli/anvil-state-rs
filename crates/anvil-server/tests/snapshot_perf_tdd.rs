@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
-use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -22,11 +21,110 @@ use anvil_store::{
     BatchMutation, ClaimIdentity, ClaimTaskInput, CreateTaskInput, ParsedPrdSyncMetadata,
     PrdWriteBase, RecordProgressInput, RenewClaimInput, SCHEMA_V2_DDL, Store, TransitionTaskInput,
 };
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode, header};
+use axum::http::StatusCode;
 use http_body_util::BodyExt;
 use rusqlite::{Connection, params};
-use tower::ServiceExt;
+
+#[path = "support/http.rs"]
+pub mod http;
+
+fn state_files(state_dir: &Path) -> BTreeSet<String> {
+    std::fs::read_dir(state_dir)
+        .expect("read state directory")
+        .map(|entry| {
+            entry
+                .expect("read state entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+struct ExpectedBoard {
+    tasks: usize,
+    active_claims: usize,
+    renewals: u64,
+}
+
+async fn assert_snapshot_budget(
+    tmp: &Path,
+    repository: EnrolledRepository,
+    actor: ActorId,
+    workload: &str,
+    expected: ExpectedBoard,
+) {
+    let state_dir = repository.state_dir.clone();
+    let files_before = state_files(&state_dir);
+    let uri = format!("/api/v2/repositories/{}/snapshot", repository.id);
+    let mut cfg = ServerConfig::loopback(tmp.join("config.yaml"));
+    cfg.bind_addr.set_port(8780);
+    cfg.allow_writes = true;
+    cfg.actor = Some(actor);
+    cfg.repositories = vec![repository];
+    let server = AnvilServer::new(cfg).expect("server");
+    let router = server.router();
+
+    // Warm the read-only pool once, then time the complete HTTP response
+    // including SQL, JSON serialization and body collection on each read.
+    let warm = http::send(&router, http::get_req(&uri)).await;
+    assert_eq!(warm.status(), StatusCode::OK);
+    let _ = warm.into_body().collect().await.expect("warm body");
+    let mut samples = Vec::with_capacity(5);
+    let mut bytes = Default::default();
+    for _ in 0..5 {
+        let request = http::get_req(&uri);
+        let started = Instant::now();
+        let response = http::send(&router, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        samples.push(started.elapsed());
+    }
+    samples.sort();
+    let median = samples[samples.len() / 2];
+    eprintln!(
+        "{workload} snapshot latency: median {median:?} of {samples:?} ({} bytes)",
+        bytes.len()
+    );
+
+    let parsed: RepositorySnapshotResponseV2 =
+        serde_json::from_slice(&bytes).expect("deserialize snapshot");
+    assert_eq!(parsed.task_revisions.len(), expected.tasks);
+    assert_eq!(parsed.task_editability.len(), expected.tasks);
+    assert_eq!(parsed.claim_telemetry.len(), expected.active_claims);
+    for (id, claim) in &parsed.claim_telemetry {
+        assert_eq!(
+            claim.latest_progress_phase.as_deref(),
+            Some("implementation"),
+            "{id}"
+        );
+        assert_eq!(claim.renewal_count, expected.renewals, "{id}");
+    }
+    let tasks = parsed.snapshot["payload"]["tasks"]
+        .as_array()
+        .expect("snapshot.payload.tasks array");
+    assert_eq!(tasks.len(), expected.tasks);
+    let actions = parsed.workflow["actions"]
+        .as_object()
+        .expect("workflow.actions");
+    assert_eq!(actions.len(), expected.tasks);
+
+    for extra in state_files(&state_dir).difference(&files_before) {
+        assert!(
+            extra == "state.db-wal" || extra == "state.db-shm",
+            "unexpected temp file created in state_dir during read snapshot: {extra}"
+        );
+    }
+    assert!(
+        median < Duration::from_millis(50),
+        "{workload} snapshot median {median:?} (budget: <50 ms), all reads: {samples:?}"
+    );
+}
 
 #[tokio::test]
 async fn thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs() {
@@ -180,103 +278,18 @@ async fn thousand_task_snapshot_returns_complete_board_state_under_50ms_without_
     tx.commit().expect("commit seed");
     drop(conn);
 
-    // Record files present in state_dir before snapshot requests to guarantee zero temp DBs.
-    let files_before: BTreeSet<String> = std::fs::read_dir(&state_dir)
-        .expect("read_dir")
-        .filter_map(|e| e.ok().map(|d| d.file_name().to_string_lossy().into_owned()))
-        .collect();
-
-    let repo_id = EnrolledRepository::repository_id_for_root(&repo_root);
-    let mut cfg = ServerConfig::loopback(tmp.path().join("config.yaml"));
-    cfg.bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 8780));
-    cfg.allow_writes = true;
-    cfg.actor = Some(actor);
-    cfg.repositories = vec![EnrolledRepository::new(
-        "perf-repo",
-        repo_root,
-        state_dir.clone(),
-        "perf-proj",
-    )];
-
-    let server = AnvilServer::new(cfg).expect("server");
-    let router = server.router();
-    let uri = format!("/api/v2/repositories/{repo_id}/snapshot");
-
-    // Warm up the read-only pool connection once.
-    let warm_req = Request::builder()
-        .method(Method::GET)
-        .uri(&uri)
-        .header(header::HOST, "127.0.0.1:8780")
-        .body(Body::empty())
-        .expect("warm req");
-    let warm_resp = router.clone().oneshot(warm_req).await.expect("warm resp");
-    assert_eq!(warm_resp.status(), StatusCode::OK);
-    let _ = warm_resp.into_body().collect().await.expect("warm body");
-
-    // Timed 1,000-task snapshot request (full HTTP handler + bulk SQL + JSON serialization).
-    // Judge the median of five reads so one stall on a shared runner cannot fail the budget.
-    let mut samples = Vec::with_capacity(5);
-    let mut bytes = Default::default();
-    for _ in 0..5 {
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(&uri)
-            .header(header::HOST, "127.0.0.1:8780")
-            .body(Body::empty())
-            .expect("timed req");
-        let started = Instant::now();
-        let resp = router.clone().oneshot(req).await.expect("timed resp");
-        assert_eq!(resp.status(), StatusCode::OK);
-        bytes = resp.into_body().collect().await.expect("body").to_bytes();
-        samples.push(started.elapsed());
-    }
-    samples.sort();
-    let median = samples[samples.len() / 2];
-    eprintln!(
-        "1,000-task snapshot latency: median {median:?} of {samples:?} ({} bytes)",
-        bytes.len()
-    );
-
-    let parsed: RepositorySnapshotResponseV2 =
-        serde_json::from_slice(&bytes).expect("deserialize 1000-task snapshot");
-    assert_eq!(parsed.task_revisions.len(), 1000);
-    assert_eq!(parsed.task_editability.len(), 1000);
-    assert_eq!(parsed.claim_telemetry.len(), 25);
-    assert!(
-        parsed
-            .claim_telemetry
-            .values()
-            .all(
-                |t| t.latest_progress_phase.as_deref() == Some("implementation")
-                    && t.renewal_count == 2
-            ),
-        "all 25 active claims must carry bulk-joined progress phase and renewal_count"
-    );
-    let tasks_arr = parsed.snapshot["payload"]["tasks"]
-        .as_array()
-        .expect("snapshot.payload.tasks array");
-    assert_eq!(tasks_arr.len(), 1000);
-    let actions_map = parsed.workflow["actions"]
-        .as_object()
-        .expect("workflow.actions");
-    assert_eq!(actions_map.len(), 1000);
-
-    // Ensure zero event-spool temp databases or extra files were created in state_dir.
-    let files_after: BTreeSet<String> = std::fs::read_dir(&state_dir)
-        .expect("read_dir after")
-        .filter_map(|e| e.ok().map(|d| d.file_name().to_string_lossy().into_owned()))
-        .collect();
-    for extra in files_after.difference(&files_before) {
-        assert!(
-            extra == "state.db-wal" || extra == "state.db-shm",
-            "unexpected temp file created in state_dir during read snapshot: {extra}"
-        );
-    }
-
-    assert!(
-        median < Duration::from_millis(50),
-        "1,000-task snapshot median {median:?} (budget: <50 ms), all reads: {samples:?}"
-    );
+    assert_snapshot_budget(
+        tmp.path(),
+        EnrolledRepository::new("perf-repo", repo_root, state_dir, "perf-proj"),
+        actor,
+        "1,000-task",
+        ExpectedBoard {
+            tasks: 1000,
+            active_claims: 25,
+            renewals: 2,
+        },
+    )
+    .await;
 }
 
 const MIN_LARGE_LOG_EVENTS: u64 = 50_000;
@@ -622,97 +635,21 @@ async fn large_log_50k_events_snapshot_returns_complete_board_state_under_50ms()
         "state.db head_seq must match events.jsonl line count"
     );
 
-    let files_before: BTreeSet<String> = std::fs::read_dir(&state_dir)
-        .expect("read_dir")
-        .filter_map(|e| e.ok().map(|d| d.file_name().to_string_lossy().into_owned()))
-        .collect();
-
-    let repo_id = EnrolledRepository::repository_id_for_root(&repo_root);
-    let mut cfg = ServerConfig::loopback(tmp.path().join("config.yaml"));
-    cfg.bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 8780));
-    cfg.allow_writes = true;
-    cfg.actor = Some(actor);
-    cfg.repositories = vec![EnrolledRepository::new(
-        "perf-large-log-repo",
-        repo_root,
-        state_dir.clone(),
-        "perf-large-log",
-    )];
-
-    let server = AnvilServer::new(cfg).expect("server");
-    let router = server.router();
-    let uri = format!("/api/v2/repositories/{repo_id}/snapshot");
-
-    // Warm up the read-only pool connection once.
-    let warm_req = Request::builder()
-        .method(Method::GET)
-        .uri(&uri)
-        .header(header::HOST, "127.0.0.1:8780")
-        .body(Body::empty())
-        .expect("warm req");
-    let warm_resp = router.clone().oneshot(warm_req).await.expect("warm resp");
-    assert_eq!(warm_resp.status(), StatusCode::OK);
-    let _ = warm_resp.into_body().collect().await.expect("warm body");
-
-    let mut samples = Vec::with_capacity(5);
-    let mut bytes = Default::default();
-    for _ in 0..5 {
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(&uri)
-            .header(header::HOST, "127.0.0.1:8780")
-            .body(Body::empty())
-            .expect("timed req");
-        let started = Instant::now();
-        let resp = router.clone().oneshot(req).await.expect("timed resp");
-        assert_eq!(resp.status(), StatusCode::OK);
-        bytes = resp.into_body().collect().await.expect("body").to_bytes();
-        samples.push(started.elapsed());
-    }
-    samples.sort();
-    let median = samples[samples.len() / 2];
-    eprintln!(
-        "50k-event ({head_seq} events, seeded in {seed_elapsed:?}) snapshot latency: median {median:?} of {samples:?} ({} bytes)",
-        bytes.len()
-    );
-
-    let parsed: RepositorySnapshotResponseV2 =
-        serde_json::from_slice(&bytes).expect("deserialize 50k-event snapshot");
-    assert_eq!(parsed.task_revisions.len(), task_count);
-    assert_eq!(parsed.task_editability.len(), task_count);
-    assert_eq!(parsed.claim_telemetry.len(), active_claims_expected);
-    assert!(
-        parsed
-            .claim_telemetry
-            .values()
-            .all(
-                |t| t.latest_progress_phase.as_deref() == Some("implementation")
-                    && t.renewal_count == 1
-            ),
-        "all {active_claims_expected} active claims must carry bulk-joined progress phase and renewal_count"
-    );
-    let tasks_arr = parsed.snapshot["payload"]["tasks"]
-        .as_array()
-        .expect("snapshot.payload.tasks array");
-    assert_eq!(tasks_arr.len(), task_count);
-    let actions_map = parsed.workflow["actions"]
-        .as_object()
-        .expect("workflow.actions");
-    assert_eq!(actions_map.len(), task_count);
-
-    let files_after: BTreeSet<String> = std::fs::read_dir(&state_dir)
-        .expect("read_dir after")
-        .filter_map(|e| e.ok().map(|d| d.file_name().to_string_lossy().into_owned()))
-        .collect();
-    for extra in files_after.difference(&files_before) {
-        assert!(
-            extra == "state.db-wal" || extra == "state.db-shm",
-            "unexpected temp file created in state_dir during read snapshot: {extra}"
-        );
-    }
-
-    assert!(
-        median < Duration::from_millis(50),
-        "50k-event ({head_seq} events) snapshot median {median:?} (budget: <50 ms), all reads: {samples:?}"
-    );
+    assert_snapshot_budget(
+        tmp.path(),
+        EnrolledRepository::new(
+            "perf-large-log-repo",
+            repo_root,
+            state_dir,
+            "perf-large-log",
+        ),
+        actor,
+        &format!("50k-event ({head_seq} events, seeded in {seed_elapsed:?})"),
+        ExpectedBoard {
+            tasks: task_count,
+            active_claims: active_claims_expected,
+            renewals: 1,
+        },
+    )
+    .await;
 }

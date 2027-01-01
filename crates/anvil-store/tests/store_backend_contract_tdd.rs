@@ -12,6 +12,8 @@
 //! - Snapshot export/restore portability and optimistic PRD revision guards
 //! - Typed storage errors under failure injection without state corruption
 
+mod support;
+
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -19,19 +21,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
+use support::{actor, check_commands, claim_input, seconds_after, task_input, test_store};
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, ClaimId, Event, EventPayload, EvidenceGatePolicy, PrdId,
-    PrdRichContext, PrdStatus, ProjectId, TaskId, TaskStatus, Timestamp, VerificationContract,
-    sha256_hex,
+    ActorId, ApprovalAuthority, ClaimId, Event, EventPayload, PrdId, PrdRichContext, PrdStatus,
+    TaskId, TaskStatus, Timestamp, sha256_hex,
 };
 use anvil_store::{
-    ApprovedPrdRevision, BackupReport, BatchMutation, ClaimIdentity, ClaimTaskInput, ClaimTx,
-    ClaimTxOutcome, CreateTaskInput, ExpectedPrdRevision, ParsedPrdSyncMetadata, PrdLineageView,
-    PrdRevisionView, PrdStoreBackend, PrdSyncOutcome, PrdView, PrdWriteBase, ProjectionQuery,
-    ProjectionResult, ReadOnlyStore, RecordProgressInput, RenewClaimInput, ReplayReport,
-    RestoreReport, SqliteStoreBackend, Store, StoreBackend, StoreError, TimelinePageQuery,
-    TransitionTaskInput, VerifiedPrdSource,
+    ApprovedPrdRevision, BackupReport, BatchMutation, ClaimTx, ClaimTxOutcome, CreateTaskInput,
+    ExpectedPrdRevision, ParsedPrdSyncMetadata, PrdLineageView, PrdRevisionView, PrdStoreBackend,
+    PrdSyncOutcome, PrdView, PrdWriteBase, ProjectionQuery, ProjectionResult, ReadOnlyStore,
+    RecordProgressInput, RenewClaimInput, ReplayReport, RestoreReport, SqliteStoreBackend, Store,
+    StoreBackend, StoreError, TimelinePageQuery, TransitionTaskInput, VerifiedPrdSource,
 };
 use tempfile::TempDir;
 
@@ -44,28 +45,22 @@ struct BackendContractHarness {
     reference_store: Option<Store>,
 }
 
-fn actor(name: &str) -> ActorId {
-    ActorId::new(name).unwrap()
-}
-
 fn ts(offset_secs: i64) -> Timestamp {
     static BASE: std::sync::OnceLock<Timestamp> = std::sync::OnceLock::new();
     let base = *BASE.get_or_init(Timestamp::now);
-    base.checked_add_secs(offset_secs).unwrap()
+    seconds_after(base, offset_secs)
 }
 
 fn init_fresh_store() -> (TempDir, PathBuf, Store) {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().to_path_buf();
-    let store = Store::init(
+    let store = test_store(
         &state_dir,
-        ProjectId::new("hub-contract-t002").unwrap(),
+        "hub-contract-t002",
         "Central Hub Contract Suite",
         actor("human:lead"),
         ts(0),
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
     (tmp, state_dir, store)
 }
 
@@ -144,17 +139,14 @@ fn seed_approved_prd(backend: &Arc<dyn StoreBackend>, prd_raw: &str) -> PrdId {
 
 fn make_task(prd_id: &PrdId, task_id: &str, conflict_files: Vec<String>) -> CreateTaskInput {
     CreateTaskInput {
-        task_id: TaskId::new(task_id).unwrap(),
-        prd_id: prd_id.clone(),
-        title: format!("Contract Task {task_id}"),
-        acceptance_criteria: vec!["satisfies StoreBackend contract".to_owned()],
         conflict_files,
-        conflict_groups: Vec::new(),
-        depends_on: Vec::new(),
-        verification_contract: VerificationContract {
-            required_commands: vec!["cargo test --locked".to_owned()],
-            ..VerificationContract::default()
-        },
+        verification_contract: check_commands(&["cargo test --locked"]),
+        ..task_input(
+            &TaskId::new(task_id).unwrap(),
+            prd_id,
+            format!("Contract Task {task_id}"),
+            "satisfies StoreBackend contract",
+        )
     }
 }
 
@@ -413,15 +405,13 @@ where
         let barrier = Arc::clone(&barrier);
         handles.push(thread::spawn(move || {
             barrier.wait();
-            backend.apply_claim_tx(ClaimTx::Claim(ClaimTaskInput {
-                task_id,
-                holder: actor(&format!("agent:claimer-{idx}")),
-                claim_id: ClaimId::new(format!("CLM-contract-{idx}")).unwrap(),
-                now: ts(30),
-                lease_ttl_secs: 600,
-                max_claim_age_secs: 2400,
-                identity: ClaimIdentity::default(),
-            }))
+            backend.apply_claim_tx(ClaimTx::Claim(claim_input(
+                &task_id,
+                &ClaimId::new(format!("CLM-contract-{idx}")).unwrap(),
+                &actor(&format!("agent:claimer-{idx}")),
+                (600, 2400),
+                ts(30),
+            )))
         }));
     }
 
@@ -553,15 +543,13 @@ where
     // Two claim generations + progress records to produce multi-page timeline entries.
     let c1 = ClaimId::new("CLM-tl-1").unwrap();
     backend
-        .apply_claim_tx(ClaimTx::Claim(ClaimTaskInput {
-            task_id: t1.clone(),
-            holder: actor("agent:alpha"),
-            claim_id: c1.clone(),
-            now: ts(20),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 2400,
-            identity: ClaimIdentity::default(),
-        }))
+        .apply_claim_tx(ClaimTx::Claim(claim_input(
+            &t1,
+            &c1,
+            &actor("agent:alpha"),
+            (600, 2400),
+            ts(20),
+        )))
         .unwrap();
     if let Some(ref store) = harness.reference_store {
         store
@@ -589,15 +577,13 @@ where
 
     let c2 = ClaimId::new("CLM-tl-2").unwrap();
     backend
-        .apply_claim_tx(ClaimTx::Claim(ClaimTaskInput {
-            task_id: t1.clone(),
-            holder: actor("agent:beta"),
-            claim_id: c2.clone(),
-            now: ts(40),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 2400,
-            identity: ClaimIdentity::default(),
-        }))
+        .apply_claim_tx(ClaimTx::Claim(claim_input(
+            &t1,
+            &c2,
+            &actor("agent:beta"),
+            (600, 2400),
+            ts(40),
+        )))
         .unwrap();
 
     // Compare bounded pagination through StoreBackend against pre-Hub ReadOnlyStore.

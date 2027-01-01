@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""Dry-run-first fleet upgrade helper for anvil-rs and managed anvil-web services.
+"""Plan checksum-verified upgrades of anvil-rs on Linux and macOS.
 
-Stdlib-only helper that plans (by default) or executes (`--apply`) checksum-verified
-GitHub Releases binary upgrades via `install.sh` / `install.ps1`, service restarts
-across Linux (`systemd`), macOS (`launchd`), and Windows (`schtasks`), and loopback
-`/api/v2/healthz` verification.
+Pass --apply to run install.sh, restart managed services and check loopback health.
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import pathlib
+import platform
 import re
 import shlex
 import subprocess
@@ -25,9 +22,8 @@ from typing import Any
 DEFAULT_REPO = "fakoli/anvil-state-rs"
 DEFAULT_HEALTHZ_PORT = 8780
 DEFAULT_SERVICE_BY_OS = {
-    "linux": ("systemd", "anvil-web.service", "$HOME/.local/bin"),
-    "macos": ("launchd", "dev.anvil.web", "$HOME/.local/bin"),
-    "windows": ("schtasks", r"\Anvil\AnvilWebWorkbench", r"%USERPROFILE%\.local\bin"),
+    "linux": ("systemd", "anvil-web.service"),
+    "macos": ("launchd", "dev.anvil.web"),
 }
 ALLOWED_TRANSPORTS = frozenset({"ssh", "local"})
 
@@ -37,9 +33,8 @@ HOST_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 SSH_HOST_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$")
 SYSTEMD_UNIT_RE = re.compile(r"^[A-Za-z0-9_.@-]+$")
 LAUNCHD_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-SCHTASKS_NAME_RE = re.compile(r"^\\?[A-Za-z0-9 _.-]+(?:\\[A-Za-z0-9 _.-]+)*$")
 UNSAFE_SHELL_CHARS = frozenset(";|&`><\n\r'\"")
-UNSAFE_UNIX_PATH_CHARS = frozenset("$()\\`;&|><\n\r'\"")
+UNSAFE_PATH_CHARS = UNSAFE_SHELL_CHARS | frozenset("$()\\")
 
 
 class FleetValidationError(ValueError):
@@ -84,30 +79,18 @@ def validate_base_url(base_url: str | None) -> str | None:
     )
 
 
-def _validate_install_dir(install_dir: str, os_name: str) -> str:
+def _validate_install_dir(install_dir: str) -> str:
     if not isinstance(install_dir, str) or not install_dir.strip():
         raise FleetValidationError("install_dir must be a non-empty string")
-    if any(ch in UNSAFE_SHELL_CHARS for ch in install_dir):
-        raise FleetValidationError(f"install_dir {install_dir!r} contains unsafe shell characters")
-    parts = re.split(r"[/\\]", install_dir)
-    if ".." in parts:
-        raise FleetValidationError(f"install_dir {install_dir!r} must not contain '..' segments")
-    if os_name != "windows":
-        if install_dir.startswith("-"):
-            raise FleetValidationError(f"install_dir {install_dir!r} must not start with '-'")
-        suffix = (
-            install_dir[len("$HOME/") :]
-            if install_dir.startswith("$HOME/")
-            else ("" if install_dir == "$HOME" else install_dir)
-        )
-        if install_dir.startswith("$HOME/") and (not suffix or suffix.startswith("/")):
-            raise FleetValidationError(
-                f"install_dir {install_dir!r} must not have an empty or leading-slash suffix after '$HOME/'"
-            )
-        if any(ch in UNSAFE_UNIX_PATH_CHARS for ch in suffix):
-            raise FleetValidationError(
-                f"install_dir {install_dir!r} contains unsafe Unix path or shell expansion characters"
-            )
+    if install_dir == "$HOME":
+        return install_dir
+    if install_dir.startswith("-") or ".." in install_dir.split("/"):
+        raise FleetValidationError(f"invalid install_dir {install_dir!r}")
+    suffix = install_dir.removeprefix("$HOME/")
+    if install_dir.startswith("$HOME/") and (not suffix or suffix.startswith("/")):
+        raise FleetValidationError(f"invalid suffix after '$HOME/' in install_dir {install_dir!r}")
+    if any(ch in UNSAFE_PATH_CHARS for ch in suffix):
+        raise FleetValidationError(f"install_dir {install_dir!r} contains unsafe path or shell characters")
     return install_dir
 
 
@@ -118,9 +101,18 @@ def _validate_service_name(service_name: str, service_manager: str) -> str:
         raise FleetValidationError(f"invalid systemd unit name {service_name!r}")
     if service_manager == "launchd" and not LAUNCHD_LABEL_RE.fullmatch(service_name):
         raise FleetValidationError(f"invalid launchd label {service_name!r}")
-    if service_manager == "schtasks" and not SCHTASKS_NAME_RE.fullmatch(service_name):
-        raise FleetValidationError(f"invalid Windows scheduled task name {service_name!r}")
     return service_name
+
+
+def _native_os(host: dict[str, Any], index: int) -> str:
+    os_name = host.get("os")
+    if not isinstance(os_name, str) or os_name not in DEFAULT_SERVICE_BY_OS:
+        raise FleetValidationError(
+            f"hosts[{index}].os must be linux or macos, got {os_name!r}. On Windows, use a Linux container."
+        )
+    if host.get("transport") == "local" and platform.system() not in ("Linux", "Darwin"):
+        raise FleetValidationError("Local upgrades require Linux or macOS. On Windows, use a Linux container.")
+    return os_name
 
 
 def validate_manifest(manifest: Any) -> dict[str, Any]:
@@ -152,13 +144,8 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
             raise FleetValidationError(f"{prefix}.name duplicate host name {name!r}")
         seen_names.add(name)
 
-        os_name = raw.get("os")
-        if not isinstance(os_name, str) or os_name not in DEFAULT_SERVICE_BY_OS:
-            raise FleetValidationError(
-                f"{prefix}.os must be one of {sorted(DEFAULT_SERVICE_BY_OS)}, got {os_name!r}"
-            )
-        expected_mgr, default_service, default_install_dir = DEFAULT_SERVICE_BY_OS[os_name]
-
+        os_name = _native_os(raw, idx)
+        expected_mgr, default_service = DEFAULT_SERVICE_BY_OS[os_name]
         service_manager = raw.get("service_manager", expected_mgr)
         if not isinstance(service_manager, str) or service_manager != expected_mgr:
             raise FleetValidationError(
@@ -183,7 +170,7 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
         else:
             ssh_host = None
 
-        install_dir = _validate_install_dir(raw.get("install_dir", default_install_dir), os_name)
+        install_dir = _validate_install_dir(raw.get("install_dir", "$HOME/.local/bin"))
         service_name = _validate_service_name(raw.get("service_name", default_service), service_manager)
 
         healthz_host = raw.get("healthz_host", "127.0.0.1")
@@ -225,32 +212,7 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
     return {"schema_version": 1, "repo": repo, "hosts": normalized_hosts}
 
 
-def _ps_single_quote(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
-
-def _encode_ps_command(script: str) -> str:
-    return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-
-
-def _expand_local_unix_install_dir(install_dir: str) -> str:
-    home = pathlib.Path.home()
-    if install_dir == "$HOME":
-        return str(home)
-    if install_dir.startswith("$HOME/"):
-        suffix = install_dir[len("$HOME/") :]
-        if not suffix or suffix.startswith("/"):
-            raise FleetValidationError(
-                f"install_dir {install_dir!r} must not have an empty or leading-slash suffix after '$HOME/'"
-            )
-        resolved = home / suffix
-        if not resolved.is_relative_to(home):
-            raise FleetValidationError(f"install_dir {install_dir!r} resolves outside home directory")
-        return str(resolved)
-    return install_dir
-
-
-def _quote_unix_remote_arg(arg: str) -> str:
+def _quote_remote_arg(arg: str) -> str:
     if arg == "$HOME":
         return '"$HOME"'
     if arg.startswith("$HOME/"):
@@ -258,177 +220,69 @@ def _quote_unix_remote_arg(arg: str) -> str:
     return shlex.quote(arg)
 
 
-def _build_host_steps(
+def _build_host_plan(
     host: dict[str, Any],
     *,
     version: str,
     repo: str,
     base_url: str | None,
     local_installer_root: pathlib.Path | None,
-) -> list[dict[str, Any]]:
-    os_name = host["os"]
+) -> dict[str, Any]:
+    local = host["transport"] == "local"
+
+    def shell(script: str) -> list[str]:
+        return ["sh", "-c", script] if local else ["ssh", "--", host["ssh_host"], script]
+
     install_dir = host["install_dir"]
-    service_name = host["service_name"]
-    healthz_url = f"http://{host['healthz_host']}:{host['healthz_port']}/api/v2/healthz"
-    steps: list[dict[str, Any]] = []
+    if local and local_installer_root is not None:
+        install_dir = install_dir.replace("$HOME", str(pathlib.Path.home()), 1)
+    args = ["--version", version, "--repo", repo, "--install-dir", install_dir]
+    if base_url:
+        args.extend(["--base-url", base_url])
 
-    if os_name in ("linux", "macos"):
-        if host["transport"] == "local" and local_installer_root is not None:
-            installer = str(local_installer_root / "install.sh")
-            resolved_install_dir = _expand_local_unix_install_dir(install_dir)
-            cmd: list[str] = [
-                "sh",
-                installer,
-                "--version",
-                version,
-                "--repo",
-                repo,
-                "--install-dir",
-                resolved_install_dir,
-            ]
-            if base_url:
-                cmd.extend(["--base-url", base_url])
-            steps.append({"kind": "install", "checksum_verified": True, "argv": cmd})
-        else:
-            installer_url = f"https://raw.githubusercontent.com/{repo}/{version}/install.sh"
-            args = [
-                "--version",
-                version,
-                "--repo",
-                repo,
-                "--install-dir",
-                install_dir,
-            ]
-            if base_url:
-                args.extend(["--base-url", base_url])
-            quoted_args = " ".join(_quote_unix_remote_arg(a) for a in args)
-            remote_script = f"curl -fsSL {shlex.quote(installer_url)} | sh -s -- {quoted_args}"
-            steps.append(
-                {
-                    "kind": "install",
-                    "checksum_verified": True,
-                    "argv": ["ssh", "--", host["ssh_host"], remote_script]
-                    if host["transport"] == "ssh"
-                    else ["sh", "-c", remote_script],
-                }
-            )
-
-        if not host["skip_restart"]:
-            if os_name == "linux":
-                restart_script = (
-                    f"systemctl --user daemon-reload && systemctl --user restart {shlex.quote(service_name)}"
-                )
-            else:
-                restart_script = f'launchctl kickstart -k "gui/$(id -u)/{service_name}"'
-            steps.append(
-                {
-                    "kind": "restart",
-                    "service_manager": host["service_manager"],
-                    "service_name": service_name,
-                    "argv": ["ssh", "--", host["ssh_host"], restart_script]
-                    if host["transport"] == "ssh"
-                    else ["sh", "-c", restart_script],
-                }
-            )
-
-        if not host["skip_healthcheck"]:
-            if host["transport"] == "local":
-                steps.append({"kind": "healthcheck", "method": "GET", "url": healthz_url})
-            else:
-                health_script = f"curl -fsS --max-time 5 {shlex.quote(healthz_url)}"
-                steps.append(
-                    {
-                        "kind": "healthcheck",
-                        "url": healthz_url,
-                        "argv": ["ssh", "--", host["ssh_host"], health_script],
-                    }
-                )
+    if local and local_installer_root is not None:
+        install = ["sh", str(local_installer_root / "install.sh"), *args]
     else:
-        installer_url = f"https://raw.githubusercontent.com/{repo}/{version}/install.ps1"
-        ps_params = [
-            f"-Version {_ps_single_quote(version)}",
-            f"-Repo {_ps_single_quote(repo)}",
-            f"-InstallDir ([System.Environment]::ExpandEnvironmentVariables({_ps_single_quote(install_dir)}))",
-        ]
-        if base_url:
-            ps_params.append(f"-BaseUrl {_ps_single_quote(base_url)}")
-        ps_install = (
-            "$ErrorActionPreference='Stop'; "
-            "$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('anvil-install-' + [guid]::NewGuid().ToString('N') + '.ps1'); "
-            f"try {{ Invoke-WebRequest -UseBasicParsing -Uri {_ps_single_quote(installer_url)} -OutFile $tmp; "
-            f"& $tmp {' '.join(ps_params)} }} finally {{ Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }}"
-        )
-        ps_install_argv = [
-            "powershell.exe",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-EncodedCommand",
-            _encode_ps_command(ps_install),
-        ]
-        steps.append(
-            {
-                "kind": "install",
-                "checksum_verified": True,
-                "argv": ["ssh", "--", host["ssh_host"], *ps_install_argv]
-                if host["transport"] == "ssh"
-                else ps_install_argv,
-            }
+        url = f"https://raw.githubusercontent.com/{repo}/{version}/install.sh"
+        quoted_args = " ".join(_quote_remote_arg(arg) for arg in args)
+        # A direct curl-to-sh pipe hides download failures and may run a partial script.
+        install = shell(
+            f'installer=$(curl -fsSL {shlex.quote(url)}) && [ -n "$installer" ] && '
+            f"printf '%s\\n' \"$installer\" | sh -s -- {quoted_args}"
         )
 
-        if not host["skip_restart"]:
-            ps_restart = (
-                "$ErrorActionPreference='Stop'; "
-                f"cmd /c schtasks /End /TN {_ps_single_quote(service_name)} 2>NUL | Out-Null; "
-                "$global:LASTEXITCODE = 0; "
-                f"schtasks /Run /TN {_ps_single_quote(service_name)}; "
-                "if ($LASTEXITCODE -ne 0) { throw \"schtasks /Run failed with exit code $LASTEXITCODE\" }"
-            )
-            ps_restart_argv = [
-                "powershell.exe",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-EncodedCommand",
-                _encode_ps_command(ps_restart),
-            ]
-            steps.append(
-                {
-                    "kind": "restart",
-                    "service_manager": "schtasks",
-                    "service_name": service_name,
-                    "argv": ["ssh", "--", host["ssh_host"], *ps_restart_argv]
-                    if host["transport"] == "ssh"
-                    else ps_restart_argv,
-                }
-            )
+    steps = [{"kind": "install", "checksum_verified": True, "argv": install}]
+    if not host["skip_restart"]:
+        service = host["service_name"]
+        if host["os"] == "linux":
+            restart = f"systemctl --user daemon-reload && systemctl --user restart {shlex.quote(service)}"
+        else:
+            restart = f'launchctl kickstart -k "gui/$(id -u)/{service}"'
+        steps.append({
+            "kind": "restart",
+            "service_manager": host["service_manager"],
+            "service_name": service,
+            "argv": shell(restart),
+        })
 
-        if not host["skip_healthcheck"]:
-            if host["transport"] == "local":
-                steps.append({"kind": "healthcheck", "method": "GET", "url": healthz_url})
-            else:
-                ps_health = (
-                    "$ErrorActionPreference='Stop'; "
-                    f"$r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 -Uri {_ps_single_quote(healthz_url)}; "
-                    "if ($r.StatusCode -ne 200) { throw \"healthz returned $($r.StatusCode)\" }"
-                )
-                ps_health_argv = [
-                    "powershell.exe",
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-EncodedCommand",
-                    _encode_ps_command(ps_health),
-                ]
-                steps.append(
-                    {
-                        "kind": "healthcheck",
-                        "url": healthz_url,
-                        "argv": ["ssh", "--", host["ssh_host"], *ps_health_argv],
-                    }
-                )
+    healthz_url = None
+    if not host["skip_healthcheck"]:
+        healthz_url = f"http://{host['healthz_host']}:{host['healthz_port']}/api/v2/healthz"
+        if local:
+            steps.append({"kind": "healthcheck", "method": "GET", "url": healthz_url})
+        else:
+            check = shell(f"curl -fsS --noproxy 127.0.0.1 --max-time 5 {shlex.quote(healthz_url)}")
+            steps.append({"kind": "healthcheck", "url": healthz_url, "argv": check})
 
-    return steps
+    return {
+        "name": host["name"],
+        "os": host["os"],
+        "service_manager": host["service_manager"],
+        "transport": host["transport"],
+        "ssh_host": host["ssh_host"],
+        "healthz_url": healthz_url,
+        "steps": steps,
+    }
 
 
 def build_upgrade_plan(
@@ -455,29 +309,13 @@ def build_upgrade_plan(
             raise FleetValidationError(f"unknown --host filter(s): {', '.join(unknown)}")
         hosts = [h for h in hosts if h["name"] in wanted]
 
-    host_plans: list[dict[str, Any]] = []
-    for host in hosts:
-        steps = _build_host_steps(
-            host,
-            version=clean_version,
-            repo=clean_repo,
-            base_url=clean_base_url,
+    host_plans = [
+        _build_host_plan(
+            host, version=clean_version, repo=clean_repo, base_url=clean_base_url,
             local_installer_root=local_installer_root,
         )
-        host_plans.append(
-            {
-                "name": host["name"],
-                "os": host["os"],
-                "service_manager": host["service_manager"],
-                "transport": host["transport"],
-                "ssh_host": host["ssh_host"],
-                "healthz_url": None
-                if host["skip_healthcheck"]
-                else f"http://{host['healthz_host']}:{host['healthz_port']}/api/v2/healthz",
-                "steps": steps,
-            }
-        )
-
+        for host in hosts
+    ]
     return {
         "schema_version": 1,
         "mode": "dry_run",
@@ -488,89 +326,62 @@ def build_upgrade_plan(
     }
 
 
-def execute_upgrade_plan(plan: dict[str, Any], *, timeout_seconds: int = 120) -> dict[str, Any]:
-    """Execute a validated upgrade plan sequentially per host, failing closed on any step error."""
-    results: list[dict[str, Any]] = []
-    overall_ok = True
-
-    for host_plan in plan["hosts"]:
-        host_result: dict[str, Any] = {
-            "name": host_plan["name"],
-            "os": host_plan["os"],
-            "status": "passed",
-            "steps": [],
+def _execute_step(step: dict[str, Any], *, local: bool, timeout_seconds: int) -> dict[str, Any]:
+    if local and step["kind"] == "healthcheck":
+        url = step["url"]
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(url, timeout=5) as response:
+                status = getattr(response, "status", 200)
+                body = response.read(512).decode("utf-8", errors="replace")
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            # HTTP errors own a response even when open raises before entering the context.
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            return {"kind": "healthcheck", "url": url, "exit_code": 1, "stderr": str(exc)}
+        return {
+            "kind": "healthcheck",
+            "url": url,
+            "exit_code": 0 if status == 200 else 1,
+            "status_code": status,
+            "stdout": body,
         }
-        for step in host_plan["steps"]:
-            if step["kind"] == "healthcheck" and host_plan["transport"] == "local":
-                url = step["url"]
-                try:
-                    with urllib.request.urlopen(url, timeout=5) as resp:
-                        status_code = getattr(resp, "status", 200)
-                        body = resp.read(512).decode("utf-8", errors="replace")
-                    ok = status_code == 200
-                    host_result["steps"].append(
-                        {
-                            "kind": "healthcheck",
-                            "url": url,
-                            "exit_code": 0 if ok else 1,
-                            "status_code": status_code,
-                            "stdout": body,
-                        }
-                    )
-                    if not ok:
-                        host_result["status"] = "failed"
-                        overall_ok = False
-                        break
-                except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                    host_result["steps"].append(
-                        {"kind": "healthcheck", "url": url, "exit_code": 1, "stderr": str(exc)}
-                    )
-                    host_result["status"] = "failed"
-                    overall_ok = False
-                    break
-                continue
 
-            try:
-                proc = subprocess.run(
-                    step["argv"],
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                    check=False,
-                )
-            except (subprocess.TimeoutExpired, OSError) as exc:
-                host_result["steps"].append(
-                    {
-                        "kind": step["kind"],
-                        "argv": step["argv"],
-                        "exit_code": 1,
-                        "stderr": str(exc),
-                    }
-                )
-                host_result["status"] = "failed"
-                overall_ok = False
+    command = {"kind": step["kind"], "argv": step["argv"]}
+    try:
+        proc = subprocess.run(step["argv"], capture_output=True, text=True, timeout=timeout_seconds)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {**command, "exit_code": 1, "stderr": str(exc)}
+    return {
+        **command,
+        "exit_code": proc.returncode,
+        "stdout": proc.stdout.strip(),
+        "stderr": proc.stderr.strip(),
+    }
+
+
+def execute_upgrade_plan(plan: dict[str, Any], *, timeout_seconds: int = 120) -> dict[str, Any]:
+    """Stop each host on its first failed step and continue with the remaining hosts."""
+    # Validate the entire target set before applying even the first step of a saved plan.
+    for index, host in enumerate(plan["hosts"]):
+        _native_os(host, index)
+
+    results: list[dict[str, Any]] = []
+    for host in plan["hosts"]:
+        steps = []
+        status = "passed"
+        for step in host["steps"]:
+            result = _execute_step(step, local=host["transport"] == "local", timeout_seconds=timeout_seconds)
+            steps.append(result)
+            if result["exit_code"] != 0:
+                status = "failed"
                 break
-
-            host_result["steps"].append(
-                {
-                    "kind": step["kind"],
-                    "argv": step["argv"],
-                    "exit_code": proc.returncode,
-                    "stdout": proc.stdout.strip(),
-                    "stderr": proc.stderr.strip(),
-                }
-            )
-            if proc.returncode != 0:
-                host_result["status"] = "failed"
-                overall_ok = False
-                break
-
-        results.append(host_result)
+        results.append({"name": host["name"], "os": host["os"], "status": status, "steps": steps})
 
     return {
         "schema_version": 1,
         "mode": "apply",
-        "ok": overall_ok,
+        "ok": all(host["status"] == "passed" for host in results),
         "version": plan["version"],
         "repo": plan["repo"],
         "hosts": results,

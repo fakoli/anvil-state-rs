@@ -4,26 +4,24 @@
 //! `StoreReadPool`, CAS sequence enforcement, single-winner claim serialization, replay
 //! determinism, and snapshot export/restore parity (`v0.7-central-hub:T001`, `R009`).
 
+mod support;
+
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
+use support::{actor, approved_prd, check_commands, claim_input, task_input, test_store};
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, ClaimId, EvidenceGatePolicy, PrdId, PrdRichContext, PrdStatus,
-    ProjectId, TaskId, TaskStatus, Timestamp, VerificationContract, sha256_hex,
+    ActorId, ClaimId, PrdId, PrdRichContext, PrdStatus, TaskId, TaskStatus, Timestamp, sha256_hex,
 };
 use anvil_store::{
-    BatchMutation, ClaimIdentity, ClaimTaskInput, ClaimTx, ClaimTxOutcome, CreateTaskInput,
-    PrdWriteBase, ProjectionQuery, ProjectionResult, RenewClaimInput, SqliteStoreBackend, Store,
-    StoreBackend, StoreError, StoreReadPool, TransitionTaskInput,
+    BatchMutation, ClaimTx, ClaimTxOutcome, CreateTaskInput, PrdWriteBase, ProjectionQuery,
+    ProjectionResult, RenewClaimInput, SqliteStoreBackend, Store, StoreBackend, StoreError,
+    StoreReadPool, TransitionTaskInput,
 };
 use tempfile::TempDir;
-
-fn actor(name: &str) -> ActorId {
-    ActorId::new(name).unwrap()
-}
 
 fn ts(offset_secs: i64) -> Timestamp {
     Timestamp::parse_rfc3339_z("2026-12-21T08:00:00Z")
@@ -34,70 +32,40 @@ fn ts(offset_secs: i64) -> Timestamp {
 
 fn init_test_store() -> (TempDir, Store) {
     let tmp = TempDir::new().unwrap();
-    let store = Store::init(
+    let store = test_store(
         tmp.path(),
-        ProjectId::new("hub-backend-t001").unwrap(),
+        "hub-backend-t001",
         "Central Hub Backend T001",
         actor("human:lead"),
         ts(0),
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
     (tmp, store)
 }
 
 fn seed_approved_prd(backend: &Arc<dyn StoreBackend>) -> PrdId {
     let prd_id = PrdId::new("PRD-001").unwrap();
     let digest = sha256_hex(b"# PRD-001\n");
-    backend
-        .prd_store()
-        .create_prd(
-            prd_id.clone(),
-            "Backend Test PRD".to_owned(),
-            digest,
-            actor("human:lead"),
-            ts(1),
-        )
-        .unwrap();
-    backend
-        .prd_store()
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            actor("human:lead"),
-            ts(2),
-        )
-        .unwrap();
-    let authority = ApprovalAuthority::human_confirmed(actor("human:lead"));
-    backend
-        .prd_store()
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&authority),
-            actor("human:lead"),
-            ts(3),
-        )
-        .unwrap();
+    approved_prd(
+        backend.prd_store(),
+        &prd_id,
+        "Backend Test PRD",
+        digest,
+        actor("human:lead"),
+        [ts(1), ts(2), ts(3)],
+    );
     prd_id
 }
 
 fn make_task_input(prd_id: &PrdId, task_id: &str, conflict_files: Vec<String>) -> CreateTaskInput {
     CreateTaskInput {
-        task_id: TaskId::new(task_id).unwrap(),
-        prd_id: prd_id.clone(),
-        title: format!("Task {task_id}"),
-        acceptance_criteria: vec!["passes contract".to_owned()],
         conflict_files,
-        conflict_groups: Vec::new(),
-        depends_on: Vec::new(),
-        verification_contract: VerificationContract {
-            required_commands: vec!["cargo test".to_owned()],
-            ..VerificationContract::default()
-        },
+        verification_contract: check_commands(&["cargo test"]),
+        ..task_input(
+            &TaskId::new(task_id).unwrap(),
+            prd_id,
+            format!("Task {task_id}"),
+            "passes contract",
+        )
     }
 }
 
@@ -293,15 +261,13 @@ fn concurrent_cas_and_claim_tx_through_arc_backend_allow_exactly_one_winner() {
         let bar = Arc::clone(&claim_barrier);
         claim_handles.push(thread::spawn(move || {
             bar.wait();
-            b.apply_claim_tx(ClaimTx::Claim(ClaimTaskInput {
-                task_id: TaskId::new("T001").unwrap(),
-                claim_id: ClaimId::new(format!("CLM-00000000000{idx}")).unwrap(),
-                holder: actor(&format!("agent:worker-{idx}")),
-                now: ts(20 + idx as i64),
-                lease_ttl_secs: 600,
-                max_claim_age_secs: 2400,
-                identity: ClaimIdentity::default(),
-            }))
+            b.apply_claim_tx(ClaimTx::Claim(claim_input(
+                &TaskId::new("T001").unwrap(),
+                &ClaimId::new(format!("CLM-00000000000{idx}")).unwrap(),
+                &actor(&format!("agent:worker-{idx}")),
+                (600, 2400),
+                ts(20 + idx as i64),
+            )))
         }));
     }
 

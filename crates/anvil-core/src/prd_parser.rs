@@ -836,26 +836,14 @@ fn collect_non_empty_blocks(body: &str) -> Vec<(usize, String)> {
     let mut fence: Option<(char, usize)> = None;
 
     for (idx, line) in body.lines().enumerate() {
-        if let Some((ch, min_len)) = fence {
-            current_lines.push(line.trim_end());
-            if is_fence_close(line, ch, min_len) {
-                fence = None;
-            }
-            continue;
-        }
-        if line.trim().is_empty() {
+        if !in_fenced_block(line, &mut fence) && line.trim().is_empty() {
             if let Some(start) = current_start.take() {
                 blocks.push((start, current_lines.join("\n")));
                 current_lines.clear();
             }
             continue;
         }
-        if let Some((ch, len, _info)) = parse_fence_open(line) {
-            fence = Some((ch, len));
-        }
-        if current_start.is_none() {
-            current_start = Some(idx);
-        }
+        current_start.get_or_insert(idx);
         current_lines.push(line.trim_end());
     }
     if let Some(start) = current_start {
@@ -923,6 +911,20 @@ struct RootHeading {
     line: usize,
     text: String,
     title_span: Option<(usize, usize)>,
+}
+
+struct H2Section<'a> {
+    body: std::ops::Range<usize>,
+    children: &'a [RootHeading],
+}
+
+impl H2Section<'_> {
+    fn h3s(&self) -> Vec<&RootHeading> {
+        self.children
+            .iter()
+            .filter(|heading| heading.level == 3)
+            .collect()
+    }
 }
 
 /// Compute the pure title-invariant `material_sha256` of a PRD document.
@@ -1026,8 +1028,7 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
 
     // 2. Partition document into root-level H2 sections
     let mut notices = NoticeCollector::default();
-    let mut prerequisites: Vec<PrdId> = Vec::new();
-    let mut seen_prerequisites: BTreeSet<PrdId> = BTreeSet::new();
+    let mut prerequisites = Prerequisites::default();
     let first_h2_start = headings
         .iter()
         .find(|h| h.level == 2)
@@ -1047,13 +1048,8 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         if h1.end < first_h2_start {
             let start_line = byte_offset_to_line(&line_starts, h1.end);
             let after_h1 = strip_html_comments_preserving_lines(&markdown[h1.end..first_h2_start]);
-            let remaining_after_h1 = extract_header_prerequisites(
-                &after_h1,
-                start_line,
-                &mut prerequisites,
-                &mut seen_prerequisites,
-                &mut diags,
-            );
+            let remaining_after_h1 =
+                extract_header_prerequisites(&after_h1, start_line, &mut prerequisites, &mut diags);
             for (rel_idx, block) in collect_non_empty_blocks(&remaining_after_h1) {
                 let preview = notice_preview(&block);
                 notices.push(
@@ -1065,7 +1061,7 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         }
     }
 
-    let mut sections: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+    let mut sections = BTreeMap::new();
     let mut rich_headings = Vec::new();
     for (group, body_end) in h2_section_ranges(&headings, markdown.len()) {
         let h2 = &group[0];
@@ -1129,7 +1125,13 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
                 }
             }
         }
-        sections.insert(norm_name, (h2.line, body_start, body_end));
+        sections.insert(
+            norm_name,
+            H2Section {
+                body: body_start..body_end,
+                children: &group[1..],
+            },
+        );
     }
 
     // 3. Check required H2 sections
@@ -1148,74 +1150,50 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         }
     }
 
-    // 4. Parse Summary & optional Release / Prerequisites
-    let mut release: Option<ParsedRelease> = None;
-    let summary = if let Some(&(_line, start, end)) = sections.get("summary") {
-        let start_line = byte_offset_to_line(&line_starts, start);
-        let body = strip_html_comments_preserving_lines(&markdown[start..end]);
-        parse_summary_section(
-            &body,
-            start_line,
-            &mut release,
-            &mut prerequisites,
-            &mut seen_prerequisites,
-            &mut diags,
-        )
-    } else {
-        String::new()
+    let section_body = |key: &str| {
+        let section = sections.get(key)?;
+        let line = byte_offset_to_line(&line_starts, section.body.start);
+        Some((
+            strip_html_comments_preserving_lines(&markdown[section.body.clone()]),
+            line,
+        ))
     };
 
-    if let Some(&(_line, start, end)) = sections.get("release") {
-        let start_line = byte_offset_to_line(&line_starts, start);
-        let body = strip_html_comments_preserving_lines(&markdown[start..end]);
-        parse_release_section(&body, start_line, &mut release, &mut diags);
+    let mut release = None;
+    let summary = section_body("summary")
+        .map(|(body, line)| {
+            parse_summary_section(&body, line, &mut release, &mut prerequisites, &mut diags)
+        })
+        .unwrap_or_default();
+    if let Some((body, line)) = section_body("release") {
+        parse_release_section(&body, line, &mut release, &mut diags);
+    }
+    if let Some((body, line)) = section_body("prerequisites") {
+        parse_prerequisites_section(&body, line, &mut prerequisites, &mut diags, &mut notices);
     }
 
-    if let Some(&(_line, start, end)) = sections.get("prerequisites") {
-        let start_line = byte_offset_to_line(&line_starts, start);
-        let body = strip_html_comments_preserving_lines(&markdown[start..end]);
-        parse_prerequisites_section(
-            &body,
-            start_line,
-            &mut prerequisites,
-            &mut seen_prerequisites,
-            &mut diags,
-            &mut notices,
-        );
-    }
-
-    // 5. Parse bullet sections
-    let goals =
-        parse_optional_bullet_section(markdown, &sections, &line_starts, "goals", &mut notices);
-    let non_goals =
-        parse_optional_bullet_section(markdown, &sections, &line_starts, "non-goals", &mut notices);
-    let acceptance_criteria = parse_optional_bullet_section(
-        markdown,
-        &sections,
-        &line_starts,
-        "acceptance criteria",
-        &mut notices,
-    );
-    let risks =
-        parse_optional_bullet_section(markdown, &sections, &line_starts, "risks", &mut notices);
-    let open_questions = parse_optional_bullet_section(
-        markdown,
-        &sections,
-        &line_starts,
-        "open questions",
-        &mut notices,
-    );
-    let decisions =
-        parse_optional_bullet_section(markdown, &sections, &line_starts, "decisions", &mut notices);
-
-    // 6. Parse Requirements (strict RNNN, no suffixes, no duplicates)
-    let requirements = if let Some(&(_line, start, end)) = sections.get("requirements") {
-        let start_line = byte_offset_to_line(&line_starts, start);
-        let body = strip_html_comments_preserving_lines(&markdown[start..end]);
-        parse_requirements_section(&body, start_line, &mut diags, &mut notices)
-    } else {
-        Vec::new()
+    let mut bullets = |key: &str| {
+        // Packet controls preserve literal comment markers inside code.
+        if matches!(key, "decisions" | "non-goals") {
+            return sections
+                .get(key)
+                .map(|section| packet_controls(&markdown[section.body.clone()]))
+                .unwrap_or_default();
+        }
+        section_body(key)
+            .map(|(body, line)| parse_bullet_section(&body, line, key, &mut notices))
+            .unwrap_or_default()
     };
+    let goals = bullets("goals");
+    let non_goals = bullets("non-goals");
+    let acceptance_criteria = bullets("acceptance criteria");
+    let risks = bullets("risks");
+    let open_questions = bullets("open questions");
+    let decisions = bullets("decisions");
+
+    let requirements = section_body("requirements")
+        .map(|(body, line)| parse_requirements_section(&body, line, &mut diags, &mut notices))
+        .unwrap_or_default();
     let known_req_ids: BTreeSet<String> = requirements.iter().map(|r| r.id.clone()).collect();
 
     let (rich_context, _) = parse_rich_context(
@@ -1227,63 +1205,39 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         |_| None,
     );
 
-    // 7. Parse Typed A### Assumptions (single-line fields, bounds, unknown req refs)
-    let assumptions = if let Some(&(_line, start, end)) = sections.get("assumptions") {
-        let section_h3s: Vec<&RootHeading> = headings
-            .iter()
-            .filter(|h| h.level == 3 && h.start >= start && h.start < end)
-            .collect();
-        parse_assumptions_section(
-            markdown,
-            start,
-            end,
-            &section_h3s,
-            &line_starts,
-            &known_req_ids,
-            &mut diags,
-        )
-    } else {
-        Vec::new()
-    };
-
-    // 8. Parse Features (strict FNNN, known req refs)
-    let features = if let Some(&(_line, start, end)) = sections.get("features") {
-        let section_h3s: Vec<&RootHeading> = headings
-            .iter()
-            .filter(|h| h.level == 3 && h.start >= start && h.start < end)
-            .collect();
-        parse_features_section(
-            markdown,
-            start..end,
-            &section_h3s,
-            &line_starts,
-            &known_req_ids,
-            &mut diags,
-            &mut notices,
-        )
-    } else {
-        Vec::new()
-    };
+    let assumptions = sections
+        .get("assumptions")
+        .map(|section| {
+            parse_assumptions_section(markdown, section, &line_starts, &known_req_ids, &mut diags)
+        })
+        .unwrap_or_default();
+    let features = sections
+        .get("features")
+        .map(|section| {
+            parse_features_section(
+                markdown,
+                section,
+                &line_starts,
+                &known_req_ids,
+                &mut diags,
+                &mut notices,
+            )
+        })
+        .unwrap_or_default();
     let known_feature_ids: BTreeSet<String> = features.iter().map(|f| f.id.clone()).collect();
-
-    // 9. Parse Tasks (strict TaskId, known feature, claims, bounded YAML artifact assertions)
-    let tasks = if let Some(&(_line, start, end)) = sections.get("tasks") {
-        let section_h3s: Vec<&RootHeading> = headings
-            .iter()
-            .filter(|h| h.level == 3 && h.start >= start && h.start < end)
-            .collect();
-        parse_tasks_section(
-            markdown,
-            start..end,
-            &section_h3s,
-            &line_starts,
-            &known_feature_ids,
-            &mut diags,
-            &mut notices,
-        )
-    } else {
-        Vec::new()
-    };
+    let tasks = sections
+        .get("tasks")
+        .map(|section| {
+            parse_tasks_section(
+                markdown,
+                section,
+                &line_starts,
+                &known_feature_ids,
+                &mut diags,
+                &mut notices,
+            )
+        })
+        .unwrap_or_default();
 
     if !diags.is_empty() {
         return Err(diags.into_error());
@@ -1318,7 +1272,7 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         title,
         summary,
         release,
-        prerequisites,
+        prerequisites: prerequisites.ids,
         goals,
         non_goals,
         requirements,
@@ -2050,6 +2004,18 @@ fn is_fence_close(line: &str, fence_ch: char, min_len: usize) -> bool {
         .is_some_and(|after| after.bytes().all(|b| b == b' ' || b == b'\t'))
 }
 
+/// Opening and closing delimiters belong to the fenced block too.
+fn in_fenced_block(line: &str, fence: &mut Option<(char, usize)>) -> bool {
+    if let Some((ch, min_len)) = *fence {
+        if is_fence_close(line, ch, min_len) {
+            *fence = None;
+        }
+        return true;
+    }
+    *fence = parse_fence_open(line).map(|(ch, len, _info)| (ch, len));
+    fence.is_some()
+}
+
 fn hash_material_bytes(markdown: &str, title_start: usize, title_end: usize) -> String {
     let mut hasher = Sha256::new();
     hasher.update(DOMAIN_PRD_MATERIAL.as_bytes());
@@ -2074,47 +2040,30 @@ fn strip_html_comments_preserving_lines(input: &str) -> String {
     let mut in_comment = false;
 
     for raw_line in input.split_inclusive('\n') {
-        if !in_comment {
-            if let Some((ch, min_len)) = fence {
-                if is_fence_close(raw_line, ch, min_len) {
-                    fence = None;
-                }
-                out.push_str(raw_line);
-                continue;
-            }
-            if let Some((ch, len, _info)) = parse_fence_open(raw_line) {
-                fence = Some((ch, len));
-                out.push_str(raw_line);
-                continue;
-            }
+        if !in_comment && in_fenced_block(raw_line, &mut fence) {
+            out.push_str(raw_line);
+            continue;
         }
 
+        // Each slice contains at most one newline, always at the end.
         let mut rest = raw_line;
         while !rest.is_empty() {
             if in_comment {
-                if let Some(pos) = rest.find("-->") {
-                    for b in rest[..pos + 3].bytes() {
-                        if b == b'\n' {
-                            out.push('\n');
-                        }
+                let Some((_, after)) = rest.split_once("-->") else {
+                    if rest.ends_with('\n') {
+                        out.push('\n');
                     }
-                    rest = &rest[pos + 3..];
-                    in_comment = false;
-                } else {
-                    for b in rest.bytes() {
-                        if b == b'\n' {
-                            out.push('\n');
-                        }
-                    }
-                    rest = "";
-                }
-            } else if let Some(pos) = rest.find("<!--") {
-                out.push_str(&rest[..pos]);
-                rest = &rest[pos + 4..];
+                    break;
+                };
+                rest = after;
+                in_comment = false;
+            } else if let Some((before, after)) = rest.split_once("<!--") {
+                out.push_str(before);
+                rest = after;
                 in_comment = true;
             } else {
                 out.push_str(rest);
-                rest = "";
+                break;
             }
         }
     }
@@ -2132,42 +2081,44 @@ fn strip_depends_on_prds_field(trimmed: &str) -> Option<&str> {
         .or_else(|| strip_bold_field(trimmed, "Depends on PRD"))
 }
 
-fn parse_inline_prerequisites(
-    val: &str,
-    section: &str,
-    line_no: usize,
-    prerequisites: &mut Vec<PrdId>,
-    seen: &mut BTreeSet<PrdId>,
-    diags: &mut DiagCollector,
-) {
-    let trimmed = val.trim();
-    if trimmed.is_empty() || is_none_prerequisite_token(trimmed) {
-        return;
-    }
-    for raw_part in trimmed.split(',') {
-        let part = raw_part.trim();
-        if part.is_empty() {
-            diags.push(
-                section,
-                line_no,
-                PrdErrorCode::InvalidId,
-                format!("Empty prerequisite PRD ID entry in '{trimmed}'."),
-            );
-            continue;
-        }
-        match parse_prd_prerequisite_id(part) {
+#[derive(Default)]
+struct Prerequisites {
+    ids: Vec<PrdId>,
+    seen: BTreeSet<PrdId>,
+}
+
+impl Prerequisites {
+    fn add(&mut self, raw: &str, section: &str, line: usize, diags: &mut DiagCollector) {
+        match parse_prd_prerequisite_id(raw) {
             Ok(id) => {
-                if seen.insert(id.clone()) {
-                    prerequisites.push(id);
+                if self.seen.insert(id.clone()) {
+                    self.ids.push(id);
                 }
             }
-            Err(err) => {
+            Err(err) => diags.push(
+                section,
+                line,
+                PrdErrorCode::InvalidId,
+                format!("Invalid prerequisite PRD ID '{raw}': {err}"),
+            ),
+        }
+    }
+
+    fn parse_inline(&mut self, value: &str, section: &str, line: usize, diags: &mut DiagCollector) {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || is_none_prerequisite_token(trimmed) {
+            return;
+        }
+        for part in trimmed.split(',').map(str::trim) {
+            if part.is_empty() {
                 diags.push(
                     section,
-                    line_no,
+                    line,
                     PrdErrorCode::InvalidId,
-                    format!("Invalid prerequisite PRD ID '{part}': {err}"),
+                    format!("Empty prerequisite PRD ID entry in '{trimmed}'."),
                 );
+            } else {
+                self.add(part, section, line, diags);
             }
         }
     }
@@ -2176,35 +2127,19 @@ fn parse_inline_prerequisites(
 fn extract_header_prerequisites(
     body: &str,
     section_start_line: usize,
-    prerequisites: &mut Vec<PrdId>,
-    seen: &mut BTreeSet<PrdId>,
+    prerequisites: &mut Prerequisites,
     diags: &mut DiagCollector,
 ) -> String {
     let mut kept = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     for (idx, line) in body.lines().enumerate() {
-        if let Some((ch, min_len)) = fence {
-            if is_fence_close(line, ch, min_len) {
-                fence = None;
-            }
-            kept.push(line);
-            continue;
-        }
-        if let Some((ch, len, _info)) = parse_fence_open(line) {
-            fence = Some((ch, len));
+        if in_fenced_block(line, &mut fence) {
             kept.push(line);
             continue;
         }
         let trimmed = line.trim();
         if let Some(val) = strip_depends_on_prds_field(trimmed) {
-            parse_inline_prerequisites(
-                val,
-                "preamble",
-                section_start_line + idx,
-                prerequisites,
-                seen,
-                diags,
-            );
+            prerequisites.parse_inline(val, "preamble", section_start_line + idx, diags);
             kept.push("");
             continue;
         }
@@ -2216,8 +2151,7 @@ fn extract_header_prerequisites(
 fn parse_prerequisites_section(
     body: &str,
     section_start_line: usize,
-    prerequisites: &mut Vec<PrdId>,
-    seen: &mut BTreeSet<PrdId>,
+    prerequisites: &mut Prerequisites,
     diags: &mut DiagCollector,
     notices: &mut NoticeCollector,
 ) {
@@ -2234,23 +2168,8 @@ fn parse_prerequisites_section(
         return;
     }
     for bullet in bullets {
-        let raw = bullet.text.trim();
         let line_no = section_start_line + bullet.start_idx;
-        match parse_prd_prerequisite_id(raw) {
-            Ok(id) => {
-                if seen.insert(id.clone()) {
-                    prerequisites.push(id);
-                }
-            }
-            Err(err) => {
-                diags.push(
-                    "prerequisites",
-                    line_no,
-                    PrdErrorCode::InvalidId,
-                    format!("Invalid prerequisite PRD ID '{raw}': {err}"),
-                );
-            }
-        }
+        prerequisites.add(bullet.text.trim(), "prerequisites", line_no, diags);
     }
 }
 
@@ -2258,22 +2177,13 @@ fn parse_summary_section(
     body: &str,
     section_start_line: usize,
     release: &mut Option<ParsedRelease>,
-    prerequisites: &mut Vec<PrdId>,
-    seen_prerequisites: &mut BTreeSet<PrdId>,
+    prerequisites: &mut Prerequisites,
     diags: &mut DiagCollector,
 ) -> String {
     let mut kept = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     for (idx, line) in body.lines().enumerate() {
-        if let Some((ch, min_len)) = fence {
-            if is_fence_close(line, ch, min_len) {
-                fence = None;
-            }
-            kept.push(line);
-            continue;
-        }
-        if let Some((ch, len, _info)) = parse_fence_open(line) {
-            fence = Some((ch, len));
+        if in_fenced_block(line, &mut fence) {
             kept.push(line);
             continue;
         }
@@ -2291,14 +2201,7 @@ fn parse_summary_section(
             continue;
         }
         if let Some(val) = strip_depends_on_prds_field(trimmed) {
-            parse_inline_prerequisites(
-                val,
-                "summary",
-                section_start_line + idx,
-                prerequisites,
-                seen_prerequisites,
-                diags,
-            );
+            prerequisites.parse_inline(val, "summary", section_start_line + idx, diags);
             continue;
         }
         kept.push(line);
@@ -2340,10 +2243,8 @@ fn parse_release_section(
     release: &mut Option<ParsedRelease>,
     diags: &mut DiagCollector,
 ) {
-    let mut version: Option<String> = None;
-    let mut tag: Option<String> = None;
-    let mut saw_version = false;
-    let mut saw_tag = false;
+    let mut version = None;
+    let mut tag = None;
     let mut saw_any = false;
     for (idx, line) in body.lines().enumerate() {
         let trimmed = line.trim();
@@ -2352,48 +2253,10 @@ fn parse_release_section(
         }
         saw_any = true;
         let line_no = section_start_line + idx;
-        if let Some(v) = strip_bold_field(trimmed, "Version") {
-            if saw_version {
-                diags.push(
-                    "release",
-                    line_no,
-                    PrdErrorCode::MalformedField,
-                    "Duplicate **Version:** field in ## Release section.",
-                );
-            } else {
-                saw_version = true;
-                if v.is_empty() {
-                    diags.push(
-                        "release",
-                        line_no,
-                        PrdErrorCode::MalformedField,
-                        "**Version:** in ## Release section cannot be empty.",
-                    );
-                } else {
-                    version = Some(v.to_owned());
-                }
-            }
-        } else if let Some(t) = strip_bold_field(trimmed, "Tag") {
-            if saw_tag {
-                diags.push(
-                    "release",
-                    line_no,
-                    PrdErrorCode::MalformedField,
-                    "Duplicate **Tag:** field in ## Release section.",
-                );
-            } else {
-                saw_tag = true;
-                if t.is_empty() {
-                    diags.push(
-                        "release",
-                        line_no,
-                        PrdErrorCode::MalformedField,
-                        "**Tag:** in ## Release section cannot be empty.",
-                    );
-                } else {
-                    tag = Some(t.to_owned());
-                }
-            }
+        let (field, value, slot) = if let Some(value) = strip_bold_field(trimmed, "Version") {
+            ("Version", value, &mut version)
+        } else if let Some(value) = strip_bold_field(trimmed, "Tag") {
+            ("Tag", value, &mut tag)
         } else {
             diags.push(
                 "release",
@@ -2401,9 +2264,28 @@ fn parse_release_section(
                 PrdErrorCode::MalformedField,
                 "Unexpected line in ## Release section; expected **Version:** or **Tag:**.",
             );
+            continue;
+        };
+        if slot.is_some() {
+            diags.push(
+                "release",
+                line_no,
+                PrdErrorCode::MalformedField,
+                format!("Duplicate **{field}:** field in ## Release section."),
+            );
+            continue;
+        }
+        *slot = Some(value);
+        if value.is_empty() {
+            diags.push(
+                "release",
+                line_no,
+                PrdErrorCode::MalformedField,
+                format!("**{field}:** in ## Release section cannot be empty."),
+            );
         }
     }
-    if let Some(ver) = version {
+    if let Some(ver) = version.filter(|value| !value.is_empty()) {
         if release.is_some() {
             diags.push(
                 "release",
@@ -2412,9 +2294,12 @@ fn parse_release_section(
                 "Duplicate release metadata: defined in both ## Summary (**Release:**) and ## Release.",
             );
         } else {
-            *release = Some(ParsedRelease { version: ver, tag });
+            *release = Some(ParsedRelease {
+                version: ver.to_owned(),
+                tag: tag.filter(|value| !value.is_empty()).map(str::to_owned),
+            });
         }
-    } else if saw_tag || (saw_any && !saw_version) {
+    } else if tag.is_some() || (saw_any && version.is_none()) {
         diags.push(
             "release",
             section_start_line,
@@ -2424,22 +2309,13 @@ fn parse_release_section(
     }
 }
 
-fn parse_optional_bullet_section(
-    markdown: &str,
-    sections: &BTreeMap<String, (usize, usize, usize)>,
-    line_starts: &[usize],
+fn parse_bullet_section(
+    body: &str,
+    start_line: usize,
     key: &str,
     notices: &mut NoticeCollector,
 ) -> Vec<String> {
-    let Some(&(_line, start, end)) = sections.get(key) else {
-        return Vec::new();
-    };
-    if matches!(key, "decisions" | "non-goals") {
-        return packet_controls(&markdown[start..end]);
-    }
-    let start_line = byte_offset_to_line(line_starts, start);
-    let body = strip_html_comments_preserving_lines(&markdown[start..end]);
-    let ExtractedBullets { bullets, unclaimed } = extract_bullets_with_unclaimed(&body);
+    let ExtractedBullets { bullets, unclaimed } = extract_bullets_with_unclaimed(body);
     for (rel_idx, block) in unclaimed {
         let preview = notice_preview(&block);
         notices.push(
@@ -2776,14 +2652,7 @@ fn parse_requirements_section(
         let mut fence: Option<(char, usize)> = None;
         for (offset, line) in block.lines().enumerate() {
             let trimmed = line.trim();
-            if let Some((ch, min_len)) = fence {
-                if is_fence_close(line, ch, min_len) {
-                    fence = None;
-                }
-                continue;
-            }
-            if let Some((ch, len, _info)) = parse_fence_open(line) {
-                fence = Some((ch, len));
+            if in_fenced_block(line, &mut fence) {
                 continue;
             }
             if let Some((prefix, _rest)) = trimmed.split_once(':') {
@@ -2823,7 +2692,7 @@ fn parse_requirements_section(
             // Treat explicit ID-like prefixes (R + digits/punctuation, e.g. R001, RX2, R003a, r001, R-001, Req 2)
             // as requirement IDs while allowing prose prefixes like `Retry: ...` or `Runtime: ...`.
             if is_attempted_req_id(trimmed_prefix) {
-                if !is_strict_req_id(trimmed_prefix) {
+                if !is_numbered_id(trimmed_prefix, 'R', 1..=9) {
                     diags.push(
                         "requirements",
                         line_no,
@@ -2975,39 +2844,22 @@ fn attempted_section_label<'a>(
     is_attempted_id_token(trimmed, single_letter, words).then_some(trimmed)
 }
 
-fn is_strict_req_id(s: &str) -> bool {
-    let Some(digits) = s.strip_prefix('R') else {
-        return false;
-    };
-    (1..=9).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_strict_assumption_id(s: &str) -> bool {
-    if s.len() > 32 {
-        return false;
-    }
-    let Some(digits) = s.strip_prefix('A') else {
-        return false;
-    };
-    (3..=31).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_strict_feature_id(s: &str) -> bool {
-    let Some(digits) = s.strip_prefix('F') else {
-        return false;
-    };
-    (3..=9).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+fn is_numbered_id(raw: &str, prefix: char, digits: std::ops::RangeInclusive<usize>) -> bool {
+    raw.strip_prefix(prefix).is_some_and(|number| {
+        digits.contains(&number.len()) && number.bytes().all(|byte| byte.is_ascii_digit())
+    })
 }
 
 fn parse_assumptions_section(
     markdown: &str,
-    section_start: usize,
-    section_end: usize,
-    h3s: &[&RootHeading],
+    section: &H2Section<'_>,
     line_starts: &[usize],
     known_req_ids: &BTreeSet<String>,
     diags: &mut DiagCollector,
 ) -> Vec<ParsedAssumption> {
+    let section_start = section.body.start;
+    let section_end = section.body.end;
+    let h3s = section.h3s();
     let preamble_end = h3s.first().map_or(section_end, |h| h.start);
     let preamble = strip_html_comments_preserving_lines(&markdown[section_start..preamble_end]);
     if !preamble.trim().is_empty() {
@@ -3048,7 +2900,7 @@ fn parse_assumptions_section(
         let id = raw_id.trim();
         let statement = raw_stmt.trim();
 
-        if !is_strict_assumption_id(id) {
+        if !is_numbered_id(id, 'A', 3..=31) {
             diags.push(
                 "assumptions",
                 h3.line,
@@ -3194,14 +3046,7 @@ fn inspect_h3_section_preamble(
         let mut fence: Option<(char, usize)> = None;
         for (offset, line) in block.lines().enumerate() {
             let trimmed = line.trim();
-            if let Some((ch, min_len)) = fence {
-                if is_fence_close(line, ch, min_len) {
-                    fence = None;
-                }
-                continue;
-            }
-            if let Some((ch, len, _info)) = parse_fence_open(line) {
-                fence = Some((ch, len));
+            if in_fenced_block(line, &mut fence) {
                 continue;
             }
             if strip_bullet_prefix(trimmed).is_some() {
@@ -3257,15 +3102,15 @@ fn append_criterion_line(criteria: &mut [String], blanks: &mut usize, line: &str
 
 fn parse_features_section(
     markdown: &str,
-    section_range: std::ops::Range<usize>,
-    h3s: &[&RootHeading],
+    section: &H2Section<'_>,
     line_starts: &[usize],
     known_req_ids: &BTreeSet<String>,
     diags: &mut DiagCollector,
     notices: &mut NoticeCollector,
 ) -> Vec<ParsedFeature> {
-    let section_start = section_range.start;
-    let section_end = section_range.end;
+    let section_start = section.body.start;
+    let section_end = section.body.end;
+    let h3s = section.h3s();
     let preamble_end = h3s.first().map_or(section_end, |h| h.start);
     inspect_h3_section_preamble(
         &H3PreambleSpec {
@@ -3302,7 +3147,7 @@ fn parse_features_section(
         let id = raw_id.trim();
         let title = raw_title.trim();
 
-        if !is_strict_feature_id(id) {
+        if !is_numbered_id(id, 'F', 3..=9) {
             diags.push(
                 "features",
                 h3.line,
@@ -3338,15 +3183,7 @@ fn parse_features_section(
         let mut fence: Option<(char, usize)> = None;
 
         for (rel_idx, line) in body.lines().enumerate() {
-            if let Some((ch, min_len)) = fence {
-                if is_fence_close(line, ch, min_len) {
-                    fence = None;
-                }
-                desc_lines.push(line);
-                continue;
-            }
-            if let Some((ch, len, _info)) = parse_fence_open(line) {
-                fence = Some((ch, len));
+            if in_fenced_block(line, &mut fence) {
                 desc_lines.push(line);
                 continue;
             }
@@ -3383,15 +3220,15 @@ fn parse_features_section(
 
 fn parse_tasks_section(
     markdown: &str,
-    section_range: std::ops::Range<usize>,
-    h3s: &[&RootHeading],
+    section: &H2Section<'_>,
     line_starts: &[usize],
     known_feature_ids: &BTreeSet<String>,
     diags: &mut DiagCollector,
     notices: &mut NoticeCollector,
 ) -> Vec<ParsedTask> {
-    let section_start = section_range.start;
-    let section_end = section_range.end;
+    let section_start = section.body.start;
+    let section_end = section.body.end;
+    let h3s = section.h3s();
     let preamble_end = h3s.first().map_or(section_end, |h| h.start);
     inspect_h3_section_preamble(
         &H3PreambleSpec {
@@ -3494,6 +3331,7 @@ fn parse_tasks_section(
             let trimmed = line.trim();
             let indent = leading_indent(line);
             let line_no = block_start_line + i;
+            i += 1;
 
             if let Some((ch, min_len)) = list_fence {
                 if let Some(last) = acceptance_criteria.last_mut() {
@@ -3504,18 +3342,9 @@ fn parse_tasks_section(
                     list_fence = None;
                 }
                 list_blank_lines = 0;
-                i += 1;
                 continue;
             }
 
-            if let Some((ch, min_len)) = desc_fence {
-                if is_fence_close(line, ch, min_len) {
-                    desc_fence = None;
-                }
-                desc_lines.push(line);
-                i += 1;
-                continue;
-            }
             if list_mode == ListMode::AcceptanceCriteria
                 && !acceptance_criteria.is_empty()
                 && (list_blank_lines == 0 || indent >= list_base_indent + 2)
@@ -3527,96 +3356,76 @@ fn parse_tasks_section(
                     line.trim_end(),
                 );
                 list_fence = Some((ch, len));
-                i += 1;
                 continue;
             }
-            if let Some((ch, len, _info)) = parse_fence_open(line) {
+            if in_fenced_block(line, &mut desc_fence) {
                 list_mode = ListMode::None;
                 list_blank_lines = 0;
-                desc_fence = Some((ch, len));
                 desc_lines.push(line);
-                i += 1;
                 continue;
             }
 
-            if let Some(val) = strip_bold_field(trimmed, "Feature") {
-                list_mode = ListMode::None;
-                if saw_feature {
+            let mut first_field = |name: &str, seen: &mut bool| {
+                if *seen {
                     diags.push(
                         "tasks",
                         line_no,
                         PrdErrorCode::MalformedField,
-                        format!("Task '{task_id}' defines duplicate **Feature:** field."),
+                        format!("Task '{task_id}' defines duplicate **{name}:** field."),
                     );
-                } else {
-                    saw_feature = true;
-                    let fid = val.trim();
-                    if !known_feature_ids.contains(fid) {
+                    return false;
+                }
+                *seen = true;
+                true
+            };
+            if let Some(value) = strip_bold_field(trimmed, "Feature") {
+                list_mode = ListMode::None;
+                if first_field("Feature", &mut saw_feature) {
+                    if known_feature_ids.contains(value) {
+                        feature_id = Some(value.to_owned());
+                    } else {
                         diags.push(
                             "tasks",
                             line_no,
                             PrdErrorCode::UnknownReference,
-                            format!("Task '{task_id}' references unknown feature '{fid}'."),
+                            format!("Task '{task_id}' references unknown feature '{value}'."),
                         );
-                    } else {
-                        feature_id = Some(fid.to_owned());
                     }
                 }
-                i += 1;
                 continue;
             }
-            if let Some(val) = strip_bold_field(trimmed, "Priority") {
+            if let Some(value) = strip_bold_field(trimmed, "Priority") {
                 list_mode = ListMode::None;
-                if saw_priority {
-                    diags.push(
-                        "tasks",
-                        line_no,
-                        PrdErrorCode::MalformedField,
-                        format!("Task '{task_id}' defines duplicate **Priority:** field."),
-                    );
-                } else {
-                    saw_priority = true;
-                    match val.trim().to_ascii_lowercase().as_str() {
-                        "low" => priority = TaskPriority::Low,
-                        "medium" => priority = TaskPriority::Medium,
-                        "high" => priority = TaskPriority::High,
-                        "critical" => priority = TaskPriority::Critical,
-                        other => diags.push(
+                if first_field("Priority", &mut saw_priority) {
+                    let value = value.to_ascii_lowercase();
+                    match TaskPriority::parse_str(&value) {
+                        Some(parsed) => priority = parsed,
+                        None => diags.push(
                             "tasks",
                             line_no,
                             PrdErrorCode::MalformedField,
-                            format!("Task '{task_id}' has unknown priority '{other}'."),
+                            format!("Task '{task_id}' has unknown priority '{value}'."),
                         ),
                     }
                 }
-                i += 1;
                 continue;
             }
-            if let Some(val) = strip_bold_field(trimmed, "Type") {
+            if let Some(value) = strip_bold_field(trimmed, "Type") {
                 list_mode = ListMode::None;
-                if saw_type {
-                    diags.push(
-                        "tasks",
-                        line_no,
-                        PrdErrorCode::MalformedField,
-                        format!("Task '{task_id}' defines duplicate **Type:** field."),
-                    );
-                } else {
-                    saw_type = true;
-                    match val.trim().to_ascii_lowercase().as_str() {
-                        "feature" => task_type = TaskType::Feature,
-                        "bugfix" => task_type = TaskType::Bugfix,
-                        "refactor" => task_type = TaskType::Refactor,
-                        "modify" => task_type = TaskType::Modify,
-                        other => diags.push(
+                if first_field("Type", &mut saw_type) {
+                    match TaskType::parse(value) {
+                        Some(parsed) => task_type = parsed,
+                        None => diags.push(
                             "tasks",
                             line_no,
                             PrdErrorCode::MalformedField,
-                            format!("Task '{task_id}' has unknown task type '{other}'."),
+                            format!(
+                                "Task '{task_id}' has unknown task type '{}'.",
+                                value.to_ascii_lowercase()
+                            ),
                         ),
                     }
                 }
-                i += 1;
                 continue;
             }
             if let Some(val) = strip_bold_field(trimmed, "Likely files") {
@@ -3636,7 +3445,6 @@ fn parse_tasks_section(
                         ),
                     }
                 }
-                i += 1;
                 continue;
             }
             if let Some(val) = strip_bold_field(trimmed, "Dependencies") {
@@ -3656,7 +3464,6 @@ fn parse_tasks_section(
                         ),
                     }
                 }
-                i += 1;
                 continue;
             }
             if let Some(val) = strip_bold_field(trimmed, "Claims") {
@@ -3669,21 +3476,18 @@ fn parse_tasks_section(
                     &mut claims,
                     diags,
                 );
-                i += 1;
                 continue;
             }
             if strip_bold_field(trimmed, "Acceptance criteria").is_some() {
                 list_mode = ListMode::AcceptanceCriteria;
                 list_base_indent = 0;
                 list_blank_lines = 0;
-                i += 1;
                 continue;
             }
             if strip_bold_field(trimmed, "Verification").is_some() {
                 list_mode = ListMode::Verification;
                 list_base_indent = 0;
                 list_blank_lines = 0;
-                i += 1;
                 continue;
             }
             if strip_bold_field(trimmed, "Artifact assertions").is_some() {
@@ -3691,13 +3495,13 @@ fn parse_tasks_section(
                 list_blank_lines = 0;
                 let consumed = parse_artifact_assertions_block(
                     &lines,
-                    i + 1,
+                    i,
                     &task_id,
                     line_no,
                     &mut artifact_assertions,
                     diags,
                 );
-                i += 1 + consumed;
+                i += consumed;
                 continue;
             }
 
@@ -3709,7 +3513,6 @@ fn parse_tasks_section(
                 } else {
                     list_blank_lines += 1;
                 }
-                i += 1;
                 continue;
             }
 
@@ -3738,7 +3541,6 @@ fn parse_tasks_section(
                     }
                     ListMode::None => desc_lines.push(line),
                 }
-                i += 1;
                 continue;
             }
 
@@ -3750,7 +3552,6 @@ fn parse_tasks_section(
                         &mut list_blank_lines,
                         line.trim_end(),
                     );
-                    i += 1;
                     continue;
                 }
                 if list_blank_lines == 0 {
@@ -3758,7 +3559,6 @@ fn parse_tasks_section(
                         last.push(' ');
                         last.push_str(trimmed);
                     }
-                    i += 1;
                     continue;
                 }
                 if is_indented {
@@ -3767,7 +3567,6 @@ fn parse_tasks_section(
                         last.push_str(trimmed);
                     }
                     list_blank_lines = 0;
-                    i += 1;
                     continue;
                 }
             } else if list_mode == ListMode::Verification
@@ -3778,14 +3577,12 @@ fn parse_tasks_section(
                     last.push(' ');
                     last.push_str(trimmed);
                 }
-                i += 1;
                 continue;
             }
 
             list_mode = ListMode::None;
             list_blank_lines = 0;
             desc_lines.push(line);
-            i += 1;
         }
 
         let criteria_len = acceptance_criteria.len();
@@ -3924,7 +3721,7 @@ fn parse_req_ref_list(
         if token.is_empty() {
             continue;
         }
-        if !is_strict_req_id(token) {
+        if !is_numbered_id(token, 'R', 1..=9) {
             diags.push(
                 section,
                 line_no,
@@ -4049,16 +3846,8 @@ fn parse_artifact_assertions_block(
     while j < lines.len() && lines[j].trim().is_empty() {
         j += 1;
     }
-    if j >= lines.len() {
-        diags.push(
-            "tasks",
-            field_line,
-            PrdErrorCode::MalformedYamlBlock,
-            format!("Task '{task_id}': **Artifact assertions:** must be followed by a fenced ```yaml block."),
-        );
-        return j - start;
-    }
-    let Some((fence_ch, fence_len, info)) = parse_fence_open(lines[j]) else {
+    let Some((fence_ch, fence_len, info)) = lines.get(j).and_then(|line| parse_fence_open(line))
+    else {
         diags.push(
             "tasks",
             field_line,
@@ -4693,21 +4482,14 @@ fn normalize_likely_file_path(raw: &str) -> Result<String, crate::error::CoreErr
 
 fn strip_bold_field<'a>(line: &'a str, label: &str) -> Option<&'a str> {
     let rest = line.strip_prefix("**")?;
-    let label_len = label.len();
-    if rest.len() <= label_len || !rest.is_char_boundary(label_len) {
+    let (candidate, after_label) = rest.split_at_checked(label.len())?;
+    if !candidate.eq_ignore_ascii_case(label) {
         return None;
     }
-    if !rest[..label_len].eq_ignore_ascii_case(label) {
-        return None;
-    }
-    let after_label = &rest[label_len..];
-    if let Some(val) = after_label.strip_prefix(":**") {
-        Some(val.trim())
-    } else if let Some(val) = after_label.strip_prefix("**:") {
-        Some(val.trim())
-    } else {
-        None
-    }
+    after_label
+        .strip_prefix(":**")
+        .or_else(|| after_label.strip_prefix("**:"))
+        .map(str::trim)
 }
 
 fn unwrap_backticks(s: &str) -> &str {
@@ -5307,28 +5089,13 @@ fn extract_open_questions_anchored(
 ) -> Vec<AnchoredOpenQuestion> {
     let line_starts = compute_line_starts(markdown);
     let headings = extract_root_atx_headings(markdown, &line_starts);
-    let h2_indices: Vec<usize> = headings
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, h)| (h.level == 2).then_some(idx))
-        .collect();
-
-    let mut oq_span: Option<(usize, usize)> = None;
-    for (pos, &heading_idx) in h2_indices.iter().enumerate() {
-        let h2 = &headings[heading_idx];
-        if normalize_section_name(&h2.text) == "open questions" {
-            let body_start = h2.end;
-            let body_end = h2_indices
-                .get(pos + 1)
-                .map_or(markdown.len(), |&next_idx| headings[next_idx].start);
-            oq_span = Some((body_start, body_end));
-            break;
-        }
-    }
-
-    let Some((body_start, body_end)) = oq_span else {
+    let Some((group, body_end)) = h2_section_ranges(&headings, markdown.len())
+        .into_iter()
+        .find(|(group, _)| normalize_section_name(&group[0].text) == "open questions")
+    else {
         return Vec::new();
     };
+    let body_start = group[0].end;
     let start_line = byte_offset_to_line(&line_starts, body_start);
     let body = strip_html_comments_preserving_lines(&markdown[body_start..body_end]);
     let raw_bullets: Vec<ExtractedBullet> = extract_bullets_with_spans(&body)

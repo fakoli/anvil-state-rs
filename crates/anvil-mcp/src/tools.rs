@@ -448,7 +448,7 @@ pub(crate) fn finish_result(command: &str, outcome: Result<Value, ToolError>) ->
 }
 
 // ---------------------------------------------------------------------------
-// Shared parameter enums & workspace scope structs (1:1 CLI flag parity)
+// Shared parameter enums (1:1 CLI flag parity)
 // ---------------------------------------------------------------------------
 
 /// Worktree isolation kind override matching `--worktree-kind` (`OQ001`).
@@ -517,16 +517,6 @@ impl From<DecisionParam> for AcceptanceDecision {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct ScopeArgs<'a> {
-    cwd: Option<&'a str>,
-    state_dir: Option<&'a str>,
-    prd: Option<&'a str>,
-    actor: Option<&'a str>,
-    session_tag: Option<&'a str>,
-    full: bool,
-}
-
 // ---------------------------------------------------------------------------
 // Typed MCP tool parameter structs (1:1 CLI flag parity, deny_unknown_fields)
 // ---------------------------------------------------------------------------
@@ -556,7 +546,7 @@ pub struct ListTasksParams {
     /// Filter by task lifecycle status (CLI: `--status`).
     #[serde(default)]
     pub status: Option<String>,
-    /// Exclude terminal tasks `done` and `closed` (CLI: `--open`).
+    /// Exclude terminal tasks `done`, `closed`, and `withdrawn` (CLI: `--open`).
     #[serde(default)]
     pub open: bool,
     /// Maximum tasks returned in compact mode (CLI: `--limit`).
@@ -574,6 +564,61 @@ pub struct ListTasksParams {
     /// Opt into verbose/unbounded JSON output (CLI: `--full`).
     #[serde(default)]
     pub full: bool,
+}
+
+impl ListTasksParams {
+    pub(crate) fn status_filter(&self) -> Result<Option<TaskStatus>, ToolError> {
+        let Some(raw) = &self.status else {
+            return Ok(None);
+        };
+        let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
+        serde_json::from_value(Value::String(normalized))
+            .map(Some)
+            .map_err(|_invalid_status| {
+                ToolError::InvalidInput(format!("unknown task status '{raw}'"))
+            })
+    }
+
+    // Apply the same terminal-state policy in local and Hub mode. Count
+    // matching tasks before truncation so callers can report the full total.
+    pub(crate) fn filter_open_and_limit<T>(
+        &self,
+        tasks: &mut Vec<T>,
+        status: impl Fn(&T) -> TaskStatus,
+    ) -> usize {
+        if self.open {
+            tasks.retain(|task| !status(task).is_terminal());
+        }
+        let total = tasks.len();
+        if let Some(limit) = self
+            .limit
+            .or((!self.full).then_some(DEFAULT_COMPACT_TASK_LIMIT))
+        {
+            tasks.truncate(limit);
+        }
+        total
+    }
+}
+
+#[test]
+fn task_list_filters_terminal_states_before_counting_and_limiting() {
+    let params = ListTasksParams {
+        open: true,
+        limit: Some(1),
+        ..Default::default()
+    };
+    let mut tasks = vec![
+        TaskStatus::Withdrawn,
+        TaskStatus::Ready,
+        TaskStatus::Closed,
+        TaskStatus::Claimed,
+        TaskStatus::Done,
+    ];
+    assert_eq!(
+        params.filter_open_and_limit(&mut tasks, |status| *status),
+        2
+    );
+    assert_eq!(tasks, [TaskStatus::Ready]);
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -926,16 +971,15 @@ pub struct ApplyReviewDecisionParams {
 
 fn resolve_workspace(
     server: &AnvilMcpServer,
-    scope: &ScopeArgs<'_>,
+    cwd: Option<&str>,
+    state_dir: Option<&str>,
 ) -> Result<ResolvedWorkspace, ToolError> {
     let env = server.env_lookup();
-    let cwd = scope
-        .cwd
+    let cwd = cwd
         .filter(|s| !s.is_empty())
         .map(Path::new)
         .or(server.config().project_root.as_deref());
-    let state = scope
-        .state_dir
+    let state = state_dir
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
@@ -1006,74 +1050,45 @@ fn sanitize_actor_component(raw: &str) -> String {
     }
 }
 
+// Local and Hub calls honor the same explicit identities. Their host/user
+// fallbacks differ, in particular local actors include the session suffix.
+pub(crate) fn configured_actor(
+    server: &AnvilMcpServer,
+    explicit: Option<&str>,
+) -> Result<Option<ActorId>, ToolError> {
+    let env = server.env_lookup();
+    Ok([
+        explicit,
+        server.config().actor.as_deref(),
+        env.get("ANVIL_ACTOR").as_deref(),
+        env.get("ANVIL_GATE_ACTOR").as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|actor| !actor.is_empty())
+    .map(ActorId::new)
+    .transpose()?)
+}
+
 fn resolve_actor(
     server: &AnvilMcpServer,
     explicit: Option<&str>,
     fallback: &str,
 ) -> Result<ActorId, ToolError> {
-    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(ActorId::new(raw)?);
-    }
-    if let Some(raw) = server
-        .config()
-        .actor
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Ok(ActorId::new(raw)?);
+    if let Some(actor) = configured_actor(server, explicit)? {
+        return Ok(actor);
     }
     let env = server.env_lookup();
-    for env_key in ["ANVIL_ACTOR", "ANVIL_GATE_ACTOR"] {
-        if let Some(val) = env.get(env_key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Ok(ActorId::new(trimmed)?);
-            }
-        }
+    let user = env.get("USER").filter(|s| !s.trim().is_empty());
+    let mut actor = sanitize_actor_component(user.as_deref().unwrap_or(fallback));
+    if let Some(session) = detect_session_id_from_env(env) {
+        actor.push('-');
+        actor.push_str(&sanitize_actor_component(
+            session.get(..12).unwrap_or(&session),
+        ));
     }
-    let base_raw = env
-        .get("USER")
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| fallback.to_owned());
-    let base = sanitize_actor_component(&base_raw);
-    let derived = match detect_session_id_from_env(env) {
-        Some(sess) => {
-            let short = sanitize_actor_component(sess.get(..12).unwrap_or(&sess));
-            if short.is_empty() {
-                base
-            } else {
-                format!("{base}-{short}")
-            }
-        }
-        None => base,
-    };
-    let final_actor = if derived.is_empty() {
-        "agent".to_owned()
-    } else {
-        derived
-    };
-    Ok(ActorId::new(final_actor)?)
-}
-
-fn read_small_text(path: &Path, max_bytes: usize) -> Option<String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = opts.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut buf = Vec::new();
-    let limit = u64::try_from(max_bytes)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    file.take(limit).read_to_end(&mut buf).ok()?;
-    if buf.len() > max_bytes {
-        return None;
-    }
-    String::from_utf8(buf).ok()
+    Ok(ActorId::new(actor)?)
 }
 
 fn has_anvil_managed_marker(git_dir: &Path) -> bool {
@@ -1141,18 +1156,20 @@ pub fn detect_worktree_kind(working_dir: &Path) -> WorktreeKind {
             }
             if meta.is_file() && !meta.file_type().is_symlink() {
                 let resolved_gd: Option<PathBuf> =
-                    read_small_text(&dot_git, MAX_GITDIR_POINTER_BYTES).and_then(|gitdir| {
-                        let raw_gd = gitdir.trim().strip_prefix("gitdir:")?.trim();
-                        if raw_gd.is_empty() {
-                            return None;
-                        }
-                        let gd_path = PathBuf::from(raw_gd);
-                        Some(if gd_path.is_absolute() {
-                            gd_path
-                        } else {
-                            dir.join(gd_path)
-                        })
-                    });
+                    read_bounded_utf8(&dot_git, MAX_GITDIR_POINTER_BYTES, "")
+                        .ok()
+                        .and_then(|gitdir| {
+                            let raw_gd = gitdir.trim().strip_prefix("gitdir:")?.trim();
+                            if raw_gd.is_empty() {
+                                return None;
+                            }
+                            let gd_path = PathBuf::from(raw_gd);
+                            Some(if gd_path.is_absolute() {
+                                gd_path
+                            } else {
+                                dir.join(gd_path)
+                            })
+                        });
 
                 // 1. Explicit non-symlink `<git_dir>/anvil-managed` marker.
                 if resolved_gd.as_deref().is_some_and(has_anvil_managed_marker) {
@@ -1266,7 +1283,7 @@ fn build_claim_identity(
     Ok(identity.validate_and_normalize()?)
 }
 
-fn read_bounded_utf8_with_limit(path: &Path, max_bytes: usize) -> Result<String, ToolError> {
+fn read_bounded_utf8(path: &Path, max_bytes: usize, prefix: &str) -> Result<String, ToolError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -1275,27 +1292,27 @@ fn read_bounded_utf8_with_limit(path: &Path, max_bytes: usize) -> Result<String,
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(ToolError::InvalidInput(format!(
-            "path is not a regular file: {}",
+            "{prefix}path is not a regular file: {}",
             path.display()
         )));
     }
+    let too_large = || {
+        ToolError::InvalidInput(format!(
+            "{prefix}file exceeds maximum allowed size ({max_bytes} bytes): {}",
+            path.display()
+        ))
+    };
     let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     if meta.len() > limit {
-        return Err(ToolError::InvalidInput(format!(
-            "file exceeds maximum allowed size ({max_bytes} bytes): {}",
-            path.display()
-        )));
+        return Err(too_large());
     }
     let mut buf = Vec::new();
     file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() > max_bytes {
-        return Err(ToolError::InvalidInput(format!(
-            "file exceeds maximum allowed size ({max_bytes} bytes): {}",
-            path.display()
-        )));
+        return Err(too_large());
     }
     String::from_utf8(buf)
-        .map_err(|e| ToolError::InvalidInput(format!("file is not valid UTF-8: {e}")))
+        .map_err(|e| ToolError::InvalidInput(format!("{prefix}file is not valid UTF-8: {e}")))
 }
 
 fn write_symlink_safe_file(path: &Path, contents: &str) -> Result<(), ToolError> {
@@ -1556,28 +1573,17 @@ fn resolve_prd_source_file(
     explicit: Option<&str>,
 ) -> Result<PathBuf, ToolError> {
     if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(raw);
-        return Ok(if p.is_absolute() {
-            p
-        } else {
-            ws.working_dir.join(p)
-        });
+        return Ok(ws.working_dir.join(raw));
     }
     let managed = ws.managed_prd_path(prd_id);
     if fs::symlink_metadata(&managed).is_ok() {
         return Ok(managed);
     }
-    let checkout_prd = ws.checkout_root.join("prd.md");
-    if fs::symlink_metadata(&checkout_prd).is_ok() {
-        return Ok(checkout_prd);
-    }
-    let repo_prd = ws.repo_root.join("prd.md");
-    if fs::symlink_metadata(&repo_prd).is_ok() {
-        return Ok(repo_prd);
-    }
-    let wd_prd = ws.working_dir.join("prd.md");
-    if fs::symlink_metadata(&wd_prd).is_ok() {
-        return Ok(wd_prd);
+    for root in [&ws.checkout_root, &ws.repo_root, &ws.working_dir] {
+        let candidate = root.join("prd.md");
+        if fs::symlink_metadata(&candidate).is_ok() {
+            return Ok(candidate);
+        }
     }
     Err(ToolError::NotFound(format!(
         "no PRD Markdown file found for {prd_id}; pass `file` or create {}",
@@ -1585,8 +1591,11 @@ fn resolve_prd_source_file(
     )))
 }
 
-fn read_and_parse_prd_file(path: &Path) -> Result<(String, ParsedPrd), ToolError> {
-    let raw = read_bounded_utf8_with_limit(path, MAX_PRD_BYTES)?;
+pub(crate) fn read_and_parse_prd_file(
+    path: &Path,
+    prefix: &str,
+) -> Result<(String, ParsedPrd), ToolError> {
+    let raw = read_bounded_utf8(path, MAX_PRD_BYTES, prefix)?;
     match parse_prd(&raw) {
         Ok(parsed) => Ok((raw, parsed)),
         Err(err) => Err(ToolError::PrdParseFailed {
@@ -1603,27 +1612,6 @@ fn count_tasks_by_status(tasks: &[TaskView]) -> BTreeMap<String, usize> {
         *counts.entry(t.status.to_string()).or_insert(0) += 1;
     }
     counts
-}
-
-fn parse_task_status_str(raw: &str) -> Result<TaskStatus, ToolError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "proposed" => Ok(TaskStatus::Proposed),
-        "drafted" => Ok(TaskStatus::Drafted),
-        "reviewed" => Ok(TaskStatus::Reviewed),
-        "ready" => Ok(TaskStatus::Ready),
-        "claimed" => Ok(TaskStatus::Claimed),
-        "in_progress" | "in-progress" => Ok(TaskStatus::InProgress),
-        "blocked" => Ok(TaskStatus::Blocked),
-        "needs_review" | "needs-review" => Ok(TaskStatus::NeedsReview),
-        "accepted" => Ok(TaskStatus::Accepted),
-        "done" => Ok(TaskStatus::Done),
-        "rejected" => Ok(TaskStatus::Rejected),
-        "closed" => Ok(TaskStatus::Closed),
-        "withdrawn" => Ok(TaskStatus::Withdrawn),
-        other => Err(ToolError::InvalidInput(format!(
-            "unknown task status '{other}'"
-        ))),
-    }
 }
 
 fn safe_task_filename(task_id: &TaskId) -> String {
@@ -1720,12 +1708,10 @@ where
         }
         let managed_path = ws.managed_prd_path(&prd.prd_id);
         let parsed_ok = match fs::symlink_metadata(&managed_path) {
-            Ok(meta) if meta.is_file() => {
-                read_bounded_utf8_with_limit(&managed_path, MAX_PRD_BYTES)
-                    .ok()
-                    .and_then(|raw| parse_prd(&raw).ok())
-                    .is_some_and(|parsed| lineage.matches_managed_source(Some(&parsed)))
-            }
+            Ok(meta) if meta.is_file() => read_bounded_utf8(&managed_path, MAX_PRD_BYTES, "")
+                .ok()
+                .and_then(|raw| parse_prd(&raw).ok())
+                .is_some_and(|parsed| lineage.matches_managed_source(Some(&parsed))),
             _ => false,
         };
         if !parsed_ok {
@@ -1788,15 +1774,8 @@ pub(crate) fn handle_get_project_status(
     params: ProjectScopeParams,
 ) -> Result<Value, ToolError> {
     let now = Timestamp::now();
-    let scope = ScopeArgs {
-        cwd: params.cwd.as_deref(),
-        state_dir: params.state_dir.as_deref(),
-        prd: params.prd.as_deref(),
-        full: params.full,
-        ..ScopeArgs::default()
-    };
-    let ws = resolve_workspace(server, &scope)?;
-    let actor = resolve_actor(server, scope.actor, "agent")?;
+    let ws = resolve_workspace(server, params.cwd.as_deref(), params.state_dir.as_deref())?;
+    let actor = resolve_actor(server, None, "agent")?;
     let read_only = server.is_read_only();
     if !read_only {
         drop(clear_lasting_notices_at(
@@ -1806,7 +1785,7 @@ pub(crate) fn handle_get_project_status(
             now,
         ));
     }
-    let prd_filter = match effective_prd(scope.prd, server.env_lookup()) {
+    let prd_filter = match effective_prd(params.prd.as_deref(), server.env_lookup()) {
         Some(raw) => Some(normalize_prd_input(&raw)?),
         None => None,
     };
@@ -1964,7 +1943,7 @@ pub(crate) fn handle_get_project_status(
         "unplanned_count": tasks.iter().filter(|task| task.unplanned).count(),
         "task_counts": count_tasks_by_status(&tasks),
         "active_claims_count": active_claims.len(),
-        "active_claims": if scope.full { json!(active_claims) } else { json!(active_claims.iter().map(|c| json!({
+        "active_claims": if params.full { json!(active_claims) } else { json!(active_claims.iter().map(|c| json!({
             "claim_id": c.claim_id,
             "task_id": c.task_id,
             "holder": c.holder,
@@ -1988,18 +1967,11 @@ pub(crate) fn handle_list_tasks(
     params: ListTasksParams,
 ) -> Result<Value, ToolError> {
     let now = Timestamp::now();
-    let scope = ScopeArgs {
-        cwd: params.cwd.as_deref(),
-        state_dir: params.state_dir.as_deref(),
-        prd: params.prd.as_deref(),
-        full: params.full,
-        ..ScopeArgs::default()
-    };
-    let ws = resolve_workspace(server, &scope)?;
-    let actor = resolve_actor(server, scope.actor, "agent")?;
+    let ws = resolve_workspace(server, params.cwd.as_deref(), params.state_dir.as_deref())?;
+    let actor = resolve_actor(server, None, "agent")?;
     let store =
         open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now, server.is_read_only())?;
-    let mut tasks = match effective_prd(scope.prd, server.env_lookup()) {
+    let mut tasks = match effective_prd(params.prd.as_deref(), server.env_lookup()) {
         Some(raw) => {
             let pid = normalize_prd_input(&raw)?;
             store.list_tasks_for_prd(&pid)?
@@ -2007,24 +1979,13 @@ pub(crate) fn handle_list_tasks(
         None => store.list_tasks()?,
     };
 
-    if let Some(ref raw_status) = params.status {
-        let filter = parse_task_status_str(raw_status)?;
-        tasks.retain(|t| t.status == filter);
+    if let Some(filter) = params.status_filter()? {
+        tasks.retain(|task| task.status == filter);
     }
-    if params.open {
-        tasks.retain(|t| !t.status.is_terminal());
-    }
+    let total_matching = params.filter_open_and_limit(&mut tasks, |task| task.status);
+    let truncated = tasks.len() < total_matching;
 
-    let total_matching = tasks.len();
-    let effective_limit = params
-        .limit
-        .or_else(|| (!scope.full).then_some(DEFAULT_COMPACT_TASK_LIMIT));
-    let truncated = effective_limit.is_some_and(|lim| total_matching > lim);
-    if let Some(lim) = effective_limit {
-        tasks.truncate(lim);
-    }
-
-    let rendered: Vec<Value> = if scope.full {
+    let rendered: Vec<Value> = if params.full {
         tasks
             .into_iter()
             .map(|t| serde_json::to_value(t).map_err(ToolError::from))
@@ -2148,15 +2109,8 @@ fn handle_get_task_timeline(
         })
         .transpose()?;
 
-    let scope = ScopeArgs {
-        cwd: params.cwd.as_deref(),
-        state_dir: params.state_dir.as_deref(),
-        prd: params.prd.as_deref(),
-        full: params.full,
-        ..ScopeArgs::default()
-    };
-    let ws = resolve_workspace(server, &scope)?;
-    let prd_opt = effective_prd(scope.prd, server.env_lookup());
+    let ws = resolve_workspace(server, params.cwd.as_deref(), params.state_dir.as_deref())?;
+    let prd_opt = effective_prd(params.prd.as_deref(), server.env_lookup());
     let prd_override: Option<PrdId> = prd_opt.as_deref().map(normalize_prd_input).transpose()?;
 
     // Open strictly read-only without delivering or consuming notices, creating state,
@@ -2245,18 +2199,11 @@ pub(crate) fn handle_get_task(
                 .to_owned(),
         ));
     }
-    let scope = ScopeArgs {
-        cwd: params.cwd.as_deref(),
-        state_dir: params.state_dir.as_deref(),
-        prd: params.prd.as_deref(),
-        full: params.full,
-        ..ScopeArgs::default()
-    };
-    let ws = resolve_workspace(server, &scope)?;
-    let actor = resolve_actor(server, scope.actor, "agent")?;
+    let ws = resolve_workspace(server, params.cwd.as_deref(), params.state_dir.as_deref())?;
+    let actor = resolve_actor(server, None, "agent")?;
     let store =
         open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now, server.is_read_only())?;
-    let prd_opt = effective_prd(scope.prd, server.env_lookup());
+    let prd_opt = effective_prd(params.prd.as_deref(), server.env_lookup());
     let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
     let task = store.get_task(&task_id)?;
     let active_claim = task
@@ -2292,7 +2239,7 @@ pub(crate) fn handle_get_task(
         "task": task,
         "active_claim": active_claim.map(mcp_claim),
         "evidence_attempt_count": attempts.len(),
-        "evidence_attempts": if scope.full { json!(attempts) } else { json!(attempts.iter().rev().take(5).collect::<Vec<_>>()) },
+        "evidence_attempts": if params.full { json!(attempts) } else { json!(attempts.iter().rev().take(5).collect::<Vec<_>>()) },
         "added_checks": check_status.added_checks,
         "checked_commit": check_status.checked_commit,
         "head_commit": check_status.head_commit,
@@ -2321,17 +2268,16 @@ pub(crate) fn handle_add_task(
             "Unset ANVIL_PRD to add unplanned work to the small list.".into(),
         ));
     }
-    let scope = ScopeArgs {
-        cwd: params.cwd.as_deref(),
-        state_dir: params.state_dir.as_deref(),
-        actor: params.actor.as_deref(),
-        session_tag: params.session_tag.as_deref(),
-        ..ScopeArgs::default()
-    };
-    let ws = resolve_workspace(server, &scope)?;
+    let ws = resolve_workspace(server, params.cwd.as_deref(), params.state_dir.as_deref())?;
     let claim = if params.claim {
         Some(AddClaim {
-            identity: build_claim_identity(server, None, None, scope.session_tag, None)?,
+            identity: build_claim_identity(
+                server,
+                None,
+                None,
+                params.session_tag.as_deref(),
+                None,
+            )?,
             config: &ws.config,
             working_dir: &ws.working_dir,
         })
@@ -2344,7 +2290,7 @@ pub(crate) fn handle_add_task(
             title: params.title,
             check: params.check,
             files: params.files,
-            actor: resolve_actor(server, scope.actor, "agent")?,
+            actor: resolve_actor(server, params.actor.as_deref(), "agent")?,
             now,
             claim,
         },
@@ -2362,28 +2308,20 @@ pub(crate) fn handle_claim_task(
     params: ClaimTaskParams,
     now: Timestamp,
 ) -> Result<Value, ToolError> {
-    let scope = ScopeArgs {
-        cwd: params.cwd.as_deref(),
-        state_dir: params.state_dir.as_deref(),
-        prd: params.prd.as_deref(),
-        actor: params.actor.as_deref(),
-        session_tag: params.session_tag.as_deref(),
-        ..ScopeArgs::default()
-    };
-    let ws = resolve_workspace(server, &scope)?;
-    let prd_opt = effective_prd(scope.prd, server.env_lookup());
+    let ws = resolve_workspace(server, params.cwd.as_deref(), params.state_dir.as_deref())?;
+    let prd_opt = effective_prd(params.prd.as_deref(), server.env_lookup());
     let task_id = {
         let reader = ReadOnlyStore::open_consistent_read(&ws.state_dir)?;
         resolve_task_id(&reader, &params.task_id, prd_opt.as_deref())?
     };
     let store = Store::open(&ws.state_dir)?;
-    let holder = resolve_actor(server, scope.actor, "agent")?;
+    let holder = resolve_actor(server, params.actor.as_deref(), "agent")?;
     let worktree_kind = params.worktree_kind.map(WorktreeKind::from);
     let identity = build_claim_identity(
         server,
         params.harness.as_deref(),
         params.session_id.as_deref(),
-        scope.session_tag,
+        params.session_tag.as_deref(),
         worktree_kind,
     )?;
 
@@ -2433,18 +2371,11 @@ pub(crate) fn handle_ask_task(
     params: AskTaskParams,
     now: Timestamp,
 ) -> Result<Value, ToolError> {
-    let scope = ScopeArgs {
-        cwd: params.cwd.as_deref(),
-        state_dir: params.state_dir.as_deref(),
-        prd: params.prd.as_deref(),
-        actor: params.actor.as_deref(),
-        ..ScopeArgs::default()
-    };
-    let ws = resolve_workspace(server, &scope)?;
+    let ws = resolve_workspace(server, params.cwd.as_deref(), params.state_dir.as_deref())?;
     let store = Store::open(&ws.state_dir)?;
-    let prd_opt = effective_prd(scope.prd, server.env_lookup());
+    let prd_opt = effective_prd(params.prd.as_deref(), server.env_lookup());
     let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
-    let actor = resolve_actor(server, scope.actor, "agent")?;
+    let actor = resolve_actor(server, params.actor.as_deref(), "agent")?;
     let session = params
         .session_id
         .or_else(|| detect_session_id_from_env(server.env_lookup()));
@@ -2477,15 +2408,9 @@ pub(crate) fn handle_release_task(
     params: ReleaseTaskParams,
     now: Timestamp,
 ) -> Result<Value, ToolError> {
-    let scope = ScopeArgs {
-        cwd: params.cwd.as_deref(),
-        state_dir: params.state_dir.as_deref(),
-        actor: params.actor.as_deref(),
-        ..ScopeArgs::default()
-    };
-    let ws = resolve_workspace(server, &scope)?;
+    let ws = resolve_workspace(server, params.cwd.as_deref(), params.state_dir.as_deref())?;
     let store = Store::open(&ws.state_dir)?;
-    let actor = resolve_actor(server, scope.actor, "agent")?;
+    let actor = resolve_actor(server, params.actor.as_deref(), "agent")?;
 
     if let Some(blocked_reason) = params.blocked {
         let prd_opt = effective_prd(None, server.env_lookup());
@@ -2598,14 +2523,8 @@ pub(crate) fn handle_generate_work_packet(
     params: GenerateWorkPacketParams,
     request_id: RequestId,
 ) -> Result<CallToolResult, ToolError> {
-    let scope = ScopeArgs {
-        cwd: params.cwd.as_deref(),
-        state_dir: params.state_dir.as_deref(),
-        prd: params.prd.as_deref(),
-        ..ScopeArgs::default()
-    };
-    let ws = resolve_workspace(server, &scope)?;
-    let prd_opt = effective_prd(scope.prd, server.env_lookup());
+    let ws = resolve_workspace(server, params.cwd.as_deref(), params.state_dir.as_deref())?;
+    let prd_opt = effective_prd(params.prd.as_deref(), server.env_lookup());
     let task_id = {
         let reader = ReadOnlyStore::open_consistent_read(&ws.state_dir)?;
         resolve_task_id(&reader, &params.task_id, prd_opt.as_deref())?
@@ -2752,16 +2671,9 @@ pub(crate) fn handle_submit_completion_evidence(
     params: SubmitCompletionEvidenceParams,
     now: Timestamp,
 ) -> Result<Value, ToolError> {
-    let scope = ScopeArgs {
-        cwd: params.cwd.as_deref(),
-        state_dir: params.state_dir.as_deref(),
-        prd: params.prd.as_deref(),
-        actor: params.actor.as_deref(),
-        ..ScopeArgs::default()
-    };
-    let ws = resolve_workspace(server, &scope)?;
+    let ws = resolve_workspace(server, params.cwd.as_deref(), params.state_dir.as_deref())?;
 
-    let prd_opt = effective_prd(scope.prd, server.env_lookup());
+    let prd_opt = effective_prd(params.prd.as_deref(), server.env_lookup());
     let (task_id, task) = {
         let reader = ReadOnlyStore::open_consistent_read(&ws.state_dir)?;
         let tid = resolve_task_id(&reader, &params.task_id, prd_opt.as_deref())?;
@@ -2772,7 +2684,7 @@ pub(crate) fn handle_submit_completion_evidence(
     let session = params
         .session_id
         .or_else(|| detect_session_id_from_env(server.env_lookup()));
-    let actor = resolve_actor(server, scope.actor, "agent")?;
+    let actor = resolve_actor(server, params.actor.as_deref(), "agent")?;
     let timeout_secs = anvil_actions::submit::command_timeout(
         params.timeout_secs,
         ws.config.max_command_timeout_secs,
@@ -3000,17 +2912,10 @@ pub(crate) fn handle_parse_prd(
         anvil_store::PrdWriteBase::Absent
     };
 
-    let scope = ScopeArgs {
-        cwd: params.cwd.as_deref(),
-        state_dir: params.state_dir.as_deref(),
-        prd: params.prd.as_deref(),
-        actor: params.actor.as_deref(),
-        ..ScopeArgs::default()
-    };
-    let ws = resolve_workspace(server, &scope)?;
+    let ws = resolve_workspace(server, params.cwd.as_deref(), params.state_dir.as_deref())?;
     let store = Store::open(&ws.state_dir)?;
-    let actor = resolve_actor(server, scope.actor, "mcp:prd")?;
-    let prd_opt = effective_prd(scope.prd, server.env_lookup());
+    let actor = resolve_actor(server, params.actor.as_deref(), "mcp:prd")?;
+    let prd_opt = effective_prd(params.prd.as_deref(), server.env_lookup());
     let prd_id = match params.id.as_deref().or(prd_opt.as_deref()) {
         Some(raw) => normalize_prd_input(raw)?,
         None => PrdId::new("PRD-default")?,
@@ -3055,7 +2960,7 @@ pub(crate) fn handle_parse_prd(
     }
 
     let source_path = resolve_prd_source_file(&ws, &prd_id, params.file.as_deref())?;
-    let (_raw_markdown, parsed) = read_and_parse_prd_file(&source_path)?;
+    let (_raw_markdown, parsed) = read_and_parse_prd_file(&source_path, "")?;
     let metadata = ParsedPrdSyncMetadata::from_parsed_prd(&parsed);
     let is_managed_source = paths_refer_to_same_file(&source_path, &ws.managed_prd_path(&prd_id));
     let divergent_policy = if is_managed_source {
@@ -3148,14 +3053,7 @@ pub(crate) fn handle_show_prd(
     params: ProjectScopeParams,
 ) -> Result<Value, ToolError> {
     let now = Timestamp::now();
-    let ws = resolve_workspace(
-        server,
-        &ScopeArgs {
-            cwd: params.cwd.as_deref(),
-            state_dir: params.state_dir.as_deref(),
-            ..Default::default()
-        },
-    )?;
+    let ws = resolve_workspace(server, params.cwd.as_deref(), params.state_dir.as_deref())?;
     let actor = resolve_actor(server, None, "agent")?;
     let store =
         open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now, server.is_read_only())?;
@@ -3288,45 +3186,47 @@ pub(crate) fn handle_show_prd(
     Ok(payload)
 }
 
+impl ApplyReviewDecisionParams {
+    pub(crate) fn validated(mut self) -> Result<Self, ToolError> {
+        self.task_ids.extend(self.task_id.take());
+        if self.task_ids.is_empty() || self.task_ids.iter().any(|id| id.trim().is_empty()) {
+            return Err(ToolError::InvalidInput(
+                "apply requires one or more non-empty task IDs (`task_id` or `task_ids`)"
+                    .to_owned(),
+            ));
+        }
+
+        let mode_count = usize::from(self.supersede)
+            + usize::from(self.reopen)
+            + usize::from(self.reject)
+            + usize::from(self.landed)
+            + usize::from(self.decision.is_some());
+        if mode_count > 1 {
+            return Err(ToolError::InvalidInput(
+                "Pass only one of `supersede`, `reopen`, `reject`, `landed`, or `decision`."
+                    .to_owned(),
+            ));
+        }
+        if self.commit.is_some() && !self.landed {
+            return Err(ToolError::InvalidInput(
+                "`commit` may only be supplied with `landed: true`.".to_owned(),
+            ));
+        }
+
+        Ok(self)
+    }
+}
+
 pub(crate) fn handle_apply_review_decision(
     server: &AnvilMcpServer,
     params: ApplyReviewDecisionParams,
     now: Timestamp,
 ) -> Result<Value, ToolError> {
-    let mut target_ids = params.task_ids;
-    target_ids.extend(params.task_id);
-    if target_ids.is_empty() || target_ids.iter().any(|id| id.trim().is_empty()) {
-        return Err(ToolError::InvalidInput(
-            "apply requires one or more non-empty task IDs (`task_id` or `task_ids`)".to_owned(),
-        ));
-    }
-
-    let mode_count = usize::from(params.supersede)
-        + usize::from(params.reopen)
-        + usize::from(params.reject)
-        + usize::from(params.landed)
-        + usize::from(params.decision.is_some());
-    if mode_count > 1 {
-        return Err(ToolError::InvalidInput(
-            "Pass only one of `supersede`, `reopen`, `reject`, `landed`, or `decision`.".to_owned(),
-        ));
-    }
-    if params.commit.is_some() && !params.landed {
-        return Err(ToolError::InvalidInput(
-            "`commit` may only be supplied with `landed: true`.".to_owned(),
-        ));
-    }
-
-    let scope = ScopeArgs {
-        cwd: params.cwd.as_deref(),
-        state_dir: params.state_dir.as_deref(),
-        prd: params.prd.as_deref(),
-        actor: params.actor.as_deref(),
-        ..ScopeArgs::default()
-    };
-    let ws = resolve_workspace(server, &scope)?;
+    let params = params.validated()?;
+    let target_ids = params.task_ids;
+    let ws = resolve_workspace(server, params.cwd.as_deref(), params.state_dir.as_deref())?;
     let store = Store::open(&ws.state_dir)?;
-    let prd_opt = effective_prd(scope.prd, server.env_lookup());
+    let prd_opt = effective_prd(params.prd.as_deref(), server.env_lookup());
 
     if params.supersede {
         use anvil_actions::apply::{CloseError, close_tasks};
@@ -3334,7 +3234,7 @@ pub(crate) fn handle_apply_review_decision(
             .rationale
             .as_deref()
             .unwrap_or("Superseded via batch closeout");
-        let actor = resolve_actor(server, scope.actor, "cli:closeout")?;
+        let actor = resolve_actor(server, params.actor.as_deref(), "cli:closeout")?;
         let results = close_tasks(&store, &target_ids, reason, actor, now, |raw| {
             resolve_task_id(&store, raw, prd_opt.as_deref())
         })
@@ -3369,86 +3269,63 @@ pub(crate) fn handle_apply_review_decision(
         return Ok(json!({"closed": closed, "failed": []}));
     }
 
-    if params.reopen {
+    let resolve_reviewer = || {
+        resolve_actor(
+            server,
+            params.reviewer.as_deref().or(params.actor.as_deref()),
+            "human:reviewer",
+        )
+    };
+    if params.reopen || params.reject || params.landed {
         let [raw] = target_ids.as_slice() else {
-            return Err(ToolError::InvalidInput(
-                "Reopen one blocked or rejected task at a time.".to_owned(),
-            ));
+            let message = if params.reopen {
+                "Reopen one blocked or rejected task at a time."
+            } else if params.reject {
+                "Reject one done task at a time."
+            } else {
+                "Mark one done task landed at a time."
+            };
+            return Err(ToolError::InvalidInput(message.to_owned()));
         };
         let task_id = resolve_task_id(&store, raw, prd_opt.as_deref())?;
-        let reviewer = resolve_actor(
-            server,
-            params.reviewer.as_deref().or(scope.actor),
-            "human:reviewer",
-        )?;
-        let reason = params.rationale.as_deref().unwrap_or_default().trim();
-        let task = store.get_task(&task_id)?;
-        if task.status == TaskStatus::Blocked {
-            let res = anvil_actions::apply::apply_reopen(&store, &task_id, reason, &reviewer, now)?;
+        let reviewer = resolve_reviewer()?;
+        if params.landed {
+            let report = anvil_actions::apply::apply_landed_in_workspace(
+                &store,
+                &ws.repo_root,
+                &task_id,
+                params.commit.as_deref(),
+                params.rationale.as_deref(),
+                &reviewer,
+                now,
+            )?;
             return Ok(json!({
-                "task_id": res.task_id,
-                "status": res.to,
-                "from": res.from,
-                "reason": redact_text(&res.reason),
+                "task_id": report.task_id,
+                "landed": report.landed,
+                "manual": report.manual,
+                "matched_commit": report.matched_commit,
+                "reason": report.reason.as_deref().map(redact_text),
             }));
         }
-        anvil_actions::apply::reopen(&store, &task_id, reviewer, reason, now)?;
-        return Ok(json!({
-            "task_id": task_id,
-            "status": TaskStatus::Ready,
-            "reason": redact_text(reason),
-        }));
-    }
-
-    if params.reject {
-        let [raw] = target_ids.as_slice() else {
-            return Err(ToolError::InvalidInput(
-                "Reject one done task at a time.".to_owned(),
-            ));
-        };
-        let task_id = resolve_task_id(&store, raw, prd_opt.as_deref())?;
-        let reviewer = resolve_actor(
-            server,
-            params.reviewer.as_deref().or(scope.actor),
-            "human:reviewer",
-        )?;
         let reason = params.rationale.as_deref().unwrap_or_default().trim();
-        let res = anvil_actions::apply::apply_reject(&store, &task_id, reason, &reviewer, now)?;
-        return Ok(json!({
-            "task_id": res.task_id,
-            "status": res.to,
-            "from": res.from,
-            "reason": redact_text(&res.reason),
-        }));
-    }
-
-    if params.landed {
-        let [raw] = target_ids.as_slice() else {
-            return Err(ToolError::InvalidInput(
-                "Mark one done task landed at a time.".to_owned(),
-            ));
+        if params.reopen && store.get_task(&task_id)?.status != TaskStatus::Blocked {
+            anvil_actions::apply::reopen(&store, &task_id, reviewer, reason, now)?;
+            return Ok(json!({
+                "task_id": task_id,
+                "status": TaskStatus::Ready,
+                "reason": redact_text(reason),
+            }));
+        }
+        let result = if params.reopen {
+            anvil_actions::apply::apply_reopen(&store, &task_id, reason, &reviewer, now)?
+        } else {
+            anvil_actions::apply::apply_reject(&store, &task_id, reason, &reviewer, now)?
         };
-        let task_id = resolve_task_id(&store, raw, prd_opt.as_deref())?;
-        let reviewer = resolve_actor(
-            server,
-            params.reviewer.as_deref().or(scope.actor),
-            "human:reviewer",
-        )?;
-        let report = anvil_actions::apply::apply_landed_in_workspace(
-            &store,
-            &ws.repo_root,
-            &task_id,
-            params.commit.as_deref(),
-            params.rationale.as_deref(),
-            &reviewer,
-            now,
-        )?;
         return Ok(json!({
-            "task_id": report.task_id,
-            "landed": report.landed,
-            "manual": report.manual,
-            "matched_commit": report.matched_commit,
-            "reason": report.reason.as_deref().map(redact_text),
+            "task_id": result.task_id,
+            "status": result.to,
+            "from": result.from,
+            "reason": redact_text(&result.reason),
         }));
     }
 
@@ -3477,33 +3354,47 @@ pub(crate) fn handle_apply_review_decision(
         }
     }
 
-    let reviewer = resolve_actor(
-        server,
-        params.reviewer.as_deref().or(scope.actor),
-        "human:reviewer",
-    )?;
-    let is_batch = target_ids.len() > 1;
+    let reviewer = resolve_reviewer()?;
+    let apply_task = |raw_task_id: &str| -> Result<Value, ToolError> {
+        let task_id = resolve_task_id(&store, raw_task_id, prd_opt.as_deref())?;
+        let task = store.get_task(&task_id)?;
+        let claim_id = anvil_actions::apply::resolve_review_claim(&task, params.claim.as_deref())?;
+
+        let parsed = if decision == AcceptanceDecision::Approved {
+            approved_evidence_source(server, &store, &task)?
+        } else {
+            None
+        };
+        let request = anvil_actions::apply::Review {
+            task_id: task_id.clone(),
+            claim_id: claim_id.clone(),
+            reviewer: &reviewer,
+            decision,
+            rationale: params.rationale.clone(),
+            no_complete: params.no_complete,
+            checkout_root: &ws.checkout_root,
+            parsed_prd: parsed.as_ref(),
+        };
+        let result = anvil_actions::apply::apply(&store, request, now, |_, _| Ok(()))?;
+        Ok(json!({
+            "task_id": task_id,
+            "unplanned": task.unplanned,
+            "claim_id": claim_id,
+            "decision": decision,
+            "task_status": result.status,
+            "proof_id": result.acceptance.id,
+            "review_event_id": result.review_event_id,
+            "completed_event_id": result.completion_event_id,
+        }))
+    };
+    if let [raw] = target_ids.as_slice() {
+        return apply_task(raw);
+    }
+
     let mut applied = Vec::new();
     let mut failed = Vec::new();
-
     for raw_tid in &target_ids {
-        let single_outcome = apply_single_task(
-            server,
-            &store,
-            &ws,
-            prd_opt.as_deref(),
-            raw_tid,
-            params.claim.as_deref(),
-            &reviewer,
-            decision,
-            params.rationale.clone(),
-            params.no_complete,
-            now,
-        );
-        if !is_batch {
-            return single_outcome;
-        }
-        match single_outcome {
+        match apply_task(raw_tid) {
             Ok(val) => applied.push(val),
             Err(err) => failed.push(json!({
                 "task_id": raw_tid,
@@ -3526,52 +3417,6 @@ pub(crate) fn handle_apply_review_decision(
     Ok(json!({ "applied": applied, "failed": failed }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_single_task(
-    server: &AnvilMcpServer,
-    store: &Store,
-    ws: &ResolvedWorkspace,
-    prd_opt: Option<&str>,
-    raw_task_id: &str,
-    explicit_claim: Option<&str>,
-    reviewer: &ActorId,
-    decision: AcceptanceDecision,
-    rationale: Option<String>,
-    no_complete: bool,
-    now: Timestamp,
-) -> Result<Value, ToolError> {
-    let task_id = resolve_task_id(store, raw_task_id, prd_opt)?;
-    let task = store.get_task(&task_id)?;
-    let claim_id = anvil_actions::apply::resolve_review_claim(&task, explicit_claim)?;
-
-    let parsed = if decision == AcceptanceDecision::Approved {
-        approved_evidence_source(server, store, &task)?
-    } else {
-        None
-    };
-    let request = anvil_actions::apply::Review {
-        task_id: task_id.clone(),
-        claim_id: claim_id.clone(),
-        reviewer,
-        decision,
-        rationale,
-        no_complete,
-        checkout_root: &ws.checkout_root,
-        parsed_prd: parsed.as_ref(),
-    };
-    let result = anvil_actions::apply::apply(store, request, now, |_, _| Ok(()))?;
-    Ok(json!({
-        "task_id": task_id,
-        "unplanned": task.unplanned,
-        "claim_id": claim_id,
-        "decision": decision,
-        "task_status": result.status,
-        "proof_id": result.acceptance.id,
-        "review_event_id": result.review_event_id,
-        "completed_event_id": result.completion_event_id,
-    }))
-}
-
 /// Serialize shared [`anvil_actions::closing::PrdDeliveryStatus`] into the canonical `R012` JSON
 /// shape used identically by CLI (`status`, `prd show`) and MCP (`status`, `show_prd`).
 ///
@@ -3581,139 +3426,96 @@ pub fn delivery_status_to_json(
     status: &anvil_actions::closing::PrdDeliveryStatus,
     include_findings: bool,
 ) -> Value {
-    let progress = status.progress.as_ref().map(|p| {
-        let mut obj = serde_json::Map::new();
-        if let Some(since) = p.since {
-            obj.insert("since".to_owned(), json!(since));
-        }
-        if let Some(age) = p.pending_age_secs {
-            obj.insert("pending_age_secs".to_owned(), json!(age));
-        }
-        if let Some(last_fetch_at) = p.last_fetch_at {
-            obj.insert("last_fetch_at".to_owned(), json!(last_fetch_at));
-        }
-        if let Some(last_fetch_ok) = p.last_fetch_ok {
-            obj.insert("last_fetch_ok".to_owned(), json!(last_fetch_ok));
-        }
-        if let Some(ref err) = p.last_fetch_error {
-            obj.insert("last_fetch_error".to_owned(), json!(redact_text(err)));
-        }
-        obj.insert("runner_running".to_owned(), json!(p.runner_running));
-        Value::Object(obj)
+    let progress = status.progress.as_ref().map(|progress| {
+        omit_absent_fields(json!({
+            "since": progress.since,
+            "pending_age_secs": progress.pending_age_secs,
+            "last_fetch_at": progress.last_fetch_at,
+            "last_fetch_ok": progress.last_fetch_ok,
+            "last_fetch_error": progress.last_fetch_error.as_deref().map(redact_text),
+            "runner_running": progress.runner_running,
+        }))
     });
-    let counts = json!({
-        "confirmed_open_findings": status.counts.confirmed_open_findings,
-        "unconfirmed_findings": status.counts.unconfirmed_findings,
-        "awaiting_owner_findings": status.counts.awaiting_owner_findings,
-        "resolved_findings": status.counts.resolved_findings,
-        "left_by_owner_findings": status.counts.left_by_owner_findings,
-        "requirements_shown": status.counts.requirements_shown,
-        "requirements_not_shown": status.counts.requirements_not_shown,
-        "requirements_reported_not_met": status.counts.requirements_reported_not_met,
-        "requirements_broken": status.counts.requirements_broken,
-    });
-    let mut obj = serde_json::Map::new();
-    obj.insert("prd_id".to_owned(), json!(status.prd_id));
-    obj.insert("state".to_owned(), json!(status.state.as_str()));
-    obj.insert(
-        "summary_label".to_owned(),
-        json!(redact_text(&status.summary_label)),
-    );
-    if let Some(ref reason) = status.reason {
-        obj.insert("reason".to_owned(), json!(redact_text(reason)));
-    }
-    if let Some(ref review_id) = status.review_id {
-        obj.insert("review_id".to_owned(), json!(review_id));
-    }
-    if let Some(approved_revision) = status.approved_revision {
-        obj.insert("approved_revision".to_owned(), json!(approved_revision));
-    }
-    if let Some(ref commit) = status.integrated_commit {
-        obj.insert("integrated_commit".to_owned(), json!(commit));
-    }
-    if let Some(progress_val) = progress {
-        obj.insert("progress".to_owned(), progress_val);
-    }
-    obj.insert("counts".to_owned(), counts);
+    let counts = &status.counts;
+    let mut summary = omit_absent_fields(json!({
+        "prd_id": status.prd_id,
+        "state": status.state.as_str(),
+        "summary_label": redact_text(&status.summary_label),
+        "reason": status.reason.as_deref().map(redact_text),
+        "review_id": status.review_id,
+        "approved_revision": status.approved_revision,
+        "integrated_commit": status.integrated_commit,
+        "progress": progress,
+        "counts": {
+            "confirmed_open_findings": counts.confirmed_open_findings,
+            "unconfirmed_findings": counts.unconfirmed_findings,
+            "awaiting_owner_findings": counts.awaiting_owner_findings,
+            "resolved_findings": counts.resolved_findings,
+            "left_by_owner_findings": counts.left_by_owner_findings,
+            "requirements_shown": counts.requirements_shown,
+            "requirements_not_shown": counts.requirements_not_shown,
+            "requirements_reported_not_met": counts.requirements_reported_not_met,
+            "requirements_broken": counts.requirements_broken,
+        },
+    }));
     if include_findings {
-        obj.insert("requirements".to_owned(), json!(status.requirements));
-        let findings: Vec<Value> = status
-            .findings
-            .iter()
-            .map(|f| {
-                let test_runs: Vec<Value> = f
-                    .test_runs
-                    .iter()
-                    .map(|t| {
-                        let mut tobj = serde_json::Map::new();
-                        tobj.insert("phase".to_owned(), json!(t.phase));
-                        tobj.insert("run_number".to_owned(), json!(t.run_number));
-                        tobj.insert("commit_sha".to_owned(), json!(t.commit_sha));
-                        tobj.insert("command".to_owned(), json!(redact_text(&t.command)));
-                        tobj.insert("outcome".to_owned(), json!(t.outcome));
-                        tobj.insert("passed".to_owned(), json!(t.passed));
-                        if let Some(code) = t.exit_code {
-                            tobj.insert("exit_code".to_owned(), json!(code));
-                        }
-                        if let Some(cnt) = t.test_count {
-                            tobj.insert("test_count".to_owned(), json!(cnt));
-                        }
-                        tobj.insert(
-                            "output_extract".to_owned(),
-                            json!(redact_text(&t.output_extract)),
-                        );
-                        tobj.insert("recorded_at".to_owned(), json!(t.recorded_at));
-                        Value::Object(tobj)
-                    })
-                    .collect();
-                let owner_decision = f.owner_decision.as_ref().map(|d| {
-                    let mut dobj = serde_json::Map::new();
-                    dobj.insert("decision".to_owned(), json!(d.decision));
-                    dobj.insert("actor".to_owned(), json!(d.actor));
-                    dobj.insert("reason".to_owned(), json!(redact_text(&d.reason)));
-                    if let Some(ref tid) = d.created_task_id {
-                        dobj.insert("created_task_id".to_owned(), json!(tid));
-                    }
-                    dobj.insert("recorded_at".to_owned(), json!(d.recorded_at));
-                    Value::Object(dobj)
-                });
-                let mut fobj = serde_json::Map::new();
-                fobj.insert("review_id".to_owned(), json!(f.review_id));
-                fobj.insert("finding_id".to_owned(), json!(f.finding_id));
-                fobj.insert("title".to_owned(), json!(redact_text(&f.title)));
-                fobj.insert("user_impact".to_owned(), json!(redact_text(&f.user_impact)));
-                fobj.insert(
-                    "test_command".to_owned(),
-                    json!(redact_text(&f.test_command)),
-                );
-                fobj.insert("status".to_owned(), json!(f.status));
-                if let Some(ref req_id) = f.broken_requirement_id {
-                    fobj.insert("broken_requirement_id".to_owned(), json!(req_id));
-                }
-                fobj.insert("high_impact".to_owned(), json!(f.high_impact));
-                if let Some(ref sr) = f.status_reason {
-                    fobj.insert("status_reason".to_owned(), json!(redact_text(sr)));
-                }
-                if let Some(ref tcr) = f.test_commit_ref {
-                    fobj.insert("test_commit_ref".to_owned(), json!(tcr));
-                }
-                if let Some(ref ltid) = f.linked_task_id {
-                    fobj.insert("linked_task_id".to_owned(), json!(ltid));
-                }
-                if let Some(ref dr) = f.disputed_reason {
-                    fobj.insert("disputed_reason".to_owned(), json!(redact_text(dr)));
-                }
-                fobj.insert("test_runs".to_owned(), Value::Array(test_runs));
-                if let Some(dec) = owner_decision {
-                    fobj.insert("owner_decision".to_owned(), dec);
-                }
-                fobj.insert("recorded_at".to_owned(), json!(f.recorded_at));
-                Value::Object(fobj)
-            })
-            .collect();
-        obj.insert("findings".to_owned(), Value::Array(findings));
+        summary["requirements"] = json!(status.requirements);
+        summary["findings"] = Value::Array(status.findings.iter().map(finding_to_json).collect());
     }
-    Value::Object(obj)
+    summary
+}
+
+// The CLI/MCP delivery contract omits absent fields at each level. Do not
+// rewrite nested requirements, whose wire representation is owned by core.
+fn omit_absent_fields(mut object: Value) -> Value {
+    if let Some(fields) = object.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    object
+}
+
+fn finding_to_json(finding: &anvil_actions::closing::ClosingFindingDetail) -> Value {
+    let owner_decision = finding.owner_decision.as_ref().map(|decision| {
+        omit_absent_fields(json!({
+            "decision": decision.decision,
+            "actor": decision.actor,
+            "reason": redact_text(&decision.reason),
+            "created_task_id": decision.created_task_id,
+            "recorded_at": decision.recorded_at,
+        }))
+    });
+    let mut entry = omit_absent_fields(json!({
+        "review_id": finding.review_id,
+        "finding_id": finding.finding_id,
+        "title": redact_text(&finding.title),
+        "user_impact": redact_text(&finding.user_impact),
+        "test_command": redact_text(&finding.test_command),
+        "status": finding.status,
+        "broken_requirement_id": finding.broken_requirement_id,
+        "high_impact": finding.high_impact,
+        "status_reason": finding.status_reason.as_deref().map(redact_text),
+        "test_commit_ref": finding.test_commit_ref,
+        "linked_task_id": finding.linked_task_id,
+        "disputed_reason": finding.disputed_reason.as_deref().map(redact_text),
+        "owner_decision": owner_decision,
+        "recorded_at": finding.recorded_at,
+    }));
+    let runs = finding.test_runs.iter().map(|run| {
+        omit_absent_fields(json!({
+            "phase": run.phase,
+            "run_number": run.run_number,
+            "commit_sha": run.commit_sha,
+            "command": redact_text(&run.command),
+            "outcome": run.outcome,
+            "passed": run.passed,
+            "exit_code": run.exit_code,
+            "test_count": run.test_count,
+            "output_extract": redact_text(&run.output_extract),
+            "recorded_at": run.recorded_at,
+        }))
+    });
+    entry["test_runs"] = Value::Array(runs.collect());
+    entry
 }
 
 #[cfg(test)]

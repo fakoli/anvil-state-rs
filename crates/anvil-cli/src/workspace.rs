@@ -73,6 +73,12 @@ pub struct GlobalOpts {
     pub host_id: Option<String>,
 }
 
+impl GlobalOpts {
+    pub(crate) fn prd_scope(&self) -> Result<Option<PrdId>, CliError> {
+        self.prd.as_deref().map(normalize_prd_input).transpose()
+    }
+}
+
 /// Typed CLI error mapped cleanly onto structured, redacted JSON error envelopes.
 #[derive(Debug, Error)]
 pub enum CliError {

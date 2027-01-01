@@ -40,16 +40,62 @@ fn hex64(ch: char) -> String {
     std::iter::repeat_n(ch, 64).collect()
 }
 
-fn pred(path: &str, op: PredicateOp, value: Option<AssertionValue>) -> Predicate {
+fn json_artifact(path: &str, assertions: Vec<Predicate>) -> ArtifactAssertion {
+    ArtifactAssertion {
+        artifact: path.to_owned(),
+        format: ArtifactFormat::Json,
+        claim: None,
+        assertions,
+        stage_order: vec![],
+        stage_path: None,
+        must_reach: None,
+        must_not_fail_before: None,
+    }
+}
+
+fn text(value: &str) -> AssertionValue {
+    AssertionValue::String(value.to_owned())
+}
+
+fn decimal(value: &str) -> AssertionValue {
+    AssertionValue::Decimal(value.to_owned())
+}
+
+fn pred(path: &str, op: PredicateOp, value: impl Into<Option<AssertionValue>>) -> Predicate {
     Predicate {
         path: path.to_owned(),
         op,
-        value,
+        value: value.into(),
+    }
+}
+
+#[test]
+fn decimal_comparison_rejects_exponents_outside_the_supported_range() {
+    let doc = json_value_to_assertion_value(&serde_json::json!({"score": 1}));
+    for (exponent, operator, valid) in [
+        (-10_000, PredicateOp::Gt, true),
+        (10_000, PredicateOp::Lt, true),
+        (-10_001, PredicateOp::Gt, false),
+        (10_001, PredicateOp::Lt, false),
+        (i64::MIN, PredicateOp::Gt, false),
+    ] {
+        let predicate = pred("score", operator, decimal(&format!("1e{exponent}")));
+        let assertion = json_artifact("report.json", vec![predicate]);
+        assert_eq!(
+            evaluate_assertion_value(&assertion, &doc).passed,
+            valid,
+            "{exponent}"
+        );
     }
 }
 
 #[test]
 fn assertions_all_12_operators_wildcards_vacuous_truth_and_exact_decimals() {
+    use AssertionValue::Int;
+    use PredicateOp::{
+        Contains, Equals, Exists, Gt, Gte, LenEq, LenGte, Lt, Lte, NotContains, NotEquals, NotNull,
+    };
+
     let raw_json = serde_json::json!({
         "candidate_identity": { "candidate_id": "gemma4-12b-it" },
         "status": "measured",
@@ -69,96 +115,36 @@ fn assertions_all_12_operators_wildcards_vacuous_truth_and_exact_decimals() {
     let doc = json_value_to_assertion_value(&raw_json);
 
     // Passing assertion exercising ALL 12 operators + exact decimal comparisons + vacuous truth
-    let passing = ArtifactAssertion {
-        artifact: "report.json".to_owned(),
-        format: ArtifactFormat::Json,
-        claim: Some("bench".to_owned()),
-        assertions: vec![
-            pred("nullable", PredicateOp::Exists, None),
-            pred("stage_timings_ms.llm_ms", PredicateOp::NotNull, None),
+    let mut passing = json_artifact(
+        "report.json",
+        vec![
+            pred("nullable", Exists, None),
+            pred("empty_items", Exists, None),
+            pred("stage_timings_ms.llm_ms", NotNull, None),
             pred(
                 "candidate_identity.candidate_id",
-                PredicateOp::Equals,
-                Some(AssertionValue::String("gemma4-12b-it".to_owned())),
+                Equals,
+                text("gemma4-12b-it"),
             ),
-            pred(
-                "stage_timings_ms.stt_ms",
-                PredicateOp::Equals,
-                Some(AssertionValue::Decimal("42.0".to_owned())),
-            ),
-            pred(
-                "scientific",
-                PredicateOp::Equals,
-                Some(AssertionValue::Decimal("0.001".to_owned())),
-            ),
-            pred(
-                "neg_zero",
-                PredicateOp::Equals,
-                Some(AssertionValue::Int(0)),
-            ),
-            pred(
-                "status",
-                PredicateOp::NotEquals,
-                Some(AssertionValue::String("failed".to_owned())),
-            ),
-            pred(
-                "missing_field",
-                PredicateOp::NotEquals,
-                Some(AssertionValue::String("failed".to_owned())),
-            ),
-            pred(
-                "tags",
-                PredicateOp::Contains,
-                Some(AssertionValue::String("verified".to_owned())),
-            ),
-            pred(
-                "summary",
-                PredicateOp::Contains,
-                Some(AssertionValue::String("passed".to_owned())),
-            ),
-            pred(
-                "errors[*].stage",
-                PredicateOp::NotContains,
-                Some(AssertionValue::String("stt".to_owned())),
-            ),
-            pred(
-                "nonexistent[*].stage",
-                PredicateOp::NotContains,
-                Some(AssertionValue::String("stt".to_owned())),
-            ),
-            pred(
-                "score",
-                PredicateOp::Gt,
-                Some(AssertionValue::Decimal("0.9".to_owned())),
-            ),
-            pred(
-                "stage_timings_ms.stt_ms",
-                PredicateOp::Gte,
-                Some(AssertionValue::Int(42)),
-            ),
-            pred(
-                "stage_timings_ms.llm_ms",
-                PredicateOp::Lt,
-                Some(AssertionValue::Decimal("12.51".to_owned())),
-            ),
-            pred(
-                "stage_timings_ms.llm_ms",
-                PredicateOp::Lte,
-                Some(AssertionValue::Decimal("12.50".to_owned())),
-            ),
-            pred("tags", PredicateOp::LenEq, Some(AssertionValue::Int(2))),
-            pred(
-                "empty_items[*]",
-                PredicateOp::LenEq,
-                Some(AssertionValue::Int(0)),
-            ),
-            pred("tags", PredicateOp::LenGte, Some(AssertionValue::Int(1))),
+            pred("stage_timings_ms.stt_ms", Equals, decimal("42.0")),
+            pred("scientific", Equals, decimal("0.001")),
+            pred("neg_zero", Equals, Int(0)),
+            pred("status", NotEquals, text("failed")),
+            pred("missing_field", NotEquals, text("failed")),
+            pred("tags", Contains, text("verified")),
+            pred("summary", Contains, text("passed")),
+            pred("errors[*].stage", NotContains, text("stt")),
+            pred("nonexistent[*].stage", NotContains, text("stt")),
+            pred("score", Gt, decimal("0.9")),
+            pred("stage_timings_ms.stt_ms", Gte, Int(42)),
+            pred("stage_timings_ms.llm_ms", Lt, decimal("12.51")),
+            pred("stage_timings_ms.llm_ms", Lte, decimal("12.50")),
+            pred("tags", LenEq, Int(2)),
+            pred("empty_items[*]", LenEq, Int(0)),
+            pred("tags", LenGte, Int(1)),
         ],
-        stage_order: vec![],
-        stage_path: None,
-        must_reach: None,
-        must_not_fail_before: None,
-    };
+    );
+    passing.claim = Some("bench".to_owned());
 
     let res = evaluate_assertion_value(&passing, &doc);
     assert!(
@@ -170,88 +156,48 @@ fn assertions_all_12_operators_wildcards_vacuous_truth_and_exact_decimals() {
 
     // Failing checks: bool is NOT numeric/equal to 1, missing path fails non-vacuous ops,
     // empty wildcard fails not_null/equals, and numeric comparisons reject wrong values
-    let failing = ArtifactAssertion {
-        artifact: "report.json".to_owned(),
-        format: ArtifactFormat::Json,
-        claim: None,
-        assertions: vec![
-            pred("missing", PredicateOp::Exists, None),
-            pred("nullable", PredicateOp::NotNull, None),
-            pred("empty_items[*]", PredicateOp::NotNull, None),
-            pred("flag", PredicateOp::Equals, Some(AssertionValue::Int(1))),
-            pred("flag", PredicateOp::Gt, Some(AssertionValue::Int(0))),
-            pred(
-                "errors[*].stage",
-                PredicateOp::NotContains,
-                Some(AssertionValue::String("tts".to_owned())),
-            ),
-            pred(
-                "score",
-                PredicateOp::Gt,
-                Some(AssertionValue::Decimal("0.95".to_owned())),
-            ),
-            pred("tags", PredicateOp::LenEq, Some(AssertionValue::Int(5))),
+    let failing = json_artifact(
+        "report.json",
+        vec![
+            pred("missing", Exists, None),
+            pred("nullable", NotNull, None),
+            pred("empty_items[*]", Exists, None),
+            pred("empty_items[*].id", Exists, None),
+            pred("empty_items[*]", NotNull, None),
+            pred("flag", Equals, Int(1)),
+            pred("flag", Gt, Int(0)),
+            pred("errors[*].stage", NotContains, text("tts")),
+            pred("score", Gt, decimal("0.95")),
+            pred("tags", LenEq, Int(5)),
         ],
-        stage_order: vec![],
-        stage_path: None,
-        must_reach: None,
-        must_not_fail_before: None,
-    };
+    );
     let fail_res = evaluate_assertion_value(&failing, &doc);
     assert!(!fail_res.passed);
-    assert_eq!(fail_res.failures.len(), 8);
+    assert_eq!(fail_res.failures.len(), 10);
     assert!(canonical_json_bytes(&fail_res).is_ok());
 
     // Malformed path syntax MUST NEVER pass vacuously under NotContains / NotEquals!
-    let malformed_paths = ArtifactAssertion {
-        artifact: "report.json".to_owned(),
-        format: ArtifactFormat::Json,
-        claim: None,
-        assertions: vec![
-            pred(
-                "",
-                PredicateOp::NotContains,
-                Some(AssertionValue::String("x".to_owned())),
-            ),
-            pred(
-                "a..b",
-                PredicateOp::NotEquals,
-                Some(AssertionValue::String("x".to_owned())),
-            ),
-            pred(
-                "errors[*].nested[*]",
-                PredicateOp::NotContains,
-                Some(AssertionValue::String("x".to_owned())),
-            ),
-            pred(
-                "errors[0].stage",
-                PredicateOp::NotEquals,
-                Some(AssertionValue::String("x".to_owned())),
-            ),
+    let malformed_paths = json_artifact(
+        "report.json",
+        vec![
+            pred("", NotContains, text("x")),
+            pred("a..b", NotEquals, text("x")),
+            pred("errors[*].nested[*]", NotContains, text("x")),
+            pred("errors[0].stage", NotEquals, text("x")),
         ],
-        stage_order: vec![],
-        stage_path: None,
-        must_reach: None,
-        must_not_fail_before: None,
-    };
+    );
     let bad_path_res = evaluate_assertion_value(&malformed_paths, &doc);
     assert!(!bad_path_res.passed);
     assert_eq!(bad_path_res.failures.len(), 4);
 
     // Malformed NotContains/NotEquals with value: None MUST fail closed even on NotFound path
-    let missing_val_vacuous = ArtifactAssertion {
-        artifact: "report.json".to_owned(),
-        format: ArtifactFormat::Json,
-        claim: None,
-        assertions: vec![
-            pred("nonexistent_field", PredicateOp::NotContains, None),
-            pred("nonexistent_field", PredicateOp::NotEquals, None),
+    let missing_val_vacuous = json_artifact(
+        "report.json",
+        vec![
+            pred("nonexistent_field", NotContains, None),
+            pred("nonexistent_field", NotEquals, None),
         ],
-        stage_order: vec![],
-        stage_path: None,
-        must_reach: None,
-        must_not_fail_before: None,
-    };
+    );
     let mv_res = evaluate_assertion_value(&missing_val_vacuous, &doc);
     assert!(!mv_res.passed);
     assert_eq!(mv_res.failures.len(), 2);
@@ -264,84 +210,32 @@ fn assertions_all_12_operators_wildcards_vacuous_truth_and_exact_decimals() {
             { "stage": "stt", "score": 10 }
         ]
     }));
-    let hetero_must_fail = ArtifactAssertion {
-        artifact: "hetero.json".to_owned(),
-        format: ArtifactFormat::Json,
-        claim: None,
-        assertions: vec![
-            pred(
-                "errors[*].stage",
-                PredicateOp::NotContains,
-                Some(AssertionValue::String("stt".to_owned())),
-            ),
-            pred(
-                "errors[*].stage",
-                PredicateOp::NotEquals,
-                Some(AssertionValue::String("stt".to_owned())),
-            ),
-            pred("errors[*].stage", PredicateOp::Exists, None),
-            pred("errors[*].stage", PredicateOp::NotNull, None),
-            pred(
-                "errors[*].stage",
-                PredicateOp::Equals,
-                Some(AssertionValue::String("stt".to_owned())),
-            ),
-            pred(
-                "errors[*].score",
-                PredicateOp::Gt,
-                Some(AssertionValue::Int(1)),
-            ),
-            pred(
-                "errors[*].score",
-                PredicateOp::Gte,
-                Some(AssertionValue::Int(1)),
-            ),
-            pred(
-                "errors[*].score",
-                PredicateOp::Lt,
-                Some(AssertionValue::Int(100)),
-            ),
-            pred(
-                "errors[*].score",
-                PredicateOp::Lte,
-                Some(AssertionValue::Int(100)),
-            ),
+    let hetero_must_fail = json_artifact(
+        "hetero.json",
+        vec![
+            pred("errors[*].stage", NotContains, text("stt")),
+            pred("errors[*].stage", NotEquals, text("stt")),
+            pred("errors[*].stage", Exists, None),
+            pred("errors[*].stage", NotNull, None),
+            pred("errors[*].stage", Equals, text("stt")),
+            pred("errors[*].score", Gt, Int(1)),
+            pred("errors[*].score", Gte, Int(1)),
+            pred("errors[*].score", Lt, Int(100)),
+            pred("errors[*].score", Lte, Int(100)),
         ],
-        stage_order: vec![],
-        stage_path: None,
-        must_reach: None,
-        must_not_fail_before: None,
-    };
+    );
     let hf_res = evaluate_assertion_value(&hetero_must_fail, &hetero_doc);
     assert!(!hf_res.passed);
     assert_eq!(hf_res.failures.len(), 9, "failures: {:?}", hf_res.failures);
 
-    let hetero_must_pass = ArtifactAssertion {
-        artifact: "hetero.json".to_owned(),
-        format: ArtifactFormat::Json,
-        claim: None,
-        assertions: vec![
-            pred(
-                "errors[*].stage",
-                PredicateOp::Contains,
-                Some(AssertionValue::String("stt".to_owned())),
-            ),
-            pred(
-                "errors[*].stage",
-                PredicateOp::NotContains,
-                Some(AssertionValue::String("tts".to_owned())),
-            ),
-            pred(
-                "errors[*].stage",
-                PredicateOp::NotEquals,
-                Some(AssertionValue::String("tts".to_owned())),
-            ),
+    let hetero_must_pass = json_artifact(
+        "hetero.json",
+        vec![
+            pred("errors[*].stage", Contains, text("stt")),
+            pred("errors[*].stage", NotContains, text("tts")),
+            pred("errors[*].stage", NotEquals, text("tts")),
         ],
-        stage_order: vec![],
-        stage_path: None,
-        must_reach: None,
-        must_not_fail_before: None,
-    };
+    );
     let hp_res = evaluate_assertion_value(&hetero_must_pass, &hetero_doc);
     assert!(hp_res.passed, "expected pass, got {:?}", hp_res.failures);
 }
@@ -359,87 +253,57 @@ fn assertions_phase_predicates_enforce_stage_order_and_loudly_reject_unknown_sta
         must_not_fail_before: Some("llm".to_owned()),
     };
 
-    // Failure at stt (< llm) fails must_not_fail_before: llm
-    let doc_stt_fail = json_value_to_assertion_value(&serde_json::json!({
-        "errors": [{ "stage": "stt" }]
-    }));
-    let r1 = evaluate_assertion_value(&base_assertion, &doc_stt_fail);
-    assert!(!r1.passed);
-    assert!(r1.failures.iter().any(|f| f.contains("before")));
+    let mut must_reach = base_assertion.clone();
+    must_reach.must_not_fail_before = None;
+    must_reach.must_reach = Some("llm".to_owned());
 
-    // Failure at llm passes must_not_fail_before: llm, but FAILS must_reach: llm
-    let doc_llm_fail = json_value_to_assertion_value(&serde_json::json!({
-        "errors": [{ "stage": "llm" }]
-    }));
-    assert!(evaluate_assertion_value(&base_assertion, &doc_llm_fail).passed);
+    // Failure at the target meets the "not before" rule but prevents completion.
+    // An earlier entry without a stage must never hide a subsequent failure.
+    for (rule, stage, expected_failure) in [
+        (&base_assertion, "stt", Some("before")),
+        (&base_assertion, "llm", None),
+        (&must_reach, "stt", Some("never completed")),
+        (&must_reach, "llm", Some("never completed")),
+        (&must_reach, "tts", None),
+        (&base_assertion, "llm_typo", Some("unknown stage")),
+    ] {
+        for errors in [
+            serde_json::json!([{ "stage": stage }]),
+            serde_json::json!([{ "message": "note" }, { "stage": stage }]),
+        ] {
+            let doc = json_value_to_assertion_value(&serde_json::json!({ "errors": errors }));
+            let result = evaluate_assertion_value(rule, &doc);
+            assert_eq!(
+                result.passed,
+                expected_failure.is_none(),
+                "{stage}: {result:?}"
+            );
+            if let Some(message) = expected_failure {
+                assert!(
+                    result.failures.iter().any(|f| f.contains(message)),
+                    "{stage}: {result:?}"
+                );
+            }
+        }
+    }
 
-    let mut must_reach_llm = base_assertion.clone();
-    must_reach_llm.must_not_fail_before = None;
-    must_reach_llm.must_reach = Some("llm".to_owned());
-    let r2 = evaluate_assertion_value(&must_reach_llm, &doc_llm_fail);
-    assert!(!r2.passed);
-    assert!(r2.failures.iter().any(|f| f.contains("never completed")));
-
-    // Failure only at tts (> llm) passes must_reach: llm
-    let doc_tts_fail = json_value_to_assertion_value(&serde_json::json!({
-        "errors": [{ "stage": "tts" }]
-    }));
-    assert!(evaluate_assertion_value(&must_reach_llm, &doc_tts_fail).passed);
-
-    // Unknown stage recorded in artifact MUST fail loudly (never silently ignored!)
-    let doc_unknown_stage = json_value_to_assertion_value(&serde_json::json!({
-        "errors": [{ "stage": "llm_typo" }]
-    }));
-    let r_unk = evaluate_assertion_value(&base_assertion, &doc_unknown_stage);
-    assert!(!r_unk.passed);
-    assert!(r_unk.failures.iter().any(|f| f.contains("unknown stage")));
-
-    // Heterogeneous errors list where an earlier object lacks `stage` MUST still catch later
-    // stage failures and unknown stage typos (no silent early-return bypass!)
-    let doc_hetero_stt = json_value_to_assertion_value(&serde_json::json!({
-        "errors": [{ "message": "note" }, { "stage": "stt" }]
-    }));
-    let r_hetero_before = evaluate_assertion_value(&base_assertion, &doc_hetero_stt);
-    assert!(!r_hetero_before.passed);
-    assert!(
-        r_hetero_before
-            .failures
-            .iter()
-            .any(|f| f.contains("before"))
-    );
-    let r_hetero_reach = evaluate_assertion_value(&must_reach_llm, &doc_hetero_stt);
-    assert!(!r_hetero_reach.passed);
-    assert!(
-        r_hetero_reach
-            .failures
-            .iter()
-            .any(|f| f.contains("never completed"))
-    );
-
-    let doc_hetero_unknown = json_value_to_assertion_value(&serde_json::json!({
-        "errors": [{ "message": "note" }, { "stage": "llm_typo" }]
-    }));
-    let r_hetero_unk = evaluate_assertion_value(&base_assertion, &doc_hetero_unknown);
-    assert!(!r_hetero_unk.passed);
-    assert!(
-        r_hetero_unk
-            .failures
-            .iter()
-            .any(|f| f.contains("unknown stage"))
-    );
-
-    // Unknown stage declared in must_reach / must_not_fail_before MUST fail loudly
-    let mut bad_target = base_assertion;
-    bad_target.must_not_fail_before = Some("nonexistent_stage".to_owned());
-    let doc_no_errors = json_value_to_assertion_value(&serde_json::json!({ "errors": [] }));
-    let r_bad_target = evaluate_assertion_value(&bad_target, &doc_no_errors);
-    assert!(!r_bad_target.passed);
-    assert!(
-        r_bad_target
-            .failures
-            .iter()
-            .any(|f| f.contains("not in stage_order"))
-    );
+    let doc = json_value_to_assertion_value(&serde_json::json!({ "errors": [] }));
+    for mut rule in [base_assertion, must_reach] {
+        let target = rule
+            .must_reach
+            .as_mut()
+            .or(rule.must_not_fail_before.as_mut())
+            .unwrap();
+        *target = "nonexistent_stage".to_owned();
+        let result = evaluate_assertion_value(&rule, &doc);
+        assert!(!result.passed);
+        assert!(
+            result
+                .failures
+                .iter()
+                .any(|f| f.contains("not in stage_order"))
+        );
+    }
 }
 
 #[test]
@@ -466,179 +330,100 @@ fn assertions_path_escape_symlinks_oversized_and_missing_artifacts_fail_loudly()
     huge_bytes[last] = b'}';
     fs::write(&huge_json, &huge_bytes).unwrap();
 
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut cases = vec![
-        ArtifactAssertion {
-            artifact: "evidence/ok.json".to_owned(),
-            format: ArtifactFormat::Json,
-            claim: None,
-            assertions: vec![pred(
-                "ok",
-                PredicateOp::Equals,
-                Some(AssertionValue::Bool(true)),
-            )],
-            stage_order: vec![],
-            stage_path: None,
-            must_reach: None,
-            must_not_fail_before: None,
-        },
-        ArtifactAssertion {
-            artifact: "../outside.json".to_owned(),
-            format: ArtifactFormat::Json,
-            claim: None,
-            assertions: vec![],
-            stage_order: vec![],
-            stage_path: None,
-            must_reach: None,
-            must_not_fail_before: None,
-        },
-        ArtifactAssertion {
-            artifact: secret.to_string_lossy().into_owned(),
-            format: ArtifactFormat::Json,
-            claim: None,
-            assertions: vec![],
-            stage_order: vec![],
-            stage_path: None,
-            must_reach: None,
-            must_not_fail_before: None,
-        },
-        ArtifactAssertion {
-            artifact: "evidence/missing.json".to_owned(),
-            format: ArtifactFormat::Json,
-            claim: None,
-            assertions: vec![],
-            stage_order: vec![],
-            stage_path: None,
-            must_reach: None,
-            must_not_fail_before: None,
-        },
-        ArtifactAssertion {
-            artifact: "evidence/bad.json".to_owned(),
-            format: ArtifactFormat::Json,
-            claim: None,
-            assertions: vec![],
-            stage_order: vec![],
-            stage_path: None,
-            must_reach: None,
-            must_not_fail_before: None,
-        },
-        ArtifactAssertion {
-            artifact: "evidence/huge.json".to_owned(),
-            format: ArtifactFormat::Json,
-            claim: None,
-            assertions: vec![],
-            stage_order: vec![],
-            stage_path: None,
-            must_reach: None,
-            must_not_fail_before: None,
-        },
-    ];
-
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
-        symlink(&secret, root.path().join("evidence/symlink_escape.json")).unwrap();
-        symlink(outside.path(), root.path().join("evidence/symlink_dir")).unwrap();
-        // Relative dangling symlink pointing outside project_root via `..`
-        symlink(
-            "../../../nonexistent_outside_escape.json",
-            root.path().join("evidence/dangling_escape.json"),
-        )
-        .unwrap();
-        // Relative dangling symlink staying inside project_root -> missing_artifact == true
-        symlink(
-            "not_written_yet.json",
-            root.path().join("evidence/dangling_in_root.json"),
-        )
-        .unwrap();
-        // Unix FIFO MUST fail loudly non-blocking (never hang!)
-        let fifo_path = root.path().join("evidence/trap.fifo");
+        let evidence = root.path().join("evidence");
+        symlink(&secret, evidence.join("symlink_escape.json")).unwrap();
+        symlink(outside.path(), evidence.join("symlink_dir")).unwrap();
+        for (link, target) in [
+            (
+                "dangling_escape.json",
+                "../../../nonexistent_outside_escape.json",
+            ),
+            ("dangling_in_root.json", "not_written_yet.json"),
+            ("chained_hop1.json", "chained_hop2.json"),
+            (
+                "chained_hop2.json",
+                "../../../nonexistent_chained_escape.json",
+            ),
+            (
+                "dangling_via_dir.json",
+                "symlink_dir/nonexistent_outside.json",
+            ),
+            ("in_root_hop1.json", "in_root_hop2.json"),
+            ("in_root_hop2.json", "still_not_written.json"),
+            ("inside.json", "ok.json"),
+        ] {
+            symlink(target, evidence.join(link)).unwrap();
+        }
         let status = std::process::Command::new("mkfifo")
-            .arg(&fifo_path)
+            .arg(evidence.join("trap.fifo"))
             .status()
             .unwrap();
         assert!(status.success(), "mkfifo failed");
-
-        // Multi-hop chained dangling symlinks escaping project_root -> Escape (not Missing)
-        symlink(
-            "chained_hop2.json",
-            root.path().join("evidence/chained_hop1.json"),
-        )
-        .unwrap();
-        symlink(
-            "../../../nonexistent_chained_escape.json",
-            root.path().join("evidence/chained_hop2.json"),
-        )
-        .unwrap();
-        // Dangling symlink targeting a missing file through an outside-escaping symlink dir -> Escape
-        symlink(
-            "symlink_dir/nonexistent_outside.json",
-            root.path().join("evidence/dangling_via_dir.json"),
-        )
-        .unwrap();
-        // Multi-hop chained dangling symlink staying inside project_root -> missing_artifact == true
-        symlink(
-            "in_root_hop2.json",
-            root.path().join("evidence/in_root_hop1.json"),
-        )
-        .unwrap();
-        symlink(
-            "still_not_written.json",
-            root.path().join("evidence/in_root_hop2.json"),
-        )
-        .unwrap();
-
-        for art in [
-            "evidence/symlink_escape.json",
-            "evidence/symlink_dir/secret.json",
-            "evidence/dangling_escape.json",
-            "evidence/dangling_in_root.json",
-            "evidence/trap.fifo",
-            "evidence/chained_hop1.json",
-            "evidence/dangling_via_dir.json",
-            "evidence/in_root_hop1.json",
-        ] {
-            cases.push(ArtifactAssertion {
-                artifact: art.to_owned(),
-                format: ArtifactFormat::Json,
-                claim: None,
-                assertions: vec![],
-                stage_order: vec![],
-                stage_path: None,
-                must_reach: None,
-                must_not_fail_before: None,
-            });
-        }
     }
 
-    let results = evaluate_assertions(&cases, root.path());
-    assert!(results[0].passed);
-    assert!(!results[1].passed && !results[1].missing_artifact);
-    assert!(
-        results[1].failures[0].contains("escape") || results[1].failures[0].contains("invalid")
-    );
-    assert!(!results[2].passed && !results[2].missing_artifact);
-    assert!(!results[3].passed && results[3].missing_artifact);
-    assert!(!results[4].passed && !results[4].missing_artifact);
-    assert!(!results[5].passed && !results[5].missing_artifact);
-    assert!(results[5].failures[0].contains("exceeds maximum size"));
-
-    #[cfg(unix)]
-    {
-        assert!(!results[6].passed && !results[6].missing_artifact);
-        assert!(results[6].failures[0].contains("escapes the project root"));
-        assert!(!results[7].passed && !results[7].missing_artifact);
-        assert!(results[7].failures[0].contains("escapes the project root"));
-        assert!(!results[8].passed && !results[8].missing_artifact);
-        assert!(results[8].failures[0].contains("escapes the project root"));
-        assert!(!results[9].passed && results[9].missing_artifact);
-        assert!(!results[10].passed && !results[10].missing_artifact);
-        assert!(results[10].failures[0].contains("not a regular file"));
-        assert!(!results[11].passed && !results[11].missing_artifact);
-        assert!(results[11].failures[0].contains("escapes the project root"));
-        assert!(!results[12].passed && !results[12].missing_artifact);
-        assert!(results[12].failures[0].contains("escapes the project root"));
-        assert!(!results[13].passed && results[13].missing_artifact);
+    #[derive(Clone, Copy, Debug)]
+    enum Expected {
+        Pass,
+        Missing,
+        Refused(&'static str),
+    }
+    use Expected::{Missing, Pass, Refused};
+    let absolute_path = secret.to_string_lossy();
+    let escape = Refused("escapes the project root");
+    let cases = [
+        ("evidence/ok.json", Pass),
+        ("../outside.json", escape),
+        (absolute_path.as_ref(), escape),
+        ("evidence/missing.json", Missing),
+        ("evidence/bad.json", Refused("not valid JSON")),
+        ("evidence/huge.json", Refused("exceeds maximum size")),
+        #[cfg(unix)]
+        ("evidence/symlink_escape.json", escape),
+        #[cfg(unix)]
+        ("evidence/symlink_dir/secret.json", escape),
+        #[cfg(unix)]
+        ("evidence/dangling_escape.json", escape),
+        #[cfg(unix)]
+        ("evidence/dangling_in_root.json", Missing),
+        #[cfg(unix)]
+        ("evidence/trap.fifo", Refused("not a regular file")),
+        #[cfg(unix)]
+        ("evidence/chained_hop1.json", escape),
+        #[cfg(unix)]
+        ("evidence/dangling_via_dir.json", escape),
+        #[cfg(unix)]
+        ("evidence/in_root_hop1.json", Missing),
+        #[cfg(unix)]
+        ("evidence/inside.json", Pass),
+    ];
+    let assertions = cases.map(|(path, expected)| {
+        let checks = if matches!(expected, Pass) {
+            vec![pred("ok", PredicateOp::Equals, AssertionValue::Bool(true))]
+        } else {
+            vec![]
+        };
+        json_artifact(path, checks)
+    });
+    let results = evaluate_assertions(&assertions, root.path());
+    assert_eq!(results.len(), cases.len());
+    for ((path, expected), result) in cases.into_iter().zip(results) {
+        assert_eq!(result.artifact, path);
+        assert_eq!(
+            result.passed,
+            matches!(expected, Pass),
+            "{path}: {result:?}"
+        );
+        assert_eq!(
+            result.missing_artifact,
+            matches!(expected, Missing),
+            "{path}: {result:?}"
+        );
+        if let Refused(reason) = expected {
+            assert!(result.failures[0].contains(reason), "{path}: {result:?}");
+        }
     }
 }
 
@@ -672,11 +457,7 @@ fn sample_contract() -> TaskEvidenceContract {
             artifact: "evidence/bench.json".to_owned(),
             format: ArtifactFormat::Json,
             claim: Some("candidate_benchmark_completed".to_owned()),
-            assertions: vec![pred(
-                "status",
-                PredicateOp::Equals,
-                Some(AssertionValue::String("measured".to_owned())),
-            )],
+            assertions: vec![pred("status", PredicateOp::Equals, text("measured"))],
             stage_order: vec!["stt".to_owned(), "llm".to_owned()],
             stage_path: Some("errors[*].stage".to_owned()),
             must_reach: Some("llm".to_owned()),
@@ -722,70 +503,49 @@ fn gates_preview_and_enforcing_produce_identical_verdicts_across_claims_and_taxo
     let contract = sample_contract();
     let sub = sample_submission(EvidenceCategory::Completion);
 
-    // 1. Missing artifact -> BOTH preview and enforcing fail with Incomplete
-    let prev_miss = preview_evidence_gate(&contract, Some(&sub), None, root.path()).unwrap();
-    let enf_miss = enforce_evidence_gate(&contract, Some(&sub), None, root.path()).unwrap();
-    assert_eq!(prev_miss.mode, GateMode::AdvisoryPreview);
-    assert_eq!(enf_miss.mode, GateMode::EnforcingApply);
-    assert!(!prev_miss.passed);
-    assert_eq!(prev_miss.passed, enf_miss.passed);
-    assert_eq!(prev_miss.claim_verdict, enf_miss.claim_verdict);
-    assert_eq!(prev_miss.blocking_reasons, enf_miss.blocking_reasons);
-    assert_eq!(
-        prev_miss.claim_verdict.overall,
-        ClaimVerdictStatus::Incomplete
+    let artifact = root.path().join("evidence/bench.json");
+    let check_verdict = |submission: &EvidenceGateSubmission, expected| {
+        let preview =
+            preview_evidence_gate(&contract, Some(submission), None, root.path()).unwrap();
+        let enforced =
+            enforce_evidence_gate(&contract, Some(submission), None, root.path()).unwrap();
+        assert_eq!(preview.mode, GateMode::AdvisoryPreview);
+        assert_eq!(enforced.mode, GateMode::EnforcingApply);
+        assert_eq!(preview.passed, expected == ClaimVerdictStatus::Passed);
+        assert_eq!(preview.passed, enforced.passed);
+        assert_eq!(preview.claim_verdict, enforced.claim_verdict);
+        assert_eq!(preview.blocking_reasons, enforced.blocking_reasons);
+        assert_eq!(preview.claim_verdict.overall, expected);
+        assert!(canonical_json_bytes(&preview).is_ok());
+    };
+    check_verdict(&sub, ClaimVerdictStatus::Incomplete);
+    let measured = r#"{"status":"measured","errors":[]}"#;
+    fs::write(&artifact, measured).unwrap();
+    check_verdict(&sub, ClaimVerdictStatus::Passed);
+    check_verdict(
+        &sample_submission(EvidenceCategory::Diagnostic),
+        ClaimVerdictStatus::DiagnosticOnly,
     );
 
-    // 2. Valid artifact + completion evidence -> BOTH pass!
+    // A contradictory artifact outranks the blocked category.
     fs::write(
-        root.path().join("evidence/bench.json"),
-        r#"{"status":"measured","errors":[]}"#,
-    )
-    .unwrap();
-    let prev_ok = preview_evidence_gate(&contract, Some(&sub), None, root.path()).unwrap();
-    let enf_ok = enforce_evidence_gate(&contract, Some(&sub), None, root.path()).unwrap();
-    assert!(prev_ok.passed);
-    assert_eq!(prev_ok.passed, enf_ok.passed);
-    assert_eq!(prev_ok.claim_verdict.overall, ClaimVerdictStatus::Passed);
-    assert!(canonical_json_bytes(&prev_ok).is_ok());
-
-    // 3. Diagnostic evidence NEVER satisfies completion claims (voice-incident rule)
-    let diag_sub = sample_submission(EvidenceCategory::Diagnostic);
-    let prev_diag = preview_evidence_gate(&contract, Some(&diag_sub), None, root.path()).unwrap();
-    let enf_diag = enforce_evidence_gate(&contract, Some(&diag_sub), None, root.path()).unwrap();
-    assert!(!prev_diag.passed);
-    assert_eq!(prev_diag.passed, enf_diag.passed);
-    assert_eq!(
-        prev_diag.claim_verdict.overall,
-        ClaimVerdictStatus::DiagnosticOnly
-    );
-
-    // 4. Contradicting artifact outranks Blocked category (Failed > Blocked)
-    fs::write(
-        root.path().join("evidence/bench.json"),
+        &artifact,
         r#"{"status":"failed","errors":[{"stage":"stt"}]}"#,
     )
     .unwrap();
-    let blocked_sub = sample_submission(EvidenceCategory::Blocked);
-    let prev_fail =
-        preview_evidence_gate(&contract, Some(&blocked_sub), None, root.path()).unwrap();
-    let enf_fail = enforce_evidence_gate(&contract, Some(&blocked_sub), None, root.path()).unwrap();
-    assert!(!prev_fail.passed);
-    assert_eq!(prev_fail.passed, enf_fail.passed);
-    assert_eq!(prev_fail.claim_verdict.overall, ClaimVerdictStatus::Failed);
+    check_verdict(
+        &sample_submission(EvidenceCategory::Blocked),
+        ClaimVerdictStatus::Failed,
+    );
 
-    // 5. Named claim with ZERO bound requirements fails closed (Incomplete)
+    // Named claim with ZERO bound requirements fails closed (Incomplete)
     let mut unbacked = sample_contract();
     unbacked.claims.push(TaskClaimSpec {
         id: "unbacked_claim".to_owned(),
         kind: TaskClaimKind::Generic,
         subject: None,
     });
-    fs::write(
-        root.path().join("evidence/bench.json"),
-        r#"{"status":"measured","errors":[]}"#,
-    )
-    .unwrap();
+    fs::write(&artifact, measured).unwrap();
     let prev_unbacked = preview_evidence_gate(&unbacked, Some(&sub), None, root.path()).unwrap();
     assert!(!prev_unbacked.passed);
     assert!(
@@ -796,7 +556,7 @@ fn gates_preview_and_enforcing_produce_identical_verdicts_across_claims_and_taxo
             .any(|c| c.claim == "unbacked_claim")
     );
 
-    // 6. On-disk valid artifact with NO evidence submission fails closed
+    // On-disk valid artifact with NO evidence submission fails closed
     let prev_none = preview_evidence_gate(&contract, None, None, root.path()).unwrap();
     assert!(!prev_none.passed);
     assert_eq!(
@@ -804,7 +564,7 @@ fn gates_preview_and_enforcing_produce_identical_verdicts_across_claims_and_taxo
         ClaimVerdictStatus::Incomplete
     );
 
-    // 7. Advisory intent linter: word-boundary avoids "deliver" false-positive on "live"
+    // Advisory intent linter: word-boundary avoids "deliver" false-positive on "live"
     let no_warn = lint_intent("Deliver parser", "Delivery of parser module.", &[], &[]);
     assert!(no_warn.is_empty());
     let warn = lint_intent("Live security deploy", "Check live traffic.", &[], &[]);
@@ -1061,18 +821,7 @@ proptest! {
             "x": (a as f64) / 100.0
         }));
         let rhs_str = format!("{}{}.{:02}", if b < 0 { "-" } else { "" }, b.abs() / 100, b.abs() % 100);
-        let assertion = ArtifactAssertion {
-            artifact: "p.json".to_owned(),
-            format: ArtifactFormat::Json,
-            claim: None,
-            assertions: vec![
-                pred("x", PredicateOp::Lt, Some(AssertionValue::Decimal(rhs_str.clone()))),
-            ],
-            stage_order: vec![],
-            stage_path: None,
-            must_reach: None,
-            must_not_fail_before: None,
-        };
+        let assertion = json_artifact("p.json", vec![pred("x", PredicateOp::Lt, decimal(&rhs_str))]);
         let res = evaluate_assertion_value(&assertion, &doc);
         prop_assert_eq!(res.passed, a < b);
     }

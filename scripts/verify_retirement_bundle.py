@@ -27,7 +27,12 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST_PATH = REPO_ROOT / "packaging" / "retirement" / "manifest.json"
 
-REQUIRED_INSTALL_CHANNELS = ("install_sh", "install_ps1")
+PUBLIC_REPOSITORY = "https://github.com/fakoli/anvil-state-rs"
+INSTALL_LINKS = {
+    "install_sh": "https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh",
+    "container_build_guide": PUBLIC_REPOSITORY + "/blob/main/docs/container-deployment.md",
+}
+REQUIRED_INSTALL_CHANNELS = ("install_sh", "linux_container")
 REQUIRED_VIEWPORTS = ("1280x800", "390x844")
 MIN_CLEAN_OPERATION_DAYS = 14
 
@@ -35,15 +40,20 @@ FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("personal Linux home path", re.compile(r"/home/")),
     ("personal macOS home path", re.compile(r"/Users/")),
     ("private host /data/ path", re.compile(r"/data/")),
-    ("private infra repo name", re.compile(r"\bfakoli-lab/ai-infra\b", re.IGNORECASE)),
-    ("tailnet IP", re.compile(r"\b100\.64\.\d+\.\d+\b")),
-    ("tailnet domain", re.compile(r"\.ts\.net\b")),
-    ("literal localhost", re.compile(r"\blocalhost\b")),
-    ("private VPS hostname", re.compile(r"\b(?:koli-0|stand9)\b", re.IGNORECASE)),
+    ("private infrastructure repository", re.compile(r"\b[\w-]+/(?:[\w-]+-)?(?:infra|private)(?![\w-])", re.I)),
+    ("tailnet IP", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}\b")),
+    ("tailnet domain", re.compile(r"\.ts\.net\b", re.I)),
+    ("literal localhost", re.compile(r"\blocalhost\b", re.I)),
+    # Match bare machine names in host fields, URLs and SSH destinations.
+    ("private hostname", re.compile(
+        r"""(?:\b(?:host(?:name)?|vps|server)["']?\s*[:=]\s*|\b(?:ssh|https?)://|\bssh\s+)"""
+        r"""[`'"]?(?:[\w.-]+@)?[a-z][\w-]*(?![\w.@-])""", re.I
+    )),
     ("GitHub personal token", re.compile(r"\b(?:ghp_|github_pat_)[A-Za-z0-9_]+\b")),
     ("PyPI API token", re.compile(r"\bpypi-AgE[A-Za-z0-9_-]{20,}\b")),
     ("private key material", re.compile(r"BEGIN [A-Z ]*PRIVATE KEY")),
-    ("retired GHCR image", re.compile(r"ghcr\.io/fakoli/anvil-state-rs\b", re.IGNORECASE)),
+    ("retired GHCR image", re.compile(r"\bghcr\.io/[\w.-]+/anvil-state-rs\b", re.I)),
+    ("unsupported Windows installer", re.compile(r"\binstall[._]ps1\b", re.I)),
 )
 
 
@@ -159,7 +169,8 @@ def _scan_text_hygiene(rel_path: str, text: str) -> list[str]:
     for label, pattern in FORBIDDEN_PATTERNS:
         match = pattern.search(text)
         if match:
-            issues.append(f"{rel_path}: forbidden {label} ({match.group(0)!r})")
+            line = text.count("\n", 0, match.start()) + 1
+            issues.append(f"{rel_path}:{line}: forbidden {label}")
     return issues
 
 
@@ -205,6 +216,11 @@ def verify_bundle(
     if manifest.get("live_mutations_executed") is not False:
         errors.append("manifest must set live_mutations_executed=false (staging grants no live authority)")
 
+    links = manifest.get("replacement_channels")
+    for name, url in INSTALL_LINKS.items():
+        if not isinstance(links, dict) or links.get(name) != url:
+            errors.append(f"missing or invalid replacement_channels.{name}")
+
     # 2. Verify staged artifact hashes, hygiene, and required files.
     artifacts = manifest.get("artifacts")
     if not isinstance(artifacts, list) or not artifacts:
@@ -249,7 +265,7 @@ def verify_bundle(
             "config/websites.json",
             "scripts/anvil_docs_build.py",
             "scripts/website_host.py",
-            "https://github.com/fakoli/anvil-state-rs.git",
+            PUBLIC_REPOSITORY + ".git",
             "'anvilstate.com': 'getting-started/'",
         ):
             if needle not in ai_text:
@@ -263,8 +279,8 @@ def verify_bundle(
             ".claude-plugin/plugin.json",
             ".claude-plugin/marketplace.json",
             "docs/index.md",
-            "https://github.com/fakoli/anvil-state-rs",
-            "https://github.com/fakoli/anvil-state-rs/blob/main/docs/container-deployment.md",
+            PUBLIC_REPOSITORY,
+            *INSTALL_LINKS.values(),
         ):
             if needle not in py_text:
                 errors.append(f"fakoli/anvil retirement patch missing required content: {needle}")
@@ -276,7 +292,9 @@ def verify_bundle(
         for needle in (
             "no authority",
             "install.sh",
-            "install.ps1",
+            "macOS",
+            "Windows",
+            "linux_container",
             "container-deployment.md",
             "14",
             "rollback",
@@ -329,15 +347,23 @@ def verify_bundle(
         if not isinstance(routes_checked, int) or routes_checked < 20:
             errors.append(f"browser_signoff.routes_checked must be >= 20 (got {routes_checked!r})")
         for zero_field in ("failures", "broken_images", "horizontal_overflow_px"):
-            if browser.get(zero_field) != 0:
-                errors.append(f"browser_signoff.{zero_field} must be 0 (got {browser.get(zero_field)!r})")
+            value = browser.get(zero_field)
+            if isinstance(value, bool) or value != 0:
+                errors.append(f"browser_signoff.{zero_field} must be 0 (got {value!r})")
 
     # 6. Verify readiness schema is present and default staging state is unapproved.
     readiness_template = manifest.get("readiness_gate_template")
     if not isinstance(readiness_template, dict):
         errors.append("manifest.readiness_gate_template must be an object")
-    elif readiness_template.get("owner_payload_approved") is not False:
-        errors.append("staged manifest readiness_gate_template must keep owner_payload_approved=false")
+    else:
+        channels = readiness_template.get("verified_rust_install_channels")
+        for channel in REQUIRED_INSTALL_CHANNELS:
+            if not isinstance(channels, dict) or channels.get(channel) is not False:
+                errors.append(f"staged manifest must keep {channel}=false")
+        if readiness_template.get("owner_payload_approved") is not False:
+            errors.append("staged manifest must keep owner_payload_approved=false")
+        if readiness_template.get("approved_manifest_sha256") != "":
+            errors.append("staged manifest must keep approved_manifest_sha256 empty")
 
     return errors
 
@@ -378,9 +404,7 @@ def main(argv: list[str] | None = None) -> int:
     resolved_manifest = args.manifest.resolve()
     errors = verify_bundle(REPO_ROOT, manifest_path=resolved_manifest)
 
-    readiness_checked = False
     if args.readiness is not None:
-        readiness_checked = True
         readiness_path = args.readiness.resolve()
         if not readiness_path.is_file():
             errors.append(f"missing readiness file: {readiness_path}")
@@ -410,7 +434,7 @@ def main(argv: list[str] | None = None) -> int:
                 "manifest": _format_manifest_display_path(resolved_manifest, REPO_ROOT),
                 "manifest_sha256": sha256_file(resolved_manifest),
                 "site_tree_sha256": compute_site_tree_sha256(REPO_ROOT),
-                "readiness_checked": readiness_checked,
+                "readiness_checked": args.readiness is not None,
                 "human_approval_required": True,
                 "live_mutations_executed": False,
             },

@@ -13,9 +13,9 @@ If the owner approves publishing a final deprecation notice release on PyPI:
 1. In `fakoli/anvil` (prior to archiving the repository), update `pyproject.toml`:
    - Set classifier `"Development Status :: 7 - Inactive"`.
    - Update `project.urls` so `Homepage`, `Documentation`, and `Repository` point to `https://anvilstate.com/` and `https://github.com/fakoli/anvil-state-rs`.
-2. Ensure the top of `README.md` (rendered as the PyPI long description) contains the deprecation notice pointing users to:
-   - GitHub Releases (`install.sh` / `install.ps1`): `https://github.com/fakoli/anvil-state-rs/releases`
-   - [Build locally from the Dockerfile](https://github.com/fakoli/anvil-state-rs/blob/main/docs/container-deployment.md)
+2. Ensure the top of `README.md` (rendered as the PyPI long description) explains how to install the replacement.
+   - On macOS and Linux, use [`install.sh`](https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh) to install the native binary from [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases).
+   - On Windows, use only a [Linux container built locally](https://github.com/fakoli/anvil-state-rs/blob/main/docs/container-deployment.md).
    - Documentation: `https://anvilstate.com/`
 3. Build the wheel and sdist locally and inspect the rendered metadata (`PKG-INFO` / `METADATA`) before uploading.
 4. Upload with owner credentials only after explicit approval of the built artifacts.
