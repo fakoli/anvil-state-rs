@@ -274,7 +274,15 @@ Use Docker Desktop with [the Linux container client](container-deployment.md#lin
 Check the Hub connection from the container, then run the local stdio MCP
 client against the same checkout. Keep Git worktrees on Linux volumes.
 
-The [native Windows measurements](windows-sse-evidence.json) for
-[#97](https://github.com/fakoli/anvil-state-rs/issues/97) remain incomplete.
-The native job has been retired. Container results describe Linux behavior
-and cannot qualify native Windows SQLite or SSE.
+### Historical native Windows results
+
+Before native Windows builds retired, the [Windows job for PR #249](https://github.com/fakoli/anvil-state-rs/actions/runs/53073763019/job/164347108806)
+passed 20 scanner tests and seven loopback tests on `e757e4993b`.
+The [ten recorded scenarios](windows-sse-evidence.json) meet the limits in
+[#97](https://github.com/fakoli/anvil-state-rs/issues/97). Ordinary checkpoints
+produced no extra refreshes. When the last writer closed and either the database
+or the committed WAL exceeded 64 MiB, each case produced one extra refresh.
+Repeated polls added none and the next genuine write reached the client.
+
+These measurements apply to that native revision. Windows deployments now
+use the Linux container, which exercises Linux SQLite behavior.
