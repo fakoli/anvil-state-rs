@@ -2098,6 +2098,11 @@ impl ClosingReviewPaths {
     }
 
     // A leading dot cannot occur at the start of a valid review ID.
+    pub(crate) fn comparison_dir(&self, review_id: &str) -> Result<PathBuf, Refusal> {
+        validate_closing_review_id(review_id)?;
+        Ok(self.runs_dir.join(format!(".compare-{review_id}")))
+    }
+
     pub(crate) fn verification_dir(&self, review_id: &str) -> Result<PathBuf, Refusal> {
         validate_closing_review_id(review_id)?;
         Ok(self.runs_dir.join(format!(".verify-{review_id}")))
@@ -2187,11 +2192,13 @@ pub fn cleanup_closing_review_workspace(
     let paths = ClosingReviewPaths::for_state_dir(state_dir);
     let run_dir = paths.run_dir(review_id)?;
     let verification_dir = paths.verification_dir(review_id)?;
+    let comparison_dir = paths.comparison_dir(review_id)?;
     for dir in [
         &paths.root_dir,
         &paths.runs_dir,
         &run_dir,
         &verification_dir,
+        &comparison_dir,
     ] {
         ensure_not_symlink(dir).map_err(|err| {
             Refusal::new(RefusalKind::IoError)
@@ -2207,6 +2214,7 @@ pub fn cleanup_closing_review_workspace(
     };
     let removed_run_dir = remove(&run_dir)?;
     remove(&verification_dir)?;
+    remove(&comparison_dir)?;
     let build_dir_cleared = enforce_closing_build_dir_limit(&paths.build_dir, max_build_dir_bytes)?;
     Ok(ClosingCleanupReport {
         removed_run_dir,
@@ -2444,7 +2452,7 @@ fn run_closing_git_os(
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn run_closing_git(
+pub(crate) fn run_closing_git(
     repo_dir: &Path,
     args: &[&str],
     extra_env: &[(&str, &str)],
@@ -3442,53 +3450,29 @@ fn run_guarded_check(
 
 fn execute_check(
     state_dir: &Path,
-    mut cmd: Command,
+    cmd: Command,
     program: &str,
     timeout_secs: u64,
 ) -> Result<ClosingCheckOutput, Refusal> {
     let paths = ClosingReviewPaths::for_state_dir(state_dir);
     ensure_private_dir(&paths.root_dir, "closing root")?;
     let _check_lock = acquire_closing_file_lock(&paths.checks_lock_path, "closing-checks.lock")?;
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+    let timeout = Duration::from_secs(timeout_secs.clamp(1, CLOSING_REVIEW_TIMEOUT_SECS));
+    let result = anvil_core::verify::run_bounded_command(cmd, Instant::now() + timeout, 256 * 1024)
+        .map_err(|err| {
+            Refusal::new(RefusalKind::IoError)
+                .with_detail(format!("closing check `{program}` failed: {err}"))
+        })?;
+    if result.truncated && !result.timed_out {
+        return Err(Refusal::new(RefusalKind::InvalidInput)
+            .with_detail("truncated closing check output cannot prove a test result"));
     }
-
-    let start = Instant::now();
-    let mut child = cmd.spawn().map_err(|err| {
-        Refusal::new(RefusalKind::IoError)
-            .with_detail(format!("spawn closing check `{program}` failed: {err}"))
-    })?;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_handle = std::thread::spawn(move || read_bounded_pipe(stdout_pipe, 256 * 1024));
-    let stderr_handle = std::thread::spawn(move || read_bounded_pipe(stderr_pipe, 256 * 1024));
-
-    let clamped = timeout_secs.clamp(1, CLOSING_REVIEW_TIMEOUT_SECS);
-    let (exit_code, timed_out) =
-        match wait_process_group_child(&mut child, Duration::from_secs(clamped)) {
-            Ok(Some(status)) => (status.code(), false),
-            Ok(None) => (None, true),
-            Err(err) => {
-                return Err(Refusal::new(RefusalKind::IoError)
-                    .with_detail(format!("wait closing check `{program}` failed: {err}")));
-            }
-        };
-
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
-    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
     Ok(ClosingCheckOutput {
-        exit_code,
-        timed_out,
-        duration_ms,
-        stdout,
-        stderr,
+        exit_code: (result.exit_code != -1).then_some(result.exit_code),
+        timed_out: result.timed_out,
+        duration_ms: result.duration_ms,
+        stdout: redact_text(&String::from_utf8_lossy(&result.stdout)),
+        stderr: redact_text(&String::from_utf8_lossy(&result.stderr)),
     })
 }
 
@@ -3650,26 +3634,6 @@ fn read_validated_findings_json(path: &Path) -> Result<String, String> {
         return Err("findings.json is not a valid JSON object".to_owned());
     }
     Ok(text)
-}
-
-fn read_bounded_pipe<R: Read>(pipe: Option<R>, max_bytes: usize) -> String {
-    let Some(mut reader) = pipe else {
-        return String::new();
-    };
-    let mut retained = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if retained.len() < max_bytes {
-                    let take = n.min(max_bytes - retained.len());
-                    retained.extend_from_slice(&chunk[..take]);
-                }
-            }
-        }
-    }
-    redact_text(&String::from_utf8_lossy(&retained))
 }
 
 /// Shared R012 PRD delivery state (`status`, `prd show`, MCP, and Web parity; `T105`).
