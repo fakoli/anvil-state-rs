@@ -659,14 +659,18 @@ sys.exit(0)
 
 <PRE class="markdown">
 ### T001: Literal in a raw example
-**Dependencies:** T001
+**Feature:** F001
+<!-- sample -->**Dependencies:** T001
 </PRE>
 
 Keep the explanation after the raw example.
 
 - Example
+lazy continuation
+
   ### T001: Literal under a list item
-  **Dependencies:** T001
+  **Priority:** low
+  <!-- sample -->**Dependencies:** T001
 
 1. Another example
 
@@ -676,7 +680,9 @@ Keep the explanation after the raw example.
 
 Keep the explanation before the next task.
 """
-        middle = task_block("T004: Middle", "medium", "Ready.", " T001, T002")
+        middle = task_block("T004: Middle", "medium", "Ready.", " T001, T002").replace(
+            "**Dependencies:**", "1. Prior work\n  **Dependencies:**",
+        )
         last = task_block("T005: Last", "low", "Ready.", " T004")
         source = self.tmp / "example.md"
         original = (header + finished + kept + "\n" + middle + "\n" + last).replace("\n", "\r\n").encode()
@@ -698,6 +704,23 @@ Keep the explanation before the next task.
         self.assertEqual(source.read_bytes(), original)
         self.assertEqual(dest.read_bytes(), expected)
         self._check_carried_plan(dest, "example")
+
+    def test_carry_does_not_hide_a_root_heading_after_list_like_prose(self) -> None:
+        source = self.tmp / "sample.md"
+        tasks = self.tmp / "tasks.json"
+        tasks.write_text(json.dumps(task_records("sample", T001="done", T002="ready")))
+        completed = task_block("T001: Completed", "high", "Done.")
+        kept = "   " + task_block("T002: Keep", "low", "Ready.")
+        for index, prose in enumerate((
+            "Later items:\n2. Prior work", "Prior tasks\n-", "Text\n*", "Text\n1.",
+            "-\n", "- - -", "* * *", "2. Item\n   ### T001: Example\nEnd.\n",
+        )):
+            with self.subTest(prose=prose):
+                source.write_text(CARRY_HEADER + completed + "\n" + prose + "\n" + kept)
+                output = self.tmp / str(index)
+                result = self._carry(source, tasks, output)
+                self.assertEqual((result["kept_tasks"], result["dropped_tasks"]), (1, 1))
+                self.assertEqual((output / source.name).read_text(), CARRY_HEADER + kept)
 
     def test_carry_preserves_line_endings_fences_preamble_and_trailing_sections(self) -> None:
         source = self.tmp / "mixed.md"

@@ -54,7 +54,8 @@ TASK_HEADING_RE = re.compile(
 )
 FENCE_RE = re.compile(r"^(?:`{3,}(?=[^`]*$)|~{3,})")
 RAW_BLOCK_RE = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?=[ \t>]|$)", re.IGNORECASE)
-LIST_ITEM_RE = re.compile(r"^( {0,3}(?:[-+*]|[0-9]{1,9}[.)]))( +|$)")
+LIST_ITEM_RE = re.compile(r"^( {0,3}(?:[-+*]|([0-9]{1,9})[.)]))( +|$)")
+THEMATIC_BREAK_RE = re.compile(r" {0,3}([*_-])(?: *\1){2,} *")
 CODE_OR_COMMENT_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|<!--.*?(?:-->|$)")
 BOLD_DEPS_RE = re.compile(r"^(\s*)\*\*Dependencies(?::\*\*|\*\*:)(.*)$", re.IGNORECASE)
 BULLET_RE = re.compile(r"^(\s*[-*+]\s+)(.*)$")
@@ -971,6 +972,51 @@ def kept_dependencies(
     return list(dict.fromkeys(dependencies)), cross_prd
 
 
+class _CarryList:
+    """Track the outer item only. Its indented children are all literal for carry."""
+
+    def __init__(self) -> None:
+        self.indent = 0
+        self.empty = False
+        self.paragraph = False
+
+    def contains(self, line: str, indent: int) -> bool:
+        text = line[indent:]
+        if not text:
+            if self.empty:
+                self.indent = 0
+            self.paragraph = False
+            return False
+        block = (
+            text.startswith(("#", "<!--")) or THEMATIC_BREAK_RE.fullmatch(line)
+            or FENCE_RE.match(text) or RAW_BLOCK_RE.match(line)
+        )
+        if self.indent and indent >= self.indent:
+            self.empty = False
+            self.paragraph = not block
+            return True
+        if block:
+            self.indent = 0
+            self.paragraph = False
+            return False
+        if marker := LIST_ITEM_RE.match(line):
+            empty = marker.end() == len(line)
+            # Only nonempty bullets or an ordered item numbered one can interrupt prose.
+            if self.paragraph and not self.indent and (empty or int(marker[2] or 1) != 1):
+                self.paragraph = text.strip() != "-"  # Setext underline
+                return False
+            padding = len(marker[3])
+            self.indent = len(marker[1]) + (padding if not empty and 1 <= padding <= 4 else 1)
+            self.empty = empty
+            self.paragraph = not empty
+            return True
+        # An unindented paragraph continuation can still have indented children.
+        if not self.paragraph:
+            self.indent = 0
+        self.paragraph = True
+        return False
+
+
 def rewrite_prd_carrying_unfinished(
     markdown: str,
     finished_ids: set[str],
@@ -987,7 +1033,7 @@ def rewrite_prd_carrying_unfinished(
     fence = ""
     nested_fence = False
     raw_end = ""
-    item_indent = 0
+    list_context = _CarryList()
     task_id = ""
     keep_block = True
     index = 0
@@ -1005,24 +1051,16 @@ def rewrite_prd_carrying_unfinished(
         # A list item can have a deeper fence, but it cannot hide the next root heading.
         if nested_fence and not indented and stripped.startswith("#"):
             fence = ""
-        # Blank lines can separate blocks in an item. Dedenting ends its scope.
-        if item_indent and stripped and indent < item_indent:
-            item_indent = 0
         if fence:
             if (nested_fence or not indented) and stripped.startswith(fence) and not stripped.lstrip(fence[0]).strip():
                 fence = ""
             heading = body = ""
-        elif item_indent:
+        elif not raw_end and not in_comment and list_context.contains(expanded, indent):
             heading = body = ""
         elif raw_end or (tag := RAW_BLOCK_RE.match(heading)):
             raw_end = raw_end or f"</{tag[1].lower()}>"
             if raw_end in heading.lower():
                 raw_end = ""
-            heading = body = ""
-        elif marker := LIST_ITEM_RE.match(expanded):
-            # Five or more spaces after the marker start indented code.
-            padding = len(marker[2])
-            item_indent = len(marker[1]) + (padding if 1 <= padding <= 4 else 1)
             heading = body = ""
         elif opening := FENCE_RE.match(stripped):
             fence = opening.group()
