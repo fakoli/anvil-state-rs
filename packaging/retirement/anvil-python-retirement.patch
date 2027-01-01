@@ -34,17 +34,16 @@ index d4f0617..c99b7a2 100644
    "license": "MIT",
    "keywords": [
 diff --git a/README.md b/README.md
-index fe25222..f8dc2d1 100644
 --- a/README.md
 +++ b/README.md
 @@ -1,2 +1,10 @@
 +> **Deprecated — Replaced by Rust `anvil-rs` ([fakoli/anvil-state-rs](https://github.com/fakoli/anvil-state-rs)).**
 +>
 +> This legacy Python repository (`fakoli/anvil`) is retired and archived for historical reference.
-+> Install the active single-binary Rust release (`anvil-rs`) via GitHub Releases (`install.sh` / `install.ps1`) at
-+> [https://github.com/fakoli/anvil-state-rs/releases](https://github.com/fakoli/anvil-state-rs/releases),
-+> [build locally from the Dockerfile](https://github.com/fakoli/anvil-state-rs/blob/main/docs/container-deployment.md), or read the current docs at
-+> [https://anvilstate.com/](https://anvilstate.com/).
++> On macOS and Linux, use [`install.sh`](https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh) to install the native binary
++> from [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases).
++> On Windows, use only a [Linux container built locally](https://github.com/fakoli/anvil-state-rs/blob/main/docs/container-deployment.md).
++> Read the current documentation at [https://anvilstate.com/](https://anvilstate.com/).
 +
  <div align="center">
  
