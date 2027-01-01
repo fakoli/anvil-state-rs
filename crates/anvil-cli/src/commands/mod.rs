@@ -52,7 +52,7 @@ use crate::workspace::{
 };
 
 /// Uniform rendered output & exit code produced by every CLI command handler.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CommandOutput {
     pub text: String,
     pub data: Value,
@@ -71,22 +71,16 @@ impl CommandOutput {
         Self {
             text,
             data,
-            exit_code: 0,
-            silent: false,
-            raw_stdout: false,
-            raw_stderr: None,
+            ..Self::default()
         }
     }
 
     #[must_use]
     pub fn silent(exit_code: u8) -> Self {
         Self {
-            text: String::new(),
-            data: Value::Null,
             exit_code,
             silent: true,
-            raw_stdout: false,
-            raw_stderr: None,
+            ..Self::default()
         }
     }
 
@@ -94,11 +88,9 @@ impl CommandOutput {
     pub fn raw(text: String, exit_code: u8) -> Self {
         Self {
             text,
-            data: Value::Null,
             exit_code,
-            silent: false,
             raw_stdout: true,
-            raw_stderr: None,
+            ..Self::default()
         }
     }
 }

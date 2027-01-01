@@ -216,15 +216,9 @@ pub enum AutoEnrollOutcome {
     SkippedCapacityReached,
 }
 
-struct TempFileGuard(Option<PathBuf>);
+struct TempFileGuard<'a>(Option<&'a Path>);
 
-impl TempFileGuard {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for TempFileGuard {
+impl Drop for TempFileGuard<'_> {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
             #[allow(
@@ -234,6 +228,29 @@ impl Drop for TempFileGuard {
             let _ = fs::remove_file(path);
         }
     }
+}
+
+// Catalog writes enforce exact owner permissions. Packet writes retain
+// any stricter restrictions from the process umask.
+pub(crate) fn replace_private_file(
+    destination: &Path,
+    temporary: &Path,
+    contents: &[u8],
+    enforce_owner_mode: bool,
+) -> std::io::Result<()> {
+    let mut guard = TempFileGuard(None);
+    let mut file = anvil_core::fs_safe::create_private_nofollow_file(temporary)?;
+    guard.0 = Some(temporary);
+    if enforce_owner_mode {
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(contents)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(temporary, destination)?;
+    guard.0 = None;
+    Ok(())
 }
 
 /// Derive a deterministic 24-character lowercase hex repository ID from a repository root path.
@@ -890,22 +907,7 @@ pub fn save_serve_catalog(
 
     let seq = CATALOG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-    let mut guard = TempFileGuard(Some(tmp_path.clone()));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-
-    let mut tmp_file = opts.open(&tmp_path)?;
-    #[cfg(unix)]
-    tmp_file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    tmp_file.write_all(content.as_bytes())?;
-    tmp_file.sync_all()?;
-    drop(tmp_file);
-
-    fs::rename(&tmp_path, catalog_path)?;
-    guard.disarm();
+    replace_private_file(catalog_path, &tmp_path, content.as_bytes(), true)?;
     #[cfg(unix)]
     if let Ok(dir) = File::open(&parent) {
         #[allow(
@@ -1200,6 +1202,18 @@ where
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn failed_exclusive_create_preserves_existing_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("catalog");
+        let temporary = dir.path().join("catalog.tmp");
+        fs::write(&temporary, "original").unwrap();
+        let error = replace_private_file(&destination, &temporary, b"new", true).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(temporary).unwrap(), "original");
+        assert!(!destination.exists());
+    }
 
     fn non_temp_scratch_dir() -> tempfile::TempDir {
         let base = Path::new(env!("CARGO_MANIFEST_DIR"))

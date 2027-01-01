@@ -1853,34 +1853,39 @@ pub enum CheckOutcomeKind {
     UncommittedChanges,
 }
 
-impl CheckOutcomeKind {
-    /// Stable lowercase snake_case code string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Passed => "passed",
-            Self::PassedFlaky => "passed_flaky",
-            Self::CheckFailed => "check_failed",
-            Self::NoTestsRan => "no_tests_ran",
-            Self::CouldNotRun => "could_not_run",
-            Self::TimedOut => "timed_out",
-            Self::UncommittedChanges => "uncommitted_changes",
+// Keep each persisted label in one place for both directions of the conversion.
+// The parser name is part of each enum's existing public API.
+macro_rules! wire_labels {
+    ($parse:ident, $($variant:ident => $label:literal),+ $(,)?) => {
+        /// Canonical snake_case database and wire representation.
+        #[must_use]
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                $(Self::$variant => $label,)+
+            }
         }
-    }
 
-    /// Parse from the stable snake_case code string.
-    #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "passed" => Some(Self::Passed),
-            "passed_flaky" => Some(Self::PassedFlaky),
-            "check_failed" => Some(Self::CheckFailed),
-            "no_tests_ran" => Some(Self::NoTestsRan),
-            "could_not_run" => Some(Self::CouldNotRun),
-            "timed_out" => Some(Self::TimedOut),
-            "uncommitted_changes" => Some(Self::UncommittedChanges),
-            _ => None,
+        /// Parse a canonical snake_case database or wire label.
+        #[must_use]
+        pub fn $parse(raw: &str) -> Option<Self> {
+            match raw {
+                $($label => Some(Self::$variant),)+
+                _ => None,
+            }
         }
+    };
+}
+pub(crate) use wire_labels;
+
+impl CheckOutcomeKind {
+    wire_labels! { parse,
+        Passed => "passed",
+        PassedFlaky => "passed_flaky",
+        CheckFailed => "check_failed",
+        NoTestsRan => "no_tests_ran",
+        CouldNotRun => "could_not_run",
+        TimedOut => "timed_out",
+        UncommittedChanges => "uncommitted_changes",
     }
 
     /// Whether this outcome counts as a passing result eligible for `R004` reuse.
@@ -1921,29 +1926,12 @@ pub enum PendingCheckStatus {
 }
 
 impl PendingCheckStatus {
-    /// Stable lowercase snake_case string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Superseded => "superseded",
-            Self::Cancelled => "cancelled",
-        }
-    }
-
-    /// Parse from the stable snake_case string.
-    #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "queued" => Some(Self::Queued),
-            "running" => Some(Self::Running),
-            "completed" => Some(Self::Completed),
-            "superseded" => Some(Self::Superseded),
-            "cancelled" => Some(Self::Cancelled),
-            _ => None,
-        }
+    wire_labels! { parse,
+        Queued => "queued",
+        Running => "running",
+        Completed => "completed",
+        Superseded => "superseded",
+        Cancelled => "cancelled",
     }
 }
 
@@ -2124,29 +2112,12 @@ pub enum ClosingReviewStatus {
 }
 
 impl ClosingReviewStatus {
-    /// Canonical lowercase wire/SQL representation.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Due => "due",
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::NotReviewed => "not_reviewed",
-            Self::Superseded => "superseded",
-        }
-    }
-
-    /// Parse canonical lowercase wire/SQL representation.
-    #[must_use]
-    pub fn from_db_str(raw: &str) -> Option<Self> {
-        match raw {
-            "due" => Some(Self::Due),
-            "running" => Some(Self::Running),
-            "completed" => Some(Self::Completed),
-            "not_reviewed" => Some(Self::NotReviewed),
-            "superseded" => Some(Self::Superseded),
-            _ => None,
-        }
+    wire_labels! { from_db_str,
+        Due => "due",
+        Running => "running",
+        Completed => "completed",
+        NotReviewed => "not_reviewed",
+        Superseded => "superseded",
     }
 }
 
@@ -2175,31 +2146,13 @@ pub enum ClosingAttemptOutcome {
 }
 
 impl ClosingAttemptOutcome {
-    /// Canonical lowercase wire/SQL representation.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Started => "started",
-            Self::Succeeded => "succeeded",
-            Self::TimedOut => "timed_out",
-            Self::Crashed => "crashed",
-            Self::UnreadableReport => "unreadable_report",
-            Self::MissingRequirement => "missing_requirement",
-        }
-    }
-
-    /// Parse canonical lowercase wire/SQL representation.
-    #[must_use]
-    pub fn from_db_str(raw: &str) -> Option<Self> {
-        match raw {
-            "started" => Some(Self::Started),
-            "succeeded" => Some(Self::Succeeded),
-            "timed_out" => Some(Self::TimedOut),
-            "crashed" => Some(Self::Crashed),
-            "unreadable_report" => Some(Self::UnreadableReport),
-            "missing_requirement" => Some(Self::MissingRequirement),
-            _ => None,
-        }
+    wire_labels! { from_db_str,
+        Started => "started",
+        Succeeded => "succeeded",
+        TimedOut => "timed_out",
+        Crashed => "crashed",
+        UnreadableReport => "unreadable_report",
+        MissingRequirement => "missing_requirement",
     }
 }
 
@@ -2252,31 +2205,13 @@ pub enum ClosingFindingStatus {
 }
 
 impl ClosingFindingStatus {
-    /// Canonical lowercase wire/SQL representation.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Confirmed => "confirmed",
-            Self::Unconfirmed => "unconfirmed",
-            Self::AwaitingOwner => "awaiting_owner",
-            Self::Linked => "linked",
-            Self::Resolved => "resolved",
-            Self::LeftByOwner => "left_by_owner",
-        }
-    }
-
-    /// Parse canonical lowercase wire/SQL representation.
-    #[must_use]
-    pub fn from_db_str(raw: &str) -> Option<Self> {
-        match raw {
-            "confirmed" => Some(Self::Confirmed),
-            "unconfirmed" => Some(Self::Unconfirmed),
-            "awaiting_owner" => Some(Self::AwaitingOwner),
-            "linked" => Some(Self::Linked),
-            "resolved" => Some(Self::Resolved),
-            "left_by_owner" => Some(Self::LeftByOwner),
-            _ => None,
-        }
+    wire_labels! { from_db_str,
+        Confirmed => "confirmed",
+        Unconfirmed => "unconfirmed",
+        AwaitingOwner => "awaiting_owner",
+        Linked => "linked",
+        Resolved => "resolved",
+        LeftByOwner => "left_by_owner",
     }
 }
 
@@ -2291,23 +2226,9 @@ pub enum ClosingFindingTestPhase {
 }
 
 impl ClosingFindingTestPhase {
-    /// Canonical lowercase wire/SQL representation.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Confirmation => "confirmation",
-            Self::Verification => "verification",
-        }
-    }
-
-    /// Parse canonical lowercase wire/SQL representation.
-    #[must_use]
-    pub fn from_db_str(raw: &str) -> Option<Self> {
-        match raw {
-            "confirmation" => Some(Self::Confirmation),
-            "verification" => Some(Self::Verification),
-            _ => None,
-        }
+    wire_labels! { from_db_str,
+        Confirmation => "confirmation",
+        Verification => "verification",
     }
 }
 
@@ -2322,23 +2243,9 @@ pub enum ClosingOwnerDecisionKind {
 }
 
 impl ClosingOwnerDecisionKind {
-    /// Canonical lowercase wire/SQL representation.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::FixIt => "fix_it",
-            Self::LeaveIt => "leave_it",
-        }
-    }
-
-    /// Parse canonical lowercase wire/SQL representation.
-    #[must_use]
-    pub fn from_db_str(raw: &str) -> Option<Self> {
-        match raw {
-            "fix_it" => Some(Self::FixIt),
-            "leave_it" => Some(Self::LeaveIt),
-            _ => None,
-        }
+    wire_labels! { from_db_str,
+        FixIt => "fix_it",
+        LeaveIt => "leave_it",
     }
 }
 

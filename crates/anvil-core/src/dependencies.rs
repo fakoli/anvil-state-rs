@@ -62,59 +62,42 @@ pub fn apply_dependency_edits(
     graph: &DependencyGraph,
     edits: &[DependencyEdit],
 ) -> Result<DependencyGraph, DependencyError> {
-    let mut working = graph.clone();
-
-    for edit in edits {
-        match edit {
-            DependencyEdit::Add {
+    use DependencyEdit::*;
+    use DependencyError::*;
+    let mut updated = graph.clone();
+    for operation in edits {
+        let (task, other, add) = match operation {
+            Add {
                 task_id,
                 depends_on,
-            } => {
-                if !working.edges.contains_key(task_id) {
-                    return Err(DependencyError::UnknownTask {
-                        task_id: task_id.clone(),
-                    });
-                }
-                if !working.edges.contains_key(depends_on) {
-                    return Err(DependencyError::UnknownTask {
-                        task_id: depends_on.clone(),
-                    });
-                }
-                if task_id == depends_on {
-                    return Err(DependencyError::SelfDependency {
-                        task_id: task_id.clone(),
-                    });
-                }
-                if let Some(deps) = working.edges.get_mut(task_id) {
-                    deps.insert(depends_on.clone());
-                }
-            }
-            DependencyEdit::Remove {
+            } => (task_id, depends_on, true),
+            Remove {
                 task_id,
                 depends_on,
-            } => {
-                if !working.edges.contains_key(task_id) {
-                    return Err(DependencyError::UnknownTask {
-                        task_id: task_id.clone(),
-                    });
-                }
-                if !working.edges.contains_key(depends_on) {
-                    return Err(DependencyError::UnknownTask {
-                        task_id: depends_on.clone(),
-                    });
-                }
-                if let Some(deps) = working.edges.get_mut(task_id) {
-                    deps.remove(depends_on);
-                }
-            }
+            } => (task_id, depends_on, false),
+        };
+        let links = updated.edges.get_mut(task).ok_or_else(|| UnknownTask {
+            task_id: task.clone(),
+        })?;
+        if !graph.edges.contains_key(other) {
+            return Err(UnknownTask {
+                task_id: other.clone(),
+            });
+        }
+        if !add {
+            links.remove(other);
+        } else if task == other {
+            return Err(SelfDependency {
+                task_id: task.clone(),
+            });
+        } else {
+            links.insert(other.clone());
         }
     }
-
-    if let Some(cycle) = detect_cycle(&working) {
-        return Err(DependencyError::CycleDetected { cycle });
+    match detect_cycle(&updated) {
+        None => Ok(updated),
+        Some(cycle) => Err(CycleDetected { cycle }),
     }
-
-    Ok(working)
 }
 
 /// Deterministically detect a directed dependency cycle using iterative `O(V + E)` 3-color DFS
@@ -122,56 +105,36 @@ pub fn apply_dependency_edits(
 /// `[v, ..., v]` if any.
 #[must_use]
 pub fn detect_cycle(graph: &DependencyGraph) -> Option<Vec<TaskId>> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Color {
-        White,
-        Gray,
-        Black,
-    }
-
-    let mut colors: BTreeMap<&TaskId, Color> =
-        graph.edges.keys().map(|k| (k, Color::White)).collect();
-
-    for start in graph.edges.keys() {
-        if colors.get(start).copied().unwrap_or(Color::White) != Color::White {
-            continue;
-        }
-
-        let mut path: Vec<&TaskId> = Vec::new();
-        let mut stack: Vec<(
-            &TaskId,
-            Option<std::collections::btree_set::Iter<'_, TaskId>>,
-        )> = vec![(start, graph.edges.get(start).map(BTreeSet::iter))];
-        colors.insert(start, Color::Gray);
-        path.push(start);
-
-        while let Some((node, iter_opt)) = stack.last_mut() {
-            let next_target = iter_opt.as_mut().and_then(Iterator::next);
-            if let Some(target) = next_target {
-                match colors.get(target).copied().unwrap_or(Color::White) {
-                    Color::Gray => {
-                        if let Some(pos) = path.iter().position(|&n| n == target) {
-                            let mut cycle: Vec<TaskId> =
-                                path[pos..].iter().map(|&n| n.clone()).collect();
-                            cycle.push(target.clone());
-                            return Some(cycle);
-                        }
-                    }
-                    Color::White => {
-                        colors.insert(target, Color::Gray);
-                        path.push(target);
-                        stack.push((target, graph.edges.get(target).map(BTreeSet::iter)));
-                    }
-                    Color::Black => {}
+    // An absent node is unvisited, Some(index) is on the DFS stack, and None is complete.
+    let mut positions = BTreeMap::<&TaskId, Option<usize>>::new();
+    let mut frames = Vec::new();
+    for root in graph.edges.keys() {
+        let mut next = Some(root);
+        while let Some(task) = next {
+            match positions.get(task) {
+                Some(Some(start)) => {
+                    let cycle = frames[*start..].iter().map(|(id, _)| *id).chain([task]);
+                    return Some(cycle.cloned().collect());
                 }
-            } else {
-                let finished = *node;
-                stack.pop();
-                path.pop();
-                colors.insert(finished, Color::Black);
+                Some(None) => {}
+                None => {
+                    if let Some(edges) = graph.edges.get(task) {
+                        positions.insert(task, Some(frames.len()));
+                        frames.push((task, edges.iter()));
+                    }
+                }
             }
+            next = loop {
+                let Some((id, edges)) = frames.last_mut() else {
+                    break None;
+                };
+                if let Some(child) = edges.next() {
+                    break Some(child);
+                }
+                positions.insert(*id, None);
+                frames.pop();
+            };
         }
     }
-
     None
 }

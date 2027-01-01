@@ -49,97 +49,53 @@ pub async fn serve_embedded_web(method: Method, uri: Uri, headers: HeaderMap) ->
         return ApiError::not_found("not_found", "API endpoint not found.").into_response();
     }
 
-    if method != Method::GET && method != Method::HEAD {
-        let mut resp = ApiError::new(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method_not_allowed",
-            "Embedded Web UI routes only permit GET and HEAD.",
+    if !matches!(method, Method::GET | Method::HEAD) {
+        return (
+            [(header::ALLOW, "GET, HEAD")],
+            ApiError::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "Embedded Web UI routes only permit GET and HEAD.",
+            ),
         )
-        .into_response();
-        resp.headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
-        return resp;
-    }
-
-    if let Err(err) = validate_asset_uri_path(raw_path) {
-        return err.into_response();
-    }
-
-    let trimmed = raw_path.trim_start_matches('/');
-    if trimmed.is_empty() {
-        return serve_asset_response(&method, &headers, "index.html", true);
-    }
-
-    if WebAssets::get(trimmed).is_some() {
-        let is_html = trimmed.ends_with(".html");
-        return serve_asset_response(&method, &headers, trimmed, is_html);
-    }
-
-    // Missing explicit assets (anything under `assets/` or carrying a file extension) MUST 404.
-    let final_segment = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    if trimmed.starts_with("assets/") || final_segment.contains('.') {
-        return ApiError::not_found("asset_not_found", "Static asset was not found.")
             .into_response();
     }
+    if let Some(problem) = asset_path_problem(raw_path) {
+        return ApiError::bad_request("invalid_path", problem).into_response();
+    }
 
-    // Clean SPA client route (for example `/board`, `/repos/<id>`, `/inbox`).
-    serve_asset_response(&method, &headers, "index.html", true)
-}
-
-fn validate_asset_uri_path(raw_path: &str) -> Result<(), ApiError> {
-    if raw_path.len() > MAX_ASSET_PATH_BYTES {
-        return Err(ApiError::bad_request(
-            "invalid_path",
-            "Request path exceeds maximum length.",
-        ));
-    }
-    if raw_path.chars().any(|c| c.is_control()) {
-        return Err(ApiError::bad_request(
-            "invalid_path",
-            "Request path cannot contain control characters.",
-        ));
-    }
-    if raw_path.contains('\\') || raw_path.contains("//") {
-        return Err(ApiError::bad_request(
-            "invalid_path",
-            "Path contains disallowed separators.",
-        ));
-    }
-    let lower = raw_path.to_ascii_lowercase();
-    if lower.contains("%2e")
-        || lower.contains("%2f")
-        || lower.contains("%5c")
-        || lower.contains("%00")
-    {
-        return Err(ApiError::bad_request(
-            "invalid_path",
-            "Encoded path traversal tokens are forbidden.",
-        ));
-    }
-    for segment in raw_path.split('/') {
-        if segment == ".." || segment == "." {
-            return Err(ApiError::bad_request(
-                "invalid_path",
-                "Path traversal segments are forbidden.",
-            ));
+    let path = raw_path.trim_start_matches('/');
+    let requested = if path.is_empty() {
+        None
+    } else {
+        WebAssets::get(path)
+    };
+    let (asset_path, asset) = match requested {
+        Some(asset) => (path, asset),
+        None if path.starts_with("assets/")
+            || path
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.contains('.')) =>
+        {
+            return ApiError::not_found("asset_not_found", "Static asset was not found.")
+                .into_response();
         }
-    }
-    Ok(())
-}
-
-fn serve_asset_response(
-    method: &Method,
-    req_headers: &HeaderMap,
-    asset_path: &str,
-    is_html: bool,
-) -> Response {
-    let Some(asset) = WebAssets::get(asset_path) else {
-        return ApiError::not_found("asset_not_found", "Embedded Web UI asset is unavailable.")
-            .into_response();
+        // Clean SPA routes fall back to the embedded index.
+        None => {
+            let Some(index) = WebAssets::get("index.html") else {
+                return ApiError::not_found(
+                    "asset_not_found",
+                    "Embedded Web UI asset is unavailable.",
+                )
+                .into_response();
+            };
+            ("index.html", index)
+        }
     };
 
     let etag_val = format!("\"{}\"", hex::encode(asset.metadata.sha256_hash()));
-    let not_modified = req_headers
+    let not_modified = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|raw| {
@@ -154,52 +110,64 @@ fn serve_asset_response(
         StatusCode::OK
     };
 
-    let body = if not_modified || *method == Method::HEAD {
+    let body = if not_modified || method == Method::HEAD {
         Body::empty()
     } else {
         Body::from(asset.data.into_owned())
     };
 
-    let mut resp = Response::new(body);
-    *resp.status_mut() = status;
-    let headers = resp.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(mime_type_for_path(asset_path)),
-    );
-    if let Ok(hv) = HeaderValue::from_str(&etag_val) {
-        headers.insert(header::ETAG, hv);
+    let mut response = (
+        status,
+        [
+            (header::CONTENT_TYPE, mime_type_for_path(asset_path)),
+            (header::ETAG, etag_val.as_str()),
+        ],
+        body,
+    )
+        .into_response();
+    apply_web_ui_security_headers(response.headers_mut(), asset_path.ends_with(".html"));
+    response
+}
+
+fn asset_path_problem(path: &str) -> Option<&'static str> {
+    if path.len() > MAX_ASSET_PATH_BYTES {
+        return Some("Request path exceeds maximum length.");
     }
-    apply_web_ui_security_headers(headers, is_html);
-    resp
+    if path.chars().any(char::is_control) {
+        return Some("Request path cannot contain control characters.");
+    }
+    if path.contains("//") || path.contains('\\') {
+        return Some("Path contains disallowed separators.");
+    }
+    let lower = path.to_ascii_lowercase();
+    if ["%00", "%2e", "%5c", "%2f"]
+        .iter()
+        .any(|token| lower.contains(token))
+    {
+        return Some("Encoded path traversal tokens are forbidden.");
+    }
+    if path.split('/').any(|segment| matches!(segment, "." | "..")) {
+        return Some("Path traversal segments are forbidden.");
+    }
+    None
 }
 
 /// Apply strict Web UI defensive headers (self-only CSP, frame denial, referrer isolation).
 pub fn apply_web_ui_security_headers(headers: &mut HeaderMap, is_html: bool) {
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(if is_html {
-            "no-store"
-        } else {
-            "public, max-age=300"
-        }),
-    );
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(WEB_UI_CSP_HEADER),
-    );
-    headers.insert(
-        header::HeaderName::from_static("x-frame-options"),
-        HeaderValue::from_static("DENY"),
-    );
-    headers.insert(
-        header::HeaderName::from_static("referrer-policy"),
-        HeaderValue::from_static("no-referrer"),
-    );
+    let cache = if is_html {
+        "no-store"
+    } else {
+        "public, max-age=300"
+    };
+    for (key, value) in [
+        (header::CACHE_CONTROL, cache),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CONTENT_SECURITY_POLICY, WEB_UI_CSP_HEADER),
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ] {
+        headers.insert(key, HeaderValue::from_static(value));
+    }
 }
 
 #[must_use]
@@ -209,14 +177,13 @@ fn mime_type_for_path(path: &str) -> &'static str {
         "html" | "htm" => "text/html; charset=utf-8",
         "js" | "mjs" => "application/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
-        "json" => "application/json; charset=utf-8",
+        "json" | "map" => "application/json; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "ico" => "image/x-icon",
         "woff2" => "font/woff2",
         "txt" => "text/plain; charset=utf-8",
-        "map" => "application/json; charset=utf-8",
         _ => "application/octet-stream",
     }
 }

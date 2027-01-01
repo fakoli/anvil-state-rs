@@ -1,416 +1,275 @@
-//! Canonical cross-host hub project identity (`v0.7-central-hub:T003`, `R001`, `D001`).
-//!
-//! Normalizes equivalent SSH, SCP-like, HTTPS, HTTP, and `git://` remote URLs across
-//! Linux, macOS, and Windows checkouts into one canonical project key (`ProjectId`) without
-//! ever storing local filesystem paths or embedded remote credentials.
-
-use anvil_core::{ProjectId, domain_separated_sha256, is_bidi_control, redact_text};
+use super::*;
+use anvil_core::{ProjectId, is_bidi_control};
 use gix::remote::Direction;
-use serde::{Deserialize, Serialize};
 
-use crate::{GitError, GitRepo};
-
-/// Domain prefix for deterministic cross-host hub project identifiers (`R001`, `D001`).
 pub const DOMAIN_HUB_PROJECT_ID: &str = "anvil.v2.hub_project_id\0";
-
-/// Hard upper bound on remote URL input length accepted by [`normalize_git_remote_url`].
 pub const MAX_REMOTE_URL_BYTES: usize = 2048;
 
-/// Provenance explaining how a [`HubProjectIdentity`] was derived.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Eq, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
 pub enum HubProjectIdentitySource {
-    /// Explicit operator `hub_project` configuration override (`D001`).
     ExplicitOverride,
-    /// Derived from a normalized Git remote URL (`R001`).
     NormalizedGitRemote {
-        /// Configured Git remote name (typically `"origin"`).
         remote_name: String,
-        /// Credential-free canonical `<host>/<path>` remote representation.
         normalized_remote: String,
     },
 }
+records! { struct HubProjectIdentity{project_key:ProjectId,source:HubProjectIdentitySource} }
 
-/// Canonical cross-host hub project identity derived without local filesystem paths (`R001`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HubProjectIdentity {
-    /// Canonical validated hub project key (`^[a-z0-9][a-z0-9_-]{0,63}$`).
-    pub project_key: ProjectId,
-    /// How `project_key` was resolved.
-    pub source: HubProjectIdentitySource,
-}
-
-/// Normalize a Git remote URL into a credential-free, lowercase canonical `<host[:port]>/<path>`
-/// identifier so equivalent SSH and HTTPS remotes map identically across hosts (`R001`).
-///
-/// Refuses local filesystem paths (`/data/...`, `C:\...`, `./...`, `file://...`), traversal
-/// segments (`..`), `localhost`, query/fragment strings, and control/bidi characters fail-closed.
-pub fn normalize_git_remote_url(raw: &str) -> Result<String, GitError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_REMOTE_URL_BYTES {
-        return Err(GitError::InvalidInput(
-            "git remote URL must be 1..=2048 bytes".to_owned(),
-        ));
+impl GitRepo {
+    pub(crate) fn fetch_url(&self, name: &str) -> Option<String> {
+        let remote = self.inner.try_find_remote(name)?.ok()?;
+        Some(remote.url(Direction::Fetch)?.to_bstring().to_string())
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || is_bidi_control(c) || c.is_ascii_whitespace())
-    {
-        return Err(GitError::InvalidInput(
-            "git remote URL must not contain whitespace, control, or bidi characters".to_owned(),
-        ));
-    }
-    if trimmed.contains('?') || trimmed.contains('#') {
-        return Err(GitError::InvalidInput(
-            "git remote URL must not contain query or fragment components".to_owned(),
-        ));
-    }
-    if is_local_filesystem_remote(trimmed) {
-        return Err(GitError::InvalidInput(
-            "local filesystem paths and file:// remotes cannot derive a cross-host hub project identity; set `hub_project` explicitly".to_owned(),
-        ));
-    }
-
-    let (host_port, raw_path) = if let Some((scheme, rest)) = trimmed.split_once("://") {
-        parse_scheme_remote(scheme, rest)?
-    } else if let Some((left, right)) = trimmed.split_once(':') {
-        parse_scp_remote(left, right)?
-    } else {
-        return Err(GitError::InvalidInput(format!(
-            "unsupported git remote URL format '{}'",
-            redact_text(trimmed)
-        )));
-    };
-
-    let normalized_path = normalize_remote_path(raw_path, &host_port)?;
-    Ok(format!("{host_port}/{normalized_path}"))
-}
-
-/// Derive a deterministic canonical [`ProjectId`] from a normalized remote string produced by
-/// [`normalize_git_remote_url`].
-pub fn derive_hub_project_key(normalized_remote: &str) -> Result<ProjectId, GitError> {
-    if normalized_remote.is_empty() || !normalized_remote.contains('/') {
-        return Err(GitError::InvalidInput(
-            "normalized git remote must have '<host>/<path>' form".to_owned(),
-        ));
-    }
-    let digest =
-        domain_separated_sha256(DOMAIN_HUB_PROJECT_ID, &normalized_remote).map_err(|err| {
-            GitError::InvalidInput(format!("failed to hash normalized remote: {err}"))
-        })?;
-    let hash12 = &digest[..12];
-
-    let raw_slug = normalized_remote
-        .rsplit('/')
-        .next()
-        .unwrap_or("repo")
-        .to_ascii_lowercase();
-    let mut slug = String::new();
-    let mut last_dash = false;
-    for b in raw_slug.bytes() {
-        if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' {
-            slug.push(char::from(b));
-            last_dash = false;
-        } else if !slug.is_empty() && !last_dash {
-            slug.push('-');
-            last_dash = true;
+    pub fn preferred_remote_url(&self) -> Checked<Option<(String, String)>> {
+        if let Some(url) = self.fetch_url("origin") {
+            return Ok(Some(("origin".into(), url)));
         }
-        if slug.len() >= 48 {
-            break;
+        let mut only = None;
+        let names = self.inner.remote_names();
+        for bytes in &names {
+            if let Ok(name) = std::str::from_utf8(bytes)
+                && gix::remote::name::validated(name).is_ok()
+                && let Some(url) = self.fetch_url(name)
+            {
+                if only.is_some() {
+                    return Ok(None);
+                }
+                only = Some((name.into(), url));
+            }
         }
+        Ok(only)
     }
-    let slug = slug.trim_matches(['-', '_']);
-    let prefix = if slug.is_empty()
-        || !slug
-            .as_bytes()
-            .first()
-            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    {
-        "repo"
-    } else {
-        slug
-    };
-    let candidate = format!("{prefix}-{hash12}");
-    ProjectId::new(candidate).map_err(|err| {
-        GitError::InvalidInput(format!("failed to derive valid hub project key: {err}"))
-    })
+    pub fn hub_project_identity(
+        &self,
+        hub_project_override: Option<&ProjectId>,
+    ) -> Checked<HubProjectIdentity> {
+        resolve_hub_project_identity(self, hub_project_override)
+    }
 }
-
-/// Resolve canonical cross-host hub project identity from an optional `hub_project` override
-/// or a configured remote `(remote_name, remote_url)` without inspecting local filesystem paths.
+pub fn resolve_hub_project_identity(
+    repo: &GitRepo,
+    hub_project_override: Option<&ProjectId>,
+) -> Checked<HubProjectIdentity> {
+    let remote = if hub_project_override.is_none() {
+        repo.preferred_remote_url()?
+    } else {
+        None
+    };
+    let (name, url) = remote.unzip();
+    resolve_hub_project_identity_from_remote(name.as_deref(), url.as_deref(), hub_project_override)
+}
 pub fn resolve_hub_project_identity_from_remote(
     remote_name: Option<&str>,
     remote_url: Option<&str>,
     hub_project_override: Option<&ProjectId>,
-) -> Result<HubProjectIdentity, GitError> {
-    if let Some(override_id) = hub_project_override {
-        return Ok(HubProjectIdentity {
-            project_key: override_id.clone(),
-            source: HubProjectIdentitySource::ExplicitOverride,
-        });
+) -> Checked<HubProjectIdentity> {
+    use HubProjectIdentitySource::*;
+    match hub_project_override {
+        Some(key) => Ok(HubProjectIdentity {
+            source: ExplicitOverride,
+            project_key: key.clone(),
+        }),
+        None => {
+            let url=remote_url.ok_or_else(||invalid("cannot derive cross-host hub project identity: repository has no unambiguous Git remote URL; configure `origin` or set `hub_project`"))?;
+            let normalized_remote = normalize_git_remote_url(url)?;
+            Ok(HubProjectIdentity {
+                project_key: derive_hub_project_key(&normalized_remote)?,
+                source: NormalizedGitRemote {
+                    remote_name: remote_name.unwrap_or("origin").into(),
+                    normalized_remote,
+                },
+            })
+        }
     }
-    let Some(url) = remote_url else {
-        return Err(GitError::InvalidInput(
-            "cannot derive cross-host hub project identity: repository has no unambiguous Git remote URL; configure `origin` or set `hub_project`".to_owned(),
-        ));
+}
+pub(crate) fn slug(text: &str, limit: usize, underscore: bool, fallback: &str) -> String {
+    let mut result = String::new();
+    for word in text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || underscore && c == '_'))
+        .filter(|s| !s.is_empty())
+    {
+        if !result.is_empty() {
+            result.push('-')
+        }
+        result.extend(
+            word.bytes()
+                .take(limit - result.len())
+                .map(|b| b.to_ascii_lowercase() as char),
+        );
+        if result.len() == limit {
+            break;
+        }
+    }
+    match result.trim_matches(['_', '-']) {
+        "" => fallback.into(),
+        s => s.into(),
+    }
+}
+pub fn derive_hub_project_key(normalized_remote: &str) -> Checked<ProjectId> {
+    let (_, tail) = normalized_remote
+        .rsplit_once('/')
+        .ok_or_else(|| invalid("normalized git remote must have '<host>/<path>' form"))?;
+    let digest = domain_separated_sha256(DOMAIN_HUB_PROJECT_ID, &normalized_remote)
+        .map_err(|e| invalid(format!("failed to hash normalized remote: {e}")))?;
+    ProjectId::new(format!(
+        "{}-{}",
+        slug(tail, 48, true, "repo"),
+        &digest[..12]
+    ))
+    .map_err(|e| invalid(format!("failed to derive valid hub project key: {e}")))
+}
+
+fn server(authority: &str, standard: u16) -> Checked<String> {
+    let lower = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let (host, port) = if lower.starts_with('[') {
+        let split = lower
+            .find(']')
+            .ok_or_else(|| invalid("unterminated IPv6 host literal in git remote URL"))?
+            + 1;
+        let (literal, suffix) = lower.split_at(split);
+        let number = match suffix {
+            "" => None,
+            other => Some(other.strip_prefix(':').ok_or_else(|| {
+                invalid("invalid suffix after IPv6 host literal in git remote URL")
+            })?),
+        };
+        (literal, number)
+    } else {
+        lower
+            .rsplit_once(':')
+            .map_or((lower.as_str(), None), |(domain, number)| {
+                (domain, Some(number))
+            })
     };
-    let normalized_remote = normalize_git_remote_url(url)?;
-    let project_key = derive_hub_project_key(&normalized_remote)?;
-    Ok(HubProjectIdentity {
-        project_key,
-        source: HubProjectIdentitySource::NormalizedGitRemote {
-            remote_name: remote_name.unwrap_or("origin").to_owned(),
-            normalized_remote,
-        },
+    let port = port
+        .map(str::parse::<u16>)
+        .transpose()
+        .map_err(|e| invalid(format!("invalid port number in git remote URL: {e}")))?
+        .unwrap_or(standard);
+    if port == 0 {
+        return Err(invalid("git remote port must be non-zero"));
+    }
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        return Err(invalid("git remote host cannot be empty"));
+    }
+    if host.rsplit('.').next() == Some("localhost") {
+        return Err(invalid(
+            "git remote host must not use forbidden 'localhost'",
+        ));
+    }
+    if !host.starts_with('[')
+        && host
+            .bytes()
+            .any(|x| !matches!(x,b'a'..=b'z'|b'0'..=b'9'|b'.'|b'-'))
+    {
+        return Err(invalid("git remote host contains disallowed characters"));
+    }
+    Ok(if port == standard {
+        host.into()
+    } else {
+        format!("{host}:{port}")
     })
 }
 
-/// Resolve canonical cross-host hub project identity for a local [`GitRepo`] checkout (`R001`).
-pub fn resolve_hub_project_identity(
-    repo: &GitRepo,
-    hub_project_override: Option<&ProjectId>,
-) -> Result<HubProjectIdentity, GitError> {
-    if let Some(override_id) = hub_project_override {
-        return Ok(HubProjectIdentity {
-            project_key: override_id.clone(),
-            source: HubProjectIdentitySource::ExplicitOverride,
-        });
+pub fn normalize_git_remote_url(raw: &str) -> Checked<String> {
+    let url = raw.trim();
+    if !(1..=MAX_REMOTE_URL_BYTES).contains(&url.len()) {
+        return Err(invalid("git remote URL must be 1..=2048 bytes"));
     }
-    let remote = repo.preferred_remote_url()?;
-    let (name, url) = match remote {
-        Some((name, url)) => (Some(name), Some(url)),
-        None => (None, None),
-    };
-    resolve_hub_project_identity_from_remote(name.as_deref(), url.as_deref(), None)
-}
-
-impl GitRepo {
-    /// Return the preferred Git fetch remote `(remote_name, raw_url)` using pure read-only `gix`
-    /// config inspection: prefers `"origin"`, falling back to the sole configured remote when
-    /// exactly one valid remote exists.
-    pub fn preferred_remote_url(&self) -> Result<Option<(String, String)>, GitError> {
-        if let Some(Ok(remote)) = self.repo.try_find_remote("origin")
-            && let Some(url) = remote.url(Direction::Fetch)
-        {
-            return Ok(Some(("origin".to_owned(), url.to_bstring().to_string())));
-        }
-
-        let names = self.repo.remote_names();
-        let mut candidates = Vec::new();
-        for raw_name in names {
-            let Ok(name) = std::str::from_utf8(&raw_name) else {
-                continue;
-            };
-            if gix::remote::name::validated(name).is_err() {
-                continue;
-            }
-            if let Some(Ok(remote)) = self.repo.try_find_remote(name)
-                && let Some(url) = remote.url(Direction::Fetch)
-            {
-                candidates.push((name.to_owned(), url.to_bstring().to_string()));
-            }
-        }
-        candidates.sort_by(|a, b| a.0.cmp(&b.0));
-        if candidates.len() == 1 {
-            return Ok(candidates.into_iter().next());
-        }
-        Ok(None)
-    }
-
-    /// Resolve canonical cross-host hub project identity for this checkout (`R001`, `D001`).
-    pub fn hub_project_identity(
-        &self,
-        hub_project_override: Option<&ProjectId>,
-    ) -> Result<HubProjectIdentity, GitError> {
-        resolve_hub_project_identity(self, hub_project_override)
-    }
-}
-
-fn is_local_filesystem_remote(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    if lower.starts_with("file:") {
-        return true;
-    }
-    if s.starts_with('/') || s.starts_with('\\') || s.starts_with("./") || s.starts_with("../") {
-        return true;
-    }
-    let bytes = s.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
-}
-
-fn parse_scheme_remote<'a>(scheme: &str, rest: &'a str) -> Result<(String, &'a str), GitError> {
-    let scheme_lower = scheme.to_ascii_lowercase();
-    let default_port = match scheme_lower.as_str() {
-        "https" => 443u16,
-        "http" => 80u16,
-        "ssh" => 22u16,
-        "git" => 9418u16,
-        _ => {
-            return Err(GitError::InvalidInput(format!(
-                "unsupported git remote scheme '{scheme_lower}'"
-            )));
-        }
-    };
-
-    let Some((authority, path)) = rest.split_once('/') else {
-        return Err(GitError::InvalidInput(
-            "git remote URL is missing a repository path".to_owned(),
-        ));
-    };
-    if authority.is_empty() {
-        return Err(GitError::InvalidInput(
-            "git remote URL is missing a host authority".to_owned(),
-        ));
-    }
-
-    // Strip any embedded credentials (`user@` or `user:token@`) so secrets never enter identity.
-    let host_port_raw = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    let host_port = normalize_host_port(host_port_raw, default_port)?;
-    Ok((host_port, path))
-}
-
-fn parse_scp_remote<'a>(left: &str, right: &'a str) -> Result<(String, &'a str), GitError> {
-    if left.contains('/') || left.contains('\\') {
-        return Err(GitError::InvalidInput(
-            "invalid SCP-style git remote authority".to_owned(),
-        ));
-    }
-    let host_raw = left.rsplit_once('@').map_or(left, |(_, host)| host);
-    let host_port = normalize_host_port(host_raw, 22)?;
-    Ok((host_port, right))
-}
-
-fn normalize_host_port(raw: &str, default_port: u16) -> Result<String, GitError> {
-    if raw.is_empty() {
-        return Err(GitError::InvalidInput(
-            "git remote host cannot be empty".to_owned(),
-        ));
-    }
-    let (host_raw, port_opt) = if let Some(bracket_rest) = raw.strip_prefix('[') {
-        let Some((ipv6, after)) = bracket_rest.split_once(']') else {
-            return Err(GitError::InvalidInput(
-                "unterminated IPv6 host literal in git remote URL".to_owned(),
-            ));
-        };
-        let port = if after.is_empty() {
-            None
-        } else if let Some(port_str) = after.strip_prefix(':') {
-            Some(parse_port(port_str)?)
-        } else {
-            return Err(GitError::InvalidInput(
-                "invalid suffix after IPv6 host literal in git remote URL".to_owned(),
-            ));
-        };
-        (format!("[{}]", ipv6.to_ascii_lowercase()), port)
-    } else if let Some((host, port_str)) = raw.rsplit_once(':') {
-        (host.to_ascii_lowercase(), Some(parse_port(port_str)?))
-    } else {
-        (raw.to_ascii_lowercase(), None)
-    };
-
-    let host_clean = host_raw.trim_end_matches('.');
-    if host_clean.is_empty() {
-        return Err(GitError::InvalidInput(
-            "git remote host cannot be empty".to_owned(),
-        ));
-    }
-    if host_clean == "localhost" || host_clean.ends_with(".localhost") {
-        return Err(GitError::InvalidInput(
-            "git remote host must not use forbidden 'localhost'".to_owned(),
-        ));
-    }
-    if !host_clean.starts_with('[')
-        && !host_clean
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    if url
+        .chars()
+        .any(|c| c.is_ascii_whitespace() || is_bidi_control(c) || c.is_control())
     {
-        return Err(GitError::InvalidInput(
-            "git remote host contains disallowed characters".to_owned(),
+        return Err(invalid(
+            "git remote URL must not contain whitespace, control, or bidi characters",
         ));
     }
-
-    match port_opt {
-        Some(port) if port != default_port => Ok(format!("{host_clean}:{port}")),
-        _ => Ok(host_clean.to_owned()),
-    }
-}
-
-fn parse_port(raw: &str) -> Result<u16, GitError> {
-    let port: u16 = raw.parse().map_err(|err| {
-        GitError::InvalidInput(format!("invalid port number in git remote URL: {err}"))
-    })?;
-    if port == 0 {
-        return Err(GitError::InvalidInput(
-            "git remote port must be non-zero".to_owned(),
+    if url.contains(['?', '#']) {
+        return Err(invalid(
+            "git remote URL must not contain query or fragment components",
         ));
     }
-    Ok(port)
-}
-
-fn host_folds_path_case(host_port: &str) -> bool {
-    // Only fold repository path case on well-known case-insensitive Git hosting providers.
-    // Generic/self-hosted Git servers can distinguish `Team/App.git` from `team/app.git`.
-    let host = host_port.split_once(':').map_or(host_port, |(h, _)| h);
-    matches!(
-        host,
-        "github.com" | "bitbucket.org" | "dev.azure.com" | "ssh.dev.azure.com"
-    )
-}
-
-fn strip_git_suffix_case_insensitive(segment: &str) -> &str {
-    let bytes = segment.as_bytes();
-    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".git") {
-        // Safe UTF-8 boundary: `.git` (case-insensitive) is pure ASCII (4 single-byte code points).
-        &segment[..segment.len() - 4]
-    } else {
-        segment
-    }
-}
-
-fn normalize_remote_path(raw: &str, host_port: &str) -> Result<String, GitError> {
-    if raw.contains('\\') {
-        return Err(GitError::InvalidInput(
-            "git remote path must not contain backslashes".to_owned(),
+    if drive(url)
+        || ["/", "\\", "./", "../"]
+            .iter()
+            .any(|prefix| url.starts_with(prefix))
+        || url
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+    {
+        return Err(invalid(
+            "local filesystem paths and file:// remotes cannot derive a cross-host hub project identity; set `hub_project` explicitly",
         ));
     }
-    let trimmed = raw.trim_start_matches('/').trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err(GitError::InvalidInput(
-            "git remote repository path cannot be empty".to_owned(),
+    let (host, path) = match url.split_once("://") {
+        Some((scheme, address)) => {
+            let default = match scheme.to_ascii_lowercase().as_str() {
+                "ssh" => 22,
+                "git" => 9418,
+                "http" => 80,
+                "https" => 443,
+                unknown => {
+                    return Err(invalid(format!(
+                        "unsupported git remote scheme '{unknown}'"
+                    )));
+                }
+            };
+            let (authority, path) = address
+                .split_once('/')
+                .ok_or_else(|| invalid("git remote URL is missing a repository path"))?;
+            if authority.is_empty() {
+                return Err(invalid("git remote URL is missing a host authority"));
+            }
+            (server(authority, default)?, path)
+        }
+        None => {
+            let (authority, path) = url.split_once(':').ok_or_else(|| {
+                invalid(format!(
+                    "unsupported git remote URL format '{}'",
+                    redact_text(url)
+                ))
+            })?;
+            if authority.contains(['/', '\\']) {
+                return Err(invalid("invalid SCP-style git remote authority"));
+            }
+            (server(authority, 22)?, path)
+        }
+    };
+    if path.contains('\\') {
+        return Err(invalid("git remote path must not contain backslashes"));
+    }
+    let mut path = path.trim_matches('/');
+    if path.is_empty() {
+        return Err(invalid("git remote repository path cannot be empty"));
+    }
+    if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return Err(invalid(
+            "git remote path contains empty or traversal segments",
         ));
     }
-    let fold_case = host_folds_path_case(host_port);
-    let mut segments: Vec<String> = Vec::new();
-    for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(GitError::InvalidInput(
-                "git remote path contains empty or traversal segments".to_owned(),
+    if path.to_ascii_lowercase().ends_with(".git") {
+        path = &path[..path.len() - 4];
+        if path.is_empty() || path.ends_with('/') {
+            return Err(invalid(
+                "git remote repository name cannot be empty after stripping .git",
             ));
         }
-        if fold_case {
-            segments.push(seg.to_ascii_lowercase());
-        } else {
-            segments.push(seg.to_owned());
-        }
     }
-    if let Some(last) = segments.last_mut() {
-        let stripped = strip_git_suffix_case_insensitive(last);
-        if stripped.len() != last.len() {
-            if stripped.is_empty() {
-                return Err(GitError::InvalidInput(
-                    "git remote repository name cannot be empty after stripping .git".to_owned(),
-                ));
-            }
-            *last = stripped.to_owned();
-        }
+    let mut result = format!("{host}/{path}");
+    if matches!(
+        host.split(':').next(),
+        Some("github.com" | "bitbucket.org" | "dev.azure.com" | "ssh.dev.azure.com")
+    ) {
+        result.make_ascii_lowercase()
     }
-    Ok(segments.join("/"))
+    Ok(result)
 }
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

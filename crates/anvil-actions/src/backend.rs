@@ -15,14 +15,22 @@ fn unexpected_variant(expected: &'static str) -> StoreError {
     ))
 }
 
+// Pair the typed result with the diagnostic for an unexpected backend response.
+macro_rules! project {
+    ($backend:expr, $query:expr, $variant:ident) => {
+        match $backend.query_projection($query)? {
+            ProjectionResult::$variant(value) => Ok(value),
+            _ => Err(unexpected_variant(stringify!($variant))),
+        }
+    };
+}
+
 /// Fetch one task by identifier through `StoreBackend`.
 pub fn query_task(backend: &dyn StoreBackend, task_id: &TaskId) -> Result<TaskView, StoreError> {
-    match backend.query_projection(ProjectionQuery::GetTask {
+    let query = ProjectionQuery::GetTask {
         task_id: task_id.clone(),
-    })? {
-        ProjectionResult::Task(task) => Ok(*task),
-        _ => Err(unexpected_variant("Task")),
-    }
+    };
+    project!(backend, query, Task).map(|value| *value)
 }
 
 /// Fetch one claim by identifier through `StoreBackend`.
@@ -30,12 +38,10 @@ pub fn query_claim(
     backend: &dyn StoreBackend,
     claim_id: &ClaimId,
 ) -> Result<ClaimView, StoreError> {
-    match backend.query_projection(ProjectionQuery::GetClaim {
+    let query = ProjectionQuery::GetClaim {
         claim_id: claim_id.clone(),
-    })? {
-        ProjectionResult::Claim(claim) => Ok(*claim),
-        _ => Err(unexpected_variant("Claim")),
-    }
+    };
+    project!(backend, query, Claim).map(|value| *value)
 }
 
 /// Fetch the latest claim recorded for one task through `StoreBackend`.
@@ -43,12 +49,10 @@ pub fn query_latest_claim_for_task(
     backend: &dyn StoreBackend,
     task_id: &TaskId,
 ) -> Result<Option<ClaimView>, StoreError> {
-    match backend.query_projection(ProjectionQuery::LatestClaimForTask {
+    let query = ProjectionQuery::LatestClaimForTask {
         task_id: task_id.clone(),
-    })? {
-        ProjectionResult::OptionalClaim(claim) => Ok(claim.map(|c| *c)),
-        _ => Err(unexpected_variant("OptionalClaim")),
-    }
+    };
+    project!(backend, query, OptionalClaim).map(|result| result.map(|value| *value))
 }
 
 /// Look up the latest forced-release handoff record for one holder on a task through `StoreBackend`.
@@ -59,15 +63,13 @@ pub fn query_forced_release_for_holder(
     claim_id: Option<&ClaimId>,
     session_id: Option<&str>,
 ) -> Result<Option<ForcedRelease>, StoreError> {
-    match backend.query_projection(ProjectionQuery::ForcedReleaseForHolder {
+    let query = ProjectionQuery::ForcedReleaseForHolder {
         task_id: task_id.clone(),
         actor: actor.clone(),
         claim_id: claim_id.cloned(),
         session_id: session_id.map(str::to_owned),
-    })? {
-        ProjectionResult::OptionalForcedRelease(handoff) => Ok(handoff),
-        _ => Err(unexpected_variant("OptionalForcedRelease")),
-    }
+    };
+    project!(backend, query, OptionalForcedRelease)
 }
 
 /// Verify authoritative log/projection head parity through `StoreBackend`.
@@ -83,12 +85,10 @@ pub fn query_prd_eligibility(
     backend: &dyn StoreBackend,
     prd_id: &PrdId,
 ) -> Result<PrdEligibility, StoreError> {
-    match backend.query_projection(ProjectionQuery::PrdEligibility {
+    let query = ProjectionQuery::PrdEligibility {
         prd_id: prd_id.clone(),
-    })? {
-        ProjectionResult::PrdEligibility(eligibility) => Ok(eligibility),
-        _ => Err(unexpected_variant("PrdEligibility")),
-    }
+    };
+    project!(backend, query, PrdEligibility)
 }
 
 /// List questions for one task through `StoreBackend`.
@@ -96,12 +96,10 @@ pub fn query_list_task_questions(
     backend: &dyn StoreBackend,
     task_id: &TaskId,
 ) -> Result<Vec<TaskQuestionView>, StoreError> {
-    match backend.query_projection(ProjectionQuery::ListTaskQuestions {
+    let query = ProjectionQuery::ListTaskQuestions {
         task_id: task_id.clone(),
-    })? {
-        ProjectionResult::TaskQuestions(questions) => Ok(questions),
-        _ => Err(unexpected_variant("TaskQuestions")),
-    }
+    };
+    project!(backend, query, TaskQuestions)
 }
 
 /// List landings (optionally filtered to one task) through `StoreBackend`.
@@ -109,12 +107,10 @@ pub fn query_list_task_landings(
     backend: &dyn StoreBackend,
     task_id: Option<&TaskId>,
 ) -> Result<Vec<TaskLandingView>, StoreError> {
-    match backend.query_projection(ProjectionQuery::ListTaskLandings {
+    let query = ProjectionQuery::ListTaskLandings {
         task_id: task_id.cloned(),
-    })? {
-        ProjectionResult::TaskLandings(landings) => Ok(landings),
-        _ => Err(unexpected_variant("TaskLandings")),
-    }
+    };
+    project!(backend, query, TaskLandings)
 }
 
 /// Evaluate claim availability and active blockers for one task through `StoreBackend`.
@@ -125,15 +121,13 @@ pub fn query_claim_availability(
     session_id: Option<&str>,
     now: Timestamp,
 ) -> Result<ClaimAvailability, StoreError> {
-    match backend.query_projection(ProjectionQuery::ClaimAvailability {
+    let query = ProjectionQuery::ClaimAvailability {
         task: Box::new(task.clone()),
         actor: actor.clone(),
         session_id: session_id.map(str::to_owned),
         now,
-    })? {
-        ProjectionResult::ClaimAvailability(availability) => Ok(*availability),
-        _ => Err(unexpected_variant("ClaimAvailability")),
-    }
+    };
+    project!(backend, query, ClaimAvailability).map(|value| *value)
 }
 
 /// Resolve the latest task completion timestamp at or below `max_seq` through `StoreBackend`.
@@ -143,14 +137,12 @@ pub fn query_latest_task_completed_at(
     task_id: &TaskId,
     max_seq: u64,
 ) -> Result<Option<Timestamp>, StoreError> {
-    match backend.query_projection(ProjectionQuery::LatestTaskCompletedAt {
+    let query = ProjectionQuery::LatestTaskCompletedAt {
         prd_id: prd_id.clone(),
         task_id: task_id.clone(),
         max_seq,
-    })? {
-        ProjectionResult::OptionalTimestamp(ts) => Ok(ts),
-        _ => Err(unexpected_variant("OptionalTimestamp")),
-    }
+    };
+    project!(backend, query, OptionalTimestamp)
 }
 
 /// List closing reviews (optionally filtered to one PRD) through `StoreBackend`.
@@ -158,12 +150,10 @@ pub fn query_list_closing_reviews(
     backend: &dyn StoreBackend,
     prd_id: Option<&PrdId>,
 ) -> Result<Vec<ClosingReviewView>, StoreError> {
-    match backend.query_projection(ProjectionQuery::ListClosingReviews {
+    let query = ProjectionQuery::ListClosingReviews {
         prd_id: prd_id.cloned(),
-    })? {
-        ProjectionResult::ClosingReviews(reviews) => Ok(reviews),
-        _ => Err(unexpected_variant("ClosingReviews")),
-    }
+    };
+    project!(backend, query, ClosingReviews)
 }
 
 /// List closing-review findings (optionally filtered to one review) through `StoreBackend`.
@@ -171,12 +161,10 @@ pub fn query_list_closing_findings(
     backend: &dyn StoreBackend,
     review_id: Option<&str>,
 ) -> Result<Vec<ClosingFindingView>, StoreError> {
-    match backend.query_projection(ProjectionQuery::ListClosingFindings {
+    let query = ProjectionQuery::ListClosingFindings {
         review_id: review_id.map(str::to_owned),
-    })? {
-        ProjectionResult::ClosingFindings(findings) => Ok(findings),
-        _ => Err(unexpected_variant("ClosingFindings")),
-    }
+    };
+    project!(backend, query, ClosingFindings)
 }
 
 /// List owner decisions on closing-review findings through `StoreBackend`.
@@ -184,12 +172,10 @@ pub fn query_list_closing_owner_decisions(
     backend: &dyn StoreBackend,
     review_id: Option<&str>,
 ) -> Result<Vec<ClosingOwnerDecisionView>, StoreError> {
-    match backend.query_projection(ProjectionQuery::ListClosingOwnerDecisions {
+    let query = ProjectionQuery::ListClosingOwnerDecisions {
         review_id: review_id.map(str::to_owned),
-    })? {
-        ProjectionResult::ClosingOwnerDecisions(decisions) => Ok(decisions),
-        _ => Err(unexpected_variant("ClosingOwnerDecisions")),
-    }
+    };
+    project!(backend, query, ClosingOwnerDecisions)
 }
 
 /// Fetch a bounded timeline page through `StoreBackend`.
@@ -197,20 +183,16 @@ pub fn query_timeline_page(
     backend: &dyn StoreBackend,
     query: TimelinePageQuery,
 ) -> Result<Result<TimelinePageOutput, TimelineReadError>, StoreError> {
-    match backend.query_projection(ProjectionQuery::TimelinePage(query))? {
-        ProjectionResult::TimelinePage(inner) => Ok(inner.map(|boxed| *boxed)),
-        _ => Err(unexpected_variant("TimelinePage")),
-    }
+    let query = ProjectionQuery::TimelinePage(query);
+    project!(backend, query, TimelinePage).map(|result| result.map(|value| *value))
 }
 
 /// Fetch a canonical deterministic projection snapshot through `StoreBackend`.
 pub fn query_canonical_snapshot(
     backend: &dyn StoreBackend,
 ) -> Result<CanonicalStateSnapshot, StoreError> {
-    match backend.query_projection(ProjectionQuery::CanonicalSnapshot)? {
-        ProjectionResult::CanonicalSnapshot(snapshot) => Ok(*snapshot),
-        _ => Err(unexpected_variant("CanonicalSnapshot")),
-    }
+    let query = ProjectionQuery::CanonicalSnapshot;
+    project!(backend, query, CanonicalSnapshot).map(|value| *value)
 }
 
 #[cfg(test)]
