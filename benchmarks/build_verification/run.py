@@ -27,6 +27,7 @@ LOCAL_IDS = [f"{i}-{state}" for i in range(1, SAMPLES + 1) for state in STATES]
 PLATFORMS = ("linux", "macos", "windows")
 # Independent pin for the reviewed source records. Do not trust an ID supplied by a report.
 BASELINE_ID = "sha256:48cb6329c237cb3f81500755766e004ca360bc3ba59e11404c7253dd656cfb5e"
+ROLLBACK_ID = "7d464a8daf233a5a30249e47fd302d480843b11c683ecce1e88c72b52cbc3975"
 
 
 def sha(data):
@@ -302,6 +303,11 @@ def summarize(local, jobs):
                         for job in jobs)
         ),
     }
+
+
+def verify_rollback(rollback):
+    if fingerprint(rollback) != ROLLBACK_ID:
+        raise ValueError("Missing or unrecognized rollback evidence")
 
 
 def verify(document):

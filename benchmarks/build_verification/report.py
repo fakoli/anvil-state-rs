@@ -24,7 +24,6 @@ RUNS = {
     "main": (50526133769, "push", "5dd37c6b828330fb7468df1065e10e6b34b1cb78",
              "5dd37c6b828330fb7468df1065e10e6b34b1cb78"),
 }
-ROLLBACK_ID = "7d464a8daf233a5a30249e47fd302d480843b11c683ecce1e88c72b52cbc3975"
 
 
 def read(name):
@@ -224,8 +223,7 @@ def rebuild(rollback):
     if run.fingerprint(sources["ci_cache"]["fallback_qualification"]) != (
             "0c0179afa6277756e96b9df11bcddabde439705fe3b0908aeeb1bb93c7107e8d"):
         raise ValueError("Changed cache fallback")
-    if run.fingerprint(rollback) != ROLLBACK_ID:
-        raise ValueError("Missing or unrecognized rollback evidence")
+    run.verify_rollback(rollback)
     baseline = sources["baseline"]
     control = control_metrics(rollback["control"], baseline["evidence"]["jobs"], "control")
     main = control_metrics(rollback["main"], baseline["evidence"]["jobs"], "main")
