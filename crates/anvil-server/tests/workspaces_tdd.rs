@@ -19,30 +19,41 @@ use std::time::Duration;
 
 use anvil_core::{
     ActorId, EvidenceGatePolicy, PrdId, ProjectId, StateLayout, TaskId, Timestamp,
-    VerificationContract, parse_prd,
+    VerificationContract,
 };
 use anvil_protocol::v2::{
-    ApiV2ErrorEnvelope, CatalogResponseV2, FilesystemBrowseResponseV2, FrontierEventV2,
-    RepositoryCloseResponseV2, RepositoryOpenActionV2, RepositoryOpenResponseV2,
-    RepositorySnapshotResponseV2, RepositorySourceV2,
+    ApiV2ErrorEnvelope, CatalogResponseV2, FilesystemBrowseResponseV2, RepositoryCloseResponseV2,
+    RepositoryOpenActionV2, RepositoryOpenResponseV2, RepositorySnapshotResponseV2,
+    RepositorySourceV2,
 };
 use anvil_server::workspaces::{
     CatalogRemoteHostEntry, CatalogWorkspaceEntry, MAX_MERGED_WORKSPACES, SERVE_CATALOG_SCHEMA_V2,
     ServeCatalogFile, load_serve_catalog, save_serve_catalog,
 };
 use anvil_server::{AnvilServer, EnrolledRepository, ServerConfig};
-use anvil_store::{
-    ANVIL_STATE_DIRNAME, CreateTaskInput, ParsedPrdSyncMetadata, Store, resolve_workspace_paths,
-};
+use anvil_store::{ANVIL_STATE_DIRNAME, CreateTaskInput, Store, resolve_workspace_paths};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use http_body_util::BodyExt;
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
-use tower::ServiceExt;
+
+#[path = "support/prd.rs"]
+pub mod prd;
+
+#[path = "support/live.rs"]
+mod live;
+use live::LiveServer;
+
+#[path = "support/sse.rs"]
+mod sse;
+use sse::{connect_live_sse, read_next_sse_frame};
+
+#[path = "support/http.rs"]
+pub mod http;
+use http::{
+    expect_json, get_json, get_req, get_req_at, post_json, post_json_req, post_json_req_at,
+    read_json, send,
+};
 
 fn actor() -> ActorId {
     ActorId::new("human-operator").expect("valid actor")
@@ -52,6 +63,25 @@ fn sample_prd_md(label: &str) -> String {
     format!(
         "# Project: {label}\n\n## Summary\n\nSeeded PRD for {label}.\n\n## Goals\n\n- Verify dynamic workspace catalog and SSE state_revision_tag.\n\n## Requirements\n\n- R001: Keep dynamic workspace state consistent.\n"
     )
+}
+
+fn add_workspace_task(store: &Store, id: &str, title: String, criterion: &str, timestamp: &str) {
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: TaskId::new(id).expect("task ID"),
+                prd_id: PrdId::new("PRD-default").expect("PRD"),
+                title,
+                acceptance_criteria: vec![criterion.to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract::default(),
+            },
+            actor(),
+            Timestamp::parse_rfc3339_z(timestamp).expect("timestamp"),
+        )
+        .expect("create workspace task");
 }
 
 fn seed_local_repo(
@@ -75,32 +105,14 @@ fn seed_local_repo(
     .expect("init local store");
     let prd_id = PrdId::new("PRD-default").expect("prd id");
     let md = sample_prd_md(project_name);
-    let parsed = parse_prd(&md).expect("parse prd");
-    store
-        .sync_prd_bytes(
-            prd_id.clone(),
-            md.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-            actor(),
-            now,
-        )
-        .expect("sync prd");
-    store
-        .create_task(
-            CreateTaskInput {
-                task_id: TaskId::new("T001").expect("T001"),
-                prd_id,
-                title: format!("Initial task for {project_id}"),
-                acceptance_criteria: vec!["Done".to_owned()],
-                conflict_files: Vec::new(),
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract::default(),
-            },
-            actor(),
-            Timestamp::parse_rfc3339_z("2026-12-08T12:01:00Z").expect("ts"),
-        )
-        .expect("create T001");
+    prd::sync_prd(&store, &prd_id, &md, &actor(), now);
+    add_workspace_task(
+        &store,
+        "T001",
+        format!("Initial task for {project_id}"),
+        "Done",
+        "2026-12-08T12:01:00Z",
+    );
     let canonical_root = anvil_core::canonicalize_local_path(&repo_root).expect("canon repo");
     let canonical_state = anvil_core::canonicalize_local_path(&state_dir).expect("canon state");
     let repo_id = EnrolledRepository::repository_id_for_root(&canonical_root);
@@ -137,116 +149,8 @@ fn seed_home_layout_repo(
     (canonical_root, canonical_state, repo_id)
 }
 
-fn get_req(uri: &str) -> Request<Body> {
-    Request::builder()
-        .method(Method::GET)
-        .uri(uri)
-        .header(header::HOST, "127.0.0.1:8780")
-        .body(Body::empty())
-        .expect("get req")
-}
-
-fn post_json_req(uri: &str, csrf: &str, body: &Value) -> Request<Body> {
-    Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .header(header::HOST, "127.0.0.1:8780")
-        .header(header::ORIGIN, "http://127.0.0.1:8780")
-        .header("X-Anvil-CSRF", csrf)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))
-        .expect("post req")
-}
-
-async fn read_json<T: DeserializeOwned>(resp: axum::response::Response) -> (StatusCode, T) {
-    let status = resp.status();
-    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
-    let parsed = serde_json::from_slice::<T>(&bytes).unwrap_or_else(|e| {
-        panic!(
-            "failed to parse JSON (status={status}): {e}\nraw={}",
-            String::from_utf8_lossy(&bytes)
-        )
-    });
-    (status, parsed)
-}
-
 fn percent_encode_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let mut out = String::with_capacity(raw.len() * 2);
-    for b in raw.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
-            out.push(*b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
-    out
-}
-
-async fn connect_live_sse(addr: std::net::SocketAddr) -> BufReader<TcpStream> {
-    let mut stream = TcpStream::connect(addr).await.expect("connect loopback");
-    let req = format!(
-        "GET /api/v2/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\n\r\n",
-        addr.port()
-    );
-    stream.write_all(req.as_bytes()).await.expect("send req");
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line).await.expect("status");
-    assert!(
-        status_line.starts_with("HTTP/1.1 200"),
-        "unexpected SSE status: {status_line}"
-    );
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).await.expect("header");
-        if line == "\r\n" || line == "\n" || line.is_empty() {
-            break;
-        }
-    }
-    reader
-}
-
-async fn read_next_sse_frame(
-    reader: &mut BufReader<TcpStream>,
-    timeout: Duration,
-) -> (String, FrontierEventV2) {
-    tokio::time::timeout(timeout, async {
-        let mut event_name = String::new();
-        let mut data_lines: Vec<String> = Vec::new();
-        loop {
-            let mut raw = String::new();
-            let n = reader.read_line(&mut raw).await.expect("read line");
-            assert!(n > 0, "SSE stream closed unexpectedly");
-            let trimmed = raw.trim_end_matches(['\r', '\n']);
-            // Handle HTTP/1.1 chunked transfer framing transparently.
-            if !trimmed.is_empty()
-                && !trimmed.starts_with("event:")
-                && !trimmed.starts_with("data:")
-                && !trimmed.starts_with("id:")
-                && !trimmed.starts_with(':')
-                && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                continue;
-            }
-            if trimmed.is_empty() {
-                if !data_lines.is_empty() {
-                    let payload = data_lines.join("\n");
-                    let parsed: FrontierEventV2 =
-                        serde_json::from_str(&payload).expect("parse frontier event");
-                    return (event_name, parsed);
-                }
-                continue;
-            }
-            if let Some(ev) = trimmed.strip_prefix("event:") {
-                event_name = ev.trim().to_owned();
-            } else if let Some(d) = trimmed.strip_prefix("data:") {
-                data_lines.push(d.trim().to_owned());
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for SSE frame")
+    percent_encode_str(&path.to_string_lossy())
 }
 
 #[tokio::test]
@@ -359,15 +263,7 @@ async fn workspaces_tdd_serve_catalog_v2_reads_v1_seamlessly_enforces_0600_and_s
     let router = server.router();
 
     // Static `config` entry MUST take precedence over colliding `web_ui` entry on ID collision!
-    let (st, cat): (_, CatalogResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req("/api/v2/catalog"))
-            .await
-            .expect("cat"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
+    let cat: CatalogResponseV2 = get_json(&router, "/api/v2/catalog").await;
     assert_eq!(cat.repositories.len(), 2);
     let alpha = cat
         .repositories
@@ -391,19 +287,13 @@ async fn workspaces_tdd_serve_catalog_v2_reads_v1_seamlessly_enforces_0600_and_s
 
     // Opening gamma (`web_ui`) persists v2 `0600` AND preserves `port`, `allowed_https_origins`,
     // and `remote_hosts` untouched!
-    let (st_open, opened): (_, RepositoryOpenResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                "/api/v2/repositories/open",
-                &csrf,
-                &json!({ "root": r3_root.to_string_lossy() }),
-            ))
-            .await
-            .expect("open gamma"),
+    let opened: RepositoryOpenResponseV2 = post_json(
+        &router,
+        "/api/v2/repositories/open",
+        &csrf,
+        &json!({ "root": r3_root.to_string_lossy() }),
     )
     .await;
-    assert_eq!(st_open, StatusCode::OK);
     assert_eq!(opened.action, RepositoryOpenActionV2::Opened);
     assert_eq!(opened.repository.id, r3_id);
     assert_eq!(opened.repository.source, RepositorySourceV2::WebUi);
@@ -420,35 +310,26 @@ async fn workspaces_tdd_serve_catalog_v2_reads_v1_seamlessly_enforces_0600_and_s
     assert_eq!(persisted.remote_hosts[0].id, "node-b");
 
     // Closing colliding static config repo r1 MUST return 409 (`config_managed_repository`)!
-    let (st_close_cfg, err_cfg): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{r1_id}/close"),
-                &csrf,
-                &json!({}),
-            ))
-            .await
-            .expect("close config"),
+    let err_cfg: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_json_req(
+            &format!("/api/v2/repositories/{r1_id}/close"),
+            &csrf,
+            &json!({}),
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st_close_cfg, StatusCode::CONFLICT);
     assert_eq!(err_cfg.error.code, "config_managed_repository");
 
     // Closing `auto_prd` repo r2 MUST return 200 and preserve `.anvil-rs/` on disk!
-    let (st_close_auto, closed_auto): (_, RepositoryCloseResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{r2_id}/close"),
-                &csrf,
-                &json!({}),
-            ))
-            .await
-            .expect("close auto_prd"),
+    let closed_auto: RepositoryCloseResponseV2 = post_json(
+        &router,
+        &format!("/api/v2/repositories/{r2_id}/close"),
+        &csrf,
+        &json!({}),
     )
     .await;
-    assert_eq!(st_close_auto, StatusCode::OK);
     assert_eq!(closed_auto.action, "closed");
     assert_eq!(closed_auto.repository_id, r2_id);
     assert!(r2_state.join("state.db").is_file());
@@ -493,15 +374,12 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
         "static-proj",
     )];
     let ro_server = AnvilServer::new(ro_cfg).expect("ro server");
-    let (st_ro, err_ro): (_, ApiV2ErrorEnvelope) = read_json(
-        ro_server
-            .router()
-            .oneshot(get_req("/api/v2/filesystem/browse"))
-            .await
-            .expect("ro browse"),
+    let err_ro: ApiV2ErrorEnvelope = expect_json(
+        &ro_server.router(),
+        get_req("/api/v2/filesystem/browse"),
+        StatusCode::FORBIDDEN,
     )
     .await;
-    assert_eq!(st_ro, StatusCode::FORBIDDEN);
     assert_eq!(err_ro.error.code, "writes_disabled");
 
     // 2. Start live writable loopback server with `notify` enabled and persistent catalog_path.
@@ -527,35 +405,16 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
     let csrf = bound.csrf_token().expect("csrf").to_owned();
     let router = bound.router();
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let serve_task = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
+    let live = LiveServer::spawn(bound);
 
     // 3. Browse `projects` via percent-encoded `?path=...` and verify BOTH local & home repos detected!
-    let host_hdr = format!("127.0.0.1:{}", addr.port());
+    let host = addr.to_string();
     let encoded_projects = percent_encode_path(&projects);
-    let browse_req = Request::builder()
-        .method(Method::GET)
-        .uri(format!("/api/v2/filesystem/browse?path={encoded_projects}"))
-        .header(header::HOST, &host_hdr)
-        .body(Body::empty())
-        .expect("browse req");
-    let (st_browse, browse): (_, FilesystemBrowseResponseV2) =
-        read_json(router.clone().oneshot(browse_req).await.expect("browse")).await;
-    assert_eq!(st_browse, StatusCode::OK);
+    let browse_req = get_req_at(
+        &host,
+        &format!("/api/v2/filesystem/browse?path={encoded_projects}"),
+    );
+    let browse: FilesystemBrowseResponseV2 = expect_json(&router, browse_req, StatusCode::OK).await;
     assert!(!browse.entries_truncated);
     assert!(
         !browse
@@ -601,7 +460,7 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
     assert!(local_idx < plain_idx);
 
     // 4. Connect live SSE stream BEFORE opening `dynamic-local` and verify initial `hello` has `state_revision_tag`.
-    let mut sse = connect_live_sse(addr).await;
+    let mut sse = connect_live_sse(addr, "/api/v2/events").await;
     let (ev_name, hello) = read_next_sse_frame(&mut sse, Duration::from_secs(3)).await;
     assert_eq!(ev_name, "hello");
     assert_eq!(hello.repositories.len(), 1);
@@ -615,38 +474,21 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
     );
 
     // 5. Open `dynamic-local` via POST /api/v2/repositories/open (no restart!).
-    let host_hdr = format!("127.0.0.1:{}", addr.port());
-    let origin_hdr = format!("http://{host_hdr}");
-    let open_req = Request::builder()
-        .method(Method::POST)
-        .uri("/api/v2/repositories/open")
-        .header(header::HOST, &host_hdr)
-        .header(header::ORIGIN, &origin_hdr)
-        .header("X-Anvil-CSRF", &csrf)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({ "root": local_root.to_string_lossy(), "label": "Dynamic Local UI" })
-                .to_string(),
-        ))
-        .expect("open req");
-    let (st_open, opened): (_, RepositoryOpenResponseV2) =
-        read_json(router.clone().oneshot(open_req).await.expect("open")).await;
-    assert_eq!(st_open, StatusCode::OK);
+    let open_req = post_json_req_at(
+        &host,
+        "/api/v2/repositories/open",
+        &csrf,
+        &json!({ "root": local_root.to_string_lossy(), "label": "Dynamic Local UI" }),
+    );
+    let opened: RepositoryOpenResponseV2 = expect_json(&router, open_req, StatusCode::OK).await;
     assert_eq!(opened.action, RepositoryOpenActionV2::Opened);
     assert_eq!(opened.repository.id, local_id);
     assert_eq!(opened.repository.source, RepositorySourceV2::WebUi);
     assert!(opened.repository.removable);
 
     // `GET /api/v2/catalog` and `GET /api/v2/repositories/{id}/snapshot` immediately reflect `web_ui` + `removable: true`!
-    let cat_req = Request::builder()
-        .method(Method::GET)
-        .uri("/api/v2/catalog")
-        .header(header::HOST, &host_hdr)
-        .body(Body::empty())
-        .expect("cat");
-    let (st_cat, cat): (_, CatalogResponseV2) =
-        read_json(router.clone().oneshot(cat_req).await.expect("cat")).await;
-    assert_eq!(st_cat, StatusCode::OK);
+    let cat_req = get_req_at(&host, "/api/v2/catalog");
+    let cat: CatalogResponseV2 = expect_json(&router, cat_req, StatusCode::OK).await;
     let dyn_cat = cat
         .repositories
         .iter()
@@ -655,15 +497,8 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
     assert_eq!(dyn_cat.source, RepositorySourceV2::WebUi);
     assert!(dyn_cat.removable);
 
-    let snap_req = Request::builder()
-        .method(Method::GET)
-        .uri(format!("/api/v2/repositories/{local_id}/snapshot"))
-        .header(header::HOST, &host_hdr)
-        .body(Body::empty())
-        .expect("snap");
-    let (st_snap, snap): (_, RepositorySnapshotResponseV2) =
-        read_json(router.clone().oneshot(snap_req).await.expect("snap")).await;
-    assert_eq!(st_snap, StatusCode::OK);
+    let snap_req = get_req_at(&host, &format!("/api/v2/repositories/{local_id}/snapshot"));
+    let snap: RepositorySnapshotResponseV2 = expect_json(&router, snap_req, StatusCode::OK).await;
     assert_eq!(snap.repository.source, RepositorySourceV2::WebUi);
     assert!(snap.repository.removable);
 
@@ -699,22 +534,13 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
     // 7. Mutate `dynamic-local` externally via `Store` -> hot-reloaded `FrontierWatcher` MUST emit
     //    a new SSE `frontier` with a CHANGED `state_revision_tag`!
     let ext_store = Store::open(&local_state).expect("open ext store");
-    ext_store
-        .create_task(
-            CreateTaskInput {
-                task_id: TaskId::new("T002").expect("T002"),
-                prd_id: PrdId::new("PRD-default").expect("prd"),
-                title: "External write on dynamically opened repo".to_owned(),
-                acceptance_criteria: vec!["SSE updates".to_owned()],
-                conflict_files: Vec::new(),
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract::default(),
-            },
-            actor(),
-            Timestamp::parse_rfc3339_z("2026-12-08T12:05:00Z").expect("ts"),
-        )
-        .expect("create T002");
+    add_workspace_task(
+        &ext_store,
+        "T002",
+        "External write on dynamically opened repo".to_owned(),
+        "SSE updates",
+        "2026-12-08T12:05:00Z",
+    );
 
     let (ev3, frontier_mutated) = read_next_sse_frame(&mut sse, Duration::from_secs(3)).await;
     assert_eq!(ev3, "frontier");
@@ -730,26 +556,14 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
     );
 
     // 8. Also open home-layout repo (`dynamic-home`) and prove it works end-to-end!
-    let open_home_req = Request::builder()
-        .method(Method::POST)
-        .uri("/api/v2/repositories/open")
-        .header(header::HOST, &host_hdr)
-        .header(header::ORIGIN, &origin_hdr)
-        .header("X-Anvil-CSRF", &csrf)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({ "root": home_repo_root.to_string_lossy() }).to_string(),
-        ))
-        .expect("open home req");
-    let (st_open_home, opened_home): (_, RepositoryOpenResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(open_home_req)
-            .await
-            .expect("open home"),
-    )
-    .await;
-    assert_eq!(st_open_home, StatusCode::OK);
+    let open_home_req = post_json_req_at(
+        &host,
+        "/api/v2/repositories/open",
+        &csrf,
+        &json!({ "root": home_repo_root.to_string_lossy() }),
+    );
+    let opened_home: RepositoryOpenResponseV2 =
+        expect_json(&router, open_home_req, StatusCode::OK).await;
     assert_eq!(opened_home.action, RepositoryOpenActionV2::Opened);
     assert_eq!(opened_home.repository.id, home_repo_id);
     assert!(home_repo_state.join("state.db").is_file());
@@ -764,49 +578,31 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
     );
 
     // Opening an already-open workspace returns `action: "already_open"`.
-    let open_again_req = Request::builder()
-        .method(Method::POST)
-        .uri("/api/v2/repositories/open")
-        .header(header::HOST, &host_hdr)
-        .header(header::ORIGIN, &origin_hdr)
-        .header("X-Anvil-CSRF", &csrf)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({ "root": local_root.to_string_lossy() }).to_string(),
-        ))
-        .expect("open again");
-    let (st_again, again): (_, RepositoryOpenResponseV2) =
-        read_json(router.clone().oneshot(open_again_req).await.expect("again")).await;
-    assert_eq!(st_again, StatusCode::OK);
+    let open_again_req = post_json_req_at(
+        &host,
+        "/api/v2/repositories/open",
+        &csrf,
+        &json!({ "root": local_root.to_string_lossy() }),
+    );
+    let again: RepositoryOpenResponseV2 =
+        expect_json(&router, open_again_req, StatusCode::OK).await;
     assert_eq!(again.action, RepositoryOpenActionV2::AlreadyOpen);
 
     // 9. Close `dynamic-local` -> 200, `.anvil-rs/` intact on disk, 404 on snapshot, SSE updates!
-    let close_req = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/api/v2/repositories/{local_id}/close"))
-        .header(header::HOST, &host_hdr)
-        .header(header::ORIGIN, &origin_hdr)
-        .header("X-Anvil-CSRF", &csrf)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from("{}"))
-        .expect("close req");
-    let (st_close, closed): (_, RepositoryCloseResponseV2) =
-        read_json(router.clone().oneshot(close_req).await.expect("close")).await;
-    assert_eq!(st_close, StatusCode::OK);
+    let close_req = post_json_req_at(
+        &host,
+        &format!("/api/v2/repositories/{local_id}/close"),
+        &csrf,
+        &json!({}),
+    );
+    let closed: RepositoryCloseResponseV2 = expect_json(&router, close_req, StatusCode::OK).await;
     assert_eq!(closed.action, "closed");
     assert_eq!(closed.repository_id, local_id);
     assert!(local_state.join("state.db").is_file());
     assert!(local_state.join("events.jsonl").is_file());
 
-    let snap_after_close = Request::builder()
-        .method(Method::GET)
-        .uri(format!("/api/v2/repositories/{local_id}/snapshot"))
-        .header(header::HOST, &host_hdr)
-        .body(Body::empty())
-        .expect("snap 404");
-    let (st_404, _): (_, ApiV2ErrorEnvelope) =
-        read_json(router.clone().oneshot(snap_after_close).await.expect("404")).await;
-    assert_eq!(st_404, StatusCode::NOT_FOUND);
+    let snap_after_close = get_req_at(&host, &format!("/api/v2/repositories/{local_id}/snapshot"));
+    let _: ApiV2ErrorEnvelope = expect_json(&router, snap_after_close, StatusCode::NOT_FOUND).await;
 
     let close_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
@@ -825,16 +621,7 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
         }
     }
 
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server shutdown signal"
-    )]
-    let _ = shutdown_tx.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort bounded wait for test server teardown"
-    )]
-    let _ = tokio::time::timeout(Duration::from_secs(3), serve_task).await;
+    live.shutdown(Duration::from_secs(3)).await;
 }
 
 #[tokio::test]
@@ -867,62 +654,35 @@ async fn workspaces_tdd_security_guards_max_64_cap_symlinks_traversal_and_extern
     let router = server.router();
 
     // 1. Nonexistent path -> 404; file -> 400; non-Anvil dir -> 400; relative/traversal/secret label -> 400.
-    let (st_missing, err_missing): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                "/api/v2/repositories/open",
-                &csrf,
-                &json!({ "root": projects.join("does-not-exist").to_string_lossy() }),
-            ))
-            .await
-            .expect("missing"),
-    )
-    .await;
-    assert_eq!(st_missing, StatusCode::NOT_FOUND);
-    assert_eq!(err_missing.error.code, "path_not_found");
-
-    let (st_file, err_file): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                "/api/v2/repositories/open",
-                &csrf,
-                &json!({ "root": plain_file.to_string_lossy() }),
-            ))
-            .await
-            .expect("file"),
-    )
-    .await;
-    assert_eq!(st_file, StatusCode::BAD_REQUEST);
-    assert_eq!(err_file.error.code, "not_a_directory");
-
-    let (st_no_anvil, err_no_anvil): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                "/api/v2/repositories/open",
-                &csrf,
-                &json!({ "root": non_anvil.to_string_lossy() }),
-            ))
-            .await
-            .expect("no anvil"),
-    )
-    .await;
-    assert_eq!(st_no_anvil, StatusCode::BAD_REQUEST);
-    assert_eq!(err_no_anvil.error.code, "not_an_anvil_workspace");
+    for (root, status, code) in [
+        (
+            &projects.join("does-not-exist"),
+            StatusCode::NOT_FOUND,
+            "path_not_found",
+        ),
+        (&plain_file, StatusCode::BAD_REQUEST, "not_a_directory"),
+        (
+            &non_anvil,
+            StatusCode::BAD_REQUEST,
+            "not_an_anvil_workspace",
+        ),
+    ] {
+        let request = post_json_req("/api/v2/repositories/open", &csrf, &json!({"root": root}));
+        let error: ApiV2ErrorEnvelope = expect_json(&router, request, status).await;
+        assert_eq!(error.error.code, code, "opening {}", root.display());
+    }
 
     for bad_root in ["relative/path", "/tmp/../etc", "/tmp/bad\0path"] {
         let (st_bad, _): (_, ApiV2ErrorEnvelope) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req(
+            send(
+                &router,
+                post_json_req(
                     "/api/v2/repositories/open",
                     &csrf,
                     &json!({ "root": bad_root }),
-                ))
-                .await
-                .expect("bad root"),
+                ),
+            )
+            .await,
         )
         .await;
         assert_eq!(
@@ -932,41 +692,35 @@ async fn workspaces_tdd_security_guards_max_64_cap_symlinks_traversal_and_extern
         );
     }
 
-    let (st_secret, err_secret): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                "/api/v2/repositories/open",
-                &csrf,
-                &json!({
-                    "root": real_root.to_string_lossy(),
-                    "label": "ghp_123456789012345678901234567890123456"
-                }),
-            ))
-            .await
-            .expect("secret label"),
+    let err_secret: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_json_req(
+            "/api/v2/repositories/open",
+            &csrf,
+            &json!({
+                "root": real_root.to_string_lossy(),
+                "label": "ghp_123456789012345678901234567890123456"
+            }),
+        ),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(st_secret, StatusCode::BAD_REQUEST);
     assert_eq!(err_secret.error.code, "secret_literal_forbidden");
 
     #[cfg(unix)]
     {
         let sym_repo = projects.join("symlink-repo");
         std::os::unix::fs::symlink(&real_root, &sym_repo).expect("symlink repo");
-        let (st_sym, err_sym): (_, ApiV2ErrorEnvelope) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req(
-                    "/api/v2/repositories/open",
-                    &csrf,
-                    &json!({ "root": sym_repo.to_string_lossy() }),
-                ))
-                .await
-                .expect("sym repo"),
+        let err_sym: ApiV2ErrorEnvelope = expect_json(
+            &router,
+            post_json_req(
+                "/api/v2/repositories/open",
+                &csrf,
+                &json!({ "root": sym_repo.to_string_lossy() }),
+            ),
+            StatusCode::BAD_REQUEST,
         )
         .await;
-        assert_eq!(st_sym, StatusCode::BAD_REQUEST);
         assert_eq!(err_sym.error.code, "symlink_refused");
 
         // Symlinked `~/.anvil-rs/workspaces` ancestor must also fail closed with `symlink_refused`!
@@ -975,19 +729,16 @@ async fn workspaces_tdd_security_guards_max_64_cap_symlinks_traversal_and_extern
         let evil_dir = tmp.path().join("evil-ws-target");
         fs::create_dir_all(&evil_dir).expect("mkdir evil");
         std::os::unix::fs::symlink(&evil_dir, &sym_home_ws).expect("symlink workspaces");
-        let (st_sym_ws, err_sym_ws): (_, ApiV2ErrorEnvelope) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req(
-                    "/api/v2/repositories/open",
-                    &csrf,
-                    &json!({ "root": non_anvil.to_string_lossy() }),
-                ))
-                .await
-                .expect("sym home ws"),
+        let err_sym_ws: ApiV2ErrorEnvelope = expect_json(
+            &router,
+            post_json_req(
+                "/api/v2/repositories/open",
+                &csrf,
+                &json!({ "root": non_anvil.to_string_lossy() }),
+            ),
+            StatusCode::BAD_REQUEST,
         )
         .await;
-        assert_eq!(st_sym_ws, StatusCode::BAD_REQUEST);
         assert_eq!(err_sym_ws.error.code, "symlink_refused");
         fs::remove_file(&sym_home_ws).expect("remove sym workspaces");
     }
@@ -1012,15 +763,7 @@ async fn workspaces_tdd_security_guards_max_64_cap_symlinks_traversal_and_extern
     };
     save_serve_catalog(&catalog_path, &ext_catalog).expect("write external catalog");
 
-    let (st_cat, cat): (_, CatalogResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req("/api/v2/catalog"))
-            .await
-            .expect("cat"),
-    )
-    .await;
-    assert_eq!(st_cat, StatusCode::OK);
+    let cat: CatalogResponseV2 = get_json(&router, "/api/v2/catalog").await;
     assert!(
         cat.repositories
             .iter()
@@ -1054,50 +797,41 @@ async fn workspaces_tdd_security_guards_max_64_cap_symlinks_traversal_and_extern
     };
     save_serve_catalog(&catalog_path, &full_catalog).expect("save 64 entries");
 
-    let (st_limit, err_limit): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                "/api/v2/repositories/open",
-                &csrf,
-                &json!({ "root": real_root.to_string_lossy() }),
-            ))
-            .await
-            .expect("limit"),
+    let err_limit: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_json_req(
+            "/api/v2/repositories/open",
+            &csrf,
+            &json!({ "root": real_root.to_string_lossy() }),
+        ),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st_limit, StatusCode::CONFLICT);
     assert_eq!(err_limit.error.code, "workspace_limit_reached");
 
     // 4. Closing unknown ID -> 404; unexpected body fields -> 400.
-    let (st_nf, err_nf): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                "/api/v2/repositories/ffffffffffffffffffffffff/close",
-                &csrf,
-                &json!({}),
-            ))
-            .await
-            .expect("close 404"),
+    let err_nf: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_json_req(
+            "/api/v2/repositories/ffffffffffffffffffffffff/close",
+            &csrf,
+            &json!({}),
+        ),
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(st_nf, StatusCode::NOT_FOUND);
     assert_eq!(err_nf.error.code, "repository_not_found");
 
-    let (st_bad_body, _): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                "/api/v2/repositories/000000000000000000000000/close",
-                &csrf,
-                &json!({ "force": true }),
-            ))
-            .await
-            .expect("close bad body"),
+    let _: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_json_req(
+            "/api/v2/repositories/000000000000000000000000/close",
+            &csrf,
+            &json!({ "force": true }),
+        ),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(st_bad_body, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -1129,44 +863,21 @@ async fn workspaces_tdd_zero_initial_repos_hot_notify_watcher_starts_cleanly() {
     let csrf = bound.csrf_token().expect("csrf").to_owned();
     let router = bound.router();
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let serve_task = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
+    let live = LiveServer::spawn(bound);
 
-    let mut sse = connect_live_sse(addr).await;
+    let mut sse = connect_live_sse(addr, "/api/v2/events").await;
     let (ev0, hello) = read_next_sse_frame(&mut sse, Duration::from_secs(3)).await;
     assert_eq!(ev0, "hello");
     assert!(hello.repositories.is_empty());
 
-    let host_hdr = format!("127.0.0.1:{}", addr.port());
-    let origin_hdr = format!("http://{host_hdr}");
-    let open_req = Request::builder()
-        .method(Method::POST)
-        .uri("/api/v2/repositories/open")
-        .header(header::HOST, &host_hdr)
-        .header(header::ORIGIN, &origin_hdr)
-        .header("X-Anvil-CSRF", &csrf)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({ "root": repo_root.to_string_lossy() }).to_string(),
-        ))
-        .expect("open req");
-    let (st_open, _): (_, RepositoryOpenResponseV2) =
-        read_json(router.oneshot(open_req).await.expect("open")).await;
-    assert_eq!(st_open, StatusCode::OK);
+    let host = addr.to_string();
+    let open_req = post_json_req_at(
+        &host,
+        "/api/v2/repositories/open",
+        &csrf,
+        &json!({ "root": repo_root.to_string_lossy() }),
+    );
+    let _: RepositoryOpenResponseV2 = expect_json(&router, open_req, StatusCode::OK).await;
 
     let (_ev1, f1) = read_next_sse_frame(&mut sse, Duration::from_secs(3)).await;
     let tag1 = f1
@@ -1180,22 +891,13 @@ async fn workspaces_tdd_zero_initial_repos_hot_notify_watcher_starts_cleanly() {
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     let store = Store::open(&state_dir).expect("open store");
-    store
-        .create_task(
-            CreateTaskInput {
-                task_id: TaskId::new("T002").expect("T002"),
-                prd_id: PrdId::new("PRD-default").expect("prd"),
-                title: "Notify watch on 0-initial-repo server".to_owned(),
-                acceptance_criteria: vec!["Fast notify".to_owned()],
-                conflict_files: Vec::new(),
-                conflict_groups: Vec::new(),
-                depends_on: Vec::new(),
-                verification_contract: VerificationContract::default(),
-            },
-            actor(),
-            Timestamp::parse_rfc3339_z("2026-12-08T12:15:00Z").expect("ts"),
-        )
-        .expect("create T002");
+    add_workspace_task(
+        &store,
+        "T002",
+        "Notify watch on 0-initial-repo server".to_owned(),
+        "Fast notify",
+        "2026-12-08T12:15:00Z",
+    );
 
     // Must arrive within 3s even though `frontier_rescan_interval` is 30s!
     let (_ev2, f2) = read_next_sse_frame(&mut sse, Duration::from_secs(3)).await;
@@ -1207,16 +909,7 @@ async fn workspaces_tdd_zero_initial_repos_hot_notify_watcher_starts_cleanly() {
         .expect("tag2");
     assert_ne!(tag1, tag2);
 
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server shutdown signal"
-    )]
-    let _ = shutdown_tx.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort bounded wait for test server teardown"
-    )]
-    let _ = tokio::time::timeout(Duration::from_secs(3), serve_task).await;
+    live.shutdown(Duration::from_secs(3)).await;
 }
 
 #[tokio::test]
@@ -1253,43 +946,21 @@ async fn workspaces_tdd_nonzero_wal_advances_state_revision_tag_and_browse_trunc
     let csrf = bound.csrf_token().expect("csrf").to_owned();
     let router = bound.router();
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let serve_task = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
+    let live = LiveServer::spawn(bound);
 
     // 1. Browse truncation at 200 entries + method-not-allowed (405) enforcement on all 3 new routes.
-    let host_hdr = format!("127.0.0.1:{}", addr.port());
-    let origin_hdr = format!("http://{host_hdr}");
+    let host = addr.to_string();
+    let origin_hdr = format!("http://{host}");
     let encoded_many = percent_encode_path(&many_dir);
-    let (st_b, browse): (_, FilesystemBrowseResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(format!("/api/v2/filesystem/browse?path={encoded_many}"))
-                    .header(header::HOST, &host_hdr)
-                    .body(Body::empty())
-                    .expect("browse many"),
-            )
-            .await
-            .expect("browse"),
+    let browse: FilesystemBrowseResponseV2 = expect_json(
+        &router,
+        get_req_at(
+            &host,
+            &format!("/api/v2/filesystem/browse?path={encoded_many}"),
+        ),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(st_b, StatusCode::OK);
     assert_eq!(browse.entries.len(), 200);
     assert!(browse.entries_truncated);
 
@@ -1305,17 +976,13 @@ async fn workspaces_tdd_nonzero_wal_advances_state_revision_tag_and_browse_trunc
         let mut req_builder = Request::builder()
             .method(method.clone())
             .uri(path)
-            .header(header::HOST, &host_hdr);
+            .header(header::HOST, &host);
         if method == Method::POST {
             req_builder = req_builder
                 .header(header::ORIGIN, &origin_hdr)
                 .header("X-Anvil-CSRF", &csrf);
         }
-        let resp = router
-            .clone()
-            .oneshot(req_builder.body(Body::empty()).expect("req"))
-            .await
-            .expect("resp");
+        let resp = send(&router, req_builder.body(Body::empty()).expect("req")).await;
         assert_eq!(
             resp.status(),
             StatusCode::METHOD_NOT_ALLOWED,
@@ -1325,7 +992,7 @@ async fn workspaces_tdd_nonzero_wal_advances_state_revision_tag_and_browse_trunc
 
     // 2. Live SSE: non-zero `state.db-wal` bytes MUST advance `state_revision_tag` even when
     //    `events.jsonl` is untouched!
-    let mut sse = connect_live_sse(addr).await;
+    let mut sse = connect_live_sse(addr, "/api/v2/events").await;
     let (ev0, hello) = read_next_sse_frame(&mut sse, Duration::from_secs(3)).await;
     assert_eq!(ev0, "hello");
     let tag_initial = hello.repositories[0]
@@ -1347,16 +1014,7 @@ async fn workspaces_tdd_nonzero_wal_advances_state_revision_tag_and_browse_trunc
         "non-zero state.db-wal must change state_revision_tag"
     );
 
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server shutdown signal"
-    )]
-    let _ = shutdown_tx.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort bounded wait for test server teardown"
-    )]
-    let _ = tokio::time::timeout(Duration::from_secs(3), serve_task).await;
+    live.shutdown(Duration::from_secs(3)).await;
 }
 
 fn synthetic_legacy_sqlite_v1_header() -> Vec<u8> {
@@ -1402,11 +1060,7 @@ fn percent_encode_str(raw: &str) -> String {
             out.push(b as char);
         } else {
             use std::fmt::Write as _;
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "fmt::Write on String is infallible"
-            )]
-            let _ = write!(out, "%{b:02X}");
+            write!(out, "%{b:02X}").expect("write to string");
         }
     }
     out
@@ -1513,15 +1167,8 @@ async fn workspaces_tdd_v04_t003_browse_root_confinement_and_non_loopback_startu
 
     // 1. Default browse (no `path`) lands strictly at `workspaces_root`, with `parent_path: None`,
     //    only `workspaces_root` in `roots`, and ZERO credential/key directories in `entries`!
-    let (st_default, browse_default): (_, FilesystemBrowseResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req("/api/v2/filesystem/browse"))
-            .await
-            .expect("default browse"),
-    )
-    .await;
-    assert_eq!(st_default, StatusCode::OK);
+    let browse_default: FilesystemBrowseResponseV2 =
+        get_json(&router, "/api/v2/filesystem/browse").await;
     let canon_ws = anvil_core::canonicalize_local_path(&workspaces_root).expect("canon workspaces");
     assert_eq!(browse_default.current_path, canon_ws.to_string_lossy());
     assert_eq!(browse_default.parent_path, None);
@@ -1546,43 +1193,24 @@ async fn workspaces_tdd_v04_t003_browse_root_confinement_and_non_loopback_startu
 
     // 2. Browsing and opening `inside-repo` succeeds (200 OK).
     let encoded_inside = percent_encode_path(&inside_repo);
-    let (st_inside_browse, inside_browse): (_, FilesystemBrowseResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/filesystem/browse?path={encoded_inside}"
-            )))
-            .await
-            .expect("browse inside"),
+    let inside_browse: FilesystemBrowseResponseV2 = get_json(
+        &router,
+        &format!("/api/v2/filesystem/browse?path={encoded_inside}"),
     )
     .await;
-    assert_eq!(st_inside_browse, StatusCode::OK);
     assert!(inside_browse.current_has_anvil_state);
     assert_eq!(
         inside_browse.parent_path.as_deref(),
         Some(canon_ws.to_string_lossy().as_ref())
     );
 
-    let open_inside_req = Request::builder()
-        .method(Method::POST)
-        .uri("/api/v2/repositories/open")
-        .header(header::HOST, "127.0.0.1:8780")
-        .header(header::ORIGIN, "http://127.0.0.1:8780")
-        .header("X-Anvil-CSRF", &csrf)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({ "root": inside_repo.to_string_lossy() }).to_string(),
-        ))
-        .expect("open inside");
-    let (st_open_inside, opened_inside): (_, RepositoryOpenResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(open_inside_req)
-            .await
-            .expect("open inside"),
-    )
-    .await;
-    assert_eq!(st_open_inside, StatusCode::OK);
+    let open_inside_req = post_json_req(
+        "/api/v2/repositories/open",
+        &csrf,
+        &json!({ "root": inside_repo.to_string_lossy() }),
+    );
+    let opened_inside: RepositoryOpenResponseV2 =
+        expect_json(&router, open_inside_req, StatusCode::OK).await;
     assert_eq!(opened_inside.action, RepositoryOpenActionV2::Opened);
     assert_eq!(opened_inside.repository.id, inside_id);
 
@@ -1613,11 +1241,11 @@ async fn workspaces_tdd_v04_t003_browse_root_confinement_and_non_loopback_startu
     for bad_path in &forbidden_paths {
         let enc = percent_encode_str(bad_path);
         let (st_b, err_b): (_, ApiV2ErrorEnvelope) = read_json(
-            router
-                .clone()
-                .oneshot(get_req(&format!("/api/v2/filesystem/browse?path={enc}")))
-                .await
-                .expect("forbidden browse"),
+            send(
+                &router,
+                get_req(&format!("/api/v2/filesystem/browse?path={enc}")),
+            )
+            .await,
         )
         .await;
         assert_eq!(
@@ -1627,23 +1255,13 @@ async fn workspaces_tdd_v04_t003_browse_root_confinement_and_non_loopback_startu
         );
         assert_eq!(err_b.error.code, "browse_root_violation");
 
-        let open_bad_req = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v2/repositories/open")
-            .header(header::HOST, "127.0.0.1:8780")
-            .header(header::ORIGIN, "http://127.0.0.1:8780")
-            .header("X-Anvil-CSRF", &csrf)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({ "root": bad_path }).to_string()))
-            .expect("open bad");
-        let (st_o, err_o): (_, ApiV2ErrorEnvelope) = read_json(
-            router
-                .clone()
-                .oneshot(open_bad_req)
-                .await
-                .expect("forbidden open"),
-        )
-        .await;
+        let open_bad_req = post_json_req(
+            "/api/v2/repositories/open",
+            &csrf,
+            &json!({ "root": bad_path }),
+        );
+        let (st_o, err_o): (_, ApiV2ErrorEnvelope) =
+            read_json(send(&router, open_bad_req).await).await;
         assert_eq!(
             st_o,
             StatusCode::FORBIDDEN,
@@ -1947,32 +1565,16 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_fresh_init_worktree_reuse_and_
     let csrf = server.csrf_token().expect("csrf").to_owned();
     let router = server.router();
 
-    let post_open = |body: Value| {
-        Request::builder()
-            .method(Method::POST)
-            .uri("/api/v2/repositories/open")
-            .header(header::HOST, "127.0.0.1:8780")
-            .header(header::ORIGIN, "http://127.0.0.1:8780")
-            .header("X-Anvil-CSRF", &csrf)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.to_string()))
-            .expect("open req")
-    };
+    let post_open = |body: Value| post_json_req("/api/v2/repositories/open", &csrf, &body);
 
     // A. Browse with `?map_path=<host_prefix>=<workspaces>` detects `mapped-app`!
     let map_param = format!("{host_prefix}={}", canon_ws.display());
     let enc_map = percent_encode_str(&map_param);
-    let (st_mb, browse_mapped): (_, FilesystemBrowseResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/filesystem/browse?map_path={enc_map}"
-            )))
-            .await
-            .expect("browse mapped"),
+    let browse_mapped: FilesystemBrowseResponseV2 = get_json(
+        &router,
+        &format!("/api/v2/filesystem/browse?map_path={enc_map}"),
     )
     .await;
-    assert_eq!(st_mb, StatusCode::OK);
     let mapped_entry = browse_mapped
         .entries
         .iter()
@@ -1991,63 +1593,51 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_fresh_init_worktree_reuse_and_
     assert!(!legacy_repo.join(ANVIL_STATE_DIRNAME).exists());
 
     // B. Registration of mounted repo via explicit `path_mappings` resolves its existing Rust identity!
-    let (st_open_mapped, opened_mapped): (_, RepositoryOpenResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_open(json!({
-                "root": mounted_repo.to_string_lossy(),
-                "path_mappings": [{
-                    "host_prefix": host_prefix,
-                    "container_prefix": canon_ws.to_string_lossy()
-                }]
-            })))
-            .await
-            .expect("open mapped"),
+    let opened_mapped: RepositoryOpenResponseV2 = expect_json(
+        &router,
+        post_open(json!({
+            "root": mounted_repo.to_string_lossy(),
+            "path_mappings": [{
+                "host_prefix": host_prefix,
+                "container_prefix": canon_ws.to_string_lossy()
+            }]
+        })),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(st_open_mapped, StatusCode::OK);
     assert_eq!(opened_mapped.action, RepositoryOpenActionV2::Opened);
     assert_eq!(opened_mapped.repository.project_id, "mapped-app");
 
     // C. Linked git worktree reuses existing Rust workspace (both local git worktree & host-ptr mapped worktree)!
-    let (st_open_wt, opened_wt): (_, RepositoryOpenResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_open(json!({ "root": wt_linked.to_string_lossy() })))
-            .await
-            .expect("open wt"),
+    let opened_wt: RepositoryOpenResponseV2 = expect_json(
+        &router,
+        post_open(json!({ "root": wt_linked.to_string_lossy() })),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(st_open_wt, StatusCode::OK);
     assert_eq!(opened_wt.repository.project_id, "git-primary");
 
-    let (st_open_host_wt, opened_host_wt): (_, RepositoryOpenResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_open(json!({
-                "root": host_ptr_wt.to_string_lossy(),
-                "path_mappings": [{
-                    "host_prefix": host_prefix,
-                    "container_prefix": canon_ws.to_string_lossy()
-                }]
-            })))
-            .await
-            .expect("open host ptr wt"),
+    let opened_host_wt: RepositoryOpenResponseV2 = expect_json(
+        &router,
+        post_open(json!({
+            "root": host_ptr_wt.to_string_lossy(),
+            "path_mappings": [{
+                "host_prefix": host_prefix,
+                "container_prefix": canon_ws.to_string_lossy()
+            }]
+        })),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(st_open_host_wt, StatusCode::OK);
     assert_eq!(opened_host_wt.repository.project_id, "mapped-app");
 
     // D. A local Python workspace is invisible to Rust registration. Creation requires opt-in.
-    let (st_legacy_err, legacy_err): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_open(json!({ "root": legacy_repo.to_string_lossy() })))
-            .await
-            .expect("open legacy"),
+    let legacy_err: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_open(json!({ "root": legacy_repo.to_string_lossy() })),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(st_legacy_err, StatusCode::BAD_REQUEST);
     assert_eq!(legacy_err.error.code, "not_an_anvil_workspace");
     assert!(legacy_err.error.message.contains("anvil-rs init"));
     assert!(!legacy_err.error.message.contains("import"));
@@ -2094,19 +1684,16 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_fresh_init_worktree_reuse_and_
     );
 
     // Explicit opt-in `initialize_fresh: true` creates an isolated Rust workspace while keeping legacy `.anvil/` byte-identical!
-    let (st_fresh, opened_fresh): (_, RepositoryOpenResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_open(json!({
-                "root": legacy_repo.to_string_lossy(),
-                "label": "Fresh Legacy App",
-                "initialize_fresh": true
-            })))
-            .await
-            .expect("open fresh"),
+    let opened_fresh: RepositoryOpenResponseV2 = expect_json(
+        &router,
+        post_open(json!({
+            "root": legacy_repo.to_string_lossy(),
+            "label": "Fresh Legacy App",
+            "initialize_fresh": true
+        })),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(st_fresh, StatusCode::OK);
     assert_eq!(opened_fresh.action, RepositoryOpenActionV2::Opened);
     assert_eq!(opened_fresh.repository.project_id, "fresh-legacy-app");
     assert!(legacy_home_rust_state.join("state.db").is_file());
@@ -2121,66 +1708,50 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_fresh_init_worktree_reuse_and_
     let (host_a, host_b) = (r"C:\host\a", r"C:\host\b");
     #[cfg(not(windows))]
     let (host_a, host_b) = ("/host/a", "/host/b");
-    let (st_ambig, ambig_err): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_open(json!({
-                "root": mounted_repo.to_string_lossy(),
-                "path_mappings": [
-                    { "host_prefix": host_a, "container_prefix": canon_ws.to_string_lossy() },
-                    { "host_prefix": host_b, "container_prefix": canon_ws.to_string_lossy() }
-                ]
-            })))
-            .await
-            .expect("ambig"),
+    let ambig_err: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_open(json!({
+            "root": mounted_repo.to_string_lossy(),
+            "path_mappings": [
+                { "host_prefix": host_a, "container_prefix": canon_ws.to_string_lossy() },
+                { "host_prefix": host_b, "container_prefix": canon_ws.to_string_lossy() }
+            ]
+        })),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st_ambig, StatusCode::CONFLICT);
     assert_eq!(ambig_err.error.code, "ambiguous_path_mapping");
 
     // F. Unsupported source formats return structured diagnostics without mutation.
-    let (st_bad_schema, bad_schema_err): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_open(
-                json!({ "root": bad_schema_repo.to_string_lossy() }),
-            ))
-            .await
-            .expect("bad schema"),
+    let bad_schema_err: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_open(json!({ "root": bad_schema_repo.to_string_lossy() })),
+        StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(st_bad_schema, StatusCode::CONFLICT);
     assert_eq!(bad_schema_err.error.code, "schema_mismatch");
 
-    let (st_stray, stray_err): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_open(
-                json!({ "root": stray_db_repo.to_string_lossy() }),
-            ))
-            .await
-            .expect("stray db"),
+    let stray_err: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_open(json!({ "root": stray_db_repo.to_string_lossy() })),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(st_stray, StatusCode::BAD_REQUEST);
     assert_eq!(stray_err.error.code, "unsupported_source_format");
 
     // G. Out-of-bounds `path_mappings.container_prefix` returns HTTP 403 `browse_root_violation`.
-    let (st_oob_map, oob_map_err): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_open(json!({
-                "root": mounted_repo.to_string_lossy(),
-                "path_mappings": [{
-                    "host_prefix": host_prefix,
-                    "container_prefix": outside_dir.to_string_lossy()
-                }]
-            })))
-            .await
-            .expect("oob mapping"),
+    let oob_map_err: ApiV2ErrorEnvelope = expect_json(
+        &router,
+        post_open(json!({
+            "root": mounted_repo.to_string_lossy(),
+            "path_mappings": [{
+                "host_prefix": host_prefix,
+                "container_prefix": outside_dir.to_string_lossy()
+            }]
+        })),
+        StatusCode::FORBIDDEN,
     )
     .await;
-    assert_eq!(st_oob_map, StatusCode::FORBIDDEN);
     assert_eq!(oob_map_err.error.code, "browse_root_violation");
 }
 
@@ -2395,6 +1966,15 @@ fn workspaces_tdd_v04_t003_security_regressions_rust_home_symlink_state_main_roo
     );
 }
 
+async fn bounded_get_json<T: serde::de::DeserializeOwned>(router: &axum::Router, uri: &str) -> T {
+    let response = send(router, get_req(uri)).await;
+    assert_eq!(response.status(), StatusCode::OK, "{uri}");
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("response within 1 MiB");
+    serde_json::from_slice(&bytes).expect("valid JSON")
+}
+
 #[tokio::test]
 async fn gap_new_15_quarantines_malformed_catalog_entries_preserves_reload_and_matches_core_policy()
 {
@@ -2405,10 +1985,6 @@ async fn gap_new_15_quarantines_malformed_catalog_entries_preserves_reload_and_m
         WorkspaceRegistry, validate_serve_catalog,
     };
     use anvil_server::{AnvilServer, ServerConfig};
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use tower::ServiceExt;
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");
     fs::create_dir_all(&home).expect("mkdir home");
@@ -2506,22 +2082,7 @@ async fn gap_new_15_quarantines_malformed_catalog_entries_preserves_reload_and_m
     assert!(!quarantined[1].reason.contains('\u{061C}'));
 
     let router = server.router();
-    let repos_resp = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v2/catalog")
-                .header("host", "127.0.0.1:8780")
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("catalog resp");
-    assert_eq!(repos_resp.status(), StatusCode::OK);
-    let repos_bytes = axum::body::to_bytes(repos_resp.into_body(), 1024 * 1024)
-        .await
-        .expect("bytes");
-    let repos_json: serde_json::Value = serde_json::from_slice(&repos_bytes).expect("json");
+    let repos_json: Value = bounded_get_json(&router, "/api/v2/catalog").await;
     let repo_ids: Vec<&str> = repos_json["repositories"]
         .as_array()
         .expect("array")
@@ -2534,22 +2095,7 @@ async fn gap_new_15_quarantines_malformed_catalog_entries_preserves_reload_and_m
     );
 
     // `/api/v2/hosts` returns HTTP 200 preserving the healthy remote host despite quarantined entries.
-    let hosts_resp = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v2/hosts")
-                .header("host", "127.0.0.1:8780")
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("hosts resp");
-    assert_eq!(hosts_resp.status(), StatusCode::OK);
-    let hosts_bytes = axum::body::to_bytes(hosts_resp.into_body(), 1024 * 1024)
-        .await
-        .expect("bytes");
-    let hosts_json: serde_json::Value = serde_json::from_slice(&hosts_bytes).expect("json");
+    let hosts_json: Value = bounded_get_json(&router, "/api/v2/hosts").await;
     let host_ids: Vec<&str> = hosts_json["remote_hosts"]
         .as_array()
         .expect("remote_hosts array")
@@ -2562,23 +2108,7 @@ async fn gap_new_15_quarantines_malformed_catalog_entries_preserves_reload_and_m
     );
 
     // `/api/v2/host` surfaces the quarantined entry warning naming ID + reason without echoing secret.
-    let host_resp = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v2/host")
-                .header("host", "127.0.0.1:8780")
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("host resp");
-    assert_eq!(host_resp.status(), StatusCode::OK);
-    let host_bytes = axum::body::to_bytes(host_resp.into_body(), 1024 * 1024)
-        .await
-        .expect("bytes");
-    let host_diag: HostDiagnosticsResponseV2 =
-        serde_json::from_slice(&host_bytes).expect("host diag");
+    let host_diag: HostDiagnosticsResponseV2 = bounded_get_json(&router, "/api/v2/host").await;
     let quarantine_logs: Vec<_> = host_diag
         .logs
         .iter()

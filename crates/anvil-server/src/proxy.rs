@@ -35,13 +35,13 @@ use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::error::{ApiError, apply_security_headers};
-use crate::routes::AppState;
+use crate::routes::{AppState, decode_hex_pair, extract_bounded_body};
 use crate::settings::reject_secret_or_control;
 use crate::workspaces::{
     CatalogRemoteHostEntry, MAX_REMOTE_HOSTS, QuarantinedCatalogEntry,
@@ -417,36 +417,19 @@ struct ParsedProxyTarget {
     query: Option<String>,
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn strict_percent_decode_path(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let hi = hex_nibble(bytes[i + 1])?;
-            let lo = hex_nibble(bytes[i + 2])?;
-            let decoded = (hi << 4) | lo;
-            // Refuse encoded path separators (`/` and `\`) and NUL bytes outright.
-            if decoded == b'/' || decoded == b'\\' || decoded == 0 {
+    let mut bytes = raw.bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let decoded = decode_hex_pair(&mut bytes)?;
+            // Encoded separators must never change the path's segment boundaries.
+            if matches!(decoded, b'/' | b'\\' | 0) {
                 return None;
             }
             out.push(decoded);
-            i += 3;
         } else {
-            out.push(bytes[i]);
-            i += 1;
+            out.push(byte);
         }
     }
     String::from_utf8(out).ok()
@@ -460,64 +443,32 @@ fn parse_proxy_target(
     raw_path: &str,
     raw_query: Option<&str>,
 ) -> Result<ParsedProxyTarget, ApiError> {
-    let Some(after_prefix) = raw_path.strip_prefix("/hosts/") else {
-        return Err(ApiError::not_found(
-            "not_found",
-            "Unknown API v2 proxy endpoint.",
-        ));
-    };
-    let Some((host_id, rest_after_host)) = after_prefix.split_once('/') else {
-        return Err(ApiError::not_found(
-            "not_found",
-            "Unknown API v2 proxy endpoint.",
-        ));
-    };
+    let unknown = || ApiError::not_found("not_found", "Unknown API v2 proxy endpoint.");
+    let (host_id, rest_after_host) = raw_path
+        .strip_prefix("/hosts/")
+        .and_then(|path| path.split_once('/'))
+        .ok_or_else(unknown)?;
     if validate_remote_host_id(host_id).is_err() {
-        return Err(ApiError::not_found(
-            "not_found",
-            "Unknown API v2 proxy endpoint.",
-        ));
+        return Err(unknown());
     }
     let subpath = format!("/{rest_after_host}");
     if !subpath.starts_with("/api/v2/")
         || subpath.len() <= "/api/v2/".len()
         || subpath.len() > MAX_PROXY_SUBPATH_BYTES
     {
-        return Err(ApiError::not_found(
-            "not_found",
-            "Unknown API v2 proxy endpoint.",
-        ));
+        return Err(unknown());
     }
 
-    let Some(decoded) = strict_percent_decode_path(&subpath) else {
-        return Err(ApiError::not_found(
-            "not_found",
-            "Unknown API v2 proxy endpoint.",
-        ));
-    };
-
-    let forbidden_segment = subpath.split('/').any(|s| s == "." || s == "..")
-        || decoded.split('/').any(|s| s == "." || s == "..");
-    let forbidden_chars = subpath.contains('\\')
-        || decoded.contains('\\')
-        || subpath.contains('\0')
-        || decoded.contains('\0')
-        || subpath.contains('#')
-        || decoded.contains('#')
-        || subpath.contains('?')
-        || decoded.contains('?')
-        || subpath.contains("//")
-        || decoded.contains("//")
-        || has_control_or_space(&subpath)
-        || has_control_or_space(&decoded)
-        || decoded.starts_with("/hosts/")
-        || decoded.contains("/hosts/");
-
-    if forbidden_segment || forbidden_chars {
-        return Err(ApiError::not_found(
-            "not_found",
-            "Unknown API v2 proxy endpoint.",
-        ));
+    let decoded = strict_percent_decode_path(&subpath).ok_or_else(unknown)?;
+    for path in [&subpath, &decoded] {
+        if path.split('/').any(|segment| matches!(segment, "." | ".."))
+            || path.contains(['\\', '\0', '#', '?'])
+            || path.contains("//")
+            || path.contains("/hosts/")
+            || has_control_or_space(path)
+        {
+            return Err(unknown());
+        }
     }
 
     let query = match raw_query {
@@ -625,6 +576,58 @@ impl ProxyClient {
         }
     }
 
+    async fn connect_tcp(
+        &self,
+        addresses: impl IntoIterator<Item = SocketAddr>,
+    ) -> Result<TcpStream, ProxyTransportError> {
+        let mut failure = ProxyTransportError::Unreachable;
+        for addr in addresses {
+            match tokio::time::timeout(self.connect_timeout, TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => {
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "TCP_NODELAY is a best-effort latency hint"
+                    )]
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
+                Ok(Err(_)) => {}
+                Err(_) => failure = ProxyTransportError::Timeout,
+            }
+        }
+        Err(failure)
+    }
+
+    async fn send_http1(
+        &self,
+        stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        req: Request<Full<Bytes>>,
+        head_timeout: Duration,
+    ) -> Result<(hyper::Response<Incoming>, ConnTaskGuard), ProxyTransportError> {
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = await_proxy_step(
+            self.connect_timeout,
+            hyper::client::conn::http1::Builder::new()
+                .max_buf_size(MAX_HTTP1_CLIENT_BUF_BYTES)
+                .handshake(io),
+        )
+        .await?;
+
+        let conn_guard = ConnTaskGuard {
+            handle: tokio::spawn(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "hyper HTTP/1.1 connection driver errors surface via the request sender and body"
+                )]
+                let _ = conn.await;
+            }),
+        };
+
+        let resp = await_proxy_step(head_timeout, sender.send_request(req)).await?;
+
+        Ok((resp, conn_guard))
+    }
+
     async fn send_request(
         &self,
         target: &ParsedUpstreamOrigin,
@@ -634,35 +637,8 @@ impl ProxyClient {
         match target.scheme {
             UpstreamScheme::HttpLoopback => {
                 let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, target.connect_port));
-                let stream =
-                    await_proxy_step(self.connect_timeout, TcpStream::connect(addr)).await?;
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "TCP_NODELAY is a best-effort latency hint"
-                )]
-                let _ = stream.set_nodelay(true);
-                let io = TokioIo::new(stream);
-                let (mut sender, conn) = await_proxy_step(
-                    self.connect_timeout,
-                    hyper::client::conn::http1::Builder::new()
-                        .max_buf_size(MAX_HTTP1_CLIENT_BUF_BYTES)
-                        .handshake(io),
-                )
-                .await?;
-
-                let conn_guard = ConnTaskGuard {
-                    handle: tokio::spawn(async move {
-                        #[allow(
-                            clippy::let_underscore_must_use,
-                            reason = "hyper HTTP/1.1 connection driver errors surface via the request sender and body"
-                        )]
-                        let _ = conn.await;
-                    }),
-                };
-
-                let resp = await_proxy_step(head_timeout, sender.send_request(req)).await?;
-
-                Ok((resp, conn_guard))
+                let stream = self.connect_tcp([addr]).await?;
+                self.send_http1(stream, req, head_timeout).await
             }
             UpstreamScheme::Https => {
                 let connector = self
@@ -681,68 +657,15 @@ impl ProxyClient {
                 )
                 .await?;
 
-                let addrs: Vec<SocketAddr> = resolved
+                let addrs = resolved
                     .filter(|addr| !is_disallowed_https_ip(addr.ip()))
-                    .take(4)
-                    .collect();
-                if addrs.is_empty() {
-                    return Err(ProxyTransportError::Unreachable);
-                }
-
-                let mut connected: Option<TcpStream> = None;
-                let mut timed_out = false;
-                for addr in addrs {
-                    match tokio::time::timeout(self.connect_timeout, TcpStream::connect(addr)).await
-                    {
-                        Ok(Ok(stream)) => {
-                            connected = Some(stream);
-                            break;
-                        }
-                        Ok(Err(_)) => {}
-                        Err(_) => {
-                            timed_out = true;
-                        }
-                    }
-                }
-                let Some(stream) = connected else {
-                    return Err(if timed_out {
-                        ProxyTransportError::Timeout
-                    } else {
-                        ProxyTransportError::Unreachable
-                    });
-                };
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "TCP_NODELAY is a best-effort latency hint"
-                )]
-                let _ = stream.set_nodelay(true);
-
+                    .take(4);
+                let stream = self.connect_tcp(addrs).await?;
                 let tls_stream =
                     await_proxy_step(self.tls_timeout, connector.connect(server_name, stream))
                         .await?;
 
-                let io = TokioIo::new(tls_stream);
-                let (mut sender, conn) = await_proxy_step(
-                    self.connect_timeout,
-                    hyper::client::conn::http1::Builder::new()
-                        .max_buf_size(MAX_HTTP1_CLIENT_BUF_BYTES)
-                        .handshake(io),
-                )
-                .await?;
-
-                let conn_guard = ConnTaskGuard {
-                    handle: tokio::spawn(async move {
-                        #[allow(
-                            clippy::let_underscore_must_use,
-                            reason = "hyper HTTP/1.1 connection driver errors surface via the request sender and body"
-                        )]
-                        let _ = conn.await;
-                    }),
-                };
-
-                let resp = await_proxy_step(head_timeout, sender.send_request(req)).await?;
-
-                Ok((resp, conn_guard))
+                self.send_http1(tls_stream, req, head_timeout).await
             }
         }
     }
@@ -987,6 +910,29 @@ enum ReadBoundedError {
     Io,
 }
 
+impl ReadBoundedError {
+    fn into_api_error(self, host_label: &str, sse: bool) -> ApiError {
+        match self {
+            Self::Timeout => ProxyTransportError::Timeout.into_api_error(host_label, sse),
+            Self::Io if sse => ProxyTransportError::Unreachable.into_api_error(host_label, sse),
+            Self::Io => ApiError::bad_gateway(
+                "remote_host_unreachable",
+                format!("Remote host '{host_label}' closed connection unexpectedly."),
+                &[],
+            ),
+            Self::LimitExceeded => ApiError::bad_gateway(
+                "remote_response_limit",
+                if sse {
+                    "Remote host SSE error exceeded budget."
+                } else {
+                    "Remote host response exceeded the bounded budget."
+                },
+                &[],
+            ),
+        }
+    }
+}
+
 fn non_json_error_code(status: StatusCode) -> String {
     match status.as_u16() {
         400 => "invalid_request".to_owned(),
@@ -1011,18 +957,7 @@ fn json_bytes_response(status: StatusCode, body: Vec<u8>) -> Response {
     resp
 }
 
-async fn forward_json_request(
-    client: &ProxyClient,
-    remote: &CatalogRemoteHostEntry,
-    origin: &ParsedUpstreamOrigin,
-    req: Request<Full<Bytes>>,
-) -> Result<Response, ApiError> {
-    let (resp, _conn_guard) = client
-        .send_request(origin, req, client.json_timeout)
-        .await
-        .map_err(|e| e.into_api_error(&remote.label, false))?;
-
-    let status = resp.status();
+fn validate_upstream_status(status: StatusCode) -> Result<StatusCode, ApiError> {
     if status.is_redirection() {
         return Err(ApiError::bad_gateway(
             "remote_redirect_refused",
@@ -1038,6 +973,21 @@ async fn forward_json_request(
         ));
     }
 
+    Ok(status)
+}
+
+async fn forward_json_request(
+    client: &ProxyClient,
+    remote: &CatalogRemoteHostEntry,
+    origin: &ParsedUpstreamOrigin,
+    req: Request<Full<Bytes>>,
+) -> Result<Response, ApiError> {
+    let (resp, _conn_guard) = client
+        .send_request(origin, req, client.json_timeout)
+        .await
+        .map_err(|e| e.into_api_error(&remote.label, false))?;
+
+    let status = validate_upstream_status(resp.status())?;
     let is_json = media_type_is(resp.headers(), "application/json");
     if status.is_success() && !is_json {
         return Err(ApiError::bad_gateway(
@@ -1047,39 +997,13 @@ async fn forward_json_request(
         ));
     }
 
-    let body = match read_bounded_body(
+    let body = read_bounded_body(
         resp.into_body(),
         client.max_response_bytes,
         client.json_timeout,
     )
     .await
-    {
-        Ok(b) => b,
-        Err(ReadBoundedError::LimitExceeded) => {
-            return Err(ApiError::bad_gateway(
-                "remote_response_limit",
-                "Remote host response exceeded the bounded budget.",
-                &[],
-            ));
-        }
-        Err(ReadBoundedError::Timeout) => {
-            return Err(ApiError::new(
-                StatusCode::GATEWAY_TIMEOUT,
-                "remote_host_timeout",
-                format!("Remote host '{}' timed out.", remote.label),
-            ));
-        }
-        Err(ReadBoundedError::Io) => {
-            return Err(ApiError::bad_gateway(
-                "remote_host_unreachable",
-                format!(
-                    "Remote host '{}' closed connection unexpectedly.",
-                    remote.label
-                ),
-                &[],
-            ));
-        }
-    };
+    .map_err(|err| err.into_api_error(&remote.label, false))?;
 
     if !is_json {
         return Err(ApiError::new(
@@ -1118,17 +1042,7 @@ async fn stream_proxied_sse(
     target: ParsedProxyTarget,
     last_event_id: Option<String>,
 ) -> Result<Response, ApiError> {
-    let permit: OwnedSemaphorePermit =
-        state
-            .sse_permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|err| {
-                ApiError::busy(
-                    "too_many_connections",
-                    format!("Too many active event streams ({err}). Retry shortly."),
-                )
-            })?;
+    let permit = state.acquire_sse_permit()?;
 
     let req = build_upstream_request(UpstreamRequestSpec {
         method: Method::GET,
@@ -1155,58 +1069,17 @@ async fn stream_proxied_sse(
         res = connect_fut => res.map_err(|e| e.into_api_error(&remote.label, true))?,
     };
 
-    let status = resp.status();
-    if status.is_redirection() {
-        return Err(ApiError::bad_gateway(
-            "remote_redirect_refused",
-            "Remote host returned an unexpected HTTP redirect.",
-            &[],
-        ));
-    }
-    if status.is_informational() {
-        return Err(ApiError::bad_gateway(
-            "remote_invalid_response",
-            "Remote host returned an invalid informational HTTP status.",
-            &[],
-        ));
-    }
-
+    let status = validate_upstream_status(resp.status())?;
     if status != StatusCode::OK {
         let _conn_guard = conn_guard;
         let is_json = media_type_is(resp.headers(), "application/json");
-        let err_body = match read_bounded_body(
+        let err_body = read_bounded_body(
             resp.into_body(),
             MAX_SSE_ERROR_BYTES,
             state.proxy_client.sse_head_timeout,
         )
         .await
-        {
-            Ok(b) => b,
-            Err(ReadBoundedError::LimitExceeded) => {
-                return Err(ApiError::bad_gateway(
-                    "remote_response_limit",
-                    "Remote host SSE error exceeded budget.",
-                    &[],
-                ));
-            }
-            Err(ReadBoundedError::Timeout) => {
-                return Err(ApiError::new(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "remote_host_timeout",
-                    format!(
-                        "Remote host '{}' timed out connecting to events.",
-                        remote.label
-                    ),
-                ));
-            }
-            Err(ReadBoundedError::Io) => {
-                return Err(ApiError::bad_gateway(
-                    "remote_host_unreachable",
-                    format!("Remote host '{}' is unreachable.", remote.label),
-                    &[],
-                ));
-            }
-        };
+        .map_err(|err| err.into_api_error(&remote.label, true))?;
         if is_json && serde_json::from_slice::<serde_json::Value>(&err_body).is_ok() {
             return Ok(json_bytes_response(status, err_body));
         }
@@ -1274,6 +1147,18 @@ async fn stream_proxied_sse(
     Ok(out)
 }
 
+fn events_method_not_allowed() -> Response {
+    let mut resp = ApiError::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "Proxied event stream only permits GET.",
+    )
+    .into_response();
+    resp.headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    resp
+}
+
 /// Axum handler for `GET /hosts/{host_id}/api/v2/{*subpath}` (JSON and streaming SSE).
 pub async fn proxy_api_v2_get(
     State(state): State<Arc<AppState>>,
@@ -1283,15 +1168,7 @@ pub async fn proxy_api_v2_get(
 ) -> Result<Response, ApiError> {
     let target = parse_proxy_target(orig_uri.path(), orig_uri.query())?;
     if target.subpath == "/api/v2/events" && method != Method::GET {
-        let mut resp = ApiError::new(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method_not_allowed",
-            "Proxied event stream only permits GET.",
-        )
-        .into_response();
-        resp.headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static("GET"));
-        return Ok(resp);
+        return Ok(events_method_not_allowed());
     }
     let (remote, origin) = resolve_remote_host(&state, &target.host_id).await?;
 
@@ -1324,17 +1201,7 @@ where
     type Rejection = ApiError;
 
     async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
-        let bytes = Bytes::from_request(req, state).await.map_err(|rej| {
-            let text = rej.body_text();
-            if rej.status() == StatusCode::PAYLOAD_TOO_LARGE
-                || text.to_ascii_lowercase().contains("length limit")
-            {
-                ApiError::payload_too_large("Request body exceeds configured byte limit.")
-            } else {
-                ApiError::bad_request("invalid_request", text)
-            }
-        })?;
-        Ok(Self(bytes))
+        extract_bounded_body(req, state).await.map(Self)
     }
 }
 
@@ -1354,15 +1221,7 @@ pub async fn proxy_api_v2_post(
 
     let target = parse_proxy_target(orig_uri.path(), orig_uri.query())?;
     if target.subpath == "/api/v2/events" {
-        let mut resp = ApiError::new(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method_not_allowed",
-            "Proxied event stream only permits GET.",
-        )
-        .into_response();
-        resp.headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static("GET"));
-        return Ok(resp);
+        return Ok(events_method_not_allowed());
     }
 
     let csrf_token = validate_forwarded_csrf_header(&headers)?;
@@ -1414,32 +1273,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parsed_upstream_origin_allows_exact_loopback_and_https_only() {
-        let http_ok = ParsedUpstreamOrigin::parse("http://127.0.0.1:8780");
-        assert!(http_ok.is_ok());
-        if let Ok(parsed) = http_ok {
-            assert_eq!(parsed.scheme, UpstreamScheme::HttpLoopback);
-            assert_eq!(parsed.host, "127.0.0.1");
-            assert_eq!(parsed.connect_port, 8780);
-            assert_eq!(parsed.authority, "127.0.0.1:8780");
-            assert_eq!(parsed.origin, "http://127.0.0.1:8780");
-        }
-
-        let https_ok = ParsedUpstreamOrigin::parse("https://Node-B.Example.Test:8443");
-        assert!(https_ok.is_ok());
-        if let Ok(parsed) = https_ok {
-            assert_eq!(parsed.scheme, UpstreamScheme::Https);
-            assert_eq!(parsed.host, "node-b.example.test");
-            assert_eq!(parsed.connect_port, 8443);
-            assert_eq!(parsed.authority, "node-b.example.test:8443");
-            assert_eq!(parsed.origin, "https://node-b.example.test:8443");
-        }
-
-        let https_default_port = ParsedUpstreamOrigin::parse("https://node-b.example.test");
-        assert!(https_default_port.is_ok());
-        if let Ok(parsed) = https_default_port {
-            assert_eq!(parsed.connect_port, 443);
-            assert_eq!(parsed.authority, "node-b.example.test");
+    fn parsed_upstream_origin_allows_exact_loopback_and_https_only() -> Result<(), ApiError> {
+        for (url, scheme, host, port, authority) in [
+            (
+                "http://127.0.0.1:8780",
+                UpstreamScheme::HttpLoopback,
+                "127.0.0.1",
+                8780,
+                "127.0.0.1:8780",
+            ),
+            (
+                "https://Node-B.Example.Test:8443",
+                UpstreamScheme::Https,
+                "node-b.example.test",
+                8443,
+                "node-b.example.test:8443",
+            ),
+            (
+                "https://node-b.example.test",
+                UpstreamScheme::Https,
+                "node-b.example.test",
+                443,
+                "node-b.example.test",
+            ),
+        ] {
+            let parsed = ParsedUpstreamOrigin::parse(url)?;
+            assert_eq!(parsed.scheme, scheme);
+            assert_eq!(parsed.host, host);
+            assert_eq!(parsed.connect_port, port);
+            assert_eq!(parsed.authority, authority);
+            assert_eq!(parsed.origin, url.to_ascii_lowercase());
         }
 
         for bad in [
@@ -1471,6 +1334,7 @@ mod tests {
             let res = ParsedUpstreamOrigin::parse(bad);
             assert!(res.is_err(), "expected {bad:?} to be rejected");
         }
+        Ok(())
     }
 
     #[test]
@@ -1480,6 +1344,10 @@ mod tests {
             Some("include_archived=false"),
         );
         assert!(ok.is_ok());
+        assert_eq!(
+            strict_percent_decode_path("a+b%2Bc%25").as_deref(),
+            Some("a+b+c%")
+        );
 
         for bad_path in [
             "/hosts/local/api/v2/catalog",
@@ -1494,6 +1362,13 @@ mod tests {
             "/hosts/node-b/api/v2//catalog",
             "/hosts/node-b/api/v2/hosts/other/api/v2/catalog",
             "/hosts/node-b/api/v2/catalog%00",
+            "/hosts/node-b/api/v2/catalog%",
+            "/hosts/node-b/api/v2/catalog%F",
+            "/hosts/node-b/api/v2/catalog%xx",
+            "/hosts/node-b/api/v2/catalog%FF",
+            "/hosts/node-b/api/v2/catalog%5C",
+            "/hosts/node-b/api/v2/catalog%23",
+            "/hosts/node-b/api/v2/catalog%3F",
         ] {
             assert!(
                 parse_proxy_target(bad_path, None).is_err(),

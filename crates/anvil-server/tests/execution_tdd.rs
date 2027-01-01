@@ -2,14 +2,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, TaskId, Timestamp,
-    VerificationContract, parse_prd,
+    ActorId, EvidenceGatePolicy, PrdId, ProjectId, TaskId, Timestamp, VerificationContract,
 };
 use anvil_protocol::v2::HostDiagnosticsResponseV2;
 #[cfg(unix)]
@@ -18,13 +16,20 @@ use anvil_protocol::v2::{
     PreviewResponseV2,
 };
 use anvil_server::{AnvilServer, EnrolledRepository, ServerConfig};
-use anvil_store::{CreateTaskInput, ParsedPrdSyncMetadata, Store};
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode, header};
-use http_body_util::BodyExt;
-use serde::de::DeserializeOwned;
+use anvil_store::{CreateTaskInput, Store};
+#[cfg(unix)]
+use axum::http::StatusCode;
 use tempfile::TempDir;
-use tower::ServiceExt;
+
+#[path = "support/prd.rs"]
+mod prd;
+use prd::{approve_prd, sync_prd};
+
+#[path = "support/http.rs"]
+pub mod http;
+use http::get_json;
+#[cfg(unix)]
+use http::{expect_json, get_req, post_json, post_json_req};
 
 #[cfg(unix)]
 fn write_mock_script(dir: &Path, name: &str, script_body: &str) -> PathBuf {
@@ -87,7 +92,7 @@ struct ExecHttpHarness {
 }
 
 impl ExecHttpHarness {
-    fn new(create_initial_task: bool) -> Self {
+    fn new() -> Self {
         let tmp = TempDir::new().expect("tempdir");
         let repo_root = tmp.path().join("repo");
         let state_dir = repo_root.join(anvil_store::ANVIL_STATE_DIRNAME);
@@ -107,57 +112,32 @@ impl ExecHttpHarness {
         .expect("init store");
 
         let prd_id = PrdId::new("PRD-default").expect("prd");
-        let parsed = parse_prd(EXEC_PRD_MD).expect("parse prd");
-        store
-            .sync_prd_bytes(
-                prd_id.clone(),
-                EXEC_PRD_MD.as_bytes(),
-                ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-                actor.clone(),
-                now,
-            )
-            .expect("sync prd");
+        sync_prd(&store, &prd_id, EXEC_PRD_MD, &actor, now);
         std::fs::create_dir_all(state_dir.join("prds")).expect("mkdir prds");
         std::fs::write(state_dir.join("prds/default.md"), EXEC_PRD_MD).expect("write prd");
+        approve_prd(&store, &prd_id, &actor, now);
+
         store
-            .transition_prd(&prd_id, PrdStatus::Reviewed, None, None, actor.clone(), now)
-            .expect("review prd");
-        let auth = ApprovalAuthority::human_confirmed(actor.clone());
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Approved,
-                None,
-                Some(&auth),
+            .create_task(
+                CreateTaskInput {
+                    task_id: TaskId::new("T001").expect("T001"),
+                    prd_id,
+                    title: "Wire execution endpoints".to_owned(),
+                    acceptance_criteria: vec!["Single-use preview tokens enforced.".to_owned()],
+                    conflict_files: vec!["crates/anvil-server/src/routes.rs".to_owned()],
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract {
+                        required_commands: vec![
+                            "cargo test --locked -p anvil-server --test execution_tdd".to_owned(),
+                        ],
+                        ..VerificationContract::default()
+                    },
+                },
                 actor.clone(),
                 now,
             )
-            .expect("approve prd");
-
-        if create_initial_task {
-            store
-                .create_task(
-                    CreateTaskInput {
-                        task_id: TaskId::new("T001").expect("T001"),
-                        prd_id,
-                        title: "Wire execution endpoints".to_owned(),
-                        acceptance_criteria: vec!["Single-use preview tokens enforced.".to_owned()],
-                        conflict_files: vec!["crates/anvil-server/src/routes.rs".to_owned()],
-                        conflict_groups: Vec::new(),
-                        depends_on: Vec::new(),
-                        verification_contract: VerificationContract {
-                            required_commands: vec![
-                                "cargo test --locked -p anvil-server --test execution_tdd"
-                                    .to_owned(),
-                            ],
-                            ..VerificationContract::default()
-                        },
-                    },
-                    actor.clone(),
-                    now,
-                )
-                .expect("create T001");
-        }
+            .expect("create T001");
 
         let repo_id = EnrolledRepository::repository_id_for_root(&repo_root);
         Self {
@@ -172,13 +152,9 @@ impl ExecHttpHarness {
 
     fn build_server(&self, allow_writes: bool) -> AnvilServer {
         let mut cfg = ServerConfig::loopback(self.settings_path.clone());
-        cfg.bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 8780));
+        cfg.bind_addr.set_port(8780);
         cfg.allow_writes = allow_writes;
-        cfg.actor = if allow_writes {
-            Some(self.actor.clone())
-        } else {
-            None
-        };
+        cfg.actor = allow_writes.then(|| self.actor.clone());
         cfg.repositories = vec![EnrolledRepository::new(
             "exec-repo",
             self.repo_root.clone(),
@@ -189,40 +165,11 @@ impl ExecHttpHarness {
     }
 }
 
-fn http_get(uri: &str) -> Request<Body> {
-    Request::builder()
-        .method(Method::GET)
-        .uri(uri)
-        .header(header::HOST, "127.0.0.1:8780")
-        .body(Body::empty())
-        .expect("build get")
-}
-
-#[cfg(unix)]
-fn http_post_json(uri: &str, csrf: Option<&str>, body: &impl serde::Serialize) -> Request<Body> {
-    let bytes = serde_json::to_vec(body).expect("serialize body");
-    let mut b = Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .header(header::HOST, "127.0.0.1:8780")
-        .header(header::ORIGIN, "http://127.0.0.1:8780")
-        .header(header::CONTENT_TYPE, "application/json");
-    if let Some(tok) = csrf {
-        b = b.header("X-Anvil-CSRF", tok);
+fn assert_mount_paths_redacted(value: &impl serde::Serialize) {
+    let raw = serde_json::to_string(value).expect("serialize diagnostics");
+    for private_segment in ["private-host-dev", "secret-origin"] {
+        assert!(!raw.contains(private_segment), "leaked host path: {raw}");
     }
-    b.body(Body::from(bytes)).expect("build post")
-}
-
-async fn decode_resp<T: DeserializeOwned>(resp: axum::response::Response) -> (StatusCode, T) {
-    let status = resp.status();
-    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
-    let parsed = serde_json::from_slice::<T>(&bytes).unwrap_or_else(|err| {
-        panic!(
-            "failed to decode response (status={status}): {err}\nbody={}",
-            String::from_utf8_lossy(&bytes)
-        )
-    });
-    (status, parsed)
 }
 
 #[cfg(unix)]
@@ -267,146 +214,70 @@ async fn t132_retired_launch_model_plan_and_score_requests_are_rejected_with_zer
         return;
     }
 
-    let h = ExecHttpHarness::new(true);
+    let h = ExecHttpHarness::new();
     let server = h.build_server(true);
-    let csrf = server.csrf_token().expect("csrf").to_owned();
+    let csrf = server.csrf_token().expect("csrf");
     let router = server.router();
-
-    // 1. Former harness probe route is retired (404 Not Found).
-    let (st, err): (_, ApiV2ErrorEnvelope) = decode_resp(
-        router
-            .clone()
-            .oneshot(http_get("/api/v2/harnesses"))
-            .await
-            .expect("harnesses"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
+    let path = |suffix: &str| format!("/api/v2/repositories/{}/{suffix}", h.repo_id);
+    let err: ApiV2ErrorEnvelope =
+        expect_json(&router, get_req("/api/v2/harnesses"), StatusCode::NOT_FOUND).await;
     assert!(!err.ok);
 
-    // 2. Former execution & metadata launch routes are retired (404 Not Found).
-    let retired_posts = [
+    use serde_json::json;
+    let confirmation = |symbol: &str| json!({"preview_id": symbol.repeat(43), "confirmed": true});
+    for (route, payload) in [
         (
-            format!("/api/v2/repositories/{}/execution/preview", h.repo_id),
-            serde_json::json!({
-                "operation": "run",
-                "prd_id": "default",
-                "task_id": "T001",
-                "task_version": "0".repeat(64),
-                "wall_seconds": 30
+            "execution/preview",
+            json!({
+                "operation": "run", "prd_id": "default", "task_id": "T001",
+                "task_version": "0".repeat(64), "wall_seconds": 30
             }),
         ),
-        (
-            format!("/api/v2/repositories/{}/execution/confirm", h.repo_id),
-            serde_json::json!({
-                "preview_id": "p".repeat(43),
-                "confirmed": true
-            }),
-        ),
-        (
-            format!(
-                "/api/v2/repositories/{}/execution/metadata/preview",
-                h.repo_id
-            ),
-            serde_json::json!({}),
-        ),
-        (
-            format!(
-                "/api/v2/repositories/{}/execution/metadata/confirm",
-                h.repo_id
-            ),
-            serde_json::json!({
-                "preview_id": "m".repeat(43),
-                "confirmed": true
-            }),
-        ),
-        (
-            format!("/api/v2/repositories/{}/score/preview", h.repo_id),
-            serde_json::json!({"prd_id": "default"}),
-        ),
-        (
-            format!("/api/v2/repositories/{}/score/confirm", h.repo_id),
-            serde_json::json!({"preview_id": "s".repeat(43), "confirmed": true}),
-        ),
-    ];
-    for (path, payload) in retired_posts {
-        let (st, err): (_, ApiV2ErrorEnvelope) = decode_resp(
-            router
-                .clone()
-                .oneshot(http_post_json(&path, Some(&csrf), &payload))
-                .await
-                .expect("retired post"),
-        )
-        .await;
-        assert_eq!(
-            st,
-            StatusCode::NOT_FOUND,
-            "expected 404 for retired route {path}"
-        );
-        assert!(!err.ok);
+        ("execution/confirm", confirmation("p")),
+        ("execution/metadata/preview", json!({})),
+        ("execution/metadata/confirm", confirmation("m")),
+        ("score/preview", json!({"prd_id": "default"})),
+        ("score/confirm", confirmation("s")),
+    ] {
+        let req = post_json_req(&path(route), csrf, &payload);
+        let err: ApiV2ErrorEnvelope = expect_json(&router, req, StatusCode::NOT_FOUND).await;
+        assert!(!err.ok, "{route}");
     }
 
-    // 3. Former model-assisted plan requests (use_llm / provider / model / reasoning_effort) are rejected (400).
-    let retired_plan_requests = [
-        serde_json::json!({"prd_id": "default", "use_llm": true}),
-        serde_json::json!({"prd_id": "default", "provider": "agent-sdk"}),
-        serde_json::json!({"prd_id": "default", "model": "claude-sonnet-4-5"}),
-        serde_json::json!({"prd_id": "default", "reasoning_effort": "high"}),
-    ];
-    for req in retired_plan_requests {
-        let (st, err): (_, ApiV2ErrorEnvelope) = decode_resp(
-            router
-                .clone()
-                .oneshot(http_post_json(
-                    &format!("/api/v2/repositories/{}/plan/preview", h.repo_id),
-                    Some(&csrf),
-                    &req,
-                ))
-                .await
-                .expect("retired model plan preview"),
-        )
-        .await;
-        assert_eq!(
-            st,
-            StatusCode::BAD_REQUEST,
-            "expected 400 for model plan req {req:?}"
-        );
-        assert!(!err.ok);
+    let preview = path("plan/preview");
+    for request in [
+        json!({"prd_id": "default", "use_llm": true}),
+        json!({"prd_id": "default", "provider": "agent-sdk"}),
+        json!({"prd_id": "default", "model": "claude-sonnet-4-5"}),
+        json!({"prd_id": "default", "reasoning_effort": "high"}),
+    ] {
+        let req = post_json_req(&preview, csrf, &request);
+        let err: ApiV2ErrorEnvelope = expect_json(&router, req, StatusCode::BAD_REQUEST).await;
+        assert!(!err.ok, "{request}");
+        assert_eq!(err.error.code, "invalid_request", "{request}");
     }
 
-    // 4. Deterministic PRD planning without model-planning options still succeeds with zero agents started.
-    let (st, plan_prev): (_, PreviewResponseV2) = decode_resp(
-        router
-            .clone()
-            .oneshot(http_post_json(
-                &format!("/api/v2/repositories/{}/plan/preview", h.repo_id),
-                Some(&csrf),
-                &PlanPreviewRequestV2 {
-                    prd_id: Some("default".to_owned()),
-                    ..Default::default()
-                },
-            ))
-            .await
-            .expect("deterministic plan preview"),
+    // A deterministic plan must still work with the process probes installed.
+    let plan_prev: PreviewResponseV2 = post_json(
+        &router,
+        &preview,
+        csrf,
+        &PlanPreviewRequestV2 {
+            prd_id: Some("default".to_owned()),
+            ..Default::default()
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, plan_out): (_, PlanOutcomeV2) = decode_resp(
-        router
-            .clone()
-            .oneshot(http_post_json(
-                &format!("/api/v2/repositories/{}/plan/confirm", h.repo_id),
-                Some(&csrf),
-                &PlanConfirmRequestV2 {
-                    preview_id: plan_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("deterministic plan confirm"),
+    let plan_out: PlanOutcomeV2 = post_json(
+        &router,
+        &path("plan/confirm"),
+        csrf,
+        &PlanConfirmRequestV2 {
+            preview_id: plan_prev.preview_id,
+            confirmed: true,
+        },
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
     assert!(plan_out.ok);
 }
 
@@ -423,7 +294,7 @@ async fn t013_snapshot_git_mount_diagnostics_report_ownership_and_unreachable_wo
     };
 
     // 1. Mounted repo with an unreachable host-absolute `.git` worktree pointer.
-    let h = ExecHttpHarness::new(true);
+    let h = ExecHttpHarness::new();
     let host_only_gitdir = "/Users/private-host-dev/work/secret-origin/.git/worktrees/container-wt";
     std::fs::write(
         h.repo_root.join(".git"),
@@ -435,47 +306,17 @@ async fn t013_snapshot_git_mount_diagnostics_report_ownership_and_unreachable_wo
     let router = srv.router();
 
     // Task inspection git_diff returns structured redacted diagnostic without panicking or leaking host paths.
-    let (insp_status, insp): (_, TaskInspectionResponseV2) = decode_resp(
-        router
-            .clone()
-            .oneshot(http_get(&format!(
-                "/api/v2/repositories/{}/tasks/default/T001/inspection",
-                h.repo_id
-            )))
-            .await
-            .expect("task inspect"),
-    )
-    .await;
-    assert_eq!(insp_status, StatusCode::OK);
+    let task = format!("/api/v2/repositories/{}/tasks/default/T001", h.repo_id);
+    let insp: TaskInspectionResponseV2 = get_json(&router, &format!("{task}/inspection")).await;
     assert!(!insp.git_diff.available);
     let diff_reason = insp.git_diff.reason.as_deref().expect("git_diff reason");
     assert!(
         diff_reason.contains("git_worktree_pointer_unreachable"),
         "expected git_worktree_pointer_unreachable diagnostic, got: {diff_reason}"
     );
-    let insp_json = serde_json::to_string(&insp).expect("serialize inspection");
-    assert!(
-        !insp_json.contains("private-host-dev"),
-        "leaked host path: {insp_json}"
-    );
-    assert!(
-        !insp_json.contains("secret-origin"),
-        "leaked host repo: {insp_json}"
-    );
+    assert_mount_paths_redacted(&insp);
 
-    // Merge-check returns structured redacted diagnostic without panicking or leaking host paths.
-    let (mc_status, mc): (_, MergeCheckResponseV2) = decode_resp(
-        router
-            .clone()
-            .oneshot(http_get(&format!(
-                "/api/v2/repositories/{}/tasks/default/T001/merge-check",
-                h.repo_id
-            )))
-            .await
-            .expect("merge check"),
-    )
-    .await;
-    assert_eq!(mc_status, StatusCode::OK);
+    let mc: MergeCheckResponseV2 = get_json(&router, &format!("{task}/merge-check")).await;
     assert!(!mc.available);
     assert_eq!(
         mc.base_reason.as_deref(),
@@ -486,25 +327,9 @@ async fn t013_snapshot_git_mount_diagnostics_report_ownership_and_unreachable_wo
         mc_reason.contains("git_worktree_pointer_unreachable"),
         "expected git_worktree_pointer_unreachable, got: {mc_reason}"
     );
-    let mc_json = serde_json::to_string(&mc).expect("serialize merge check");
-    assert!(
-        !mc_json.contains("private-host-dev"),
-        "leaked host path: {mc_json}"
-    );
-    assert!(
-        !mc_json.contains("secret-origin"),
-        "leaked host repo: {mc_json}"
-    );
+    assert_mount_paths_redacted(&mc);
 
-    // Host diagnostics surfaces the redacted mount warning without leaking host paths.
-    let (host_status, host_diag): (_, HostDiagnosticsResponseV2) = decode_resp(
-        router
-            .oneshot(http_get("/api/v2/host"))
-            .await
-            .expect("host diag"),
-    )
-    .await;
-    assert_eq!(host_status, StatusCode::OK);
+    let host_diag: HostDiagnosticsResponseV2 = get_json(&router, "/api/v2/host").await;
     assert!(
         host_diag
             .logs
@@ -512,20 +337,12 @@ async fn t013_snapshot_git_mount_diagnostics_report_ownership_and_unreachable_wo
             .any(|l| l.action == "git.mount.git_worktree_pointer_unreachable"),
         "GET /api/v2/host must surface git.mount.git_worktree_pointer_unreachable warning"
     );
-    let host_json = serde_json::to_string(&host_diag).expect("serialize host diag");
-    assert!(
-        !host_json.contains("private-host-dev"),
-        "leaked host path: {host_json}"
-    );
-    assert!(
-        !host_json.contains("secret-origin"),
-        "leaked host repo: {host_json}"
-    );
+    assert_mount_paths_redacted(&host_diag);
 
     // 2. Simulated Git ownership error (`dubious ownership`) via stub git binary (no global PATH/Git mutation).
     #[cfg(unix)]
     {
-        let h_own = ExecHttpHarness::new(true);
+        let h_own = ExecHttpHarness::new();
         std::fs::create_dir_all(h_own.repo_root.join(".git")).expect("create .git dir");
         let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
         let stub_dir = TempDir::new().expect("stub dir");
