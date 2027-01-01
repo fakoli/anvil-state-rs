@@ -9002,6 +9002,85 @@ fn accept_without_completing(h: &TestHarness, store: &Store, claim: ClaimTaskInp
 }
 
 #[tokio::test]
+async fn hub_next_and_standalone_rank_available_tasks_by_priority_age_and_id() {
+    use anvil_core::TaskPriority::{Critical, High, Low};
+    use anvil_protocol::v2::HubNextResponseV2;
+
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let now = Timestamp::now();
+    let owner = PrdId::new("PRD-default").unwrap();
+    let other = PrdId::new("PRD-other").unwrap();
+    sync_prd(&store, &other, SAMPLE_PRD_MD, &h.actor, now);
+    approve_prd(&store, &other, &h.actor, now);
+
+    let held = TaskId::new("T001").unwrap();
+    ready_drafted_task(&store, &held, &h.actor, now);
+    let claim = anvil_core::ClaimId::new("CLM-held").unwrap();
+    store
+        .claim_task(local_claim(
+            held,
+            claim.clone(),
+            ActorId::new("agent:builder").unwrap(),
+            now,
+        ))
+        .unwrap();
+
+    let task = |id, title| server_task(&owner, id, title, "Verify recommendation");
+    let add = |input: CreateTaskInput, priority, seconds| {
+        let id = input.task_id.clone();
+        let created = now.checked_add_secs(seconds).unwrap();
+        store
+            .create_task_with_metadata(input, String::new(), priority, h.actor.clone(), created)
+            .unwrap();
+        ready_drafted_task(&store, &id, &h.actor, created);
+    };
+    let mut waiting = task("T003", "Unfinished dependency");
+    waiting.depends_on.push(TaskId::new("T002").unwrap());
+    add(waiting, Critical, 0);
+    let mut reserved = task("T004", "Reserved by the active claim");
+    reserved.conflict_groups.push("server-core".into());
+    add(reserved, Critical, 0);
+
+    // Insert the exact tie in reverse ID order. A newer task has a smaller ID.
+    add(task("T005", "Earlier low priority"), Low, 1);
+    add(task("T008", "Older high priority"), High, 2);
+    add(task("T007", "Older high priority with smaller ID"), High, 2);
+    add(task("T006", "Newer high priority"), High, 3);
+    add(
+        server_task(&other, "other:T001", "Critical fix", "Verify fix"),
+        Critical,
+        4,
+    );
+
+    let before = store.read_events(0, None).unwrap();
+    let lease = store.get_claim(&claim).unwrap();
+    let router = build_hub_server(&h, false).router();
+    for (scope, expected, ready, blocked) in [
+        (None, "other:T001", 6, 1),
+        (Some(&owner), "T007", 5, 1),
+        (Some(&other), "other:T001", 1, 0),
+    ] {
+        let local =
+            anvil_actions::claims::next(&h.state_dir, scope, &h.actor, None, now, &h.repo_root)
+                .unwrap()
+                .unwrap();
+        assert_eq!(local.task_id.as_str(), expected);
+        let query = scope.map(|id| format!("?prd_id={id}")).unwrap_or_default();
+        let url = format!("/api/v2/hub/projects/demo-proj/next{query}");
+        let hub: HubNextResponseV2 = hub_get(&router, &url).await;
+        assert_eq!(hub.state_version, before.last().unwrap().seq);
+        assert_eq!(
+            (hub.ready_count, hub.blocked_by_conflicts),
+            (ready, blocked)
+        );
+        assert_eq!(hub.task.unwrap().id, expected, "{url}");
+    }
+    assert_eq!(store.get_claim(&claim).unwrap(), lease);
+    assert_eq!(store.read_events(0, None).unwrap(), before);
+}
+
+#[tokio::test]
 async fn hub_next_requires_current_approval_for_planned_and_closing_tasks_only() {
     use anvil_protocol::v2::{HubClaimResponseV2, HubErrorCodeV2, HubNextResponseV2};
 

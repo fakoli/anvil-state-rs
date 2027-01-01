@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use anvil_actions::{Refusal, RefusalKind, apply, plan, questions};
+use anvil_actions::{Refusal, RefusalKind, apply, claims::compare_next_tasks, plan, questions};
 use anvil_core::{
     AcceptanceDecision, ActorId, AnvilConfig, ApprovalAuthority, CheckCompletedData,
     CheckOutcomeKind, CheckReuseInputs, ClaimId, ClaimStatus, CommandProof, ConfigError,
@@ -991,7 +991,7 @@ pub async fn hub_get_next(
 
         let mut ready_count = 0u64;
         let mut blocked_by_conflicts = 0u64;
-        let mut selected: Option<HubTaskSummaryV2> = None;
+        let mut selected: Option<&TaskView> = None;
 
         for task in all_tasks.iter().filter(|task| {
             task.status == TaskStatus::Ready
@@ -1005,8 +1005,8 @@ pub async fn hub_get_next(
                 .any(|claim| holds_reservation(claim, task))
             {
                 blocked_by_conflicts += 1;
-            } else if selected.is_none() {
-                selected = Some(task_to_summary(task, &reservations));
+            } else if selected.is_none_or(|best| compare_next_tasks(task, best).is_lt()) {
+                selected = Some(task);
             }
         }
 
@@ -1016,7 +1016,7 @@ pub async fn hub_get_next(
             state_version: read_projection::load_status(conn)
                 .map_err(store_error)?
                 .last_event_seq,
-            task: selected,
+            task: selected.map(|task| task_to_summary(task, &reservations)),
             ready_count,
             blocked_by_conflicts,
         })

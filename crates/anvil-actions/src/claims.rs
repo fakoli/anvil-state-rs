@@ -62,6 +62,15 @@ pub struct CheckoutOptions<'a> {
     pub base_ref: Option<&'a str>,
 }
 
+/// Rank the most urgent task first, then the oldest, then the lowest stored ID.
+pub fn compare_next_tasks(left: &TaskView, right: &TaskView) -> std::cmp::Ordering {
+    right
+        .priority
+        .cmp(&left.priority)
+        .then_with(|| left.created_at.cmp(&right.created_at))
+        .then_with(|| left.task_id.cmp(&right.task_id))
+}
+
 /// Select from one consistent read. No lease is consumed or reaped here.
 /// A claim must repeat preflight and recheck under the writer lock.
 pub fn next(
@@ -106,8 +115,7 @@ pub fn next_with_checkout(
                     | TaskStatus::NeedsReview
             )
     });
-    // The projection already orders ties by task ID. Keep that order stable.
-    tasks.sort_by_key(|task| (std::cmp::Reverse(task.priority), task.created_at));
+    tasks.sort_unstable_by(compare_next_tasks);
     let reservations = reader
         .list_blocking_claims(now)?
         .into_iter()
