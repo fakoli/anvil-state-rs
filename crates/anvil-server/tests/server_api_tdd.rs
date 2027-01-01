@@ -1733,6 +1733,65 @@ async fn assert_stale_claim(
 }
 
 #[tokio::test]
+async fn active_claims_agree_across_snapshot_inspection_and_conflicts_with_or_without_hosts() {
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let now = Timestamp::now();
+    // Equal timestamps, reverse insertion order. Conflicts break ties by claim ID.
+    let claims = [("T001", "host-alpha"), ("T002", "host-beta")];
+    for (id, host) in claims.into_iter().rev() {
+        let task = TaskId::new(id).unwrap();
+        ready_drafted_task(&store, &task, &h.actor, now);
+        let claim_id = anvil_core::ClaimId::new(format!("CLM-{id}")).unwrap();
+        let mut claim = local_claim(task, claim_id, h.actor.clone(), now);
+        claim.identity.session_id = Some(format!("session-{id}"));
+        store
+            .claim_task_with_host(
+                claim,
+                None,
+                anvil_core::HostAttribution {
+                    host_id: Some(anvil_core::HostId::new(host).unwrap()),
+                    os: None,
+                    arch: None,
+                },
+            )
+            .unwrap();
+    }
+    drop(store);
+
+    let server = h.build_server(false);
+    let router = server.router();
+    for has_host in [true, false] {
+        if !has_host {
+            // Recreate the pre-v0.7 claim projection in this disposable repository.
+            rusqlite::Connection::open(h.state_dir.join("state.db"))
+                .unwrap()
+                .execute_batch("ALTER TABLE claims DROP COLUMN host_id;")
+                .unwrap();
+        }
+        let snapshot: RepositorySnapshotResponseV2 = get_json(&router, &h.url("snapshot")).await;
+        let conflicts: ConflictsResponseV2 = get_json(&router, &h.url("conflicts")).await;
+        assert_eq!(conflicts.active_claims.len(), 2);
+        assert_eq!(snapshot.claim_telemetry.len(), 2);
+        for ((id, host), summary) in claims.into_iter().zip(conflicts.active_claims) {
+            let inspection: TaskInspectionResponseV2 =
+                get_json(&router, &h.url(&format!("tasks/default/{id}/inspection"))).await;
+            let claim = &snapshot.claim_telemetry[&format!("default:{id}")];
+            assert_eq!(claim.claim_id, format!("CLM-{id}"));
+            assert_eq!(claim.host_id.as_deref(), has_host.then_some(host));
+            assert_eq!(claim.session_id, Some(format!("session-{id}")));
+            assert_eq!(inspection.claim_telemetry.as_ref(), Some(claim));
+            let attempt = inspection.attempt_view["current"].as_object().unwrap();
+            assert_eq!(attempt["host_id"], serde_json::json!(claim.host_id));
+            assert_eq!(summary.task_id, id);
+            assert_eq!(summary.claim_id, claim.claim_id);
+            assert_eq!(summary.host_id, claim.host_id);
+            assert_eq!(summary.session_id, claim.session_id);
+        }
+    }
+}
+
+#[tokio::test]
 async fn pre_v03_task_previews_use_revision_one_until_writer_upgrade() {
     use serde_json::json;
 
@@ -1740,11 +1799,7 @@ async fn pre_v03_task_previews_use_revision_one_until_writer_upgrade() {
     let task_id = TaskId::new("T001").unwrap();
     {
         let store = Store::open(&h.state_dir).unwrap();
-        for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
-            store
-                .transition_task(&task_id, status, None, h.actor.clone(), Timestamp::now())
-                .unwrap();
-        }
+        ready_drafted_task(&store, &task_id, &h.actor, Timestamp::now());
     }
     // Recreate the pre-v0.3 Rust v2 task projection in the disposable repository.
     let db = rusqlite::Connection::open(h.state_dir.join("state.db")).unwrap();
@@ -1758,10 +1813,23 @@ async fn pre_v03_task_previews_use_revision_one_until_writer_upgrade() {
 
     let server = h.build_server(true);
     let csrf = server.csrf_token().unwrap();
-    let repo_url = format!("/api/v2/repositories/{}", h.repo_id);
-    let task_url = format!("{repo_url}/tasks/default/T001");
-    let snapshot: RepositorySnapshotResponseV2 =
-        get_json(&server.router(), &format!("{repo_url}/snapshot")).await;
+    let router = server.router();
+    let task_url = h.url("tasks/default/T001");
+    let snapshot: RepositorySnapshotResponseV2 = get_json(&router, &h.url("snapshot")).await;
+    let inspection: TaskInspectionResponseV2 =
+        get_json(&router, &format!("{task_url}/inspection")).await;
+    assert_eq!(inspection.revision, 1);
+    assert_eq!(snapshot.task_revisions["default:T001"], inspection.revision);
+    assert_eq!(inspection.task["priority"], "high");
+    assert_eq!(
+        inspection.task["description"],
+        "Build the loopback HTTP router."
+    );
+    assert!(inspection.task["closure"].is_null());
+    let board_task = &snapshot.snapshot["payload"]["tasks"][0];
+    assert_eq!(board_task["local_id"], "T001");
+    assert_eq!(board_task["priority"], inspection.task["priority"]);
+    assert_eq!(board_task["closure"], inspection.task["closure"]);
     // The public digest helper must agree with the API on legacy projections.
     assert_eq!(
         anvil_server::snapshot::compute_snapshot_digest_in_conn(&db, &[]).unwrap(),
@@ -1775,8 +1843,7 @@ async fn pre_v03_task_previews_use_revision_one_until_writer_upgrade() {
             &json!({"action":"claim","task_version":version,"snapshot_digest":snapshot.snapshot["digest"]}),
         )
     };
-    let preview: PreviewResponseV2 =
-        expect_json(&server.router(), claim_preview(), StatusCode::OK).await;
+    let preview: PreviewResponseV2 = expect_json(&router, claim_preview(), StatusCode::OK).await;
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM pragma_table_info('tasks') WHERE name='revision'",
@@ -1791,15 +1858,21 @@ async fn pre_v03_task_previews_use_revision_one_until_writer_upgrade() {
     // The very same server must see real revisions once a writer upgrades the schema.
     let store = Store::open(&h.state_dir).unwrap();
     let revised_log = revise_previewed_files(&h, &store);
+    let upgraded: RepositorySnapshotResponseV2 = get_json(&router, &h.url("snapshot")).await;
+    let revised: TaskInspectionResponseV2 =
+        get_json(&router, &format!("{task_url}/inspection")).await;
+    assert_eq!(revised.revision, 2);
+    assert_eq!(upgraded.task_revisions["default:T001"], revised.revision);
+    assert_eq!(revised.task["conflict_files"], json!(["src/revised.rs"]));
     let error: ApiV2ErrorEnvelope =
-        expect_json(&server.router(), claim_preview(), StatusCode::CONFLICT).await;
+        expect_json(&router, claim_preview(), StatusCode::CONFLICT).await;
     assert_eq!(error.error.code, "stale_state");
     let confirm = post_json_req(
         &format!("{task_url}/confirm"),
         csrf,
         &json!({"preview_id":preview.preview_id,"confirmed":true}),
     );
-    assert_stale_claim(send(&server.router(), confirm).await, &store, revised_log).await;
+    assert_stale_claim(send(&router, confirm).await, &store, revised_log).await;
 }
 
 #[tokio::test]
