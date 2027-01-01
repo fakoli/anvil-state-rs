@@ -1102,9 +1102,11 @@ fn build_first_finding_stages(corr: &DeliveryRunsCorrelation) -> Vec<FindingFirs
     };
     let mut best: BTreeMap<String, FindingFirstStage> = BTreeMap::new();
 
-    fn order(finding: &FindingFirstStage) -> (Option<Timestamp>, Option<u32>, &str, &str) {
+    fn order(finding: &FindingFirstStage) -> impl Ord + '_ {
         (
+            finding.observed_at.is_none(),
             finding.observed_at,
+            finding.first_round.is_none(),
             finding.first_round,
             &finding.source,
             &finding.run_id,
