@@ -40,6 +40,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+const PROJECT_KEY: &str = "hub-remote-proj";
 const TEST_API_KEY: &str = "anvil-remote-tdd-token-0123456789abcdef";
 
 const SAMPLE_PRD_MD: &str = r#"# Project: Remote Client Integration PRD
@@ -103,10 +104,9 @@ Exercise secondary remote flow.
 
 struct LiveHubFixture {
     _tmp: TempDir,
-    _repo_root: PathBuf,
     state_dir: PathBuf,
     origin: HubOrigin,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_tx: oneshot::Sender<()>,
     server_task: tokio::task::JoinHandle<()>,
 }
 
@@ -130,7 +130,7 @@ impl LiveHubFixture {
         let owner = ActorId::new("human:owner").expect("owner actor");
         let _store = Store::init(
             &state_dir,
-            ProjectId::new("hub-remote-proj").expect("project id"),
+            ProjectId::new(PROJECT_KEY).expect("project id"),
             "Hub Remote Project",
             owner.clone(),
             Timestamp::now(),
@@ -147,9 +147,9 @@ impl LiveHubFixture {
         cfg.allowed_https_origins = vec!["https://hub.example.test".to_owned()];
         cfg.repositories = vec![EnrolledRepository::new(
             "remote-repo",
-            repo_root.clone(),
+            repo_root,
             state_dir.clone(),
-            "hub-remote-proj",
+            PROJECT_KEY,
         )];
 
         let bound = AnvilServer::new(cfg)
@@ -173,18 +173,15 @@ impl LiveHubFixture {
 
         Self {
             _tmp: tmp,
-            _repo_root: repo_root,
             state_dir,
             origin,
-            shutdown_tx: Some(shutdown_tx),
+            shutdown_tx,
             server_task,
         }
     }
 
-    async fn stop(mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _send_res = tx.send(());
-        }
+    async fn stop(self) {
+        self.shutdown_tx.send(()).expect("signal Hub shutdown");
         self.server_task.await.expect("join hub server task");
     }
 }
@@ -203,6 +200,10 @@ fn run_git(dir: &Path, args: &[&str]) {
         "git {args:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn test_config(origin: HubOrigin) -> HubClientConfig {
+    HubClientConfig::new(origin, HubApiKey::new(TEST_API_KEY).unwrap())
 }
 
 fn host_attr(id: &str) -> HubHostAttributionV2 {
@@ -350,55 +351,46 @@ fn api_key_loader_enforces_permissions_regular_files_size_cap_and_redaction() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_loopback_hub_server_exercises_all_18_endpoints_async_and_blocking() {
-    let fixture = LiveHubFixture::start().await;
-    let project_key = "hub-remote-proj";
-    let key = HubApiKey::new(TEST_API_KEY).expect("api key");
-    let client = HubClient::new(HubClientConfig::new(fixture.origin.clone(), key.clone()))
-        .expect("build HubClient");
-
-    // 1. GET /status
-    let status = client.status(project_key).await.expect("status");
-    assert_eq!(status.project_key, project_key);
-    assert_eq!(status.project_id, "hub-remote-proj");
-
-    // 2. POST /prds/{prd_id}/parse
+async fn plan_sample_prd(
+    client: &HubClient,
+    prd_id: &str,
+    host_id: &str,
+    title: Option<&str>,
+    notes: Option<&str>,
+) -> (String, String) {
     let parsed = client
         .parse_prd(
-            project_key,
-            "remote-demo",
+            PROJECT_KEY,
+            prd_id,
             &HubPrdParseRequestV2 {
                 actor: "human:owner".to_owned(),
-                host: host_attr("sat-linux-01"),
+                host: host_attr(host_id),
                 markdown: SAMPLE_PRD_MD.to_owned(),
-                title: Some("Remote Client Integration PRD".to_owned()),
+                title: title.map(str::to_owned),
                 expected_revision: None,
             },
         )
         .await
         .expect("parse_prd");
-    assert_eq!(parsed.prd.prd_id, "PRD-remote-demo");
+    assert_eq!(parsed.prd.prd_id, format!("PRD-{prd_id}"));
 
-    // 3. GET /prds & 4. GET /prds/{prd_id}
-    let prds = client.list_prds(project_key).await.expect("list_prds");
-    assert!(prds.prds.iter().any(|p| p.prd_id == "PRD-remote-demo"));
+    let prds = client.list_prds(PROJECT_KEY).await.expect("list_prds");
+    assert!(prds.prds.iter().any(|p| p.prd_id == parsed.prd.prd_id));
     let shown_prd = client
-        .show_prd(project_key, "remote-demo")
+        .show_prd(PROJECT_KEY, prd_id)
         .await
         .expect("show_prd");
     assert!(shown_prd.markdown.contains("Remote Client Integration PRD"));
 
-    // 5. POST /prds/{prd_id}/approve
     let approved = client
         .approve_prd(
-            project_key,
-            "remote-demo",
+            PROJECT_KEY,
+            prd_id,
             &HubPrdApproveRequestV2 {
                 actor: "human:owner".to_owned(),
-                host: host_attr("sat-linux-01"),
+                host: host_attr(host_id),
                 action: HubPrdApproveActionV2::Approve,
-                notes: Some("Approved for remote client TDD".to_owned()),
+                notes: notes.map(str::to_owned),
                 expected_revision: Some(parsed.prd.revision),
             },
         )
@@ -406,14 +398,13 @@ async fn real_loopback_hub_server_exercises_all_18_endpoints_async_and_blocking(
         .expect("approve_prd");
     assert_eq!(approved.action, HubPrdApproveActionV2::Approve);
 
-    // 6. POST /prds/{prd_id}/plan
     let planned = client
         .plan_prd(
-            project_key,
-            "remote-demo",
+            PROJECT_KEY,
+            prd_id,
             &HubPlanRequestV2 {
                 actor: "human:owner".to_owned(),
-                host: host_attr("sat-linux-01"),
+                host: host_attr(host_id),
                 expected_prd_revision: Some(approved.prd.revision),
                 prune_force: false,
             },
@@ -422,13 +413,65 @@ async fn real_loopback_hub_server_exercises_all_18_endpoints_async_and_blocking(
         .expect("plan_prd");
     assert!(planned.tasks >= 2);
     assert!(planned.created_tasks.len() >= 2);
-    let first_task_id = planned.created_tasks[0].clone();
-    let second_task_id = planned.created_tasks[1].clone();
+    (
+        planned.created_tasks[0].clone(),
+        planned.created_tasks[1].clone(),
+    )
+}
 
-    // 7. POST /tasks/add (PRD-scoped)
+fn claim_request(host_id: &str) -> HubClaimRequestV2 {
+    HubClaimRequestV2 {
+        actor: "agent:sat".to_owned(),
+        host: host_attr(host_id),
+        session_id: None,
+        branch: None,
+        lease_minutes: Some(30.0),
+        expected_state_version: None,
+    }
+}
+
+fn submit_request(host_id: &str, claim_id: String, duration_ms: u64) -> HubSubmitRequestV2 {
+    HubSubmitRequestV2 {
+        actor: "agent:sat".to_owned(),
+        host: host_attr(host_id),
+        claim_id,
+        summary: "Completed remote task".to_owned(),
+        files_changed: vec!["src/remote_alpha.rs".to_owned()],
+        commit_sha: Some("1".repeat(40)),
+        commands_run: vec![HubCommandProofV2 {
+            command: "cargo test --locked -p anvil-remote".to_owned(),
+            exit_code: 0,
+            stdout_digest: sha256_hex(b"ok"),
+            stderr_digest: sha256_hex(b""),
+            duration_ms,
+        }],
+        pushed_commit_verified: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_loopback_hub_server_exercises_all_18_endpoints_async_and_blocking() {
+    let fixture = LiveHubFixture::start().await;
+    let client = HubClient::new(test_config(fixture.origin.clone())).expect("build HubClient");
+
+    // GET /status
+    let status = client.status(PROJECT_KEY).await.expect("status");
+    assert_eq!(status.project_key, PROJECT_KEY);
+    assert_eq!(status.project_id, PROJECT_KEY);
+
+    let (first_task_id, second_task_id) = plan_sample_prd(
+        &client,
+        "remote-demo",
+        "sat-linux-01",
+        Some("Remote Client Integration PRD"),
+        Some("Approved for remote client TDD"),
+    )
+    .await;
+
+    // POST /tasks/add (PRD-scoped)
     let added = client
         .add_task(
-            project_key,
+            PROJECT_KEY,
             &HubAddTaskRequestV2 {
                 actor: "agent:sat".to_owned(),
                 host: host_attr("sat-linux-01"),
@@ -447,10 +490,10 @@ async fn real_loopback_hub_server_exercises_all_18_endpoints_async_and_blocking(
         .expect("add_task");
     assert_eq!(added.task.task_type, TaskType::Refactor);
 
-    // 8. GET /tasks (filtered) & 9. GET /next (filtered)
+    // GET /tasks (filtered) and GET /next (filtered)
     let ready_list = client
         .list_tasks(
-            project_key,
+            PROJECT_KEY,
             Some("PRD-remote-demo"),
             Some(TaskStatus::Ready),
         )
@@ -458,45 +501,42 @@ async fn real_loopback_hub_server_exercises_all_18_endpoints_async_and_blocking(
         .expect("list_tasks");
     assert!(ready_list.total >= 2);
     let next_resp = client
-        .next(project_key, Some("PRD-remote-demo"))
+        .next(PROJECT_KEY, Some("PRD-remote-demo"))
         .await
         .expect("next");
     assert!(next_resp.task.is_some());
 
-    // 10. GET /tasks/{task_id} & 11. GET /tasks/{task_id}/packet (including qualified IDs with `:`)
+    // GET /tasks/{task_id} and GET /tasks/{task_id}/packet (including qualified IDs with `:`)
     let shown_task = client
-        .show_task(project_key, &first_task_id)
+        .show_task(PROJECT_KEY, &first_task_id)
         .await
         .expect("show_task");
     assert_eq!(shown_task.task.id, first_task_id);
     let packet = client
-        .get_packet(project_key, &first_task_id)
+        .get_packet(PROJECT_KEY, &first_task_id)
         .await
         .expect("get_packet");
     assert!(packet.markdown.contains("Work Packet"));
 
-    // 12. POST /tasks/{task_id}/claim
+    // POST /tasks/{task_id}/claim
     let claimed = client
         .claim_task(
-            project_key,
+            PROJECT_KEY,
             &first_task_id,
             &HubClaimRequestV2 {
-                actor: "agent:sat".to_owned(),
-                host: host_attr("sat-linux-01"),
                 session_id: Some("sess-remote-1".to_owned()),
                 branch: Some("feat/remote-t001".to_owned()),
-                lease_minutes: Some(30.0),
-                expected_state_version: None,
+                ..claim_request("sat-linux-01")
             },
         )
         .await
         .expect("claim_task");
     assert_eq!(claimed.claim.host_id.as_deref(), Some("sat-linux-01"));
 
-    // 13. POST /tasks/{task_id}/ask & 14. POST /questions/{question_id}/answer
+    // POST /tasks/{task_id}/ask and POST /questions/{question_id}/answer
     let asked = client
         .ask_question(
-            project_key,
+            PROJECT_KEY,
             &first_task_id,
             &HubAskQuestionRequestV2 {
                 actor: "agent:sat".to_owned(),
@@ -511,7 +551,7 @@ async fn real_loopback_hub_server_exercises_all_18_endpoints_async_and_blocking(
         .expect("ask_question");
     let answered = client
         .answer_question(
-            project_key,
+            PROJECT_KEY,
             &asked.question.question_id,
             &HubAnswerQuestionRequestV2 {
                 actor: "human:owner".to_owned(),
@@ -524,36 +564,21 @@ async fn real_loopback_hub_server_exercises_all_18_endpoints_async_and_blocking(
         .expect("answer_question");
     assert_eq!(answered.question_id, asked.question.question_id);
 
-    // 15. POST /tasks/{task_id}/submit
+    // POST /tasks/{task_id}/submit
     let submitted = client
         .submit_task(
-            project_key,
+            PROJECT_KEY,
             &first_task_id,
-            &HubSubmitRequestV2 {
-                actor: "agent:sat".to_owned(),
-                host: host_attr("sat-linux-01"),
-                claim_id: claimed.claim.claim_id.clone(),
-                summary: "Completed remote task".to_owned(),
-                files_changed: vec!["src/remote_alpha.rs".to_owned()],
-                commit_sha: Some("1".repeat(40)),
-                commands_run: vec![HubCommandProofV2 {
-                    command: "cargo test --locked -p anvil-remote".to_owned(),
-                    exit_code: 0,
-                    stdout_digest: sha256_hex(b"ok"),
-                    stderr_digest: sha256_hex(b""),
-                    duration_ms: 15,
-                }],
-                pushed_commit_verified: false,
-            },
+            &submit_request("sat-linux-01", claimed.claim.claim_id.clone(), 15),
         )
         .await
         .expect("submit_task");
     assert_eq!(submitted.host_id, "sat-linux-01");
 
-    // 16. POST /tasks/{task_id}/apply
+    // POST /tasks/{task_id}/apply
     let applied = client
         .apply_task(
-            project_key,
+            PROJECT_KEY,
             &first_task_id,
             &HubApplyRequestV2 {
                 actor: "human:reviewer".to_owned(),
@@ -568,25 +593,22 @@ async fn real_loopback_hub_server_exercises_all_18_endpoints_async_and_blocking(
         .expect("apply_task");
     assert_eq!(applied.decision, HubApplyDecisionV2::Approved);
 
-    // 17. Claim & POST /tasks/{task_id}/release on second task
+    // Claim & POST /tasks/{task_id}/release on second task
     let claimed2 = client
         .claim_task(
-            project_key,
+            PROJECT_KEY,
             &second_task_id,
             &HubClaimRequestV2 {
-                actor: "agent:sat".to_owned(),
-                host: host_attr("sat-linux-01"),
                 session_id: Some("sess-remote-2".to_owned()),
-                branch: None,
-                lease_minutes: Some(30.0),
-                expected_state_version: None,
+
+                ..claim_request("sat-linux-01")
             },
         )
         .await
         .expect("claim second task");
     let released = client
         .release_task(
-            project_key,
+            PROJECT_KEY,
             &second_task_id,
             &HubReleaseRequestV2 {
                 actor: "agent:sat".to_owned(),
@@ -600,39 +622,36 @@ async fn real_loopback_hub_server_exercises_all_18_endpoints_async_and_blocking(
         .expect("release_task");
     assert_eq!(released.status, TaskStatus::Ready);
 
-    // 18. Verify BlockingHubClient nested-runtime refusal (both construct and moved-in drop)
+    // Verify BlockingHubClient nested-runtime refusal (both construct and moved-in drop)
     //     plus real synchronous round-trips on a dedicated non-Tokio thread.
-    let nested_construct_err =
-        BlockingHubClient::new(HubClientConfig::new(fixture.origin.clone(), key.clone()))
-            .expect_err(
-                "constructing BlockingHubClient inside Tokio runtime must fail cleanly, not panic",
-            );
+    let nested_construct_err = BlockingHubClient::new(test_config(fixture.origin.clone()))
+        .expect_err(
+            "constructing BlockingHubClient inside Tokio runtime must fail cleanly, not panic",
+        );
     assert_eq!(nested_construct_err.code(), "hub_runtime_error");
 
     let origin_for_move = fixture.origin.clone();
-    let key_for_move = key.clone();
     let moved_client = std::thread::spawn(move || {
-        BlockingHubClient::new(HubClientConfig::new(origin_for_move, key_for_move))
+        BlockingHubClient::new(test_config(origin_for_move))
             .expect("construct BlockingHubClient outside Tokio")
     })
     .join()
     .expect("thread join");
     let nested_call_err = moved_client
-        .status(project_key)
+        .status(PROJECT_KEY)
         .expect_err("invoking moved BlockingHubClient inside Tokio must fail cleanly, not panic");
     assert_eq!(nested_call_err.code(), "hub_runtime_error");
     // Dropping `moved_client` inside the async test must shut down cleanly without panicking.
     drop(moved_client);
 
     let blocking_origin = fixture.origin.clone();
-    let blocking_key = key.clone();
     let blocking_status = std::thread::spawn(move || {
-        let blocking = BlockingHubClient::new(HubClientConfig::new(blocking_origin, blocking_key))
-            .expect("build BlockingHubClient");
-        let st = blocking.status(project_key).expect("blocking status");
+        let blocking =
+            BlockingHubClient::new(test_config(blocking_origin)).expect("build BlockingHubClient");
+        let st = blocking.status(PROJECT_KEY).expect("blocking status");
         let closed = blocking
             .close_prd(
-                project_key,
+                PROJECT_KEY,
                 "remote-demo",
                 &HubPrdCloseRequestV2 {
                     actor: "human:owner".to_owned(),
@@ -647,7 +666,7 @@ async fn real_loopback_hub_server_exercises_all_18_endpoints_async_and_blocking(
     })
     .join()
     .expect("blocking thread must not panic");
-    assert_eq!(blocking_status.0.project_key, project_key);
+    assert_eq!(blocking_status.0.project_key, PROJECT_KEY);
     assert_eq!(
         blocking_status.1.resolution,
         HubPrdCloseResolutionV2::Archived
@@ -659,11 +678,31 @@ async fn real_loopback_hub_server_exercises_all_18_endpoints_async_and_blocking(
 #[tokio::test]
 async fn hub_client_fails_closed_on_auth_unreachable_custody_lease_expired_and_zero_local_side_effects()
  {
+    // Give the client an actual isolated working directory and Rust home without
+    // changing cwd or the environment of other tests running in this process.
+    if std::env::var_os("ANVIL_REMOTE_TEST_ISOLATED").is_none() {
+        let scratch = TempDir::new().unwrap();
+        let home = scratch.path().join("rust-home");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .current_dir(scratch.path())
+            .env("ANVIL_REMOTE_TEST_ISOLATED", "1")
+            .env("ANVIL_RS_HOME", &home)
+            .env_remove("ANVIL_RS_STATE_DIR")
+            .args(["--exact", "hub_client_fails_closed_on_auth_unreachable_custody_lease_expired_and_zero_local_side_effects"])
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated remote test failed: {stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!scratch.path().join(".anvil-rs").exists());
+        assert!(!home.exists());
+        return;
+    }
     let fixture = LiveHubFixture::start().await;
-    let project_key = "hub-remote-proj";
-    let scratch = TempDir::new().expect("scratch dir");
 
-    // 1. Unauthorized token returns HubAuthFailed (`hub_auth_failed`) and never echoes the token.
+    // Unauthorized token returns HubAuthFailed (`hub_auth_failed`) and never echoes the token.
     let bad_token = "wrong-secret-token-999999999999";
     let bad_client = HubClient::new(HubClientConfig::new(
         fixture.origin.clone(),
@@ -671,7 +710,7 @@ async fn hub_client_fails_closed_on_auth_unreachable_custody_lease_expired_and_z
     ))
     .unwrap();
     let auth_err = bad_client
-        .status(project_key)
+        .status(PROJECT_KEY)
         .await
         .expect_err("wrong bearer token must fail");
     assert!(
@@ -683,101 +722,33 @@ async fn hub_client_fails_closed_on_auth_unreachable_custody_lease_expired_and_z
     assert!(!format!("{auth_err:?}").contains(bad_token));
     assert!(!auth_err.recovery_hint().is_empty());
 
-    // 2. Path injection / traversal arguments are rejected before any network I/O.
-    let ok_client = HubClient::new(HubClientConfig::new(
-        fixture.origin.clone(),
-        HubApiKey::new(TEST_API_KEY).unwrap(),
-    ))
-    .unwrap();
+    // Path injection / traversal arguments are rejected before any network I/O.
+    let ok_client = HubClient::new(test_config(fixture.origin.clone())).unwrap();
     for bad_seg in ["", "..", "a/b", "task?api_key=leak", "bad\nline"] {
         let err = ok_client
-            .show_task(project_key, bad_seg)
+            .show_task(PROJECT_KEY, bad_seg)
             .await
             .expect_err("invalid path segment must fail");
         assert!(matches!(err, RemoteError::InvalidInput { .. }));
         assert_eq!(err.code(), "invalid_request");
     }
 
-    // Seed a PRD + task so we can verify host_custody_mismatch and lease_expired.
-    let parsed = ok_client
-        .parse_prd(
-            project_key,
-            "err-demo",
-            &HubPrdParseRequestV2 {
-                actor: "human:owner".to_owned(),
-                host: host_attr("sat-alpha"),
-                markdown: SAMPLE_PRD_MD.to_owned(),
-                title: None,
-                expected_revision: None,
-            },
-        )
-        .await
-        .expect("parse");
-    let approved = ok_client
-        .approve_prd(
-            project_key,
-            "err-demo",
-            &HubPrdApproveRequestV2 {
-                actor: "human:owner".to_owned(),
-                host: host_attr("sat-alpha"),
-                action: HubPrdApproveActionV2::Approve,
-                notes: None,
-                expected_revision: Some(parsed.prd.revision),
-            },
-        )
-        .await
-        .expect("approve");
-    let planned = ok_client
-        .plan_prd(
-            project_key,
-            "err-demo",
-            &HubPlanRequestV2 {
-                actor: "human:owner".to_owned(),
-                host: host_attr("sat-alpha"),
-                expected_prd_revision: Some(approved.prd.revision),
-                prune_force: false,
-            },
-        )
-        .await
-        .expect("plan");
-    let t1 = planned.created_tasks[0].clone();
-    let t2 = planned.created_tasks[1].clone();
+    let (t1, t2) = plan_sample_prd(&ok_client, "err-demo", "sat-alpha", None, None).await;
 
-    // 3. Host custody mismatch on submit -> HubApi { code: HostCustodyMismatch }.
+    // Host custody mismatch on submit -> HubApi { code: HostCustodyMismatch }.
     let claim1 = ok_client
-        .claim_task(
-            project_key,
-            &t1,
-            &HubClaimRequestV2 {
-                actor: "agent:sat".to_owned(),
-                host: host_attr("sat-alpha"),
-                session_id: None,
-                branch: None,
-                lease_minutes: Some(30.0),
-                expected_state_version: None,
-            },
-        )
+        .claim_task(PROJECT_KEY, &t1, &claim_request("sat-alpha"))
         .await
         .expect("claim t1");
     let custody_err = ok_client
         .submit_task(
-            project_key,
+            PROJECT_KEY,
             &t1,
             &HubSubmitRequestV2 {
-                actor: "agent:sat".to_owned(),
-                host: host_attr("sat-beta"),
-                claim_id: claim1.claim.claim_id.clone(),
                 summary: "wrong host".to_owned(),
-                files_changed: vec!["src/remote_alpha.rs".to_owned()],
+
                 commit_sha: Some("2".repeat(40)),
-                commands_run: vec![HubCommandProofV2 {
-                    command: "cargo test --locked -p anvil-remote".to_owned(),
-                    exit_code: 0,
-                    stdout_digest: sha256_hex(b"ok"),
-                    stderr_digest: sha256_hex(b""),
-                    duration_ms: 5,
-                }],
-                pushed_commit_verified: false,
+                ..submit_request("sat-beta", claim1.claim.claim_id.clone(), 5)
             },
         )
         .await
@@ -791,7 +762,7 @@ async fn hub_client_fails_closed_on_auth_unreachable_custody_lease_expired_and_z
     );
     assert_eq!(custody_err.code(), "host_custody_mismatch");
 
-    // 4. Expired lease -> RemoteError::LeaseExpired (`lease_expired`).
+    // Expired lease -> RemoteError::LeaseExpired (`lease_expired`).
     let store = Store::open(&fixture.state_dir).expect("open fixture store");
     let past = Timestamp::parse_rfc3339_z("2025-01-01T00:00:00Z").expect("past ts");
     let expired_cid = ClaimId::new("CLM-expired-remote").expect("claim id");
@@ -817,23 +788,13 @@ async fn hub_client_fails_closed_on_auth_unreachable_custody_lease_expired_and_z
         .expect("seed expired claim");
     let lease_err = ok_client
         .submit_task(
-            project_key,
+            PROJECT_KEY,
             &t2,
             &HubSubmitRequestV2 {
-                actor: "agent:sat".to_owned(),
-                host: host_attr("sat-alpha"),
-                claim_id: expired_cid.to_string(),
                 summary: "late submit".to_owned(),
                 files_changed: vec!["src/remote_beta.rs".to_owned()],
                 commit_sha: Some("3".repeat(40)),
-                commands_run: vec![HubCommandProofV2 {
-                    command: "cargo test --locked -p anvil-remote".to_owned(),
-                    exit_code: 0,
-                    stdout_digest: sha256_hex(b"ok"),
-                    stderr_digest: sha256_hex(b""),
-                    duration_ms: 5,
-                }],
-                pushed_commit_verified: false,
+                ..submit_request("sat-alpha", expired_cid.to_string(), 5)
             },
         )
         .await
@@ -845,20 +806,18 @@ async fn hub_client_fails_closed_on_auth_unreachable_custody_lease_expired_and_z
     assert_eq!(lease_err.code(), "lease_expired");
     assert!(!lease_err.recovery_hint().is_empty());
 
-    // 5. Stopped Hub endpoint -> HubUnreachable (`hub_unreachable`, retryable) and zero local `.anvil-rs`.
+    // Stopped Hub endpoint -> HubUnreachable (`hub_unreachable`, retryable) and zero local `.anvil-rs`.
     let stopped_origin = fixture.origin.clone();
     fixture.stop().await;
 
-    let unreachable_client = HubClient::new(
-        HubClientConfig::new(stopped_origin, HubApiKey::new(TEST_API_KEY).unwrap()).with_timeouts(
-            Duration::from_millis(500),
-            Duration::from_millis(500),
-            Duration::from_secs(2),
-        ),
-    )
+    let unreachable_client = HubClient::new(test_config(stopped_origin).with_timeouts(
+        Duration::from_millis(500),
+        Duration::from_millis(500),
+        Duration::from_secs(2),
+    ))
     .unwrap();
     let down_err = unreachable_client
-        .status(project_key)
+        .status(PROJECT_KEY)
         .await
         .expect_err("stopped hub must return hub_unreachable");
     assert!(
@@ -868,269 +827,150 @@ async fn hub_client_fails_closed_on_auth_unreachable_custody_lease_expired_and_z
     assert_eq!(down_err.code(), "hub_unreachable");
     assert!(down_err.is_retryable());
     assert!(!down_err.recovery_hint().is_empty());
-    assert!(
-        !scratch.path().join(".anvil-rs").exists(),
-        "failed hub call must never create a local .anvil-rs directory"
-    );
+}
+
+// Run the peer and client together. A stalled peer stays connected until the
+// client times out, and never leaves a listener or detached server task behind.
+async fn status_error_from_peer(
+    scheme: &str,
+    response: Option<&str>,
+    configure: impl FnOnce(HubClientConfig) -> HubClientConfig,
+) -> RemoteError {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let origin =
+        HubOrigin::parse(&format!("{scheme}://{}", listener.local_addr().unwrap())).unwrap();
+    let client = HubClient::new(configure(test_config(origin))).unwrap();
+    let peer = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 4096];
+        assert_ne!(stream.read(&mut request).await.unwrap(), 0);
+        match response {
+            Some(bytes) => stream.write_all(bytes.as_bytes()).await.unwrap(),
+            None => std::future::pending().await,
+        }
+    };
+    let request = client.status("demo");
+    tokio::pin!(request);
+    tokio::select! {
+        () = peer => request.await,
+        result = &mut request => result,
+    }
+    .expect_err("mock Hub must fail")
 }
 
 #[tokio::test]
 async fn hub_client_refuses_redirects_enforces_timeouts_response_size_cap_and_tls_verification() {
-    let key = HubApiKey::new(TEST_API_KEY).unwrap();
+    let redirect = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9999/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let error = status_error_from_peer("http", Some(redirect), std::convert::identity).await;
+    assert_eq!(error, RemoteError::RedirectRefused { status: 302 });
+    assert_eq!(error.code(), "hub_redirect_refused");
 
-    // 1. HTTP 302 redirect is refused fail-closed (never followed).
-    let redirect_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .await
-        .unwrap();
-    let redirect_port = redirect_listener.local_addr().unwrap().port();
-    let redirect_server = tokio::spawn(async move {
-        if let Ok((mut stream, _)) = redirect_listener.accept().await {
-            let mut req_buf = [0u8; 1024];
-            drop(stream.read(&mut req_buf).await);
-            drop(
-                stream
-                    .write_all(
-                        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9999/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await,
-            );
-        }
-    });
-    let redirect_client = HubClient::new(HubClientConfig::new(
-        HubOrigin::parse(&format!("http://127.0.0.1:{redirect_port}")).unwrap(),
-        key.clone(),
-    ))
-    .unwrap();
-    let redir_err = redirect_client
-        .status("demo")
-        .await
-        .expect_err("302 redirect must be refused");
-    assert_eq!(redir_err, RemoteError::RedirectRefused { status: 302 });
-    assert_eq!(redir_err.code(), "hub_redirect_refused");
-    redirect_server.await.expect("join redirect server");
-
-    // 2. Request timeout against a stalled TCP server fails closed promptly with HubUnreachable.
-    let stall_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .await
-        .unwrap();
-    let stall_port = stall_listener.local_addr().unwrap().port();
-    let (stall_done_tx, stall_done_rx) = oneshot::channel::<()>();
-    let stall_server = tokio::spawn(async move {
-        if let Ok((_stream, _)) = stall_listener.accept().await {
-            drop(stall_done_rx.await);
-        }
-    });
-    let timeout_client = HubClient::new(
-        HubClientConfig::new(
-            HubOrigin::parse(&format!("http://127.0.0.1:{stall_port}")).unwrap(),
-            key.clone(),
-        )
-        .with_timeouts(
+    let error = status_error_from_peer("http", None, |config| {
+        config.with_timeouts(
             Duration::from_millis(200),
             Duration::from_millis(200),
             Duration::from_millis(150),
-        ),
-    )
-    .unwrap();
-    let timeout_err = timeout_client
-        .status("demo")
-        .await
-        .expect_err("stalled server must time out");
-    assert!(
-        matches!(timeout_err, RemoteError::HubUnreachable { .. }),
-        "expected HubUnreachable on timeout, got {timeout_err:?}"
-    );
-    assert_eq!(timeout_err.code(), "hub_unreachable");
-    let _send_res = stall_done_tx.send(());
-    stall_server.await.expect("join stall server");
-
-    // 3. Response exceeding `max_response_bytes` fails closed (both Content-Length and chunked).
-    let big_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .await
-        .unwrap();
-    let big_port = big_listener.local_addr().unwrap().port();
-    let big_server = tokio::spawn(async move {
-        for _ in 0..2 {
-            if let Ok((mut stream, _)) = big_listener.accept().await {
-                let mut req_buf = [0u8; 1024];
-                drop(stream.read(&mut req_buf).await);
-                let payload = "x".repeat(256);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
-                    payload.len()
-                );
-                drop(stream.write_all(resp.as_bytes()).await);
-            }
-        }
-    });
-    let capped_client = HubClient::new(
-        HubClientConfig::new(
-            HubOrigin::parse(&format!("http://127.0.0.1:{big_port}")).unwrap(),
-            key.clone(),
         )
-        .with_max_response_bytes(64),
-    )
-    .unwrap();
-    let cap_err = capped_client
-        .status("demo")
-        .await
-        .expect_err("oversized chunked body must fail");
-    assert_eq!(cap_err, RemoteError::ResponseTooLarge { limit_bytes: 64 });
-    assert_eq!(cap_err.code(), "hub_response_too_large");
-    big_server.abort();
+    })
+    .await;
+    assert!(
+        matches!(&error, RemoteError::HubUnreachable { reason, .. } if reason.contains("timed out")),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "hub_unreachable");
 
-    // 4. Platform TLS verifier initializes cleanly for HTTPS origins.
-    let https_client = HubClient::new(HubClientConfig::new(
-        HubOrigin::parse("https://hub.example.test").unwrap(),
-        key.clone(),
-    ))
-    .unwrap();
-    https_client
+    // Refuse an oversized Content-Length even without a body. For a chunked
+    // response the limit must also apply to the sum of individually small chunks.
+    let chunk = "x".repeat(32);
+    for body in [
+        "Content-Length: 256\r\n\r\n".to_owned(),
+        format!(
+            "Transfer-Encoding: chunked\r\n\r\n20\r\n{chunk}\r\n20\r\n{chunk}\r\n1\r\nx\r\n0\r\n\r\n"
+        ),
+        format!(
+            "Transfer-Encoding: chunked\r\n\r\n100\r\n{}\r\n0\r\n\r\n",
+            "x".repeat(256)
+        ),
+    ] {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n{body}"
+        );
+        let error = status_error_from_peer("http", Some(&response), |config| {
+            config.with_max_response_bytes(64)
+        })
+        .await;
+        assert_eq!(error, RemoteError::ResponseTooLarge { limit_bytes: 64 });
+        assert_eq!(error.code(), "hub_response_too_large");
+    }
+
+    let origin = HubOrigin::parse("https://hub.example.test").unwrap();
+    HubClient::new(test_config(origin))
+        .unwrap()
         .tls_connector()
-        .expect("aws-lc-rs + rustls-platform-verifier connector must initialize cleanly");
+        .expect("platform TLS connector must initialize");
 
-    // 5. HTTPS client targeting a non-TLS / invalid TLS peer on 127.0.0.1 fails closed at TLS handshake
-    //    and never falls back to plaintext HTTP.
-    let fake_tls_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .await
-        .unwrap();
-    let fake_tls_port = fake_tls_listener.local_addr().unwrap().port();
-    let fake_tls_server = tokio::spawn(async move {
-        if let Ok((mut stream, _)) = fake_tls_listener.accept().await {
-            let mut buf = [0u8; 256];
-            drop(stream.read(&mut buf).await);
-            drop(
-                stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
-                    .await,
-            );
-        }
-    });
-    let strict_tls_client = HubClient::new(
-        HubClientConfig::new(
-            HubOrigin::parse(&format!("https://127.0.0.1:{fake_tls_port}")).unwrap(),
-            key,
-        )
-        .with_timeouts(
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-        ),
-    )
-    .unwrap();
-    let tls_err = strict_tls_client
-        .status("demo")
-        .await
-        .expect_err("HTTPS against plaintext TCP peer must fail closed at TLS handshake");
+    let plaintext = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+    let timeout = Duration::from_secs(2);
+    let error = status_error_from_peer("https", Some(plaintext), |config| {
+        config.with_timeouts(timeout, timeout, timeout)
+    })
+    .await;
     assert!(
-        matches!(tls_err, RemoteError::HubUnreachable { ref reason, .. } if reason.contains("TLS handshake")),
-        "expected TLS handshake HubUnreachable, got {tls_err:?}"
+        matches!(&error, RemoteError::HubUnreachable { reason, .. } if reason.contains("TLS handshake")),
+        "{error:?}"
     );
-    assert_eq!(tls_err.code(), "hub_unreachable");
-    fake_tls_server.await.expect("join fake tls server");
+    assert_eq!(error.code(), "hub_unreachable");
 }
 
 #[tokio::test]
 async fn f002_and_f003_redact_api_key_in_all_error_detail_fields_and_reject_overflowing_timeouts() {
-    let key = HubApiKey::new(TEST_API_KEY).unwrap();
+    let second = Duration::from_secs(1);
+    for (connect, request) in [
+        (second, Duration::MAX),
+        (Duration::MAX, Duration::from_secs(5)),
+    ] {
+        let origin = HubOrigin::parse("http://127.0.0.1:1").unwrap();
+        let client =
+            HubClient::new(test_config(origin).with_timeouts(connect, second, request)).unwrap();
+        let error = client.status("demo").await.expect_err("oversized timeout");
+        assert!(matches!(error, RemoteError::InvalidInput { .. }));
+        assert_eq!(error.code(), "invalid_request");
+    }
 
-    // F003: Duration::MAX on request_timeout or connect_timeout returns typed InvalidInput instead of panicking.
-    let overflow_req_client = HubClient::new(
-        HubClientConfig::new(HubOrigin::parse("http://127.0.0.1:1").unwrap(), key.clone())
-            .with_timeouts(
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-                Duration::MAX,
-            ),
-    )
-    .unwrap();
-    let overflow_req_err = overflow_req_client
-        .status("demo")
-        .await
-        .expect_err("Duration::MAX request_timeout must return typed error");
-    assert!(matches!(overflow_req_err, RemoteError::InvalidInput { .. }));
-    assert_eq!(overflow_req_err.code(), "invalid_request");
-
-    let overflow_conn_client = HubClient::new(
-        HubClientConfig::new(HubOrigin::parse("http://127.0.0.1:1").unwrap(), key.clone())
-            .with_timeouts(
-                Duration::MAX,
-                Duration::from_secs(1),
-                Duration::from_secs(5),
-            ),
-    )
-    .unwrap();
-    let overflow_conn_err = overflow_conn_client
-        .status("demo")
-        .await
-        .expect_err("Duration::MAX connect_timeout must return typed error");
-    assert!(matches!(
-        overflow_conn_err,
-        RemoteError::InvalidInput { .. }
-    ));
-    assert_eq!(overflow_conn_err.code(), "invalid_request");
-
-    // F002: API key echoed inside EVERY structured HubErrorDetailV2 field is redacted in Display & Debug
-    //       for both `LeaseExpired` and `HubApi` error variants.
-    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .await
-        .unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let mock_server = tokio::spawn(async move {
-        let payloads = [
-            format!(
-                r#"{{"ok":false,"api_version":"2.0","error":{{"code":"lease_expired","message":"expired {TEST_API_KEY}","retryable":false,"claim_id":"CLM-{TEST_API_KEY}","lease_expires_at":"2026-{TEST_API_KEY}"}}}}"#
-            ),
-            format!(
-                r#"{{"ok":false,"api_version":"2.0","error":{{"code":"conflict_locked","message":"locked {TEST_API_KEY}","retryable":false,"claim_id":"CLM-{TEST_API_KEY}","holder_actor":"actor-{TEST_API_KEY}","holder_host_id":"host-{TEST_API_KEY}","lease_expires_at":"ts-{TEST_API_KEY}","expected_commit_sha":"sha-{TEST_API_KEY}"}}}}"#
-            ),
-        ];
-        for body in payloads {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                let mut req_buf = [0u8; 1024];
-                drop(stream.read(&mut req_buf).await);
-                let resp = format!(
-                    "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                drop(stream.write_all(resp.as_bytes()).await);
+    for code in ["lease_expired", "conflict_locked"] {
+        let body = serde_json::json!({
+            "ok": false,
+            "api_version": "2.0",
+            "error": {
+                "code": code,
+                "message": format!("{code} {TEST_API_KEY}"),
+                "retryable": false,
+                "claim_id": format!("CLM-{TEST_API_KEY}"),
+                "holder_actor": format!("actor-{TEST_API_KEY}"),
+                "holder_host_id": format!("host-{TEST_API_KEY}"),
+                "lease_expires_at": format!("2026-{TEST_API_KEY}"),
+                "expected_commit_sha": format!("sha-{TEST_API_KEY}")
             }
-        }
-    });
-
-    let client = HubClient::new(HubClientConfig::new(
-        HubOrigin::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
-        key,
-    ))
-    .unwrap();
-
-    let lease_err = client
-        .status("demo")
-        .await
-        .expect_err("mock lease_expired must fail");
-    assert!(matches!(lease_err, RemoteError::LeaseExpired { .. }));
-    assert!(
-        !lease_err.to_string().contains(TEST_API_KEY),
-        "LeaseExpired Display leaked API key: {lease_err}"
-    );
-    assert!(
-        !format!("{lease_err:?}").contains(TEST_API_KEY),
-        "LeaseExpired Debug leaked API key: {lease_err:?}"
-    );
-
-    let api_err = client
-        .status("demo")
-        .await
-        .expect_err("mock conflict_locked must fail");
-    assert!(matches!(api_err, RemoteError::HubApi { .. }));
-    assert!(
-        !api_err.to_string().contains(TEST_API_KEY),
-        "HubApi Display leaked API key: {api_err}"
-    );
-    assert!(
-        !format!("{api_err:?}").contains(TEST_API_KEY),
-        "HubApi Debug leaked API key: {api_err:?}"
-    );
-
-    mock_server.await.expect("join mock error server");
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let error = status_error_from_peer("http", Some(&response), std::convert::identity).await;
+        assert!(matches!(
+            (code, &error),
+            ("lease_expired", RemoteError::LeaseExpired { .. })
+                | ("conflict_locked", RemoteError::HubApi { .. })
+        ));
+        assert_eq!(error.code(), code);
+        assert!(
+            !error.to_string().contains(TEST_API_KEY),
+            "{code} Display leaked key"
+        );
+        assert!(
+            !format!("{error:?}").contains(TEST_API_KEY),
+            "{code} Debug leaked key"
+        );
+    }
 }

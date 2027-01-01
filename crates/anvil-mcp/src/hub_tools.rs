@@ -23,9 +23,9 @@ use anvil_actions::workspace::normalize_prd_input;
 use anvil_core::verify::{CommandRunner, CommandSpec, LocalCommandRunner};
 use anvil_core::{
     ActorId, ConfigError, ConfigLayer, DEFAULT_LEASE_SECS, DEFAULT_MAX_COMMAND_TIMEOUT_SECS,
-    DEFAULT_MAX_OUTPUT_BYTES, GitProvenanceChecker, HostId, MAX_CONFIG_BYTES, MAX_PRD_BYTES,
-    ProjectId, RepoProvenanceChecker, TaskId, TaskPriority, TaskStatus, TaskType, YamlLimits,
-    load_config_layer_from_str, parse_prd, redact_text, sha256_hex,
+    DEFAULT_MAX_OUTPUT_BYTES, GitProvenanceChecker, HostId, MAX_CONFIG_BYTES, ProjectId,
+    RepoProvenanceChecker, TaskId, TaskPriority, TaskType, YamlLimits, load_config_layer_from_str,
+    redact_text, sha256_hex,
 };
 use anvil_git::{
     ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitRepo,
@@ -46,10 +46,9 @@ use crate::tools::{
     AddTaskParams, ApplyReviewDecisionParams, AskTaskParams, ClaimTaskParams, DecisionParam,
     EvidenceCategoryParam, GenerateWorkPacketParams, GetTaskParams, ListTasksParams, PrdFileParams,
     ProjectScopeParams, ReleaseTaskParams, SubmitCompletionEvidenceParams, ToolError,
+    configured_actor, read_and_parse_prd_file,
 };
 use crate::{AnvilMcpServer, EnvLookup};
-
-const DEFAULT_COMPACT_TASK_LIMIT: usize = 50;
 
 /// Resolved Central Hub context for a single MCP tool invocation.
 #[derive(Debug, Clone)]
@@ -567,24 +566,10 @@ fn resolve_mcp_actor(
     param_actor: Option<&str>,
     fallback: &str,
 ) -> Result<ActorId, ToolError> {
-    if let Some(raw) = param_actor.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(ActorId::new(raw)?);
-    }
-    if let Some(ref cfg_actor) = server.config().actor {
-        let trimmed = cfg_actor.trim();
-        if !trimmed.is_empty() {
-            return Ok(ActorId::new(trimmed)?);
-        }
+    if let Some(actor) = configured_actor(server, param_actor)? {
+        return Ok(actor);
     }
     let env = server.env_lookup();
-    for key in ["ANVIL_ACTOR", "ANVIL_GATE_ACTOR"] {
-        if let Some(val) = env.get(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Ok(ActorId::new(trimmed)?);
-            }
-        }
-    }
     if let Some(user) = env.get("USER") {
         let trimmed = user.trim();
         if !trimmed.is_empty()
@@ -703,32 +688,13 @@ pub async fn hub_list_tasks(
     params: ListTasksParams,
 ) -> Result<Value, ToolError> {
     let prd_scope = resolve_mcp_prd_scope(server, params.prd.as_deref())?;
-    let status_filter = match params.status.as_deref() {
-        Some(raw) => Some(parse_task_status(raw)?),
-        None => None,
-    };
+    let status_filter = params.status_filter()?;
     let resp = hub
         .client
         .list_tasks(&hub.project_key, prd_scope.as_deref(), status_filter)
         .await?;
-    let mut tasks: Vec<HubTaskSummaryV2> = resp
-        .tasks
-        .into_iter()
-        .filter(|t| {
-            if params.open {
-                !matches!(t.status, TaskStatus::Done | TaskStatus::Closed)
-            } else {
-                true
-            }
-        })
-        .collect();
-    let total = tasks.len();
-    let limit = params
-        .limit
-        .or_else(|| (!params.full).then_some(DEFAULT_COMPACT_TASK_LIMIT));
-    if let Some(max) = limit {
-        tasks.truncate(max);
-    }
+    let mut tasks = resp.tasks;
+    let total = params.filter_open_and_limit(&mut tasks, |task| task.status);
     Ok(json!({
         "mode": "hub",
         "project_key": resp.project_key,
@@ -1413,28 +1379,13 @@ pub async fn hub_parse_prd(
         Some(raw) => normalize_prd_input(raw)?.to_string(),
         None => resolve_mcp_prd_scope(server, None)?.unwrap_or_else(|| "PRD-default".to_owned()),
     };
-    let source_path = match params
+    let file = params
         .file
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(raw) => {
-            let p = PathBuf::from(raw);
-            if p.is_absolute() {
-                p
-            } else {
-                hub.working_dir.join(p)
-            }
-        }
-        None => hub.working_dir.join("prd.md"),
-    };
-    let markdown = read_bounded_prd_utf8(&source_path, MAX_PRD_BYTES)?;
-    let parsed = parse_prd(&markdown).map_err(|err| ToolError::PrdParseFailed {
-        count: err.diagnostics.len(),
-        summary: err.summary(),
-        diagnostics: serde_json::to_value(&err.diagnostics).unwrap_or(Value::Null),
-    })?;
+        .unwrap_or("prd.md");
+    let (markdown, parsed) = read_and_parse_prd_file(&hub.working_dir.join(file), "PRD ")?;
     let req = HubPrdParseRequestV2 {
         actor: actor.as_str().to_owned(),
         host: hub.host.clone(),
@@ -1495,25 +1446,6 @@ pub async fn hub_show_prd(
         "markdown": resp.markdown,
         "open_decisions": resp.open_decisions,
     }))
-}
-
-fn parse_task_status(raw: &str) -> Result<TaskStatus, ToolError> {
-    let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
-    match normalized.as_str() {
-        "drafted" => Ok(TaskStatus::Drafted),
-        "reviewed" => Ok(TaskStatus::Reviewed),
-        "ready" => Ok(TaskStatus::Ready),
-        "in_progress" => Ok(TaskStatus::InProgress),
-        "blocked" => Ok(TaskStatus::Blocked),
-        "needs_review" => Ok(TaskStatus::NeedsReview),
-        "accepted" => Ok(TaskStatus::Accepted),
-        "rejected" => Ok(TaskStatus::Rejected),
-        "done" => Ok(TaskStatus::Done),
-        "closed" => Ok(TaskStatus::Closed),
-        _ => Err(ToolError::InvalidInput(format!(
-            "unknown task status '{raw}'"
-        ))),
-    }
 }
 
 #[derive(Debug)]
@@ -1606,36 +1538,4 @@ fn bounded_tail_text(bytes: &[u8], max_bytes: usize) -> String {
         bytes
     };
     redact_text(String::from_utf8_lossy(slice).trim())
-}
-
-fn read_bounded_prd_utf8(path: &Path, max_bytes: usize) -> Result<String, ToolError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(ToolError::InvalidInput(format!(
-            "PRD path is not a regular file: {}",
-            path.display()
-        )));
-    }
-    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    if meta.len() > limit {
-        return Err(ToolError::InvalidInput(format!(
-            "PRD file exceeds maximum allowed size ({max_bytes} bytes): {}",
-            path.display()
-        )));
-    }
-    let mut buf = Vec::new();
-    file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(ToolError::InvalidInput(format!(
-            "PRD file exceeds maximum allowed size ({max_bytes} bytes): {}",
-            path.display()
-        )));
-    }
-    String::from_utf8(buf)
-        .map_err(|err| ToolError::InvalidInput(format!("PRD file is not valid UTF-8: {err}")))
 }

@@ -16,14 +16,12 @@ use anvil_mcp::{AnvilMcpServer, McpServerConfig, tools::detect_worktree_kind};
 use anvil_store::Store;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+pub mod support;
+use support::{LiveMcpClient, fixture_actor, git};
 
 #[path = "../../anvil-actions/tests/support/situations.rs"]
 mod situations;
-
-fn fixture_actor() -> ActorId {
-    ActorId::new("human:lead").unwrap()
-}
 
 fn init_fixture(repo: &Path, home: &Path) -> PathBuf {
     init_workspace(
@@ -76,17 +74,6 @@ fn prepare_tasks(state_dir: &Path, qualify_default: bool) {
             }
         }
     }
-}
-
-fn git(repo: &Path, arguments: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .current_dir(repo)
-        .args(["-c", "commit.gpgsign=false"])
-        .args(arguments)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "git {arguments:?}: {output:?}");
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 fn linked_checkout(repo: &Path) -> PathBuf {
@@ -347,160 +334,23 @@ Exercise passing evidence with valid artifact assertion.
 ```
 "#;
 
-struct LiveMcpClient {
-    reader: BufReader<DuplexStream>,
-    writer: DuplexStream,
-    next_id: u64,
-    server_task: tokio::task::JoinHandle<Result<(), anvil_mcp::McpServerError>>,
-}
-
 impl LiveMcpClient {
+    async fn in_project(repo: &Path, env: BTreeMap<String, String>, actor: Option<&str>) -> Self {
+        let config = McpServerConfig {
+            project_root: Some(repo.to_path_buf()),
+            actor: actor.map(str::to_owned),
+            ..Default::default()
+        };
+        Self::spawn(config, env).await
+    }
+
     async fn spawn(config: McpServerConfig, env: BTreeMap<String, String>) -> Self {
         let server = AnvilMcpServer::new_with_env(config, move |k| env.get(k).cloned());
         Self::connect(server).await
     }
 
     async fn connect(server: AnvilMcpServer) -> Self {
-        let (client_to_server_w, client_to_server_r) = tokio::io::duplex(256 * 1024);
-        let (server_to_client_w, server_to_client_r) = tokio::io::duplex(256 * 1024);
-        let server_task = tokio::spawn(async move {
-            server
-                .serve_transport((client_to_server_r, server_to_client_w))
-                .await
-        });
-        let mut client = Self {
-            reader: BufReader::new(server_to_client_r),
-            writer: client_to_server_w,
-            next_id: 1,
-            server_task,
-        };
-        client.initialize().await;
-        client
-    }
-
-    async fn send_line(&mut self, msg: &Value) {
-        let mut line = serde_json::to_string(msg).expect("serialize JSON-RPC message");
-        line.push('\n');
-        self.writer
-            .write_all(line.as_bytes())
-            .await
-            .expect("write JSON-RPC frame");
-        self.writer.flush().await.expect("flush JSON-RPC frame");
-    }
-
-    async fn recv_line(&mut self) -> Value {
-        let mut buf = String::new();
-        let n = self
-            .reader
-            .read_line(&mut buf)
-            .await
-            .expect("read JSON-RPC response");
-        assert!(n > 0, "unexpected EOF reading JSON-RPC response");
-        serde_json::from_str(&buf).expect("parse JSON-RPC response")
-    }
-
-    async fn initialize(&mut self) {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.send_line(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": { "name": "mcp-tdd", "version": "0.1.0" }
-            }
-        }))
-        .await;
-        let resp = self.recv_line().await;
-        assert_eq!(resp["id"], id);
-        assert!(resp["result"]["capabilities"]["tools"].is_object());
-        self.send_line(&json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized"
-        }))
-        .await;
-    }
-
-    async fn list_tools(&mut self) -> Vec<Value> {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.send_line(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/list",
-            "params": {}
-        }))
-        .await;
-        let resp = self.recv_line().await;
-        assert_eq!(resp["id"], id);
-        resp["result"]["tools"]
-            .as_array()
-            .expect("tools array")
-            .clone()
-    }
-
-    async fn call_raw(&mut self, name: &str, arguments: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.send_line(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": {
-                "name": name,
-                "arguments": arguments
-            }
-        }))
-        .await;
-        let resp = self.recv_line().await;
-        assert_eq!(resp["id"], id);
-        resp
-    }
-
-    async fn call_ok(&mut self, name: &str, arguments: Value) -> Value {
-        let resp = self.call_raw(name, arguments).await;
-        assert!(
-            resp.get("error").is_none(),
-            "unexpected JSON-RPC protocol error calling {name}: {resp}"
-        );
-        assert_eq!(
-            resp["result"]["isError"], false,
-            "expected tool {name} to succeed, got: {resp}"
-        );
-        let structured = &resp["result"]["structuredContent"];
-        assert_eq!(structured["ok"], true, "envelope not ok for {name}: {resp}");
-        assert_eq!(structured["command"], name);
-        structured["data"].clone()
-    }
-
-    async fn call_tool_err(&mut self, name: &str, arguments: Value) -> Value {
-        let resp = self.call_raw(name, arguments).await;
-        assert!(
-            resp.get("error").is_none(),
-            "expected structured tool error rather than JSON-RPC error for {name}: {resp}"
-        );
-        assert_eq!(
-            resp["result"]["isError"], true,
-            "expected tool {name} to return isError=true, got: {resp}"
-        );
-        let structured = &resp["result"]["structuredContent"];
-        assert_eq!(
-            structured["ok"], false,
-            "envelope should be ok=false for {name}: {resp}"
-        );
-        assert_eq!(structured["command"], name);
-        structured["error"].clone()
-    }
-
-    async fn shutdown(self) {
-        drop(self.writer);
-        drop(self.reader);
-        self.server_task
-            .await
-            .expect("join MCP server task")
-            .expect("clean MCP server shutdown");
+        Self::start(server, "mcp-tdd", "0.1.0", 256 * 1024).await
     }
 }
 
@@ -579,162 +429,98 @@ fn record_passing_local_checks(
 #[tokio::test]
 async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
     let (tmp, _home, repo, env) = make_repo_and_home();
-    let cfg = McpServerConfig {
-        project_root: Some(repo.clone()),
-        ..McpServerConfig::default()
-    };
-    let mut client = LiveMcpClient::spawn(cfg, env).await;
+    let mut client = LiveMcpClient::in_project(&repo, env, None).await;
 
-    let tools = client.list_tools().await;
-    assert_eq!(tools.len(), 12);
-
-    let schemas_by_name: BTreeMap<String, Value> = tools
-        .into_iter()
-        .map(|t| {
-            let name = t["name"].as_str().expect("tool name").to_owned();
-            (name, t["inputSchema"].clone())
-        })
-        .collect();
-
-    let expected_params: &[(&str, &[&str])] = &[
-        ("status", &["cwd", "state_dir", "prd", "full"]),
+    // Name, full argument set, and required arguments. An accidental new
+    // option is just as much a wire change as dropping an existing option.
+    let expected = [
+        ("status", "cwd state_dir prd full", ""),
+        ("list_tasks", "status open limit cwd state_dir prd full", ""),
         (
-            "list_tasks",
-            &["status", "open", "limit", "cwd", "state_dir", "prd", "full"],
+            "get_task",
+            "task_id cwd state_dir prd full timeline generation claim_id limit cursor",
+            "task_id",
         ),
-        ("get_task", &["task_id", "cwd", "state_dir", "prd", "full"]),
         (
             "add_task",
-            &[
-                "title",
-                "check",
-                "files",
-                "claim",
-                "cwd",
-                "state_dir",
-                "actor",
-                "session_tag",
-            ],
+            "title check files claim cwd state_dir actor session_tag",
+            "title check",
         ),
         (
             "claim",
-            &[
-                "task_id",
-                "claim_id",
-                "ttl_secs",
-                "max_age_secs",
-                "harness",
-                "session_id",
-                "session_tag",
-                "worktree_kind",
-                "cwd",
-                "state_dir",
-                "prd",
-                "actor",
-                "acknowledge_release",
-            ],
+            "task_id claim_id ttl_secs max_age_secs harness session_id session_tag \
+            worktree_kind cwd state_dir prd actor acknowledge_release",
+            "task_id",
         ),
         (
             "ask",
-            &[
-                "task_id",
-                "question",
-                "assume",
-                "session_id",
-                "cwd",
-                "state_dir",
-                "prd",
-                "actor",
-            ],
+            "task_id question assume session_id cwd state_dir prd actor",
+            "task_id question",
         ),
         (
             "release",
-            &[
-                "claim_id",
-                "reason",
-                "force",
-                "session_id",
-                "cwd",
-                "state_dir",
-                "actor",
-            ],
+            "claim_id reason blocked force session_id cwd state_dir actor",
+            "claim_id",
         ),
         (
             "get_packet",
-            &[
-                "task_id",
-                "renew",
-                "write_to_packets_dir",
-                "cwd",
-                "state_dir",
-                "prd",
-            ],
+            "task_id renew write_to_packets_dir cwd state_dir prd",
+            "task_id",
         ),
         (
             "submit",
-            &[
-                "task_id",
-                "claim",
-                "commands",
-                "files_changed",
-                "category",
-                "timeout_secs",
-                "cwd",
-                "state_dir",
-                "prd",
-                "actor",
-                "session_id",
-            ],
+            "task_id claim commands files_changed category timeout_secs wait fresh \
+            check_only add_check replace_check cwd state_dir prd actor session_id",
+            "task_id",
         ),
         (
             "parse_prd",
-            &["id", "file", "cwd", "state_dir", "prd", "actor"],
+            "id file expected_revision expected_digest expect_absent \
+            expected_workspace_key expected_prd_id cwd state_dir prd actor",
+            "",
         ),
-        ("show_prd", &["cwd", "state_dir", "prd"]),
+        ("show_prd", "cwd state_dir prd full", ""),
         (
             "apply",
-            &[
-                "task_ids",
-                "task_id",
-                "claim",
-                "reviewer",
-                "decision",
-                "rationale",
-                "no_complete",
-                "supersede",
-                "cwd",
-                "state_dir",
-                "prd",
-                "actor",
-            ],
+            "task_ids task_id claim reviewer decision rationale no_complete supersede \
+            reopen reject landed commit cwd state_dir prd actor",
+            "",
         ),
     ];
-
-    for (tool_name, required_keys) in expected_params {
-        let schema = schemas_by_name
-            .get(*tool_name)
-            .unwrap_or_else(|| panic!("missing schema for {tool_name}"));
-        let props = schema["properties"]
-            .as_object()
-            .unwrap_or_else(|| panic!("tool {tool_name} schema missing properties object"));
-        let actual_keys: BTreeSet<&str> = props.keys().map(String::as_str).collect();
-        for key in *required_keys {
-            assert!(
-                actual_keys.contains(key),
-                "tool `{tool_name}` missing CLI-parity schema parameter `{key}`; actual={actual_keys:?}"
-            );
-        }
-        assert_eq!(
-            schema["additionalProperties"], false,
-            "tool `{tool_name}` must forbid unknown fields in JSON Schema"
-        );
-    }
-
+    let tools = client.list_tools().await;
+    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), expected.len());
     let before = collect_tree_hashes(tmp.path());
-    for name in schemas_by_name.keys() {
+    for (name, fields, required) in expected {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("missing schema for {name}"));
+        let schema = &tool["inputSchema"];
+        let properties = schema["properties"].as_object().expect("schema properties");
+        let actual_fields: BTreeSet<_> = properties.keys().map(String::as_str).collect();
+        let actual_required: BTreeSet<_> = schema
+            .get("required")
+            .into_iter()
+            .flat_map(|keys| keys.as_array().unwrap())
+            .map(|key| key.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            actual_fields,
+            fields.split_whitespace().collect(),
+            "{name} options"
+        );
+        assert_eq!(
+            actual_required,
+            required.split_whitespace().collect(),
+            "{name} required options"
+        );
+        assert_eq!(schema["additionalProperties"], false, "{name}");
+
         let response = client
             .call_raw(name, json!({"bogus_unknown_flag":true}))
             .await;
+        assert_eq!(response["result"]["isError"], true, "{name}: {response}");
         assert!(
             response.to_string().contains("unknown field"),
             "{name}: {response}"
@@ -748,14 +534,7 @@ async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
 async fn show_prd_withholds_sensitive_or_outdated_context_across_revisions() {
     let (_tmp, home, repo, env) = make_repo_and_home();
     init_fixture(&repo, &home);
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            ..Default::default()
-        },
-        env,
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo, env, None).await;
     let source = repo.join("draft.md");
     let safe = format!("{SAMPLE_PRD_V1}\n## Problem Statement\n\nVisible narrative.\n");
     fs::write(&source, &safe).unwrap();
@@ -873,14 +652,7 @@ async fn shared_lifecycle_matches_cli_refusals_and_records_the_submitted_head() 
     let (_tmp, home, repo, env) = make_repo_and_home();
     let checkout = linked_checkout(&repo);
     let state_dir = init_fixture(&repo, &home);
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(checkout.clone()),
-            ..Default::default()
-        },
-        env,
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&checkout, env, None).await;
     let source = SAMPLE_PRD_SIMPLE.replace("src/other.rs", "src/main.rs");
     fs::write(repo.join("prd.md"), source).unwrap();
     client
@@ -1114,11 +886,7 @@ async fn shared_lifecycle_matches_cli_refusals_and_records_the_submitted_head() 
 async fn gitless_submission_requires_independent_verification_before_approval() {
     let (_tmp, home, repo, mut env) = make_repo_and_home();
     env.insert("ANVIL_ACTOR".to_owned(), "builder-mcp".to_owned());
-    let cfg = McpServerConfig {
-        project_root: Some(repo.clone()),
-        ..McpServerConfig::default()
-    };
-    let mut client = LiveMcpClient::spawn(cfg, env).await;
+    let mut client = LiveMcpClient::in_project(&repo, env, None).await;
 
     let state_dir = init_fixture(&repo, &home);
     // Write PRD into repo root and parse via MCP.
@@ -1325,14 +1093,7 @@ async fn claim_metadata_captures_harness_session_tag_and_worktree_kind_and_surfa
     env_claude.insert("ANVIL_SESSION_TAG".to_owned(), "loop-primary".to_owned());
     env_claude.insert("ANVIL_ACTOR".to_owned(), "agent-claude".to_owned());
 
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(linked_wt.clone()),
-            ..McpServerConfig::default()
-        },
-        env_claude,
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&linked_wt, env_claude, None).await;
 
     let state_dir = init_fixture(&repo, &home);
 
@@ -1552,14 +1313,7 @@ async fn scoped_mcp_work_uses_the_exact_stored_task_before_qualified_aliases() {
     let (_tmp, home, repo, mut env) = make_repo_and_home();
     env.insert("ANVIL_ACTOR".to_owned(), "builder-gate".to_owned());
 
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            ..McpServerConfig::default()
-        },
-        env,
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo, env, None).await;
 
     let state_dir = init_fixture(&repo, &home);
     let store = Store::open(&state_dir).unwrap();
@@ -1590,14 +1344,7 @@ async fn submit_returns_structured_advisory_gate_verdicts_and_enforces_guards() 
     let (_tmp, home, repo, mut env) = make_repo_and_home();
     env.insert("ANVIL_ACTOR".to_owned(), "builder-gate".to_owned());
 
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            ..McpServerConfig::default()
-        },
-        env,
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo, env, None).await;
 
     let state_dir = init_fixture(&repo, &home);
     let prd_file = repo.join("prd.md");
@@ -1859,14 +1606,7 @@ async fn security_fail_closed_invariants_multi_prd_delegation_redaction_and_syml
     let (tmp, home, repo, mut env) = make_repo_and_home();
     env.insert("ANVIL_ACTOR".to_owned(), "builder-sec".to_owned());
 
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            ..McpServerConfig::default()
-        },
-        env,
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo, env, None).await;
 
     let state_dir = init_workspace(
         &repo,
@@ -2562,11 +2302,7 @@ async fn mcp_tdd_parse_prd_auto_enroll_non_temp_preserves_config_and_skips_opt_o
     env_ac1.insert("HOME".to_owned(), home_ac1.display().to_string());
     env_ac1.insert("ANVIL_ACTOR".to_owned(), "mcp-auto-enroll".to_owned());
 
-    let cfg_ac1 = McpServerConfig {
-        project_root: Some(repo_real.clone()),
-        ..McpServerConfig::default()
-    };
-    let mut client = LiveMcpClient::spawn(cfg_ac1, env_ac1).await;
+    let mut client = LiveMcpClient::in_project(&repo_real, env_ac1, None).await;
     let prd_path = init_fixture(&repo_real, &home_ac1).join("prds/PRD-default.md");
     fs::write(&prd_path, SAMPLE_PRD_V1).expect("write SAMPLE_PRD_V1");
 
@@ -2672,11 +2408,7 @@ async fn mcp_tdd_parse_prd_auto_enroll_non_temp_preserves_config_and_skips_opt_o
     env_off.insert(WEB_AUTO_ENROLL_ENV_VAR.to_owned(), "0".to_owned());
     env_off.insert("ANVIL_ACTOR".to_owned(), "mcp-opt-out".to_owned());
 
-    let cfg_off = McpServerConfig {
-        project_root: Some(repo_off.clone()),
-        ..McpServerConfig::default()
-    };
-    let mut client_off = LiveMcpClient::spawn(cfg_off, env_off).await;
+    let mut client_off = LiveMcpClient::in_project(&repo_off, env_off, None).await;
     init_fixture(&repo_off, &home_off);
     fs::write(repo_off.join("prd.md"), SAMPLE_PRD_V1).unwrap();
     let parse_off = client_off.call_ok("parse_prd", json!({})).await;
@@ -2702,11 +2434,7 @@ async fn mcp_tdd_parse_prd_auto_enroll_non_temp_preserves_config_and_skips_opt_o
     env_tmp.insert("HOME".to_owned(), home_tmp.display().to_string());
     env_tmp.insert("ANVIL_ACTOR".to_owned(), "mcp-temp-skip".to_owned());
 
-    let cfg_tmp = McpServerConfig {
-        project_root: Some(repo_tmp.clone()),
-        ..McpServerConfig::default()
-    };
-    let mut client_tmp = LiveMcpClient::spawn(cfg_tmp, env_tmp).await;
+    let mut client_tmp = LiveMcpClient::in_project(&repo_tmp, env_tmp, None).await;
     init_fixture(&repo_tmp, &home_tmp);
     fs::write(repo_tmp.join("prd.md"), SAMPLE_PRD_V1).unwrap();
     let parse_tmp = client_tmp.call_ok("parse_prd", json!({})).await;
@@ -2863,14 +2591,7 @@ async fn rust_namespace_isolation_ignores_legacy_env_and_preserves_legacy_hashes
     );
     env_home.insert("ANVIL_ACTOR".to_owned(), "mcp-t022".to_owned());
 
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            ..McpServerConfig::default()
-        },
-        env_home.clone(),
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo, env_home.clone(), None).await;
 
     let home_state_dir = init_fixture(&repo, &home);
     assert!(
@@ -2907,14 +2628,7 @@ async fn rust_namespace_isolation_ignores_legacy_env_and_preserves_legacy_hashes
         "ANVIL_RS_HOME".to_owned(),
         custom_rs_home.display().to_string(),
     );
-    let mut client_rs = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            ..McpServerConfig::default()
-        },
-        env_rs_home,
-    )
-    .await;
+    let mut client_rs = LiveMcpClient::in_project(&repo, env_rs_home, None).await;
 
     let rs_state_dir = init_workspace(
         &repo,
@@ -2961,14 +2675,7 @@ async fn rust_namespace_isolation_ignores_legacy_env_and_preserves_legacy_hashes
     client_rs.shutdown().await;
 
     // 3. Explicit local layout writes `<repo>/.anvil-rs` while preserving `<repo>/.anvil`.
-    let mut client_local = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            ..McpServerConfig::default()
-        },
-        env_home,
-    )
-    .await;
+    let mut client_local = LiveMcpClient::in_project(&repo, env_home, None).await;
     init_workspace(
         &repo,
         &home,
@@ -3043,14 +2750,7 @@ async fn mcp_legacy_root_rejects_symlink_before_reading_project_config() {
     fs::write(legacy.join("config.yaml"), "state_layout: SymlinkGuard\n").unwrap();
     std::os::unix::fs::symlink(&legacy, repo.join(".anvil-rs")).unwrap();
     let before = collect_tree_hashes(tmp.path());
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo),
-            ..McpServerConfig::default()
-        },
-        env,
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo, env, None).await;
     for (tool, args) in [
         ("parse_prd", json!({})),
         ("status", json!({})),
@@ -3119,14 +2819,7 @@ async fn rust_namespace_overrides_fail_closed_without_mutating_legacy_state_hash
 
     let mut env = BTreeMap::new();
     env.insert("HOME".to_owned(), home.display().to_string());
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            ..McpServerConfig::default()
-        },
-        env.clone(),
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo, env.clone(), None).await;
 
     let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
     #[cfg_attr(not(unix), allow(unused_mut))]
@@ -3179,14 +2872,7 @@ async fn rust_namespace_overrides_fail_closed_without_mutating_legacy_state_hash
         "ANVIL_RS_STATE_DIR".to_owned(),
         legacy_dot_anvil.display().to_string(),
     );
-    let mut client_bad_state = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            ..McpServerConfig::default()
-        },
-        env_bad_state,
-    )
-    .await;
+    let mut client_bad_state = LiveMcpClient::in_project(&repo, env_bad_state, None).await;
     let env_state_err = client_bad_state.call_tool_err("parse_prd", json!({})).await;
     assert_eq!(env_state_err["code"], "invalid_state_root");
     client_bad_state.shutdown().await;
@@ -3200,14 +2886,7 @@ async fn rust_namespace_overrides_fail_closed_without_mutating_legacy_state_hash
         let mut env_bad_home = env.clone();
         env_bad_home.insert("ANVIL_RS_HOME".to_owned(), bad_rs_home.clone());
         env_bad_home.insert("ANVIL_STATE_LAYOUT".into(), "local".into());
-        let mut client_bad_home = LiveMcpClient::spawn(
-            McpServerConfig {
-                project_root: Some(repo.clone()),
-                ..McpServerConfig::default()
-            },
-            env_bad_home,
-        )
-        .await;
+        let mut client_bad_home = LiveMcpClient::in_project(&repo, env_bad_home, None).await;
         let err = client_bad_home.call_tool_err("parse_prd", json!({})).await;
         assert_eq!(
             err["code"], "invalid_state_root",
@@ -3227,14 +2906,7 @@ async fn rust_namespace_overrides_fail_closed_without_mutating_legacy_state_hash
 #[tokio::test]
 async fn mcp_packet_context_is_complete_scoped_and_fails_closed_before_writing() {
     let (_tmp, home, repo, env) = make_repo_and_home();
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            ..McpServerConfig::default()
-        },
-        env,
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo, env, None).await;
     let state_dir = init_fixture(&repo, &home);
     let source = repo.join("source.md");
     let lean = SAMPLE_PRD_SIMPLE
@@ -3445,13 +3117,13 @@ async fn mcp_packet_context_is_complete_scoped_and_fails_closed_before_writing()
         )
         .await;
     approve_latest();
-    client
-        .send_line(&json!({
-            "jsonrpc": "2.0", "id": "a".repeat(640_000), "method": "tools/call",
-            "params": {"name": tool, "arguments": packet_args}
-        }))
+    let oversized = client
+        .request_with_id(
+            json!("a".repeat(640_000)),
+            "tools/call",
+            Some(json!({"name": tool, "arguments": packet_args})),
+        )
         .await;
-    let oversized = client.recv_line().await;
     assert_eq!(
         oversized["result"]["structuredContent"]["error"]["message"],
         anvil_core::PacketError::DeliveryLimit.to_string()
@@ -3467,14 +3139,7 @@ async fn task_and_prd_reads_preserve_historical_v2_schema_and_report_invalid_cla
     env.insert("ANVIL_ACTOR".to_owned(), "builder-mcp".to_owned());
     let source = repo.join("draft.md");
     fs::write(&source, SAMPLE_PRD_V1).unwrap();
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo),
-            ..Default::default()
-        },
-        env,
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo, env, None).await;
     client.call_ok("parse_prd", json!({"file":source})).await;
     prepare_tasks(&state_dir, false);
     let task_args = json!({"task_id":"T001"});
@@ -3654,14 +3319,7 @@ fn replay_of_pre_origin_plans_does_not_drop_missing_artifact_checks() {
 async fn gap_surface_6_add_task_exposes_checked_unplanned_work_in_every_task_view() {
     let (_tmp, home, repo, env) = make_repo_and_home();
     let state = init_fixture(&repo, &home);
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            ..Default::default()
-        },
-        env,
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo, env, None).await;
     let tools = client.list_tools().await;
     assert!(
         tools.iter().any(|tool| tool["name"] == "add_task"),
@@ -3728,14 +3386,7 @@ async fn add_task_does_not_grant_approval_to_a_managed_prd_named_small() {
     let (_tmp, home, repo, env) = make_repo_and_home();
     let state = init_fixture(&repo, &home);
     let source = repo.join("prd.md");
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo),
-            ..Default::default()
-        },
-        env,
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo, env, None).await;
     fs::write(&source, SAMPLE_PRD_SIMPLE).unwrap();
     let parse = json!({"id":"small","file":source});
     let parsed_small = client.call_ok("parse_prd", parse.clone()).await;
@@ -3795,14 +3446,7 @@ async fn t103_mcp_task_writes_preserve_d001_prose_and_reject_secret_literals() {
     env.insert("HOME".to_owned(), home.display().to_string());
     env.insert("ANVIL_ACTOR".to_owned(), "mcp-d001".to_owned());
 
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo),
-            ..Default::default()
-        },
-        env,
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo, env, None).await;
 
     // 1. Allowed D001 prose/flags/URLs persist verbatim and read back unchanged.
     let allowed_title = "Auth policy: enforce --token-env ANTHROPIC_API_KEY (Token limit: 4096; ssh://git@example.test/org/repo.git)";
@@ -4106,12 +3750,7 @@ fn t105_mcp_serve_catalog_shares_core_label_policy_and_rejects_partial_writes() 
 #[tokio::test]
 async fn t103_mcp_notices_enforce_caller_authorization_clear_stale_and_survive_corrupted_store() {
     let (_tmp, home, repo, env) = make_repo_and_home();
-    let state_dir = init_workspace(
-        &repo,
-        &home.join(".anvil-rs"),
-        StateLayout::Home,
-        EvidenceGatePolicy::default(),
-    );
+    let state_dir = init_fixture(&repo, &home);
 
     let now = Timestamp::now();
     anvil_core::record_notice(
@@ -4142,15 +3781,7 @@ async fn t103_mcp_notices_enforce_caller_authorization_clear_stale_and_survive_c
     .unwrap();
 
     // 1. Bob runs first: receives project-wide notice, NEVER alice's targeted notice.
-    let mut bob_client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            actor: Some("bob".to_owned()),
-            ..McpServerConfig::default()
-        },
-        env.clone(),
-    )
-    .await;
+    let mut bob_client = LiveMcpClient::in_project(&repo, env.clone(), Some("bob")).await;
     let bob_list = bob_client.call_ok("list_tasks", json!({})).await;
     let bob_notices = bob_list["notices"].as_array().unwrap();
     assert!(
@@ -4166,15 +3797,7 @@ async fn t103_mcp_notices_enforce_caller_authorization_clear_stale_and_survive_c
     bob_client.shutdown().await;
 
     // 2. Alice runs next: targeted notice is still intact and delivered ONCE to alice.
-    let mut alice_client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            actor: Some("alice".to_owned()),
-            ..McpServerConfig::default()
-        },
-        env.clone(),
-    )
-    .await;
+    let mut alice_client = LiveMcpClient::in_project(&repo, env.clone(), Some("alice")).await;
     let alice_list = alice_client.call_ok("list_tasks", json!({})).await;
     let alice_notices = alice_list["notices"].as_array().unwrap();
     assert!(
@@ -4244,27 +3867,14 @@ async fn t103_mcp_notices_enforce_caller_authorization_clear_stale_and_survive_c
 #[tokio::test]
 async fn t103_f1_f3_multi_prd_unreadable_clearing_and_show_prd_notice_delivery() {
     let (_tmp, home, repo, env) = make_repo_and_home();
-    let state_dir = init_workspace(
-        &repo,
-        &home.join(".anvil-rs"),
-        StateLayout::Home,
-        EvidenceGatePolicy::default(),
-    );
+    let state_dir = init_fixture(&repo, &home);
 
     let prd_a_file = repo.join("prd-a.md");
     let prd_b_file = repo.join("prd-b.md");
     fs::write(&prd_a_file, SAMPLE_PRD_V1).unwrap();
     fs::write(&prd_b_file, SAMPLE_PRD_V1).unwrap();
 
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            actor: Some("alice".to_owned()),
-            ..McpServerConfig::default()
-        },
-        env,
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo, env, Some("alice")).await;
 
     let pa = client
         .call_ok(
@@ -4791,14 +4401,7 @@ async fn gap_trust_4_mcp_release_blocked_apply_reject_reopen_landed_and_refuse_f
         .unwrap();
     drop(store);
 
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            ..McpServerConfig::default()
-        },
-        env,
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo, env, None).await;
 
     // 1. Claim -> release(blocked) -> apply(reopen).
     let claimed = client
@@ -5008,15 +4611,7 @@ async fn gap_trust_4_mcp_release_blocked_apply_reject_reopen_landed_and_refuse_f
 async fn t009_mcp_show_prd_and_parse_prd_carry_base_reject_conflicts_and_enforce_read_only() {
     let (_tmp, home, repo, env) = make_repo_and_home();
     let state_dir = init_fixture(&repo, &home);
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            actor: Some("agent:mcp-author".to_owned()),
-            ..McpServerConfig::default()
-        },
-        env.clone(),
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo, env.clone(), Some("agent:mcp-author")).await;
 
     // 1. First create with expect_absent=true creates rev 1.
     let draft = repo.join("mcp_draft.md");
@@ -5194,15 +4789,7 @@ async fn bpc04_f002_f005_f006_read_only_blocks_all_mutations_and_show_prd_uses_v
     let state_dir = init_fixture(&repo, &home);
 
     // Seed a PRD and ready task with a normal read-write client first.
-    let mut rw = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            actor: Some("agent:rw".to_owned()),
-            ..McpServerConfig::default()
-        },
-        env.clone(),
-    )
-    .await;
+    let mut rw = LiveMcpClient::in_project(&repo, env.clone(), Some("agent:rw")).await;
     let draft = repo.join("ro_prd.md");
     fs::write(&draft, SAMPLE_PRD_V1).unwrap();
     let created = rw
@@ -5235,15 +4822,7 @@ async fn bpc04_f002_f005_f006_read_only_blocks_all_mutations_and_show_prd_uses_v
     // F002: Test `ANVIL_MCP_READ_ONLY=1` env var activates read-only mode and blocks ALL mutating tools.
     let mut ro_env = env;
     ro_env.insert("ANVIL_MCP_READ_ONLY".to_owned(), "1".to_owned());
-    let mut ro = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo.clone()),
-            actor: Some("agent:ro-env".to_owned()),
-            ..McpServerConfig::default()
-        },
-        ro_env,
-    )
-    .await;
+    let mut ro = LiveMcpClient::in_project(&repo, ro_env, Some("agent:ro-env")).await;
 
     // Read-only tools succeed, and `show_prd` serves full verified context despite deleted managed file.
     let _ = ro.call_ok("status", json!({})).await;
@@ -5262,40 +4841,7 @@ async fn bpc04_f002_f005_f006_read_only_blocks_all_mutations_and_show_prd_uses_v
 
     // Every mutating tool and mutating `get_packet` option fails with `read_only_client`.
     let events_before = fs::read(state_dir.join("events.jsonl")).unwrap();
-    for (tool, args) in [
-        (
-            "add_task",
-            json!({ "title": "Blocked", "check": "cargo test", "files": ["src/no.rs"] }),
-        ),
-        ("claim", json!({ "task_id": task_id })),
-        ("release", json!({ "claim_id": "CLM-test" })),
-        (
-            "submit",
-            json!({ "task_id": task_id, "commands": ["echo ok"] }),
-        ),
-        (
-            "apply",
-            json!({ "task_id": task_id, "decision": "approved", "rationale": "nope" }),
-        ),
-        (
-            "parse_prd",
-            json!({ "id": "rotest", "file": draft, "expect_absent": true }),
-        ),
-        (
-            "get_packet",
-            json!({ "task_id": task_id, "renew": { "claim_id": "CLM-test" } }),
-        ),
-        (
-            "get_packet",
-            json!({ "task_id": task_id, "write_to_packets_dir": true }),
-        ),
-    ] {
-        let err = ro.call_tool_err(tool, args).await;
-        assert_eq!(
-            err["code"], "read_only_client",
-            "expected read_only_client for {tool}, got: {err}"
-        );
-    }
+    ro.assert_mutations_refused(&task_id, &draft).await;
     assert_eq!(
         fs::read(state_dir.join("events.jsonl")).unwrap(),
         events_before,
@@ -5307,17 +4853,8 @@ async fn bpc04_f002_f005_f006_read_only_blocks_all_mutations_and_show_prd_uses_v
 #[tokio::test]
 async fn r1_f07_mcp_parse_prd_and_show_prd_surface_parse_notices() {
     let (_tmp, home, repo_dir, env) = make_repo_and_home();
-    let _state_dir = init_workspace(
-        &repo_dir,
-        &home.join(".anvil-rs"),
-        StateLayout::Home,
-        EvidenceGatePolicy::default(),
-    );
-    let cfg = McpServerConfig {
-        project_root: Some(repo_dir.clone()),
-        ..McpServerConfig::default()
-    };
-    let mut client = LiveMcpClient::spawn(cfg, env).await;
+    let _state_dir = init_fixture(&repo_dir, &home);
+    let mut client = LiveMcpClient::in_project(&repo_dir, env, None).await;
 
     let prd_md = "\
 # Project: MCP Parse Notices
@@ -5385,21 +4922,8 @@ Introductory note before tasks in MCP test.
 #[tokio::test]
 async fn gap_new_18_t111_mcp_status_and_show_prd_match_topological_order_and_unmet_prerequisites() {
     let (_tmp, home, repo_dir, env) = make_repo_and_home();
-    let _state_dir = init_workspace(
-        &repo_dir,
-        &home.join(".anvil-rs"),
-        StateLayout::Home,
-        EvidenceGatePolicy::default(),
-    );
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo_dir.clone()),
-            actor: Some("agent".to_owned()),
-            ..McpServerConfig::default()
-        },
-        env,
-    )
-    .await;
+    let _state_dir = init_fixture(&repo_dir, &home);
+    let mut client = LiveMcpClient::in_project(&repo_dir, env, Some("agent")).await;
 
     let prd_doc = |title: &str, dep_line: &str| {
         format!(
@@ -5470,6 +4994,23 @@ async fn gap_new_18_t111_mcp_status_and_show_prd_match_topological_order_and_unm
     client.shutdown().await;
 }
 
+async fn delivery_views(client: &mut LiveMcpClient, expected_state: &str) -> (Value, Value) {
+    let mut status = client.call_ok("status", json!({})).await;
+    let compact = status["prds"][0]["delivery"].take();
+    let mut shown = client
+        .call_ok("show_prd", json!({"prd": "PRD-default"}))
+        .await;
+    let detailed = shown["delivery"].take();
+    assert_eq!(compact["state"], expected_state);
+    assert_eq!(detailed["state"], expected_state);
+    assert_eq!(compact["counts"], detailed["counts"]);
+    for field in ["findings", "requirements"] {
+        assert!(compact.get(field).is_none(), "unexpected {field} in status");
+        assert!(detailed[field].is_array(), "missing {field} in show_prd");
+    }
+    (compact, detailed)
+}
+
 #[tokio::test]
 async fn t005_mcp_status_and_show_prd_expose_all_delivery_states_and_zero_new_tools() {
     use std::collections::BTreeMap;
@@ -5502,14 +5043,7 @@ async fn t005_mcp_status_and_show_prd_expose_all_delivery_states_and_zero_new_to
         "ANVIL_RS_STATE_DIR".to_owned(),
         state_dir.to_string_lossy().into_owned(),
     );
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo_dir.clone()),
-            ..Default::default()
-        },
-        env_map.clone(),
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo_dir, env_map.clone(), None).await;
 
     // AC2: MCP tool inventory reports zero new closing tools, and `submit` schema has no closing/known-problem fields.
     let tools = client.list_tools().await;
@@ -5602,13 +5136,7 @@ Core feature.\n\n\
     .unwrap();
 
     // 1) BUILDING
-    let st = client.call_ok("status", json!({})).await;
-    let shown = client
-        .call_ok("show_prd", json!({"prd": "PRD-default"}))
-        .await;
-    assert_eq!(st["prds"][0]["delivery"]["state"], "building");
-    assert_eq!(shown["delivery"]["state"], "building");
-    assert!(st["prds"][0]["delivery"].get("findings").is_none());
+    delivery_views(&mut client, "building").await;
 
     // 2) WAITING_TO_LAND with waiter progress telemetry
     git(&repo_dir, &["checkout", "-q", "-b", "feat/t001"]);
@@ -5683,35 +5211,16 @@ Core feature.\n\n\
     )
     .unwrap();
 
-    let st = client.call_ok("status", json!({})).await;
-    let shown = client
-        .call_ok("show_prd", json!({"prd": "PRD-default"}))
-        .await;
-    assert_eq!(st["prds"][0]["delivery"]["state"], "waiting_to_land");
-    assert_eq!(shown["delivery"]["state"], "waiting_to_land");
-    assert_eq!(
-        st["prds"][0]["delivery"]["progress"]["last_fetch_error"],
-        "fetch timed out"
-    );
-    assert_eq!(
-        shown["delivery"]["progress"]["last_fetch_error"],
-        "fetch timed out"
-    );
-    assert_eq!(
-        st["prds"][0]["delivery"]["progress"]["runner_running"],
-        false
-    );
-    assert!(st["prds"][0]["delivery"]["progress"]["pending_age_secs"].is_u64());
+    let (compact, detailed) = delivery_views(&mut client, "waiting_to_land").await;
+    assert_eq!(compact["progress"]["last_fetch_error"], "fetch timed out");
+    assert_eq!(detailed["progress"]["last_fetch_error"], "fetch timed out");
+    assert_eq!(compact["progress"]["runner_running"], false);
+    assert!(compact["progress"]["pending_age_secs"].is_u64());
 
     // 3a) NOT_REVIEWED: merge feat/t001 onto main before any closing review is recorded.
     git(&repo_dir, &["merge", "-q", "--ff-only", "feat/t001"]);
     let landed_sha = git(&repo_dir, &["rev-parse", "HEAD"]);
-    let st_norev = client.call_ok("status", json!({})).await;
-    let shown_norev = client
-        .call_ok("show_prd", json!({"prd": "PRD-default"}))
-        .await;
-    assert_eq!(st_norev["prds"][0]["delivery"]["state"], "not_reviewed");
-    assert_eq!(shown_norev["delivery"]["state"], "not_reviewed");
+    delivery_views(&mut client, "not_reviewed").await;
 
     // 3b) IN_REVIEW: record Due closing review.
     let mut task_commits = BTreeMap::new();
@@ -5742,13 +5251,8 @@ Core feature.\n\n\
         )
         .unwrap();
 
-    let st = client.call_ok("status", json!({})).await;
-    let shown = client
-        .call_ok("show_prd", json!({"prd": "PRD-default"}))
-        .await;
-    assert_eq!(st["prds"][0]["delivery"]["state"], "in_review");
-    assert_eq!(shown["delivery"]["state"], "in_review");
-    assert_eq!(shown["delivery"]["review_id"], review_id);
+    let (_, detailed) = delivery_views(&mut client, "in_review").await;
+    assert_eq!(detailed["review_id"], review_id);
 
     // 4) OPEN_FINDINGS with test command, test run, linked task, and counts
     let _ = store
@@ -5859,31 +5363,20 @@ Core feature.\n\n\
         )
         .unwrap();
 
-    let st = client.call_ok("status", json!({})).await;
-    let shown = client
-        .call_ok("show_prd", json!({"prd": "PRD-default"}))
-        .await;
-    assert_eq!(st["prds"][0]["delivery"]["state"], "open_findings");
-    assert_eq!(shown["delivery"]["state"], "open_findings");
-    assert_eq!(
-        st["prds"][0]["delivery"]["counts"],
-        shown["delivery"]["counts"]
-    );
-    assert_eq!(shown["delivery"]["counts"]["confirmed_open_findings"], 2);
-    assert_eq!(shown["delivery"]["counts"]["requirements_shown"], 1);
-    assert_eq!(shown["delivery"]["counts"]["requirements_not_shown"], 1);
-    assert_eq!(
-        shown["delivery"]["counts"]["requirements_reported_not_met"],
-        1
-    );
-    assert_eq!(shown["delivery"]["counts"]["requirements_broken"], 1);
-    assert!(st["prds"][0]["delivery"].get("findings").is_none());
-    let f001 = shown["delivery"]["findings"]
+    let (_, detailed) = delivery_views(&mut client, "open_findings").await;
+    assert_eq!(detailed["counts"]["confirmed_open_findings"], 2);
+    assert_eq!(detailed["counts"]["requirements_shown"], 1);
+    assert_eq!(detailed["counts"]["requirements_not_shown"], 1);
+    assert_eq!(detailed["counts"]["requirements_reported_not_met"], 1);
+    assert_eq!(detailed["counts"]["requirements_broken"], 1);
+    let f001 = detailed["findings"]
         .as_array()
         .unwrap()
         .iter()
         .find(|f| f["finding_id"] == "F001")
         .unwrap();
+    assert!(f001.get("owner_decision").is_none());
+    assert!(f001.get("disputed_reason").is_none());
     assert_eq!(f001["test_command"], "cargo test --locked r004_fail");
     assert_eq!(f001["linked_task_id"], "T002");
     assert_eq!(f001["test_runs"][0]["outcome"], "check_failed");
@@ -5967,38 +5460,22 @@ Core feature.\n\n\
         )
         .unwrap();
 
-    let st = client.call_ok("status", json!({})).await;
-    let shown = client
-        .call_ok("show_prd", json!({"prd": "PRD-default"}))
-        .await;
-    assert_eq!(st["prds"][0]["delivery"]["state"], "delivered");
-    assert_eq!(shown["delivery"]["state"], "delivered");
-    let f002 = shown["delivery"]["findings"]
+    let (_, detailed) = delivery_views(&mut client, "delivered").await;
+    let f002 = detailed["findings"]
         .as_array()
         .unwrap()
         .iter()
         .find(|f| f["finding_id"] == "F002")
         .unwrap();
+    assert!(f002["owner_decision"].get("created_task_id").is_none());
     assert_eq!(f002["owner_decision"]["decision"], "leave_it");
     assert_eq!(f002["owner_decision"]["reason"], "Accepted legacy behavior");
 
     // 6) ANVIL_RS_CLOSING=1 read-only inspection still returns identical delivery state.
     let mut closing_env = env_map;
     closing_env.insert("ANVIL_RS_CLOSING".to_owned(), "1".to_owned());
-    let mut closing_client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo_dir.clone()),
-            ..Default::default()
-        },
-        closing_env,
-    )
-    .await;
-    let ro_status = closing_client.call_ok("status", json!({})).await;
-    let ro_show = closing_client
-        .call_ok("show_prd", json!({"prd": "PRD-default"}))
-        .await;
-    assert_eq!(ro_status["prds"][0]["delivery"]["state"], "delivered");
-    assert_eq!(ro_show["delivery"]["state"], "delivered");
+    let mut closing_client = LiveMcpClient::in_project(&repo_dir, closing_env, None).await;
+    delivery_views(&mut closing_client, "delivered").await;
 
     closing_client.shutdown().await;
     client.shutdown().await;
@@ -6031,14 +5508,7 @@ async fn t003_mcp_ask_matches_cli_error_blocking_and_owner_followup_rules() {
         .unwrap();
 
     env_map.insert("ANVIL_ACTOR".to_owned(), "agent:alice".to_owned());
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            project_root: Some(repo_dir.clone()),
-            ..Default::default()
-        },
-        env_map,
-    )
-    .await;
+    let mut client = LiveMcpClient::in_project(&repo_dir, env_map, None).await;
 
     // Claim t1 as agent:alice via MCP.
     let _ = client
