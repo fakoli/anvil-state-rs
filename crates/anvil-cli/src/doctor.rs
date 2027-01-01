@@ -66,6 +66,14 @@ impl WalMountSafety {
             Self::Unknown => "unknown",
         }
     }
+
+    const fn remediation(self) -> Option<&'static str> {
+        match self {
+            Self::Local => None,
+            Self::Unsafe => Some(UNSAFE_WAL_MOUNT_REMEDIATION),
+            Self::Unknown => Some(UNKNOWN_WAL_MOUNT_REMEDIATION),
+        }
+    }
 }
 
 /// Structured result of inspecting the actual filesystem mount hosting a state directory.
@@ -77,40 +85,45 @@ pub(crate) struct WalMountReport {
     pub(crate) fs_type: Option<String>,
     pub(crate) status: WalMountSafety,
     pub(crate) reason: String,
-    pub(crate) remediation: Option<String>,
 }
 
 impl WalMountReport {
+    fn unknown(
+        state_dir: &Path,
+        canonical_target: Option<PathBuf>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            state_dir: state_dir.to_path_buf(),
+            canonical_target,
+            mount_point: None,
+            fs_type: None,
+            status: WalMountSafety::Unknown,
+            reason: reason.into(),
+        }
+    }
+
     pub(crate) fn to_diagnostic_json(
         &self,
         scope: Option<&str>,
         repository_id: Option<&str>,
     ) -> Value {
-        let mut map = serde_json::Map::new();
-        if let Some(s) = scope {
-            map.insert("scope".to_owned(), json!(s));
+        let mut report = json!({
+            "status": self.status.as_str(),
+            "state_dir": self.state_dir.display().to_string(),
+            "canonical_target": self.canonical_target.as_ref().map(|path| path.display().to_string()),
+            "mount_point": self.mount_point,
+            "fs_type": self.fs_type,
+            "reason": self.reason,
+            "remediation": self.status.remediation(),
+        });
+        if let Some(scope) = scope {
+            report["scope"] = json!(scope);
         }
-        if let Some(repo_id) = repository_id {
-            map.insert("repository_id".to_owned(), json!(repo_id));
+        if let Some(repository_id) = repository_id {
+            report["repository_id"] = json!(repository_id);
         }
-        map.insert("status".to_owned(), json!(self.status.as_str()));
-        map.insert(
-            "state_dir".to_owned(),
-            json!(self.state_dir.display().to_string()),
-        );
-        map.insert(
-            "canonical_target".to_owned(),
-            json!(
-                self.canonical_target
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-            ),
-        );
-        map.insert("mount_point".to_owned(), json!(self.mount_point));
-        map.insert("fs_type".to_owned(), json!(self.fs_type));
-        map.insert("reason".to_owned(), json!(self.reason));
-        map.insert("remediation".to_owned(), json!(self.remediation));
-        redact_json_value(&Value::Object(map))
+        redact_json_value(&report)
     }
 }
 
@@ -137,17 +150,7 @@ pub(crate) fn inspect_state_wal_mount(state_dir: &Path) -> WalMountReport {
 
     let canonical_target = match resolve_canonical_mount_target(state_dir) {
         Ok(path) => path,
-        Err(reason) => {
-            return WalMountReport {
-                state_dir: state_dir.to_path_buf(),
-                canonical_target: None,
-                mount_point: None,
-                fs_type: None,
-                status: WalMountSafety::Unknown,
-                reason,
-                remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
-            };
-        }
+        Err(reason) => return WalMountReport::unknown(state_dir, None, reason),
     };
 
     #[cfg(windows)]
@@ -160,53 +163,30 @@ pub(crate) fn inspect_state_wal_mount(state_dir: &Path) -> WalMountReport {
 
     let entries = match entries_result {
         Ok(entries) => entries,
-        Err(reason) => {
-            return WalMountReport {
-                state_dir: state_dir.to_path_buf(),
-                canonical_target: Some(canonical_target),
-                mount_point: None,
-                fs_type: None,
-                status: WalMountSafety::Unknown,
-                reason,
-                remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
-            };
-        }
+        Err(reason) => return WalMountReport::unknown(state_dir, Some(canonical_target), reason),
     };
     let Some(matched) = find_longest_mount_match(&canonical_target, &entries) else {
-        return WalMountReport {
-            state_dir: state_dir.to_path_buf(),
-            canonical_target: Some(canonical_target),
-            mount_point: None,
-            fs_type: None,
-            status: WalMountSafety::Unknown,
-            reason: "no matching mount entry found in mount table".to_owned(),
-            remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
-        };
+        return WalMountReport::unknown(
+            state_dir,
+            Some(canonical_target),
+            "no matching mount entry found in mount table",
+        );
     };
 
     let mount_point_str = matched.mount_point.display().to_string();
     let status = classify_wal_fs_type(&matched.fs_type);
-    let (reason, remediation) = match status {
-        WalMountSafety::Local => (
-            format!(
-                "local POSIX filesystem '{}' at '{}'",
-                matched.fs_type, mount_point_str
-            ),
-            None,
+    let reason = match status {
+        WalMountSafety::Local => format!(
+            "local POSIX filesystem '{}' at '{}'",
+            matched.fs_type, mount_point_str
         ),
-        WalMountSafety::Unsafe => (
-            format!(
-                "unsafe network/VM/FUSE filesystem '{}' at '{}' does not guarantee single-kernel SQLite WAL -shm/flock coherence",
-                matched.fs_type, mount_point_str
-            ),
-            Some(UNSAFE_WAL_MOUNT_REMEDIATION.to_owned()),
+        WalMountSafety::Unsafe => format!(
+            "unsafe network/VM/FUSE filesystem '{}' at '{}' does not guarantee single-kernel SQLite WAL -shm/flock coherence",
+            matched.fs_type, mount_point_str
         ),
-        WalMountSafety::Unknown => (
-            format!(
-                "unrecognized filesystem '{}' at '{}' cannot be verified as a local single-kernel WAL mount",
-                matched.fs_type, mount_point_str
-            ),
-            Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
+        WalMountSafety::Unknown => format!(
+            "unrecognized filesystem '{}' at '{}' cannot be verified as a local single-kernel WAL mount",
+            matched.fs_type, mount_point_str
         ),
     };
 
@@ -217,7 +197,6 @@ pub(crate) fn inspect_state_wal_mount(state_dir: &Path) -> WalMountReport {
         fs_type: Some(matched.fs_type.clone()),
         status,
         reason,
-        remediation,
     }
 }
 
@@ -425,23 +404,12 @@ fn inspect_windows_state_wal_mount(state_dir: &Path) -> WalMountReport {
             fs_type: Some("windows-unc".to_owned()),
             status: WalMountSafety::Unsafe,
             reason: "unsafe Windows UNC network share does not guarantee single-kernel SQLite WAL -shm/lock coherence".to_owned(),
-            remediation: Some(UNSAFE_WAL_MOUNT_REMEDIATION.to_owned()),
         };
     }
 
     let canonical_target = match resolve_canonical_mount_target(state_dir) {
         Ok(path) => path,
-        Err(reason) => {
-            return WalMountReport {
-                state_dir: state_dir.to_path_buf(),
-                canonical_target: None,
-                mount_point: None,
-                fs_type: None,
-                status: WalMountSafety::Unknown,
-                reason,
-                remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
-            };
-        }
+        Err(reason) => return WalMountReport::unknown(state_dir, None, reason),
     };
 
     if anvil_core::is_windows_unc_path(&canonical_target) {
@@ -452,20 +420,15 @@ fn inspect_windows_state_wal_mount(state_dir: &Path) -> WalMountReport {
             fs_type: Some("windows-unc".to_owned()),
             status: WalMountSafety::Unsafe,
             reason: "resolved state path targets an unsafe Windows UNC network share".to_owned(),
-            remediation: Some(UNSAFE_WAL_MOUNT_REMEDIATION.to_owned()),
         };
     }
 
     let Some(drive_root) = extract_windows_drive_root(&canonical_target) else {
-        return WalMountReport {
-            state_dir: state_dir.to_path_buf(),
-            canonical_target: Some(canonical_target),
-            mount_point: None,
-            fs_type: None,
-            status: WalMountSafety::Unknown,
-            reason: "state path does not resolve to a local Windows drive letter".to_owned(),
-            remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
-        };
+        return WalMountReport::unknown(
+            state_dir,
+            Some(canonical_target),
+            "state path does not resolve to a local Windows drive letter",
+        );
     };
 
     let mount_point = format!("{drive_root}\\");
@@ -513,34 +476,20 @@ fn inspect_windows_state_wal_mount(state_dir: &Path) -> WalMountReport {
             Ok(parsed) => parsed,
             Err(_) => {
                 return WalMountReport {
-                    state_dir: state_dir.to_path_buf(),
-                    canonical_target: Some(canonical_target),
                     mount_point: Some(mount_point),
-                    fs_type: None,
-                    status: WalMountSafety::Unknown,
-                    reason: fsutil_err,
-                    remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
+                    ..WalMountReport::unknown(state_dir, Some(canonical_target), fsutil_err)
                 };
             }
         },
     };
 
-    let (reason, remediation) = match status {
-        WalMountSafety::Local => (
-            format!("local Windows fixed drive '{mount_point}' ({fs_type})"),
-            None,
+    let reason = match status {
+        WalMountSafety::Local => format!("local Windows fixed drive '{mount_point}' ({fs_type})"),
+        WalMountSafety::Unsafe => format!(
+            "unsafe Windows network drive '{mount_point}' ({fs_type}) does not guarantee single-kernel SQLite WAL -shm/lock coherence"
         ),
-        WalMountSafety::Unsafe => (
-            format!(
-                "unsafe Windows network drive '{mount_point}' ({fs_type}) does not guarantee single-kernel SQLite WAL -shm/lock coherence"
-            ),
-            Some(UNSAFE_WAL_MOUNT_REMEDIATION.to_owned()),
-        ),
-        WalMountSafety::Unknown => (
-            format!(
-                "unverified Windows drive '{mount_point}' ({fs_type}) cannot be confirmed as a local fixed WAL mount"
-            ),
-            Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
+        WalMountSafety::Unknown => format!(
+            "unverified Windows drive '{mount_point}' ({fs_type}) cannot be confirmed as a local fixed WAL mount"
         ),
     };
 
@@ -551,7 +500,6 @@ fn inspect_windows_state_wal_mount(state_dir: &Path) -> WalMountReport {
         fs_type: Some(fs_type),
         status,
         reason,
-        remediation,
     }
 }
 
@@ -851,45 +799,37 @@ pub(crate) fn classify_wal_fs_type(fs_type: &str) -> WalMountSafety {
 }
 
 fn wal_mount_doctor_finding(report: &WalMountReport) -> DoctorFinding {
-    match report.status {
-        WalMountSafety::Local => DoctorFinding::new(
-            "wal_mount",
+    let (severity, message) = match report.status {
+        WalMountSafety::Local => (
             Severity::Ok,
             format!(
                 "SQLite WAL state mount is local ({} at {})",
                 report.fs_type.as_deref().unwrap_or("local"),
                 report.mount_point.as_deref().unwrap_or("/")
             ),
-            report.to_diagnostic_json(None, None),
         ),
-        WalMountSafety::Unsafe => DoctorFinding::new(
-            "wal_mount",
+        WalMountSafety::Unsafe => (
             Severity::Warning,
             format!(
-                "SQLite WAL state directory sits on unsafe network/VM mount '{}' at '{}': {}",
+                "SQLite WAL state directory sits on unsafe network/VM mount '{}' at '{}': {UNSAFE_WAL_MOUNT_REMEDIATION}",
                 report.fs_type.as_deref().unwrap_or("unknown"),
                 report.mount_point.as_deref().unwrap_or("unknown"),
-                report
-                    .remediation
-                    .as_deref()
-                    .unwrap_or(UNSAFE_WAL_MOUNT_REMEDIATION)
             ),
-            report.to_diagnostic_json(None, None),
         ),
-        WalMountSafety::Unknown => DoctorFinding::new(
-            "wal_mount",
+        WalMountSafety::Unknown => (
             Severity::Warning,
             format!(
-                "SQLite WAL state mount status is unknown ({}): {}",
+                "SQLite WAL state mount status is unknown ({}): {UNKNOWN_WAL_MOUNT_REMEDIATION}",
                 report.reason,
-                report
-                    .remediation
-                    .as_deref()
-                    .unwrap_or(UNKNOWN_WAL_MOUNT_REMEDIATION)
             ),
-            report.to_diagnostic_json(None, None),
         ),
-    }
+    };
+    DoctorFinding::new(
+        "wal_mount",
+        severity,
+        message,
+        report.to_diagnostic_json(None, None),
+    )
 }
 
 #[derive(Debug, Args)]

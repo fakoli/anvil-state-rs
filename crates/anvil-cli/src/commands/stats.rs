@@ -1,7 +1,6 @@
 //! CLI handler for `stats` (`v0.6-daily-use:T002`, `R003`) and opt-in delivery timeline
 //! metrics (`v0.6-delivery-timeline:T009`, `R008`, `R009`, `R010`).
 
-use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use anvil_actions::delivery_metrics::{
@@ -131,14 +130,6 @@ fn handle_stats_timeline(
     Ok((text, data))
 }
 
-fn push_fmt(buf: &mut String, args: std::fmt::Arguments<'_>) {
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "fmt::Write for String is infallible"
-    )]
-    let _ = buf.write_fmt(args);
-}
-
 fn format_ms_opt(ms: Option<u64>) -> String {
     match ms {
         None => "unknown".to_owned(),
@@ -176,26 +167,22 @@ fn format_wait_line(label: &str, wait: &WaitCategoryMetrics) -> String {
 
 fn format_delivery_metrics_text(report: &DeliveryMetricsReport) -> String {
     let mut out = String::new();
-    push_fmt(
-        &mut out,
-        format_args!(
-            "Delivery timeline report ({} tasks, snapshot_seq={})\n",
-            report.tasks.len(),
-            report.high_water_seq,
-        ),
+    append_fmt!(
+        out,
+        "Delivery timeline report ({} tasks, snapshot_seq={})\n",
+        report.tasks.len(),
+        report.high_water_seq,
     );
-    push_fmt(
-        &mut out,
-        format_args!(
-            "Evidence sources: native={:?} ({} items scanned), observations={:?} ({} matched, {} duplicates collapsed), task_obs_coverage={}/{}\n",
-            report.source_coverage.native_provenance,
-            report.source_coverage.native_timeline_items_scanned,
-            report.source_coverage.observation_source_status,
-            report.source_coverage.matched_observations,
-            report.source_coverage.duplicate_observations_collapsed,
-            report.source_coverage.tasks_with_observations.covered,
-            report.source_coverage.tasks_with_observations.total,
-        ),
+    append_fmt!(
+        out,
+        "Evidence sources: native={:?} ({} items scanned), observations={:?} ({} matched, {} duplicates collapsed), task_obs_coverage={}/{}\n",
+        report.source_coverage.native_provenance,
+        report.source_coverage.native_timeline_items_scanned,
+        report.source_coverage.observation_source_status,
+        report.source_coverage.matched_observations,
+        report.source_coverage.duplicate_observations_collapsed,
+        report.source_coverage.tasks_with_observations.covered,
+        report.source_coverage.tasks_with_observations.total,
     );
 
     let window = &report.elapsed_window;
@@ -203,154 +190,132 @@ fn format_delivery_metrics_text(report: &DeliveryMetricsReport) -> String {
         Some(rate) => format!("{rate:.2} accepted tasks/hr"),
         None => "omitted (incomplete window)".to_owned(),
     };
-    push_fmt(
-        &mut out,
-        format_args!(
-            "Elapsed window ({:?}): total={} distinct_accepted={} throughput={} unreconciled={}\n",
-            window.status,
-            format_ms_opt(window.total_elapsed_ms),
-            window.distinct_accepted_tasks,
-            throughput_str,
-            window.unreconciled_task_count,
-        ),
+    append_fmt!(
+        out,
+        "Elapsed window ({:?}): total={} distinct_accepted={} throughput={} unreconciled={}\n",
+        window.status,
+        format_ms_opt(window.total_elapsed_ms),
+        window.distinct_accepted_tasks,
+        throughput_str,
+        window.unreconciled_task_count,
     );
     if window.status != ElapsedWindowStatus::Complete && !window.missing_endpoints.is_empty() {
-        push_fmt(
-            &mut out,
-            format_args!(
-                "  missing_endpoints: {}\n",
-                window.missing_endpoints.join(", ")
-            ),
+        append_fmt!(
+            out,
+            "  missing_endpoints: {}\n",
+            window.missing_endpoints.join(", ")
         );
     }
 
-    push_fmt(
-        &mut out,
-        format_args!(
-            "Occupancy: peak_workers={} busy_wall={} worker_seconds={:.1}s valid_intervals={} overlapping={} incomplete={} clock_reversals={}\n",
-            report.occupancy.peak_concurrent_workers,
-            format_ms_opt(Some(report.occupancy.busy_wall_time_ms)),
-            report.occupancy.worker_seconds(),
-            report.occupancy.valid_interval_count,
-            report.occupancy.overlapping_interval_count,
-            report.occupancy.incomplete_interval_count,
-            report.occupancy.clock_reversal_count,
-        ),
+    append_fmt!(
+        out,
+        "Occupancy: peak_workers={} busy_wall={} worker_seconds={:.1}s valid_intervals={} overlapping={} incomplete={} clock_reversals={}\n",
+        report.occupancy.peak_concurrent_workers,
+        format_ms_opt(Some(report.occupancy.busy_wall_time_ms)),
+        report.occupancy.worker_seconds(),
+        report.occupancy.valid_interval_count,
+        report.occupancy.overlapping_interval_count,
+        report.occupancy.incomplete_interval_count,
+        report.occupancy.clock_reversal_count,
     );
 
-    push_fmt(
-        &mut out,
-        format_args!(
-            "{}\n",
-            format_duration_summary_line("Eligible -> claim", &report.eligible_to_claim)
-        ),
+    append_fmt!(
+        out,
+        "{}\n",
+        format_duration_summary_line("Eligible -> claim", &report.eligible_to_claim)
     );
-    push_fmt(
-        &mut out,
-        format_args!(
-            "Opening -> last candidate: {}\n",
-            format_ms_opt(report.opening_to_last_candidate_ms),
-        ),
+    append_fmt!(
+        out,
+        "Opening -> last candidate: {}\n",
+        format_ms_opt(report.opening_to_last_candidate_ms),
     );
-    push_fmt(
-        &mut out,
-        format_args!(
-            "{}\n",
-            format_duration_summary_line(
-                "Landing -> reconciliation",
-                &report.landing_to_reconciliation
-            )
-        ),
+    append_fmt!(
+        out,
+        "{}\n",
+        format_duration_summary_line(
+            "Landing -> reconciliation",
+            &report.landing_to_reconciliation
+        )
     );
 
     if !report.stage_timings.is_empty() {
         out.push_str("Stage timings:\n");
         for st in &report.stage_timings {
-            push_fmt(
-                &mut out,
-                format_args!(
-                    "  {}: queue_median={} (n={}) exec_median={} (n={})\n",
-                    st.stage,
-                    format_ms_opt(st.queue_wait.median_ms),
-                    st.queue_wait.sample_count,
-                    format_ms_opt(st.execution.median_ms),
-                    st.execution.sample_count,
-                ),
+            append_fmt!(
+                out,
+                "  {}: queue_median={} (n={}) exec_median={} (n={})\n",
+                st.stage,
+                format_ms_opt(st.queue_wait.median_ms),
+                st.queue_wait.sample_count,
+                format_ms_opt(st.execution.median_ms),
+                st.execution.sample_count,
             );
         }
     }
 
-    push_fmt(
-        &mut out,
-        format_args!(
-            "Waits (cross-category overlapping={}):\n{}\n{}\n{}\n{}\n{}\n",
-            report.waits.cross_category_overlapping_intervals,
-            format_wait_line("owner", &report.waits.owner),
-            format_wait_line("dependency", &report.waits.dependency),
-            format_wait_line("conflict", &report.waits.conflict),
-            format_wait_line("slot", &report.waits.slot),
-            format_wait_line("runner", &report.waits.runner),
-        ),
+    append_fmt!(
+        out,
+        "Waits (cross-category overlapping={}):\n{}\n{}\n{}\n{}\n{}\n",
+        report.waits.cross_category_overlapping_intervals,
+        format_wait_line("owner", &report.waits.owner),
+        format_wait_line("dependency", &report.waits.dependency),
+        format_wait_line("conflict", &report.waits.conflict),
+        format_wait_line("slot", &report.waits.slot),
+        format_wait_line("runner", &report.waits.runner),
     );
 
-    push_fmt(
-        &mut out,
-        format_args!(
-            "Activity: pr_openings={} candidates={} review_rounds={} review_attempts={} ci_attempts={} native_proof_runs={} verified_reuses={} failed_proof_runs={}\n",
-            report.pr_openings_count,
-            report.candidate_publications_count,
-            report.review_rounds_count,
-            report.review_attempts_count,
-            report.ci_attempts_count,
-            report.distinct_native_proof_executions,
-            report.verified_native_proof_reuses,
-            report.failed_native_proof_executions,
-        ),
+    append_fmt!(
+        out,
+        "Activity: pr_openings={} candidates={} review_rounds={} review_attempts={} ci_attempts={} native_proof_runs={} verified_reuses={} failed_proof_runs={}\n",
+        report.pr_openings_count,
+        report.candidate_publications_count,
+        report.review_rounds_count,
+        report.review_attempts_count,
+        report.ci_attempts_count,
+        report.distinct_native_proof_executions,
+        report.verified_native_proof_reuses,
+        report.failed_native_proof_executions,
     );
 
     if !report.first_reported_finding_stages.is_empty() {
         out.push_str("First reported finding stages:\n");
         for f in &report.first_reported_finding_stages {
-            push_fmt(
-                &mut out,
-                format_args!(
-                    "  {} -> stage={} round={:?} source={} run={}\n",
-                    f.finding_id, f.first_stage, f.first_round, f.source, f.run_id,
-                ),
+            append_fmt!(
+                out,
+                "  {} -> stage={} round={:?} source={} run={}\n",
+                f.finding_id,
+                f.first_stage,
+                f.first_round,
+                f.source,
+                f.run_id,
             );
         }
     }
 
     let tok = &report.tokens;
     if tok.coverage.covered > 0 {
-        push_fmt(
-            &mut out,
-            format_args!(
-                "Tokens (coverage {}/{} workers, {} deduplicated): input={} cached={} uncached={} output={}",
-                tok.coverage.covered,
-                tok.coverage.total,
-                tok.deduplicated_entries,
-                tok.input_tokens.unwrap_or(0),
-                tok.cached_input_tokens.unwrap_or(0),
-                tok.uncached_input_tokens.unwrap_or(0),
-                tok.output_tokens.unwrap_or(0),
-            ),
+        append_fmt!(
+            out,
+            "Tokens (coverage {}/{} workers, {} deduplicated): input={} cached={} uncached={} output={}",
+            tok.coverage.covered,
+            tok.coverage.total,
+            tok.deduplicated_entries,
+            tok.input_tokens.unwrap_or(0),
+            tok.cached_input_tokens.unwrap_or(0),
+            tok.uncached_input_tokens.unwrap_or(0),
+            tok.output_tokens.unwrap_or(0),
         );
     } else {
-        push_fmt(
-            &mut out,
-            format_args!(
-                "Tokens (coverage {}/{} workers): unavailable",
-                tok.coverage.covered, tok.coverage.total,
-            ),
+        append_fmt!(
+            out,
+            "Tokens (coverage {}/{} workers): unavailable",
+            tok.coverage.covered,
+            tok.coverage.total,
         );
     }
 
     if !report.diagnostics.is_empty() {
-        push_fmt(
-            &mut out,
-            format_args!("\nDiagnostics: {}", report.diagnostics.len()),
-        );
+        append_fmt!(out, "\nDiagnostics: {}", report.diagnostics.len());
     }
 
     out.trim_end().to_owned()

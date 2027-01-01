@@ -6,150 +6,44 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::io::Write;
 
 use anvil_core::{
-    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, CheckCompletedData,
-    CheckOutcomeKind, CheckReuseInputs, ClaimId, CommandProof, DiffProof, Event, EventPayload,
-    EvidenceBundle, EvidenceGatePolicy, NOTICES_FILENAME, NoticeInput, NoticeKind, PrdId,
-    PrdStatus, ProjectId, ProofId, TaskId, TaskLandedRecordedData, TaskStatus,
-    TaskStatusChangedData, Timestamp, VerificationContract, record_notice, sha256_hex,
+    AcceptanceDecision, AcceptanceProof, ApprovalAuthority, CheckCompletedData, CheckOutcomeKind,
+    CheckReuseInputs, ClaimId, CommandProof, DiffProof, Event, EventPayload, EvidenceBundle,
+    EvidenceGatePolicy, NOTICES_FILENAME, NoticeInput, NoticeKind, PrdId, PrdStatus, ProjectId,
+    ProofId, TaskId, TaskLandedRecordedData, TaskStatus, TaskStatusChangedData,
+    VerificationContract, record_notice, sha256_hex,
 };
 use anvil_store::{
     AUDIT_LOG_FILENAME, ClaimIdentity, ClaimTaskInput, CreateTaskInput, EVENTS_LOG_FILENAME,
     ReviseTaskInput, STATE_DB_FILENAME, Store,
 };
 use serde_json::{Value, json};
-use tempfile::TempDir;
+#[path = "support/stdio.rs"]
+pub mod stdio;
+use stdio::StdioMcpProcess;
 
-fn anvil_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_anvil-rs")
-}
-
-fn ts(iso: &str) -> Timestamp {
-    Timestamp::parse_rfc3339_z(iso).unwrap()
-}
-
-fn actor(s: &str) -> ActorId {
-    ActorId::new(s).unwrap()
-}
+#[path = "support/timeline.rs"]
+mod timeline;
+use timeline::{TimelineWorkspace, actor, ts};
 
 fn sha40(hex_pair: &str) -> String {
     hex_pair.repeat(20)
 }
 
-fn init_isolated_git_repo(repo_dir: &Path) {
-    fs::create_dir_all(repo_dir).unwrap();
-    let status = Command::new("git")
-        .args(["init", "-q", "-b", "main"])
-        .current_dir(repo_dir)
-        .status()
-        .unwrap();
-    assert!(status.success(), "git init failed");
-    let _ = Command::new("git")
-        .args(["config", "user.email", "delivery-stats@example.test"])
-        .current_dir(repo_dir)
-        .status()
-        .unwrap();
-    let _ = Command::new("git")
-        .args(["config", "user.name", "Delivery Stats Test"])
-        .current_dir(repo_dir)
-        .status()
-        .unwrap();
-    fs::write(repo_dir.join("README.md"), "# Delivery Stats Fixture\n").unwrap();
-    let _ = Command::new("git")
-        .args(["add", "README.md"])
-        .current_dir(repo_dir)
-        .status()
-        .unwrap();
-    let commit = Command::new("git")
-        .args(["commit", "-q", "-m", "init"])
-        .current_dir(repo_dir)
-        .status()
-        .unwrap();
-    assert!(commit.success(), "git commit failed");
-}
-
-fn run_cli_isolated(
-    repo_dir: &Path,
-    state_dir: &Path,
-    home_dir: &Path,
-    args: &[&str],
-) -> (bool, String, String) {
-    let mut cmd = Command::new(anvil_bin());
-    cmd.env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", home_dir)
-        .env("USERPROFILE", home_dir)
-        .arg("--cwd")
-        .arg(repo_dir)
-        .arg("--state-dir")
-        .arg(state_dir)
-        .args(args);
-    let output = cmd.output().unwrap();
-    (
-        output.status.success(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
-}
-
 fn call_mcp_get_task_timeline(
-    repo_dir: &Path,
-    state_dir: &Path,
-    home_dir: &Path,
+    workspace: &TimelineWorkspace,
     task_id: &str,
     limit: usize,
     cursor: Option<&str>,
 ) -> Value {
-    let mut child = Command::new(anvil_bin())
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", home_dir)
-        .env("USERPROFILE", home_dir)
-        .arg("--cwd")
-        .arg(repo_dir)
-        .arg("--state-dir")
-        .arg(state_dir)
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout);
-
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": { "name": "delivery-stats-tdd", "version": "0.1.0" }
-        }
-    });
-    writeln!(stdin, "{init_req}").unwrap();
-    let mut init_line = String::new();
-    reader.read_line(&mut init_line).unwrap();
-    let init_resp: Value = serde_json::from_str(&init_line).unwrap();
-    assert!(
-        init_resp.get("result").is_some(),
-        "mcp init failed: {init_resp}"
+    let mut mcp = StdioMcpProcess::connect(
+        workspace.command().arg("mcp"),
+        "2025-03-26",
+        "delivery-stats-tdd",
+        "0.1.0",
     );
-
-    let notif = json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized",
-        "params": {}
-    });
-    writeln!(stdin, "{notif}").unwrap();
-
     let mut tool_args = json!({
         "task_id": task_id,
         "timeline": true,
@@ -158,25 +52,8 @@ fn call_mcp_get_task_timeline(
     if let Some(c) = cursor {
         tool_args["cursor"] = json!(c);
     }
-    let call_req = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {
-            "name": "get_task",
-            "arguments": tool_args
-        }
-    });
-    writeln!(stdin, "{call_req}").unwrap();
-    stdin.flush().unwrap();
-    drop(stdin);
-
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).unwrap();
-    let status = child.wait().unwrap();
-    assert!(status.success(), "mcp child failed: {status}");
-
-    let rpc_resp: Value = serde_json::from_str(&resp_line).unwrap();
+    let rpc_resp = mcp.call_raw("get_task", tool_args);
+    mcp.shutdown_cleanly();
     let text = rpc_resp["result"]["content"][0]["text"].as_str().unwrap();
     serde_json::from_str(text).unwrap()
 }
@@ -184,13 +61,8 @@ fn call_mcp_get_task_timeline(
 #[test]
 fn recorded_fixture_with_two_revisions_shared_checks_overlapping_waits_and_late_findings_matches_cli_and_mcp()
  {
-    let tmp = TempDir::new().unwrap();
-    let repo_dir = tmp.path().join("repo");
-    let state_dir = tmp.path().join("state");
-    let home_dir = tmp.path().join("home");
-    fs::create_dir_all(&state_dir).unwrap();
-    fs::create_dir_all(&home_dir).unwrap();
-    init_isolated_git_repo(&repo_dir);
+    let workspace = TimelineWorkspace::new();
+    let state_dir = workspace.root.path().join("state");
 
     let t0 = ts("2026-12-20T15:00:00Z");
     let lead = actor("human:lead");
@@ -490,7 +362,7 @@ fn recorded_fixture_with_two_revisions_shared_checks_overlapping_waits_and_late_
 
     // Write local observations: PR opened, candidate published, overlapping slot + runner waits,
     // queue times, late finding in review round 2, and deduplicated token delta.
-    let obs_path = tmp.path().join("delivery_obs.jsonl");
+    let obs_path = workspace.root.path().join("delivery_obs.jsonl");
     let obs_records = [
         json!({
             "schema_version": 1,
@@ -580,21 +452,16 @@ fn recorded_fixture_with_two_revisions_shared_checks_overlapping_waits_and_late_
     let notices_before = fs::read(state_dir.join(NOTICES_FILENAME)).unwrap();
 
     // 1. JSON output of `stats --timeline ds:T001 --timeline ds:T002 --observations ...`
-    let (ok_json, stdout_json, stderr_json) = run_cli_isolated(
-        &repo_dir,
-        &state_dir,
-        &home_dir,
-        &[
-            "--json",
-            "stats",
-            "--timeline",
-            t1.as_str(),
-            "--timeline",
-            t2.as_str(),
-            "--observations",
-            obs_path.to_str().unwrap(),
-        ],
-    );
+    let (ok_json, stdout_json, stderr_json) = workspace.run(&[
+        "--json",
+        "stats",
+        "--timeline",
+        t1.as_str(),
+        "--timeline",
+        t2.as_str(),
+        "--observations",
+        obs_path.to_str().unwrap(),
+    ]);
     assert!(
         ok_json,
         "stats --timeline JSON failed: stdout={stdout_json} stderr={stderr_json}"
@@ -646,20 +513,15 @@ fn recorded_fixture_with_two_revisions_shared_checks_overlapping_waits_and_late_
     assert_eq!(data["tasks"][1]["task_revision"], 1);
 
     // 2. Human-readable output displays expected counts and evidence sources.
-    let (ok_txt, stdout_txt, stderr_txt) = run_cli_isolated(
-        &repo_dir,
-        &state_dir,
-        &home_dir,
-        &[
-            "stats",
-            "--timeline",
-            t1.as_str(),
-            "--timeline",
-            t2.as_str(),
-            "--observations",
-            obs_path.to_str().unwrap(),
-        ],
-    );
+    let (ok_txt, stdout_txt, stderr_txt) = workspace.run(&[
+        "stats",
+        "--timeline",
+        t1.as_str(),
+        "--timeline",
+        t2.as_str(),
+        "--observations",
+        obs_path.to_str().unwrap(),
+    ]);
     assert!(ok_txt, "stats --timeline text failed: {stderr_txt}");
     assert!(stdout_txt.contains("Evidence sources: native=Native"));
     assert!(stdout_txt.contains("observations=Loaded"));
@@ -677,20 +539,12 @@ fn recorded_fixture_with_two_revisions_shared_checks_overlapping_waits_and_late_
             cli_args.push("--cursor");
             cli_args.push(c.as_str());
         }
-        let (ok_cli, cli_stdout, cli_stderr) =
-            run_cli_isolated(&repo_dir, &state_dir, &home_dir, &cli_args);
+        let (ok_cli, cli_stdout, cli_stderr) = workspace.run(&cli_args);
         assert!(ok_cli, "CLI show --timeline failed: {cli_stderr}");
         let cli_env: Value = serde_json::from_str(&cli_stdout).unwrap();
         let cli_page = &cli_env["data"]["timeline"];
 
-        let mcp_resp = call_mcp_get_task_timeline(
-            &repo_dir,
-            &state_dir,
-            &home_dir,
-            t1.as_str(),
-            2,
-            cursor.as_deref(),
-        );
+        let mcp_resp = call_mcp_get_task_timeline(&workspace, t1.as_str(), 2, cursor.as_deref());
         assert_eq!(
             mcp_resp["ok"], true,
             "MCP get_task timeline failed: {mcp_resp}"
@@ -734,13 +588,8 @@ fn recorded_fixture_with_two_revisions_shared_checks_overlapping_waits_and_late_
 #[test]
 fn omitted_or_malformed_observations_keep_native_reads_working_over_limit_refuses_and_default_stats_unchanged()
  {
-    let tmp = TempDir::new().unwrap();
-    let repo_dir = tmp.path().join("repo");
-    let state_dir = tmp.path().join("state");
-    let home_dir = tmp.path().join("home");
-    fs::create_dir_all(&state_dir).unwrap();
-    fs::create_dir_all(&home_dir).unwrap();
-    init_isolated_git_repo(&repo_dir);
+    let workspace = TimelineWorkspace::new();
+    let state_dir = workspace.root.path().join("state");
 
     let t0 = ts("2026-12-20T16:00:00Z");
     let lead = actor("human:lead");
@@ -812,12 +661,8 @@ fn omitted_or_malformed_observations_keep_native_reads_working_over_limit_refuse
     }
 
     // 1. Omitted observations -> native `stats --timeline` succeeds (`not_provided`).
-    let (ok_no_obs, stdout_no_obs, stderr_no_obs) = run_cli_isolated(
-        &repo_dir,
-        &state_dir,
-        &home_dir,
-        &["--json", "stats", "--timeline", all_tids[0].as_str()],
-    );
+    let (ok_no_obs, stdout_no_obs, stderr_no_obs) =
+        workspace.run(&["--json", "stats", "--timeline", all_tids[0].as_str()]);
     assert!(ok_no_obs, "omitted observations failed: {stderr_no_obs}");
     let env_no_obs: Value = serde_json::from_str(&stdout_no_obs).unwrap();
     assert_eq!(
@@ -832,20 +677,15 @@ fn omitted_or_malformed_observations_keep_native_reads_working_over_limit_refuse
     );
 
     // 2. Missing optional observations file -> native report still succeeds (`unavailable_not_found`).
-    let missing_obs = tmp.path().join("does-not-exist.jsonl");
-    let (ok_missing, stdout_missing, stderr_missing) = run_cli_isolated(
-        &repo_dir,
-        &state_dir,
-        &home_dir,
-        &[
-            "--json",
-            "stats",
-            "--timeline",
-            all_tids[0].as_str(),
-            "--observations",
-            missing_obs.to_str().unwrap(),
-        ],
-    );
+    let missing_obs = workspace.root.path().join("does-not-exist.jsonl");
+    let (ok_missing, stdout_missing, stderr_missing) = workspace.run(&[
+        "--json",
+        "stats",
+        "--timeline",
+        all_tids[0].as_str(),
+        "--observations",
+        missing_obs.to_str().unwrap(),
+    ]);
     assert!(
         ok_missing,
         "missing optional obs should keep native usable: {stderr_missing}"
@@ -857,25 +697,20 @@ fn omitted_or_malformed_observations_keep_native_reads_working_over_limit_refuse
     );
 
     // 3. Malformed observations file -> refuses partial totals, while native reads still work!
-    let bad_obs = tmp.path().join("malformed.jsonl");
+    let bad_obs = workspace.root.path().join("malformed.jsonl");
     fs::write(
         &bad_obs,
         "{\"schema_version\":1,\"unknown_key\":\"nope\"}\n",
     )
     .unwrap();
-    let (ok_bad, stdout_bad, stderr_bad) = run_cli_isolated(
-        &repo_dir,
-        &state_dir,
-        &home_dir,
-        &[
-            "--json",
-            "stats",
-            "--timeline",
-            all_tids[0].as_str(),
-            "--observations",
-            bad_obs.to_str().unwrap(),
-        ],
-    );
+    let (ok_bad, stdout_bad, stderr_bad) = workspace.run(&[
+        "--json",
+        "stats",
+        "--timeline",
+        all_tids[0].as_str(),
+        "--observations",
+        bad_obs.to_str().unwrap(),
+    ]);
     assert!(!ok_bad, "malformed observations must fail closed");
     assert!(
         !stdout_bad.contains("elapsed_window"),
@@ -884,12 +719,8 @@ fn omitted_or_malformed_observations_keep_native_reads_working_over_limit_refuse
     let combined_bad = format!("{stdout_bad}\n{stderr_bad}");
     assert!(combined_bad.contains("invalid observation") || combined_bad.contains("invalid_input"));
 
-    let (ok_native_after_bad, _, stderr_native) = run_cli_isolated(
-        &repo_dir,
-        &state_dir,
-        &home_dir,
-        &["--json", "show", all_tids[0].as_str(), "--timeline"],
-    );
+    let (ok_native_after_bad, _, stderr_native) =
+        workspace.run(&["--json", "show", all_tids[0].as_str(), "--timeline"]);
     assert!(
         ok_native_after_bad,
         "native show --timeline must still work: {stderr_native}"
@@ -901,8 +732,7 @@ fn omitted_or_malformed_observations_keep_native_reads_working_over_limit_refuse
         over_args.push("--timeline");
         over_args.push(tid.as_str());
     }
-    let (ok_over, stdout_over, stderr_over) =
-        run_cli_isolated(&repo_dir, &state_dir, &home_dir, &over_args);
+    let (ok_over, stdout_over, stderr_over) = workspace.run(&over_args);
     assert!(!ok_over, "33 tasks must fail closed");
     assert!(!stdout_over.contains("elapsed_window"));
     let combined_over = format!("{stdout_over}\n{stderr_over}");
@@ -912,8 +742,7 @@ fn omitted_or_malformed_observations_keep_native_reads_working_over_limit_refuse
     );
 
     // 5. Default `anvil-rs --json stats` output schema is completely unchanged!
-    let (ok_default, stdout_default, stderr_default) =
-        run_cli_isolated(&repo_dir, &state_dir, &home_dir, &["--json", "stats"]);
+    let (ok_default, stdout_default, stderr_default) = workspace.run(&["--json", "stats"]);
     assert!(ok_default, "default stats failed: {stderr_default}");
     let default_env: Value = serde_json::from_str(&stdout_default).unwrap();
     assert_eq!(default_env["ok"], true);
@@ -951,12 +780,8 @@ fn omitted_or_malformed_observations_keep_native_reads_working_over_limit_refuse
         f.sync_all().unwrap();
     }
     let stale_events_before = fs::read(&events_path).unwrap();
-    let (ok_stale, stdout_stale, stderr_stale) = run_cli_isolated(
-        &repo_dir,
-        &state_dir,
-        &home_dir,
-        &["--json", "stats", "--timeline", all_tids[0].as_str()],
-    );
+    let (ok_stale, stdout_stale, stderr_stale) =
+        workspace.run(&["--json", "stats", "--timeline", all_tids[0].as_str()]);
     assert!(
         !ok_stale,
         "stale projection must fail closed on stats --timeline"
