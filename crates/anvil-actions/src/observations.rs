@@ -1099,7 +1099,7 @@ pub(crate) fn validate_associations(
     Ok(())
 }
 
-fn diff_ms_non_negative(earlier: Timestamp, later: Timestamp) -> Option<u64> {
+pub(crate) fn diff_ms_non_negative(earlier: Timestamp, later: Timestamp) -> Option<u64> {
     if later < earlier {
         return None;
     }

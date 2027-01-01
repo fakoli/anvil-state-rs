@@ -25,13 +25,13 @@ use anvil_store::ReadOnlyStore;
 use serde::{Deserialize, Serialize};
 
 use crate::delivery_runs::{
-    CorrelatedCiAttempt, CorrelatedObservationRun, CorrelatedReviewAttempt, CorrelatedTaskSummary,
-    DeliveryRunError, DeliveryRunsCorrelation, DeliveryRunsRequest, RunProvenance,
-    correlate_delivery_runs, correlate_delivery_runs_with_reader,
+    CorrelatedCiAttempt, CorrelatedReviewAttempt, CorrelatedTaskSummary, DeliveryRunError,
+    DeliveryRunsCorrelation, DeliveryRunsRequest, RunProvenance, correlate_delivery_runs,
+    correlate_delivery_runs_with_reader,
 };
 use crate::observations::{
-    ObservationDiagnostic, ObservationOutcome, ObservationSourceStatus, ResourceWaitReason,
-    TokenDelta,
+    ObservationDiagnostic, ObservationOutcome, ObservationSourceStatus, ObservationTaskAttempt,
+    ResourceWaitReason, TokenDelta, diff_ms_non_negative,
 };
 use crate::timeline::{AttemptTimelineOutcome, ReconciliationOrder};
 
@@ -443,59 +443,32 @@ pub struct DeliveryMetricsReport {
 /// clock reversals (`end < start`) are counted and excluded without inventing durations.
 #[must_use]
 pub fn compute_occupancy_metrics(intervals: &[WorkerInterval]) -> OccupancyMetrics {
-    let mut metrics = OccupancyMetrics::default();
-    let mut valid: Vec<(Timestamp, Timestamp)> = Vec::new();
+    occupancy_for(intervals.iter())
+}
 
+fn occupancy_for<'a>(intervals: impl Iterator<Item = &'a WorkerInterval>) -> OccupancyMetrics {
+    let mut metrics = OccupancyMetrics::default();
+    let mut events = Vec::new();
     for interval in intervals {
         let (Some(start), Some(end)) = (interval.start, interval.end) else {
-            metrics.incomplete_interval_count = metrics.incomplete_interval_count.saturating_add(1);
+            metrics.incomplete_interval_count += 1;
             continue;
         };
         match start.cmp(&end) {
-            Ordering::Less => valid.push((start, end)),
-            Ordering::Equal => {
-                metrics.zero_width_interval_count =
-                    metrics.zero_width_interval_count.saturating_add(1);
+            Ordering::Less => {
+                metrics.valid_interval_count += 1;
+                events.push((start, 1i8));
+                events.push((end, -1));
             }
-            Ordering::Greater => {
-                metrics.clock_reversal_count = metrics.clock_reversal_count.saturating_add(1);
-            }
+            Ordering::Equal => metrics.zero_width_interval_count += 1,
+            Ordering::Greater => metrics.clock_reversal_count += 1,
         }
     }
 
-    metrics.valid_interval_count = valid.len();
-    if valid.is_empty() {
-        return metrics;
-    }
-
-    // Count intervals overlapping at least one other interval (half-open: `a.start < b.end && b.start < a.end`).
-    let mut sorted_valid = valid.clone();
-    sorted_valid.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let mut overlapped = vec![false; sorted_valid.len()];
-    let mut max_end: Option<(Timestamp, usize)> = None;
-    for (idx, &(start, end)) in sorted_valid.iter().enumerate() {
-        if let Some((prev_max_end, prev_idx)) = max_end
-            && start < prev_max_end
-        {
-            overlapped[idx] = true;
-            overlapped[prev_idx] = true;
-        }
-        if max_end.is_none_or(|(prev_end, _)| end > prev_end) {
-            max_end = Some((end, idx));
-        }
-    }
-    metrics.overlapping_interval_count = overlapped.into_iter().filter(|&x| x).count();
-
-    // Sweep line: `(timestamp, delta)` where `-1` (end) precedes `+1` (start) at equal timestamps.
-    let mut events: Vec<(Timestamp, i8)> = Vec::with_capacity(valid.len() * 2);
-    for (start, end) in valid {
-        events.push((start, 1));
-        events.push((end, -1));
-    }
-    events.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    let mut active: usize = 0;
-    let mut peak: usize = 0;
+    // End events (-1) precede starts (+1) at an equal timestamp.
+    events.sort_unstable();
+    let mut active = 0usize;
+    let mut overlapping = false;
     let mut busy_nanos: u128 = 0;
     let mut worker_nanos: u128 = 0;
     let mut prev_ts: Option<Timestamp> = None;
@@ -510,17 +483,22 @@ pub fn compute_occupancy_metrics(intervals: &[WorkerInterval]) -> OccupancyMetri
             worker_nanos = worker_nanos.saturating_add(span_nanos.saturating_mul(active as u128));
         }
         if delta > 0 {
-            active = active.saturating_add(1);
-            if active > peak {
-                peak = active;
+            // The first overlap counts both workers. Until the active set empties, each
+            // additional start overlaps a worker already counted in this busy interval.
+            if active == 0 {
+                overlapping = false;
+            } else {
+                metrics.overlapping_interval_count += if overlapping { 1 } else { 2 };
+                overlapping = true;
             }
+            active += 1;
+            metrics.peak_concurrent_workers = metrics.peak_concurrent_workers.max(active);
         } else {
-            active = active.saturating_sub(1);
+            active -= 1;
         }
         prev_ts = Some(ts);
     }
 
-    metrics.peak_concurrent_workers = peak;
     metrics.busy_wall_time_ms = u64::try_from(busy_nanos / NANOS_PER_MS).unwrap_or(u64::MAX);
     metrics.worker_time_ms = u64::try_from(worker_nanos / NANOS_PER_MS).unwrap_or(u64::MAX);
     metrics
@@ -535,29 +513,15 @@ pub fn summarize_timestamp_durations(
     let mut summary = DurationSummary::default();
     let mut values_ms: Vec<u64> = Vec::new();
 
-    for &(start_opt, end_opt) in pairs {
-        let (Some(start), Some(end)) = (start_opt, end_opt) else {
-            summary.missing_endpoint_count = summary.missing_endpoint_count.saturating_add(1);
-            continue;
-        };
-        match start.cmp(&end) {
-            Ordering::Greater => {
-                summary.clock_reversal_count = summary.clock_reversal_count.saturating_add(1);
-            }
-            Ordering::Equal => {
-                values_ms.push(0);
-            }
-            Ordering::Less => {
-                if let Some(nanos) = diff_nanos_non_negative(start, end) {
-                    let ms = u64::try_from(nanos / NANOS_PER_MS).unwrap_or(u64::MAX);
-                    values_ms.push(ms);
-                } else {
-                    summary.clock_reversal_count = summary.clock_reversal_count.saturating_add(1);
-                }
-            }
+    for &(start, end) in pairs {
+        match (start, end) {
+            (Some(start), Some(end)) => match diff_ms_non_negative(start, end) {
+                Some(ms) => values_ms.push(ms),
+                None => summary.clock_reversal_count += 1,
+            },
+            _ => summary.missing_endpoint_count += 1,
         }
     }
-
     finalize_duration_summary(summary, values_ms)
 }
 
@@ -565,31 +529,18 @@ pub fn summarize_timestamp_durations(
 /// and explicit worker coverage (`R008`, `R009`).
 #[must_use]
 pub fn summarize_deduplicated_tokens(samples: &[TokenUsageSample]) -> TokenUsageSummary {
-    struct Entry {
+    #[derive(Default)]
+    struct Entry<'a> {
         token_delta: Option<TokenDelta>,
-        task_ids: BTreeSet<TaskId>,
+        task_ids: BTreeSet<&'a TaskId>,
     }
 
-    let mut by_identity: BTreeMap<(String, String), Entry> = BTreeMap::new();
-    let mut deduplicated_entries: usize = 0;
-
+    let mut by_identity = BTreeMap::new();
     for sample in samples {
-        let key = (sample.source.clone(), sample.stable_identity.clone());
-        if let Some(existing) = by_identity.get_mut(&key) {
-            deduplicated_entries = deduplicated_entries.saturating_add(1);
-            if existing.token_delta.is_none() && sample.token_delta.is_some() {
-                existing.token_delta = sample.token_delta;
-            }
-            existing.task_ids.extend(sample.task_ids.iter().cloned());
-        } else {
-            by_identity.insert(
-                key,
-                Entry {
-                    token_delta: sample.token_delta,
-                    task_ids: sample.task_ids.iter().cloned().collect(),
-                },
-            );
-        }
+        let key = (&sample.source, &sample.stable_identity);
+        let entry = by_identity.entry(key).or_insert_with(Entry::default);
+        entry.token_delta = entry.token_delta.or(sample.token_delta);
+        entry.task_ids.extend(&sample.task_ids);
     }
 
     let total_workers = by_identity.len();
@@ -600,14 +551,14 @@ pub fn summarize_deduplicated_tokens(samples: &[TokenUsageSample]) -> TokenUsage
     let mut output_sum: u64 = 0;
     let mut task_links: BTreeMap<TaskId, usize> = BTreeMap::new();
 
-    for entry in by_identity.values() {
+    for entry in by_identity.into_values() {
         if let Some(delta) = entry.token_delta {
             covered = covered.saturating_add(1);
             input_sum = input_sum.saturating_add(delta.input_tokens);
             cached_sum = cached_sum.saturating_add(delta.cached_input_tokens);
             uncached_sum = uncached_sum.saturating_add(delta.uncached_input_tokens());
             output_sum = output_sum.saturating_add(delta.output_tokens);
-            for tid in &entry.task_ids {
+            for tid in entry.task_ids {
                 *task_links.entry(tid.clone()).or_insert(0) += 1;
             }
         }
@@ -618,7 +569,7 @@ pub fn summarize_deduplicated_tokens(samples: &[TokenUsageSample]) -> TokenUsage
             covered,
             total: total_workers,
         },
-        deduplicated_entries,
+        deduplicated_entries: samples.len() - total_workers,
         input_tokens: (covered > 0).then_some(input_sum),
         cached_input_tokens: (covered > 0).then_some(cached_sum),
         uncached_input_tokens: (covered > 0).then_some(uncached_sum),
@@ -652,12 +603,12 @@ pub fn compute_elapsed_window(endpoints: &[TaskWindowEndpoint]) -> ElapsedWindow
     let mut first_claim: Option<Timestamp> = None;
     let mut last_reconciled: Option<Timestamp> = None;
     let mut unreconciled_task_count: usize = 0;
-    let mut accepted_revisions: BTreeSet<(TaskId, u64)> = BTreeSet::new();
+    let mut accepted_revisions = BTreeSet::new();
     let mut missing_endpoints: Vec<String> = Vec::new();
 
     for ep in endpoints {
         if ep.native_approved {
-            accepted_revisions.insert((ep.task_id.clone(), ep.task_revision));
+            accepted_revisions.insert((&ep.task_id, ep.task_revision));
         }
         if let Some(c) = ep.first_claim_at {
             first_claim = Some(first_claim.map_or(c, |prev| prev.min(c)));
@@ -768,13 +719,9 @@ pub fn compute_delivery_metrics_from_correlation(
             tasks_with_eligibility_ts = tasks_with_eligibility_ts.saturating_add(1);
         }
         eligible_pairs.push((explicit_eligible_at, task.native_first_claimed_at));
-        let eligible_to_claim_ms = match (explicit_eligible_at, task.native_first_claimed_at) {
-            (Some(elig), Some(claimed)) if claimed >= elig => {
-                diff_nanos_non_negative(elig, claimed)
-                    .map(|ns| u64::try_from(ns / NANOS_PER_MS).unwrap_or(u64::MAX))
-            }
-            _ => None,
-        };
+        let eligible_to_claim_ms = explicit_eligible_at
+            .zip(task.native_first_claimed_at)
+            .and_then(|(eligible, claimed)| diff_ms_non_negative(eligible, claimed));
 
         // Landing-to-reconciliation when ordered (`completed_at >= landed_at`).
         match (
@@ -787,9 +734,7 @@ pub fn compute_delivery_metrics_from_correlation(
                 Some(land_at),
                 Some(done_at),
             ) => {
-                if let Some(ns) = diff_nanos_non_negative(land_at, done_at) {
-                    landing_recon_ms.push(u64::try_from(ns / NANOS_PER_MS).unwrap_or(u64::MAX));
-                }
+                landing_recon_ms.extend(diff_ms_non_negative(land_at, done_at));
             }
             _ => {
                 landing_recon_missing = landing_recon_missing.saturating_add(1);
@@ -847,11 +792,9 @@ pub fn compute_delivery_metrics_from_correlation(
         .iter()
         .filter_map(|r| r.finished_at.or(r.started_at).or(r.queued_at))
         .max();
-    let opening_to_last_candidate_ms = match (earliest_opening, latest_candidate) {
-        (Some(open), Some(cand)) if cand >= open => diff_nanos_non_negative(open, cand)
-            .map(|ns| u64::try_from(ns / NANOS_PER_MS).unwrap_or(u64::MAX)),
-        _ => None,
-    };
+    let opening_to_last_candidate_ms = earliest_opening
+        .zip(latest_candidate)
+        .and_then(|(opening, candidate)| diff_ms_non_negative(opening, candidate));
 
     // 5. Separated waits (owner, dependency, conflict, slot, runner) + cross-category overlaps.
     let waits = build_wait_breakdown(corr);
@@ -1013,29 +956,33 @@ fn build_stage_timings(corr: &DeliveryRunsCorrelation) -> Vec<StageTimingSummary
         Vec<(Option<Timestamp>, Option<Timestamp>)>,
     );
     let mut by_stage: BTreeMap<String, StagePairs> = BTreeMap::new();
+    let mut record = |stage, queued, started, finished| {
+        let (queue, execution) = by_stage.entry(stage).or_default();
+        queue.push((queued, started));
+        execution.push((started, finished));
+    };
 
     for run in &corr.dispatches {
         let stage = run
             .agent_role
             .as_deref()
             .map_or_else(|| "dispatch".to_owned(), |r| format!("dispatch:{r}"));
-        let entry = by_stage.entry(stage).or_default();
-        entry.0.push((run.queued_at, run.started_at));
-        entry.1.push((run.started_at, run.finished_at));
+        record(stage, run.queued_at, run.started_at, run.finished_at);
     }
     for rev in &corr.review_attempts {
         let stage = rev
             .review_stage
             .as_deref()
             .map_or_else(|| "review_attempt".to_owned(), |s| format!("review:{s}"));
-        let entry = by_stage.entry(stage).or_default();
-        entry.0.push((rev.queued_at, rev.started_at));
-        entry.1.push((rev.started_at, rev.finished_at));
+        record(stage, rev.queued_at, rev.started_at, rev.finished_at);
     }
     for ci in &corr.ci_attempts {
-        let entry = by_stage.entry("ci_attempt".to_owned()).or_default();
-        entry.0.push((ci.queued_at, ci.started_at));
-        entry.1.push((ci.started_at, ci.finished_at));
+        record(
+            "ci_attempt".to_owned(),
+            ci.queued_at,
+            ci.started_at,
+            ci.finished_at,
+        );
     }
 
     by_stage
@@ -1050,16 +997,6 @@ fn build_stage_timings(corr: &DeliveryRunsCorrelation) -> Vec<StageTimingSummary
 
 fn build_wait_breakdown(corr: &DeliveryRunsCorrelation) -> WaitBreakdownMetrics {
     let mut buckets: BTreeMap<WaitCategory, Vec<WorkerInterval>> = BTreeMap::new();
-    for cat in [
-        WaitCategory::Owner,
-        WaitCategory::Dependency,
-        WaitCategory::Conflict,
-        WaitCategory::Slot,
-        WaitCategory::Runner,
-    ] {
-        buckets.insert(cat, Vec::new());
-    }
-
     // 1. Native waits from task timelines: wait starts at `OwnerWait`/`DependencyWait`/`ConflictWait`
     // and ends at the next subsequent timeline item on that task (or remains open if last item!).
     for task in &corr.tasks {
@@ -1082,13 +1019,11 @@ fn build_wait_breakdown(corr: &DeliveryRunsCorrelation) -> WaitBreakdownMetrics 
                 .timeline_items
                 .get(idx + 1)
                 .map(|next| next.recorded_at);
-            if let Some(vec) = buckets.get_mut(&category) {
-                vec.push(WorkerInterval {
-                    identity: format!("native:{}:{}", task.task_id, item.source.seq),
-                    start: Some(item.recorded_at),
-                    end,
-                });
-            }
+            buckets.entry(category).or_default().push(WorkerInterval {
+                identity: format!("native:{}:{}", task.task_id, item.source.seq),
+                start: Some(item.recorded_at),
+                end,
+            });
         }
     }
 
@@ -1107,33 +1042,28 @@ fn build_wait_breakdown(corr: &DeliveryRunsCorrelation) -> WaitBreakdownMetrics 
             | None => WaitCategory::Slot,
         };
         let start = run.started_at.or(run.queued_at);
-        if let Some(vec) = buckets.get_mut(&category) {
-            vec.push(WorkerInterval {
-                identity: format!("wait:{}:{}", run.source, run.run_id),
-                start,
-                end: run.finished_at,
-            });
-        }
+        buckets.entry(category).or_default().push(WorkerInterval {
+            identity: format!("wait:{}:{}", run.source, run.run_id),
+            start,
+            end: run.finished_at,
+        });
     }
 
     // 3. Reported CI queue waits (`queued_at -> started_at`) feed `WaitCategory::Runner`.
     for ci in &corr.ci_attempts {
-        if ci.queued_at.is_some()
-            && let Some(vec) = buckets.get_mut(&WaitCategory::Runner)
-        {
-            vec.push(WorkerInterval {
-                identity: format!("ci-queue:{}:{}", ci.source, ci.run_id),
-                start: ci.queued_at,
-                end: ci.started_at,
-            });
+        if ci.queued_at.is_some() {
+            buckets
+                .entry(WaitCategory::Runner)
+                .or_default()
+                .push(WorkerInterval {
+                    identity: format!("ci-queue:{}:{}", ci.source, ci.run_id),
+                    start: ci.queued_at,
+                    end: ci.started_at,
+                });
         }
     }
 
-    let mut all_wait_intervals: Vec<WorkerInterval> = Vec::new();
-    for vec in buckets.values() {
-        all_wait_intervals.extend(vec.iter().cloned());
-    }
-    let cross_occ = compute_occupancy_metrics(&all_wait_intervals);
+    let cross_occ = occupancy_for(buckets.values().flatten());
 
     let summarize_cat = |cat: WaitCategory| -> WaitCategoryMetrics {
         let intervals = buckets.get(&cat).map_or(&[][..], Vec::as_slice);
@@ -1161,22 +1091,33 @@ fn build_wait_breakdown(corr: &DeliveryRunsCorrelation) -> WaitBreakdownMetrics 
 }
 
 fn build_first_finding_stages(corr: &DeliveryRunsCorrelation) -> Vec<FindingFirstStage> {
+    let linked_tasks = |attempts: &[ObservationTaskAttempt]| {
+        attempts
+            .iter()
+            .map(|a| &a.task_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
     let mut best: BTreeMap<String, FindingFirstStage> = BTreeMap::new();
 
-    let mut consider = |finding_id: &str, candidate: FindingFirstStage| {
-        best.entry(finding_id.to_owned())
-            .and_modify(|cur| {
-                let cmp = cur
-                    .observed_at
-                    .cmp(&candidate.observed_at)
-                    .then_with(|| cur.first_round.cmp(&candidate.first_round))
-                    .then_with(|| cur.source.cmp(&candidate.source))
-                    .then_with(|| cur.run_id.cmp(&candidate.run_id));
-                if cmp == Ordering::Greater {
-                    *cur = candidate.clone();
-                }
-            })
-            .or_insert(candidate);
+    fn order(finding: &FindingFirstStage) -> (Option<Timestamp>, Option<u32>, &str, &str) {
+        (
+            finding.observed_at,
+            finding.first_round,
+            &finding.source,
+            &finding.run_id,
+        )
+    }
+    let mut consider = |candidate: FindingFirstStage| {
+        let id = &candidate.finding_id;
+        if best
+            .get(id)
+            .is_none_or(|old| order(&candidate) < order(old))
+        {
+            best.insert(id.clone(), candidate);
+        }
     };
 
     for rev in &corr.review_attempts {
@@ -1185,26 +1126,17 @@ fn build_first_finding_stages(corr: &DeliveryRunsCorrelation) -> Vec<FindingFirs
             .clone()
             .unwrap_or_else(|| "review_attempt".to_owned());
         let observed_at = rev.finished_at.or(rev.started_at).or(rev.queued_at);
-        let task_ids: Vec<TaskId> = rev
-            .task_attempts
-            .iter()
-            .map(|a| a.task_id.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let task_ids = linked_tasks(&rev.task_attempts);
         for fid in &rev.finding_ids {
-            consider(
-                fid,
-                FindingFirstStage {
-                    finding_id: fid.clone(),
-                    first_stage: stage.clone(),
-                    first_round: rev.review_round,
-                    source: rev.source.clone(),
-                    run_id: rev.run_id.clone(),
-                    observed_at,
-                    task_ids: task_ids.clone(),
-                },
-            );
+            consider(FindingFirstStage {
+                finding_id: fid.clone(),
+                first_stage: stage.clone(),
+                first_round: rev.review_round,
+                source: rev.source.clone(),
+                run_id: rev.run_id.clone(),
+                observed_at,
+                task_ids: task_ids.clone(),
+            });
         }
     }
 
@@ -1219,26 +1151,17 @@ fn build_first_finding_stages(corr: &DeliveryRunsCorrelation) -> Vec<FindingFirs
         }
         let stage = format!("{:?}", run.kind).to_ascii_lowercase();
         let observed_at = run.finished_at.or(run.started_at).or(run.queued_at);
-        let task_ids: Vec<TaskId> = run
-            .task_attempts
-            .iter()
-            .map(|a| a.task_id.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let task_ids = linked_tasks(&run.task_attempts);
         for fid in &run.finding_ids {
-            consider(
-                fid,
-                FindingFirstStage {
-                    finding_id: fid.clone(),
-                    first_stage: stage.clone(),
-                    first_round: None,
-                    source: run.source.clone(),
-                    run_id: run.run_id.clone(),
-                    observed_at,
-                    task_ids: task_ids.clone(),
-                },
-            );
+            consider(FindingFirstStage {
+                finding_id: fid.clone(),
+                first_stage: stage.clone(),
+                first_round: None,
+                source: run.source.clone(),
+                run_id: run.run_id.clone(),
+                observed_at,
+                task_ids: task_ids.clone(),
+            });
         }
     }
 
@@ -1289,34 +1212,27 @@ fn collect_token_samples(corr: &DeliveryRunsCorrelation) -> Vec<TokenUsageSample
     samples
 }
 
-fn collect_observed_task_ids(corr: &DeliveryRunsCorrelation) -> BTreeSet<TaskId> {
-    let mut out = BTreeSet::new();
-    for rev in &corr.review_attempts {
-        for a in &rev.task_attempts {
-            out.insert(a.task_id.clone());
-        }
-    }
-    for ci in &corr.ci_attempts {
-        for a in &ci.task_attempts {
-            out.insert(a.task_id.clone());
-        }
-    }
-    let general_buckets: [&[CorrelatedObservationRun]; 6] = [
+fn collect_observed_task_ids(corr: &DeliveryRunsCorrelation) -> BTreeSet<&TaskId> {
+    [
         &corr.dispatches,
         &corr.slot_capacities,
         &corr.resource_waits,
         &corr.pr_openings,
         &corr.candidate_publications,
         &corr.integrations,
-    ];
-    for bucket in general_buckets {
-        for run in bucket {
-            for a in &run.task_attempts {
-                out.insert(a.task_id.clone());
-            }
-        }
-    }
-    out
+    ]
+    .into_iter()
+    .flatten()
+    .map(|run| &run.task_attempts)
+    .chain(
+        corr.review_attempts
+            .iter()
+            .map(|review| &review.task_attempts),
+    )
+    .chain(corr.ci_attempts.iter().map(|ci| &ci.task_attempts))
+    .flatten()
+    .map(|attempt| &attempt.task_id)
+    .collect()
 }
 
 fn diff_nanos_non_negative(earlier: Timestamp, later: Timestamp) -> Option<u128> {
