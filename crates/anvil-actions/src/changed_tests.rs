@@ -619,45 +619,47 @@ fn analyze_diff_hunks(diff: &str, inline: Option<&[(usize, usize)]>) -> DiffHunk
 
 /// Locate all 1-based inclusive `(start_line, end_line)` spans of `#[cfg(test)]` items in a Rust file.
 fn find_cfg_test_spans(source: &str) -> Vec<(usize, usize)> {
-    let lines: Vec<&str> = source.lines().collect();
-    let mut spans = Vec::new();
-    let mut idx = 0usize;
-    while idx < lines.len() {
-        // Match an attribute at an item boundary, not an example in prose.
-        let test_item = lines[idx]
-            .split_once("#[cfg(test)]")
-            .is_some_and(|(prefix, _)| {
-                let prefix = prefix.trim();
-                prefix.is_empty()
-                    || (!prefix.contains("//") && prefix.ends_with([']', '{', '}', ';']))
-            });
-        if test_item {
-            let start_line = idx + 1;
-            let mut depth = 0i32;
-            let mut saw_open_brace = false;
-            let mut end_idx = idx;
-            for (j, line) in lines.iter().enumerate().skip(idx) {
-                end_idx = j;
-                for ch in line.chars() {
-                    if ch == '{' {
-                        depth += 1;
-                        saw_open_brace = true;
-                    } else if ch == '}' {
-                        depth -= 1;
-                    }
-                }
-                if saw_open_brace && depth <= 0 {
-                    break;
-                }
-                if !saw_open_brace && line.trim_end().ends_with(';') {
-                    break;
-                }
-            }
-            spans.push((start_line, end_idx + 1));
-            idx = end_idx + 1;
-        } else {
-            idx += 1;
+    use rustc_lexer::TokenKind::{BlockComment, LineComment, Whitespace};
+
+    if !source.contains("cfg") || !source.contains("test") {
+        return Vec::new();
+    }
+    // Rust lexing keeps braces in strings and attribute examples in comments
+    // out of the item boundaries. Keep line numbers in the original Git blob.
+    let mut offset = 0;
+    let mut line = 1;
+    let mut tokens = rustc_lexer::tokenize(source).filter_map(|token| {
+        let text = &source[offset..offset + token.len];
+        offset += token.len;
+        let start = line;
+        line += text.bytes().filter(|byte| *byte == b'\n').count();
+        match token.kind {
+            BlockComment { .. } | LineComment | Whitespace => None,
+            _ => Some((start, text)),
         }
+    });
+    let mut spans = Vec::new();
+    while let Some((start, token)) = tokens.next() {
+        if token != "#"
+            || !["[", "cfg", "(", "test", ")", "]"]
+                .into_iter()
+                .all(|part| tokens.next().is_some_and(|(_, text)| text == part))
+        {
+            continue;
+        }
+        let mut end = start;
+        let mut depth = 0;
+        for (line, token) in tokens.by_ref() {
+            end = line;
+            match token {
+                "{" => depth += 1,
+                "}" if depth > 1 => depth -= 1,
+                "}" => break,
+                ";" if depth == 0 => break,
+                _ => {}
+            }
+        }
+        spans.push((start, end));
     }
     spans
 }

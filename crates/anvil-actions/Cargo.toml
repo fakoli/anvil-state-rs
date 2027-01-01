@@ -10,6 +10,7 @@ description = "Shared workspace actions for Anvil State RS"
 anvil-core.workspace = true
 anvil-git.workspace = true
 anvil-store.workspace = true
+rustc_lexer = "0.1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
