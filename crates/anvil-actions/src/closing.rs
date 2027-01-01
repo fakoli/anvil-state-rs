@@ -3973,9 +3973,18 @@ where
                 user_impact: f.user_impact,
                 test_command: f.test_command,
                 status: f.status,
-                broken_requirement_id: f.requirement_id,
+                broken_requirement_id: f
+                    .requirement_id
+                    .filter(|_| f.status != ClosingFindingStatus::Unconfirmed),
                 high_impact: f.high_impact,
-                status_reason: f.status_reason,
+                status_reason: match &owner_decision {
+                    Some(decision) => crate::findings::status_after_owner_decision(
+                        f.status_reason,
+                        decision,
+                        &test_runs,
+                    ),
+                    None => f.status_reason,
+                },
                 test_commit_ref: f.test_commit_ref,
                 linked_task_id: f.linked_task_id,
                 disputed_reason: f.disputed_reason,

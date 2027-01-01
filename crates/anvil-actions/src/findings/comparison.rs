@@ -2,10 +2,10 @@
 //! tree minus just this review's proven changes. Keep the reviewer's copy,
 //! mutable patch file and build cache out of the control.
 use super::{
-    ClosingFindingStatus, ClosingFindingView, ClosingReviewPaths, ClosingReviewWorkspace,
-    CountedFailure, CountedTestRunResult, FindingVerification, MAX_FINDING_REASON_BYTES,
-    ParsedCountedTestCommand, Refusal, RefusalKind, TempDirGuard, TestRunnerKind,
-    VerifiedClosingFinding, execute_identity_check, is_closing_test_path, is_full_hex_oid,
+    ClosingFindingStatus, ClosingReviewPaths, ClosingReviewWorkspace, CountedFailure,
+    CountedTestRunResult, FindingVerification, MAX_FINDING_REASON_BYTES, ParsedCountedTestCommand,
+    Refusal, RefusalKind, TempDirGuard, TestRunnerKind, VerifiedClosingFinding,
+    execute_identity_check, is_closing_test_path, is_full_hex_oid,
     materialize_isolated_commit_copy, resolve_ref_oid, sanitize_untrusted_text,
 };
 use crate::closing::{attribution::ReviewScope, run_closing_git};
@@ -15,17 +15,48 @@ use anvil_core::{
 };
 
 const MARKER: &str = "Closing comparison ";
+const MAX_SUMMARY_BYTES: usize = 1200;
+
+// Decisions can replace the latest status. Keep a copy of the original
+// comparison with the two immutable, redacted assertion identities.
+pub(super) fn evidence<'a>(first: &'a str, second: &str) -> Option<(&'a str, &'a str)> {
+    if first != second {
+        return None;
+    }
+    let (identity, proof) = first.split_once('\n')?;
+    (proof.starts_with(MARKER)
+        && proof.len() <= MARKER.len() + MAX_SUMMARY_BYTES
+        && !proof
+            .chars()
+            .any(|c| c.is_control() || anvil_core::is_bidi_control(c))
+        && (super::identity::Proof::decode(identity).is_some()
+            || super::parse_cargo_test_identity(identity).is_some()))
+    .then_some((identity, proof))
+}
+
+pub(crate) fn status_after_owner_decision(
+    status: Option<String>,
+    decision: &crate::closing::ClosingOwnerDecisionSummary,
+    runs: &[crate::closing::ClosingFindingTestSummary],
+) -> Option<String> {
+    let mut confirmations = runs
+        .iter()
+        .filter(|r| r.phase == anvil_core::ClosingFindingTestPhase::Confirmation);
+    if let (Some(first), Some(second), None) = (
+        confirmations.next(),
+        confirmations.next(),
+        confirmations.next(),
+    ) && let Some((_, proof)) = evidence(&first.output_extract, &second.output_extract)
+    {
+        // The complete owner reason is already available in owner_decision.
+        return retain_decision(Some(proof), status.filter(|s| s != &decision.reason));
+    }
+    status
+}
 
 // Preserve the proof when a later event links, disputes or resolves the finding.
-pub(super) fn retain_decision(
-    finding: &ClosingFindingView,
-    update: Option<String>,
-) -> Option<String> {
-    let Some(proof) = finding
-        .status_reason
-        .as_deref()
-        .and_then(|s| s.strip_prefix(MARKER))
-    else {
+pub(super) fn retain_decision(previous: Option<&str>, update: Option<String>) -> Option<String> {
+    let Some(proof) = previous.and_then(|s| s.strip_prefix(MARKER)) else {
         return update;
     };
     let proof = proof
@@ -65,10 +96,17 @@ impl FindingVerification<'_> {
             }
             Err(reason) => reason,
         };
-        finding.status_reason = Some(format!(
+        let summary = format!(
             "{MARKER}{}",
-            sanitize_untrusted_text(&reason, 1200, "inconclusive")
-        ));
+            sanitize_untrusted_text(&reason, MAX_SUMMARY_BYTES, "inconclusive")
+        );
+        if finding.status == ClosingFindingStatus::Confirmed {
+            for run in &mut finding.runs {
+                run.output_extract.push('\n');
+                run.output_extract.push_str(&summary);
+            }
+        }
+        finding.status_reason = Some(summary);
     }
 
     // Only a demonstrated transition or a directly verified approved outcome
@@ -456,7 +494,7 @@ pub(super) fn check_repair_inputs(
     repo: &std::path::Path,
     command: &ParsedCountedTestCommand,
     integrated: &str,
-    original: &str,
+    restored: &std::collections::BTreeSet<String>,
     landed: &str,
 ) -> Result<(), Refusal> {
     let runner = command.runner;
@@ -482,31 +520,35 @@ pub(super) fn check_repair_inputs(
                 TestRunnerKind::GoTest => extension == Some("go"),
                 _ => matches!(extension, Some("js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx")),
             };
-        if !path.contains(char::REPLACEMENT_CHARACTER) && helper {
-            // A repair can adopt the exact files supplied by the reviewer.
-            let entry = |commit| {
-                run_closing_git(
-                    repo,
-                    &["--literal-pathspecs", "ls-tree", "-z", commit, "--", path],
-                    &[],
-                )
-            };
-            let repaired = entry(landed)?;
-            if original != integrated && !repaired.is_empty() && entry(original)? == repaired {
-                continue;
-            }
-            // Node only runs the named files. Adding an unrelated test does
-            // not replace any of those files or an existing helper.
-            if runner == TestRunnerKind::NodeTest
-                && path.contains(".test.")
-                && entry(integrated)?.is_empty()
-                && !command
-                    .args
-                    .iter()
-                    .any(|arg| arg.trim_start_matches("./") == path)
-            {
-                continue;
-            }
+        // The retained reviewer test has already replaced these exact paths in
+        // the disposable copy. Run it even if the repair weakened its own copy.
+        if restored.contains(path) {
+            continue;
+        }
+        // Node only runs named files. An unrelated new test replaces no input.
+        if helper
+            && !path.contains(char::REPLACEMENT_CHARACTER)
+            && runner == TestRunnerKind::NodeTest
+            && path.contains(".test.")
+            && !command
+                .args
+                .iter()
+                .any(|arg| arg.trim_start_matches("./") == path)
+            && run_closing_git(
+                repo,
+                &[
+                    "--literal-pathspecs",
+                    "ls-tree",
+                    "-z",
+                    integrated,
+                    "--",
+                    path,
+                ],
+                &[],
+            )?
+            .is_empty()
+        {
+            continue;
         }
         if path.contains(char::REPLACEMENT_CHARACTER) || runner_setting(runner, path) || helper {
             let label = match runner {
