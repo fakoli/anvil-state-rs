@@ -4,7 +4,9 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+#[path = "support/repo.rs"]
+mod repo;
+use repo::git;
 use std::time::Duration;
 
 use anvil_actions::RefusalKind;
@@ -19,25 +21,6 @@ use anvil_core::{
 use anvil_store::{ClaimIdentity, Store};
 use tempfile::TempDir;
 
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Test User")
-        .env("GIT_AUTHOR_EMAIL", "test@example.test")
-        .env("GIT_COMMITTER_NAME", "Test User")
-        .env("GIT_COMMITTER_EMAIL", "test@example.test")
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
-}
-
 const CHECK_CMD: &str = if cfg!(windows) {
     "scripts\\check.cmd"
 } else {
@@ -50,13 +33,49 @@ const EXTRA_FAIL_CMD: &str = if cfg!(windows) {
     "./scripts/extra_fail"
 };
 
+fn builder() -> ActorId {
+    ActorId::new("builder-1").expect("actor")
+}
+
+fn submit_request<'a>(
+    task_id: &'a TaskId,
+    working_dir: &'a Path,
+    config: &'a AnvilConfig,
+) -> AutoSubmitRequest<'a> {
+    AutoSubmitRequest {
+        task_id,
+        working_dir,
+        config,
+        actor: builder(),
+        claim: None,
+        session_id: None,
+        add_checks: Vec::new(),
+        replace_check: None,
+        check_only: false,
+        wait: true,
+        fresh: false,
+        timeout_secs: 30,
+        wait_budget: Duration::from_secs(60),
+        program_version_override: Some("sh-test".to_owned()),
+    }
+}
+
+fn write_script(path: &Path, body: &str) {
+    fs::write(path, body).expect("write script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    }
+}
+
 fn setup_repo_and_claimed_task(script_body: &str) -> (TempDir, Store, TaskId, std::path::PathBuf) {
     let tmp = TempDir::new().expect("tempdir");
     let repo_dir = tmp.path().join("repo");
     let state_dir = tmp.path().join("state");
     fs::create_dir_all(repo_dir.join("scripts")).expect("mkdir scripts");
 
-    git(&repo_dir, &["init", "-q", "-b", "main"]);
+    repo::init(&repo_dir);
     fs::write(repo_dir.join("marker.txt"), "pass\n").expect("write marker");
     let (script_rel, script_contents) = if cfg!(windows) {
         let win_body = match script_body {
@@ -76,15 +95,7 @@ fn setup_repo_and_claimed_task(script_body: &str) -> (TempDir, Store, TaskId, st
             format!("#!/bin/sh\nset -e\n{script_body}\n"),
         )
     };
-    let script_path = repo_dir.join(script_rel);
-    fs::write(&script_path, script_contents).expect("write script");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&script_path).expect("meta").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script_path, perms).expect("chmod +x");
-    }
+    write_script(&repo_dir.join(script_rel), &script_contents);
     git(&repo_dir, &["add", "marker.txt", script_rel]);
     git(&repo_dir, &["commit", "-q", "-m", "initial commit"]);
 
@@ -105,7 +116,7 @@ fn setup_repo_and_claimed_task(script_body: &str) -> (TempDir, Store, TaskId, st
             title: "Verify automatic submit".to_owned(),
             check: CHECK_CMD.to_owned(),
             files: vec!["marker.txt".to_owned()],
-            actor: ActorId::new("builder-1").expect("actor"),
+            actor: builder(),
             now: Timestamp::now(),
             claim: Some(AddClaim {
                 identity: ClaimIdentity::default(),
@@ -134,22 +145,7 @@ fn t103_passing_commit_records_proof_and_done_in_one_atomic_transaction() {
 
     let outcome = submit_automatic_sync(
         &store,
-        AutoSubmitRequest {
-            task_id: &task_id,
-            claim: None,
-            actor: ActorId::new("builder-1").expect("actor"),
-            session_id: None,
-            add_checks: Vec::new(),
-            replace_check: None,
-            check_only: false,
-            wait: true,
-            fresh: false,
-            timeout_secs: 30,
-            wait_budget: Duration::from_secs(60),
-            working_dir: &wt,
-            config: &config,
-            program_version_override: Some("sh-test".to_owned()),
-        },
+        submit_request(&task_id, &wt, &config),
         Timestamp::now(),
     )
     .expect("submit should succeed");
@@ -203,22 +199,7 @@ fn t103_write_failure_publishes_neither_proof_nor_done() {
 
     let err = submit_automatic_sync(
         &store,
-        AutoSubmitRequest {
-            task_id: &task_id,
-            claim: None,
-            actor: ActorId::new("builder-1").expect("actor"),
-            session_id: None,
-            add_checks: Vec::new(),
-            replace_check: None,
-            check_only: false,
-            wait: true,
-            fresh: false,
-            timeout_secs: 30,
-            wait_budget: Duration::from_secs(60),
-            working_dir: &wt,
-            config: &config,
-            program_version_override: Some("sh-test".to_owned()),
-        },
+        submit_request(&task_id, &wt, &config),
         Timestamp::now(),
     )
     .expect_err("write failure must fail submission");
@@ -252,22 +233,7 @@ fn t103_failed_resubmission_returns_task_as_claimed_and_preserves_earlier_proof(
     // First submission passes -> Done.
     let first = submit_automatic_sync(
         &store,
-        AutoSubmitRequest {
-            task_id: &task_id,
-            claim: None,
-            actor: ActorId::new("builder-1").expect("actor"),
-            session_id: None,
-            add_checks: Vec::new(),
-            replace_check: None,
-            check_only: false,
-            wait: true,
-            fresh: false,
-            timeout_secs: 30,
-            wait_budget: Duration::from_secs(60),
-            working_dir: &wt,
-            config: &config,
-            program_version_override: Some("sh-test".to_owned()),
-        },
+        submit_request(&task_id, &wt, &config),
         Timestamp::now(),
     )
     .expect("first submit passes");
@@ -282,22 +248,7 @@ fn t103_failed_resubmission_returns_task_as_claimed_and_preserves_earlier_proof(
 
     let second = submit_automatic_sync(
         &store,
-        AutoSubmitRequest {
-            task_id: &task_id,
-            claim: None,
-            actor: ActorId::new("builder-1").expect("actor"),
-            session_id: None,
-            add_checks: Vec::new(),
-            replace_check: None,
-            check_only: false,
-            wait: true,
-            fresh: false,
-            timeout_secs: 30,
-            wait_budget: Duration::from_secs(60),
-            working_dir: &wt,
-            config: &config,
-            program_version_override: Some("sh-test".to_owned()),
-        },
+        submit_request(&task_id, &wt, &config),
         Timestamp::now(),
     )
     .expect("resubmission returns structured Failed outcome");
@@ -350,22 +301,7 @@ fn t103_check_only_runs_on_uncommitted_folder_with_no_task_transition() {
     // Normal submit MUST reject uncommitted changes and name the path.
     let refused = submit_automatic_sync(
         &store,
-        AutoSubmitRequest {
-            task_id: &task_id,
-            claim: None,
-            actor: ActorId::new("builder-1").expect("actor"),
-            session_id: None,
-            add_checks: Vec::new(),
-            replace_check: None,
-            check_only: false,
-            wait: true,
-            fresh: false,
-            timeout_secs: 30,
-            wait_budget: Duration::from_secs(60),
-            working_dir: &wt,
-            config: &config,
-            program_version_override: Some("sh-test".to_owned()),
-        },
+        submit_request(&task_id, &wt, &config),
         Timestamp::now(),
     )
     .expect_err("dirty checkout must be refused");
@@ -376,20 +312,8 @@ fn t103_check_only_runs_on_uncommitted_folder_with_no_task_transition() {
     let outcome = submit_automatic_sync(
         &store,
         AutoSubmitRequest {
-            task_id: &task_id,
-            claim: None,
-            actor: ActorId::new("builder-1").expect("actor"),
-            session_id: None,
-            add_checks: Vec::new(),
-            replace_check: None,
             check_only: true,
-            wait: true,
-            fresh: false,
-            timeout_secs: 30,
-            wait_budget: Duration::from_secs(60),
-            working_dir: &wt,
-            config: &config,
-            program_version_override: Some("sh-test".to_owned()),
+            ..submit_request(&task_id, &wt, &config)
         },
         Timestamp::now(),
     )
@@ -433,20 +357,9 @@ fn t103_background_wait_budget_returns_still_checking_and_completes() {
     let outcome = submit_automatic(
         &store,
         AutoSubmitRequest {
-            task_id: &task_id,
-            claim: None,
-            actor: ActorId::new("builder-1").expect("actor"),
-            session_id: None,
-            add_checks: Vec::new(),
-            replace_check: None,
-            check_only: false,
             wait: false,
-            fresh: false,
-            timeout_secs: 30,
             wait_budget: Duration::from_millis(100),
-            working_dir: &wt,
-            config: &config,
-            program_version_override: Some("sh-test".to_owned()),
+            ..submit_request(&task_id, &wt, &config)
         },
         None,
         Timestamp::now(),
@@ -504,35 +417,15 @@ fn t103_added_check_persists_blocks_completion_and_replays_cleanly() {
             "#!/bin/sh\necho extra-failed >&2\nexit 1\n",
         )
     };
-    let extra = wt.join(extra_rel);
-    fs::write(&extra, extra_contents).expect("write extra");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&extra).expect("meta").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&extra, perms).expect("chmod +x");
-    }
+    write_script(&wt.join(extra_rel), extra_contents);
     git(&wt, &["add", extra_rel]);
     git(&wt, &["commit", "-q", "-m", "add extra failing check"]);
 
     let outcome = submit_automatic_sync(
         &store,
         AutoSubmitRequest {
-            task_id: &task_id,
-            claim: None,
-            actor: ActorId::new("builder-1").expect("actor"),
-            session_id: None,
             add_checks: vec![EXTRA_FAIL_CMD.to_owned()],
-            replace_check: None,
-            check_only: false,
-            wait: true,
-            fresh: false,
-            timeout_secs: 30,
-            wait_budget: Duration::from_secs(60),
-            working_dir: &wt,
-            config: &config,
-            program_version_override: Some("sh-test".to_owned()),
+            ..submit_request(&task_id, &wt, &config)
         },
         Timestamp::now(),
     )
@@ -580,20 +473,8 @@ fn r1_f12_add_check_rejects_control_and_bidi_chars_and_is_idempotent() {
         let err = submit_automatic_sync(
             &store,
             AutoSubmitRequest {
-                task_id: &task_id,
-                claim: None,
-                actor: ActorId::new("builder-1").expect("actor"),
-                session_id: None,
                 add_checks: vec![bad.to_owned()],
-                replace_check: None,
-                check_only: false,
-                wait: true,
-                fresh: false,
-                timeout_secs: 30,
-                wait_budget: Duration::from_secs(60),
-                working_dir: &wt,
-                config: &config,
-                program_version_override: Some("sh-test".to_owned()),
+                ..submit_request(&task_id, &wt, &config)
             },
             Timestamp::now(),
         )
@@ -601,24 +482,14 @@ fn r1_f12_add_check_rejects_control_and_bidi_chars_and_is_idempotent() {
         assert_eq!(err.kind, RefusalKind::InvalidInput);
         assert!(
             store
-                .add_task_check(
-                    &task_id,
-                    bad,
-                    ActorId::new("builder-1").expect("actor"),
-                    Timestamp::now()
-                )
+                .add_task_check(&task_id, bad, builder(), Timestamp::now())
                 .is_err()
         );
     }
 
     // Adding an already-present check is a no-op (returns Ok(None), no duplicate event).
     let noop = store
-        .add_task_check(
-            &task_id,
-            CHECK_CMD,
-            ActorId::new("builder-1").expect("actor"),
-            Timestamp::now(),
-        )
+        .add_task_check(&task_id, CHECK_CMD, builder(), Timestamp::now())
         .expect("idempotent add");
     assert!(noop.is_none());
 }
@@ -663,7 +534,7 @@ fn r1_f03_f04_fresh_retry_returns_done_and_partial_multi_check_not_checked() {
                 os: None,
                 arch: None,
             },
-            ActorId::new("builder-1").expect("actor"),
+            builder(),
             Timestamp::now(),
         )
         .expect("record earlier failure");
@@ -671,20 +542,8 @@ fn r1_f03_f04_fresh_retry_returns_done_and_partial_multi_check_not_checked() {
     let outcome = submit_automatic(
         &store,
         AutoSubmitRequest {
-            task_id: &task_id,
-            claim: None,
-            actor: ActorId::new("builder-1").expect("actor"),
-            session_id: None,
-            add_checks: Vec::new(),
-            replace_check: None,
-            check_only: false,
-            wait: true,
             fresh: true,
-            timeout_secs: 30,
-            wait_budget: Duration::from_secs(60),
-            working_dir: &wt,
-            config: &config,
-            program_version_override: Some("sh-test".to_owned()),
+            ..submit_request(&task_id, &wt, &config)
         },
         None,
         Timestamp::now(),
@@ -700,7 +559,7 @@ fn r1_f03_f04_fresh_retry_returns_done_and_partial_multi_check_not_checked() {
         .add_task_check(
             &task_id,
             "./scripts/second_check",
-            ActorId::new("builder-1").expect("actor"),
+            builder(),
             Timestamp::now(),
         )
         .expect("add second check");
@@ -727,7 +586,7 @@ fn r1_f02_f08_worker_custody_and_mid_run_add_check_cancel_pending_row() {
     let head = git(&wt, &["rev-parse", "HEAD"]);
     let tree = git(&wt, &["rev-parse", "HEAD^{tree}"]);
     let config = AnvilConfig::default();
-    let actor = ActorId::new("builder-1").expect("actor");
+    let actor = builder();
     let task = store.get_task(&task_id).expect("task");
     let cid = task.active_claim_id.clone().expect("active claim");
 
@@ -851,22 +710,7 @@ fn r1_f05_f06_done_wrong_branch_refused_and_reopen_contention_falls_back_to_read
     // Finish task 1 cleanly.
     let done = submit_automatic_sync(
         &store,
-        AutoSubmitRequest {
-            task_id: &task_id,
-            claim: None,
-            actor: ActorId::new("builder-1").expect("actor"),
-            session_id: None,
-            add_checks: Vec::new(),
-            replace_check: None,
-            check_only: false,
-            wait: true,
-            fresh: false,
-            timeout_secs: 30,
-            wait_budget: Duration::from_secs(60),
-            working_dir: &wt,
-            config: &config,
-            program_version_override: Some("sh-test".to_owned()),
-        },
+        submit_request(&task_id, &wt, &config),
         Timestamp::now(),
     )
     .expect("first submit passes");
@@ -875,22 +719,7 @@ fn r1_f05_f06_done_wrong_branch_refused_and_reopen_contention_falls_back_to_read
     // F06: Resubmitting a Done task from the wrong checkout/branch (`main`) must be refused with StaleClaim.
     let wrong_branch = submit_automatic_sync(
         &store,
-        AutoSubmitRequest {
-            task_id: &task_id,
-            claim: None,
-            actor: ActorId::new("builder-1").expect("actor"),
-            session_id: None,
-            add_checks: Vec::new(),
-            replace_check: None,
-            check_only: false,
-            wait: true,
-            fresh: false,
-            timeout_secs: 30,
-            wait_budget: Duration::from_secs(60),
-            working_dir: &main_repo,
-            config: &config,
-            program_version_override: Some("sh-test".to_owned()),
-        },
+        submit_request(&task_id, &main_repo, &config),
         Timestamp::now(),
     )
     .expect_err("wrong checkout resubmit must fail");
@@ -921,22 +750,7 @@ fn r1_f05_f06_done_wrong_branch_refused_and_reopen_contention_falls_back_to_read
 
     let reopened = submit_automatic_sync(
         &store,
-        AutoSubmitRequest {
-            task_id: &task_id,
-            claim: None,
-            actor: ActorId::new("builder-1").expect("actor"),
-            session_id: None,
-            add_checks: Vec::new(),
-            replace_check: None,
-            check_only: false,
-            wait: true,
-            fresh: false,
-            timeout_secs: 30,
-            wait_budget: Duration::from_secs(60),
-            working_dir: &wt,
-            config: &config,
-            program_version_override: Some("sh-test".to_owned()),
-        },
+        submit_request(&task_id, &wt, &config),
         Timestamp::now(),
     )
     .expect("contended reopen must return structured Failed without crashing");
@@ -965,7 +779,7 @@ fn r2_f02_stale_claim_id_rejected_on_done_pass_and_displaced_failure() {
     let head = git(&wt, &["rev-parse", "HEAD"]);
     let tree = git(&wt, &["rev-parse", "HEAD^{tree}"]);
     let config = AnvilConfig::default();
-    let actor = ActorId::new("builder-1").expect("actor");
+    let actor = builder();
     let orig_cid = store
         .get_task(&task_id)
         .expect("task")
@@ -975,22 +789,7 @@ fn r2_f02_stale_claim_id_rejected_on_done_pass_and_displaced_failure() {
     // Finish task cleanly -> Done.
     let done = submit_automatic_sync(
         &store,
-        AutoSubmitRequest {
-            task_id: &task_id,
-            claim: None,
-            actor: actor.clone(),
-            session_id: None,
-            add_checks: Vec::new(),
-            replace_check: None,
-            check_only: false,
-            wait: true,
-            fresh: false,
-            timeout_secs: 30,
-            wait_budget: Duration::from_secs(60),
-            working_dir: &wt,
-            config: &config,
-            program_version_override: Some("sh-test".to_owned()),
-        },
+        submit_request(&task_id, &wt, &config),
         Timestamp::now(),
     )
     .expect("pass");
@@ -1082,8 +881,6 @@ fn r2_f02_stale_claim_id_rejected_on_done_pass_and_displaced_failure() {
 fn r2_f03_f04_subdirectory_submit_and_check_only_and_spawn_failure_cancels() {
     let (_tmp, store, task_id, wt) = setup_repo_and_claimed_task("grep -q pass marker.txt");
     let config = AnvilConfig::default();
-    let actor = ActorId::new("builder-1").expect("actor");
-
     // Create a committed subdirectory inside the worktree.
     let subdir = wt.join("nested/sub");
     fs::create_dir_all(&subdir).expect("mkdir subdir");
@@ -1096,20 +893,8 @@ fn r2_f03_f04_subdirectory_submit_and_check_only_and_spawn_failure_cancels() {
     let co = submit_automatic_sync(
         &store,
         AutoSubmitRequest {
-            task_id: &task_id,
-            claim: None,
-            actor: actor.clone(),
-            session_id: None,
-            add_checks: Vec::new(),
-            replace_check: None,
             check_only: true,
-            wait: true,
-            fresh: false,
-            timeout_secs: 30,
-            wait_budget: Duration::from_secs(60),
-            working_dir: &subdir,
-            config: &config,
-            program_version_override: Some("sh-test".to_owned()),
+            ..submit_request(&task_id, &subdir, &config)
         },
         Timestamp::now(),
     )
@@ -1123,22 +908,7 @@ fn r2_f03_f04_subdirectory_submit_and_check_only_and_spawn_failure_cancels() {
     // R2-F03: full `submit_automatic` from a subdirectory succeeds and marks task Done.
     let done = submit_automatic(
         &store,
-        AutoSubmitRequest {
-            task_id: &task_id,
-            claim: None,
-            actor: actor.clone(),
-            session_id: None,
-            add_checks: Vec::new(),
-            replace_check: None,
-            check_only: false,
-            wait: true,
-            fresh: false,
-            timeout_secs: 30,
-            wait_budget: Duration::from_secs(60),
-            working_dir: &subdir,
-            config: &config,
-            program_version_override: Some("sh-test".to_owned()),
-        },
+        submit_request(&task_id, &subdir, &config),
         None,
         Timestamp::now(),
     )
@@ -1149,20 +919,8 @@ fn r2_f03_f04_subdirectory_submit_and_check_only_and_spawn_failure_cancels() {
     let err_spawn = submit_automatic(
         &store,
         AutoSubmitRequest {
-            task_id: &task_id,
-            claim: None,
-            actor,
-            session_id: None,
-            add_checks: Vec::new(),
-            replace_check: None,
-            check_only: false,
-            wait: true,
             fresh: true,
-            timeout_secs: 30,
-            wait_budget: Duration::from_secs(60),
-            working_dir: &subdir,
-            config: &config,
-            program_version_override: Some("sh-test".to_owned()),
+            ..submit_request(&task_id, &subdir, &config)
         },
         Some(Path::new("/nonexistent/anvil-rs-missing-worker")),
         Timestamp::now(),

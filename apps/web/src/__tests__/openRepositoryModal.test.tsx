@@ -3,16 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { AnvilApiClient } from "../api/client";
 import type { FilesystemBrowseResponseV2, RepositoryOpenResponseV2 } from "../api/schema.generated";
 import { OpenRepositoryModal } from "../components/OpenRepositoryModal";
-
-function pendingRequest<T>() {
-  let resolve!: (response: T) => void;
-  let reject!: (error: Error) => void;
-  const promise = new Promise<T>((success, failure) => {
-    resolve = success;
-    reject = failure;
-  });
-  return { promise, resolve, reject };
-}
+import { pendingRequest } from "./fixtures";
 
 function browser(client: AnvilApiClient, open = true) {
   return <OpenRepositoryModal open={open} client={client} onClose={vi.fn()} onOpened={vi.fn()} />;

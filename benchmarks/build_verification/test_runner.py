@@ -25,9 +25,8 @@ No shared cache is restored or saved. The trials do not time complete CI jobs.
 """
 import argparse
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime
 from functools import partial
-import hashlib
 import io
 import json
 import os
@@ -43,8 +42,17 @@ import time
 import traceback
 import urllib.request
 
+sys.dont_write_bytecode = True
+if __package__:
+    from . import run as baseline
+    from .run import metrics, sha, utc
+else:
+    import run as baseline
+    from run import metrics, sha, utc
+
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/ci.yml"
+REPLAY_WORKFLOW = Path(__file__).with_name("t001-ci.txt")
 REPORT = Path(__file__).with_suffix(".json")
 VERSION = "cargo-nextest-0.9.154"
 ARCHIVES = {
@@ -75,24 +83,22 @@ class TrialError(ValueError):
     """A diagnostic with no untrusted output or path data."""
 
 
-def utc():
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def sha(data):
-    return hashlib.sha256(data).hexdigest()
-
-
 def fingerprint(cases):
     return sha(json.dumps(sorted(cases), separators=(",", ":")).encode())
 
 
-def ci_commands(system):
-    """Read only the known Cargo test command lines, never evaluate workflow shell."""
-    job = {"Linux": "check", "Darwin": "macos-test", "Windows": "windows-test"}[system]
-    workflow = WORKFLOW.read_text(encoding="utf-8")
+def pinned_workflow(path):
+    """Verify the complete T001 workflow, allowing checkout newline conversion."""
+    workflow = path.read_text(encoding="utf-8")
     if sha(workflow.encode()) != WORKFLOW_SHA256:
         raise TrialError("CI workflow differs from the pinned trial")
+    return workflow
+
+
+def ci_commands(system, *, replay=False):
+    """Read only the known Cargo test command lines, never evaluate workflow shell."""
+    job = {"Linux": "check", "Darwin": "macos-test", "Windows": "windows-test"}[system]
+    workflow = pinned_workflow(REPLAY_WORKFLOW if replay else WORKFLOW)
     workflow = workflow.replace("\\\n", " ")
     body = workflow.split(f"\n  {job}:\n", 1)[1]
     body = re.split(r"\n  [\w-]+:\n", body)[0]
@@ -271,8 +277,9 @@ def run(directory, label, command, environment, *, fault=False):
 
 def baseline_inventory(system):
     platform_name = {"Linux": "linux", "Darwin": "macos", "Windows": "windows"}[system]
-    baseline = json.loads(REPORT.with_name("baseline.json").read_text(encoding="utf-8"))
-    return next(job["inventory"] for job in baseline["evidence"]["jobs"]
+    document = baseline.read_json(REPORT.with_name("baseline.json"))
+    baseline.verify(document)
+    return next(job["inventory"] for job in document["evidence"]["jobs"]
                 if job["platform"] == platform_name and job["conclusion"] == "success")
 
 
@@ -509,11 +516,6 @@ EVIDENCE_SHA256 = "d938750a2d63e6108cf0dc2d4a277b6b5a4fa50d06bcdab140c57a177e001
 TRIAL_SHA = "6a0be536ba1cb3ce26d612d667eed4164e9c83a3"
 
 
-def metrics(durations):
-    return dict(count=len(durations), median_ms=statistics.median(durations) if durations else None,
-                min_ms=min(durations, default=None), max_ms=max(durations, default=None))
-
-
 def matching_debug(record):
     preflight = record["preflight"]
     return ([row["lane"] for row in preflight] == list(LANES)
@@ -539,7 +541,7 @@ def summarize(record):
         inventory = record["preflight"][0]["sha256"]
         if any(row["sha256"] != inventory for row in samples):
             raise ValueError("mixed execution inventories")
-        for gate in ci_commands(system):
+        for gate in ci_commands(system, replay=True):
             if gate == "debug":
                 continue
             control = record["gates"][gate + "-cargo"]
@@ -619,7 +621,7 @@ def summaries(evidence):
 
 def verify(document):
     evidence = document["evidence"]
-    digest = sha(json.dumps(evidence, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
+    digest = baseline.fingerprint(evidence)
     if digest != EVIDENCE_SHA256:
         raise ValueError("modified trial evidence")
     summary = summaries(evidence)
@@ -628,11 +630,11 @@ def verify(document):
     return summary
 
 
-def unique_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate JSON field")
-    return fields
+unique_fields = partial(baseline.unique_fields, message="duplicate JSON field")
+
+
+def load():
+    return baseline.read_json(REPORT, object_pairs_hook=unique_fields)
 
 
 if __name__ == "__main__":
@@ -642,5 +644,5 @@ if __name__ == "__main__":
     if args.collect:
         collect(args.collect)
     else:
-        document = json.loads(REPORT.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+        document = load()
         print(json.dumps(verify(document), indent=2))

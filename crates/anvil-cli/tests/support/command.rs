@@ -19,6 +19,12 @@ pub fn isolated_command(program: impl AsRef<std::ffi::OsStr>, cwd: &Path, home: 
     cmd
 }
 
+pub fn decode_stdout(bytes: &[u8]) -> (Value, String) {
+    // Only diagnostics may replace invalid bytes. Text commands have no JSON envelope.
+    let parsed = serde_json::from_slice(bytes).unwrap_or(Value::Null);
+    (parsed, String::from_utf8_lossy(bytes).into_owned())
+}
+
 pub trait CliCommand: Sized {
     fn with_env(self, env: &[(&str, &str)]) -> Self;
 
@@ -39,9 +45,8 @@ impl CliCommand for Command {
 
     fn run(mut self, args: &[&str]) -> (bool, Value, String, String) {
         let output = self.args(args).output().expect("spawn anvil-rs");
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let (parsed, stdout) = decode_stdout(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        let parsed = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
         (output.status.success(), parsed, stdout, stderr)
     }
 

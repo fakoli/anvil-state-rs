@@ -21,9 +21,10 @@ use anvil_core::{
 };
 use anvil_protocol::v2::{
     ActionConfirmation, ApiV2ErrorEnvelope, CatalogResponseV2, CloseResolution,
-    ConfirmTaskActionOutcomeV2, FrontierEventV2, InboxResponseV2, PlanConfirmRequestV2,
-    PlanOutcomeV2, PlanPreviewRequestV2, PreviewResponseV2, RepositorySnapshotResponseV2,
-    TaskActionKind, TaskActionPreviewRequestV2, TaskInspectionResponseV2, TaskReviseRequestV2,
+    ConfirmTaskActionOutcomeV2, FrontierEventV2, FrontierRepoStateV2, InboxResponseV2,
+    PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2, PreviewResponseV2,
+    RepositorySnapshotResponseV2, TaskActionKind, TaskActionPreviewRequestV2,
+    TaskInspectionResponseV2, TaskReviseRequestV2,
 };
 use anvil_server::{
     API_CSP_HEADER, AnvilServer, EnrolledRepository, FrontierNotification, ServerConfig,
@@ -37,6 +38,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -224,8 +226,34 @@ async fn read_json<T: DeserializeOwned>(resp: axum::response::Response) -> (Stat
     (status, parsed)
 }
 
+struct RunningServer {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), ServerError>>,
+}
+
+impl RunningServer {
+    fn start(bound: anvil_server::BoundServer) -> Self {
+        let (stop, signal) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(
+            bound.serve_with_graceful_shutdown(async move { signal.await.unwrap_or_default() }),
+        );
+        Self { stop, task }
+    }
+
+    async fn shutdown(self) {
+        self.stop.send(()).expect("server stopped early");
+        tokio::time::timeout(Duration::from_secs(3), self.task)
+            .await
+            .expect("bounded shutdown")
+            .expect("join server")
+            .expect("serve");
+    }
+}
+
 struct SseClient {
-    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    lines: tokio::io::Lines<BufReader<tokio::net::tcp::OwnedReadHalf>>,
+    event: String,
+    data: String,
     _write_half: tokio::net::tcp::OwnedWriteHalf,
 }
 
@@ -266,8 +294,34 @@ async fn connect_sse(addr: SocketAddr, path: &str) -> SseClient {
         }
     }
     SseClient {
-        reader,
+        lines: reader.lines(),
+        event: String::new(),
+        data: String::new(),
         _write_half: write_half,
+    }
+}
+
+impl SseClient {
+    // Preserve partial lines and event fields across timed observation windows.
+    async fn next_event(&mut self) -> (String, FrontierEventV2) {
+        loop {
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .expect("read SSE")
+                .expect("SSE closed early");
+            if let Some(event) = line.strip_prefix("event:") {
+                self.event = event.trim().to_owned();
+            } else if let Some(data) = line.strip_prefix("data:") {
+                self.data = data.trim().to_owned();
+            } else if line.is_empty() && !self.data.is_empty() {
+                assert!(!self.event.is_empty(), "missing SSE event name");
+                let payload = serde_json::from_str(&self.data).expect("decode SSE frontier");
+                self.data.clear();
+                return (std::mem::take(&mut self.event), payload);
+            }
+        }
     }
 }
 
@@ -275,39 +329,16 @@ async fn read_next_sse_event(
     client: &mut SseClient,
     timeout: Duration,
 ) -> (String, FrontierEventV2) {
-    tokio::time::timeout(timeout, async {
-        let mut event_name = String::new();
-        let mut data_payload = String::new();
-        loop {
-            let mut line = String::new();
-            let n = client
-                .reader
-                .read_line(&mut line)
-                .await
-                .expect("read sse line");
-            assert!(n > 0, "SSE stream closed unexpectedly");
-            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-            if trimmed.is_empty() {
-                if !event_name.is_empty() && !data_payload.is_empty() {
-                    let parsed: FrontierEventV2 = serde_json::from_str(&data_payload)
-                        .expect("decode SSE FrontierEventV2 payload");
-                    return (event_name, parsed);
-                }
-                continue;
-            }
-            // Skip HTTP chunked-encoding hex length frames and SSE comment keepalives.
-            if trimmed.starts_with(':') || trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-                continue;
-            }
-            if let Some(ev) = trimmed.strip_prefix("event:") {
-                event_name = ev.trim().to_owned();
-            } else if let Some(d) = trimmed.strip_prefix("data:") {
-                data_payload = d.trim().to_owned();
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for SSE event")
+    tokio::time::timeout(timeout, client.next_event())
+        .await
+        .expect("timed out waiting for SSE event")
+}
+
+async fn sse_data_within(client: &mut SseClient, wait: Duration) -> Option<FrontierEventV2> {
+    tokio::time::timeout(wait, client.next_event())
+        .await
+        .ok()
+        .map(|(_, frame)| frame)
 }
 
 async fn send_raw_http_get(addr: SocketAddr, path: &str, extra_headers: &str) -> (String, String) {
@@ -341,22 +372,7 @@ async fn server_tdd_sse_notify_streams_live_frontier_on_external_writes_and_atom
     let server = AnvilServer::new(cfg).expect("build server");
     let bound = server.bind_loopback().await.expect("bind 127.0.0.1:0");
     let addr = bound.local_addr();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let task_handle = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
+    let running = RunningServer::start(bound);
 
     let mut sse = connect_sse(addr, "/api/v2/events").await;
     let (ev0, hello) = read_next_sse_event(&mut sse, Duration::from_secs(3)).await;
@@ -442,16 +458,7 @@ async fn server_tdd_sse_notify_streams_live_frontier_on_external_writes_and_atom
         Some(sha_after_rename.as_str())
     );
 
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server shutdown signal"
-    )]
-    let _ = shutdown_tx.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server join during teardown"
-    )]
-    let _ = task_handle.await;
+    running.shutdown().await;
 }
 
 #[tokio::test]
@@ -467,22 +474,7 @@ async fn server_tdd_sse_recovers_via_periodic_rescan_fallback_when_fs_watcher_di
     let server = AnvilServer::new(cfg).expect("build server");
     let bound = server.bind_loopback().await.expect("bind 127.0.0.1:0");
     let addr = bound.local_addr();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let task_handle = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
+    let running = RunningServer::start(bound);
 
     let mut sse = connect_sse(addr, "/api/v2/events").await;
     let (ev0, hello) = read_next_sse_event(&mut sse, Duration::from_secs(3)).await;
@@ -508,16 +500,7 @@ async fn server_tdd_sse_recovers_via_periodic_rescan_fallback_when_fs_watcher_di
         Some(initial_count + 1)
     );
 
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server shutdown signal"
-    )]
-    let _ = shutdown_tx.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server join during teardown"
-    )]
-    let _ = task_handle.await;
+    running.shutdown().await;
 }
 
 #[tokio::test]
@@ -553,22 +536,7 @@ async fn server_tdd_sse_deduplicates_frontier_frames_and_refuses_symlinked_state
     let router = bound.router();
     let frontier_tx = bound.frontier_sender();
     let csrf = bound.csrf_token().expect("csrf").to_owned();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let task_handle = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
+    let running = RunningServer::start(bound);
 
     let mut sse = connect_sse(addr, "/api/v2/events").await;
     let (ev0, hello) = read_next_sse_event(&mut sse, Duration::from_secs(3)).await;
@@ -649,21 +617,9 @@ async fn server_tdd_sse_deduplicates_frontier_frames_and_refuses_symlinked_state
     assert_ne!(sha1, sha0);
 
     // Wait past debounce + periodic rescan: no duplicate identical frontier frame should arrive.
-    let dup1 = tokio::time::timeout(Duration::from_millis(350), async {
-        loop {
-            let mut line = String::new();
-            let n = sse.reader.read_line(&mut line).await.expect("read");
-            if n == 0 {
-                return None;
-            }
-            if line.starts_with("data:") {
-                return Some(line);
-            }
-        }
-    })
-    .await;
+    let dup1 = sse_data_within(&mut sse, Duration::from_millis(350)).await;
     assert!(
-        dup1.is_err(),
+        dup1.is_none(),
         "unexpected duplicate SSE frontier frame in watcher-after-writer ordering (sha={sha1}): {dup1:?}"
     );
 
@@ -698,34 +654,13 @@ async fn server_tdd_sse_deduplicates_frontier_frames_and_refuses_symlinked_state
             reason: reason.to_owned(),
         });
     }
-    let dup2 = tokio::time::timeout(Duration::from_millis(350), async {
-        loop {
-            let mut line = String::new();
-            let n = sse.reader.read_line(&mut line).await.expect("read");
-            if n == 0 {
-                return None;
-            }
-            if line.starts_with("data:") {
-                return Some(line);
-            }
-        }
-    })
-    .await;
+    let dup2 = sse_data_within(&mut sse, Duration::from_millis(350)).await;
     assert!(
-        dup2.is_err(),
+        dup2.is_none(),
         "unexpected duplicate SSE frontier frame in writer-after-watcher ordering (sha={sha2}): {dup2:?}"
     );
 
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server shutdown signal"
-    )]
-    let _ = shutdown_tx.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server join during teardown"
-    )]
-    let _ = task_handle.await;
+    running.shutdown().await;
 
     // Symlinked state_dir must never be watched and reports available == false fail-closed.
     #[cfg(unix)]
@@ -740,53 +675,14 @@ async fn server_tdd_sse_deduplicates_frontier_frames_and_refuses_symlinked_state
         let sym_server = AnvilServer::new(sym_cfg).expect("sym server");
         let sym_bound = sym_server.bind_loopback().await.expect("sym bind");
         let sym_addr = sym_bound.local_addr();
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let jh = tokio::spawn(async move {
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "background test server exits on shutdown signal"
-            )]
-            let _ = sym_bound
-                .serve_with_graceful_shutdown(async move {
-                    #[allow(
-                        clippy::let_underscore_must_use,
-                        reason = "shutdown signal resolves on send or sender drop"
-                    )]
-                    let _ = rx.await;
-                })
-                .await;
-        });
+        let running = RunningServer::start(sym_bound);
         let mut sym_sse = connect_sse(sym_addr, "/api/v2/events").await;
         let (ev, hello) = read_next_sse_event(&mut sym_sse, Duration::from_secs(3)).await;
         assert_eq!(ev, "hello");
         assert_eq!(hello.repositories.len(), 1);
         assert!(!hello.repositories[0].available);
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "best-effort test server shutdown signal"
-        )]
-        let _ = tx.send(());
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "best-effort test server join during teardown"
-        )]
-        let _ = jh.await;
+        running.shutdown().await;
     }
-}
-
-/// Return the next SSE `data:` line, or `None` if none arrives within `wait`.
-async fn sse_data_within(client: &mut SseClient, wait: Duration) -> Option<String> {
-    tokio::time::timeout(wait, async {
-        loop {
-            let mut line = String::new();
-            client.reader.read_line(&mut line).await.expect("read sse");
-            if line.starts_with("data:") {
-                return line;
-            }
-        }
-    })
-    .await
-    .ok()
 }
 
 #[tokio::test]
@@ -804,22 +700,7 @@ async fn server_tdd_sse_reports_a_slow_write_once_after_it_finishes() {
         .await
         .expect("bind");
     let addr = bound.local_addr();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
+    let running = RunningServer::start(bound);
 
     let mut sse = connect_sse(addr, "/api/v2/events").await;
     let (_, hello) = read_next_sse_event(&mut sse, Duration::from_secs(3)).await;
@@ -844,16 +725,7 @@ async fn server_tdd_sse_reports_a_slow_write_once_after_it_finishes() {
     let repeat = sse_data_within(&mut sse, Duration::from_millis(350)).await;
     assert_eq!(repeat, None, "sent the same write twice");
 
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server shutdown signal"
-    )]
-    let _ = shutdown_tx.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server join during teardown"
-    )]
-    let _ = server.await;
+    running.shutdown().await;
 }
 
 #[tokio::test]
@@ -872,18 +744,7 @@ async fn server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling(
         .expect("bind");
     let addr = bound.local_addr();
     let router = bound.router();
-    let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
-        bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = stop.await;
-            })
-            .await
-    });
+    let running = RunningServer::start(bound);
     let mut sse = connect_sse(addr, "/api/v2/events").await;
     let timeout = Duration::from_secs(3);
     let (_, hello) = read_next_sse_event(&mut sse, timeout).await;
@@ -1011,12 +872,7 @@ async fn server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling(
     );
 
     lock.lock().expect("hold through shutdown");
-    shutdown.send(()).expect("stop");
-    tokio::time::timeout(timeout, server)
-        .await
-        .expect("bounded shutdown")
-        .expect("join")
-        .expect("serve");
+    running.shutdown().await;
 }
 
 #[tokio::test]
@@ -1033,18 +889,7 @@ async fn server_tdd_sse_wal_checkpoint_does_not_duplicate_or_hide_database_only_
         .await
         .expect("bind");
     let addr = bound.local_addr();
-    let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
-        bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = stop.await;
-            })
-            .await
-    });
+    let running = RunningServer::start(bound);
     let mut sse = connect_sse(addr, "/api/v2/events").await;
     let timeout = Duration::from_secs(3);
     let (_, hello) = read_next_sse_event(&mut sse, timeout).await;
@@ -1080,8 +925,7 @@ async fn server_tdd_sse_wal_checkpoint_does_not_duplicate_or_hide_database_only_
             None
         );
     }
-    shutdown.send(()).expect("stop");
-    server.await.expect("join").expect("serve");
+    running.shutdown().await;
 }
 
 #[tokio::test]
@@ -1115,22 +959,7 @@ async fn server_tdd_embedded_web_assets_serve_over_loopback_with_csp_etag_spa_an
     let router = bound.router();
     let csrf = bound.csrf_token().expect("csrf").to_owned();
     let port = addr.port();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let jh = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
+    let running = RunningServer::start(bound);
 
     let (head, body) = send_raw_http_get(addr, "/", "").await;
     assert!(head.starts_with("HTTP/1.1 200 OK"), "head={head}");
@@ -1327,16 +1156,7 @@ async fn server_tdd_embedded_web_assets_serve_over_loopback_with_csp_etag_spa_an
         assert_eq!(err.error.code, "method_not_allowed");
     }
 
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server shutdown signal"
-    )]
-    let _ = shutdown_tx.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server join during teardown"
-    )]
-    let _ = jh.await;
+    running.shutdown().await;
 }
 
 #[tokio::test]
@@ -1513,22 +1333,7 @@ async fn server_tdd_multi_repo_kanban_boards_and_embedded_ui_are_cwd_independent
     // 5. Filtered & unfiltered SSE `/api/v2/events` enumerate all 3 or exactly 1 repository.
     let bound = server.bind_loopback().await.expect("bind multi-repo");
     let addr = bound.local_addr();
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let jh = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = rx.await;
-            })
-            .await;
-    });
+    let running = RunningServer::start(bound);
     let mut sse_all = connect_sse(addr, "/api/v2/events").await;
     let (ev, hello_all) = read_next_sse_event(&mut sse_all, Duration::from_secs(3)).await;
     assert_eq!(ev, "hello");
@@ -1544,16 +1349,7 @@ async fn server_tdd_multi_repo_kanban_boards_and_embedded_ui_are_cwd_independent
     assert_eq!(hello_beta.repositories.len(), 1);
     assert_eq!(hello_beta.repositories[0].repository_id, beta.enrolled.id);
 
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server shutdown signal"
-    )]
-    let _ = tx.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server join during teardown"
-    )]
-    let _ = jh.await;
+    running.shutdown().await;
 }
 
 #[test]
@@ -2826,22 +2622,7 @@ async fn server_tdd_task_revise_optimistic_cas_live_sse_frontier_and_typed_close
     let router = server.router();
     let bound = server.bind_loopback().await.expect("bind 127.0.0.1:0");
     let addr = bound.local_addr();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let task_handle = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
+    let running = RunningServer::start(bound);
 
     let mut sse = connect_sse(addr, "/api/v2/events").await;
     let (ev0, hello) = read_next_sse_event(&mut sse, Duration::from_secs(3)).await;
@@ -3344,16 +3125,7 @@ async fn server_tdd_task_revise_optimistic_cas_live_sse_frontier_and_typed_close
     drop(sse);
     drop(router);
     drop(store);
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server shutdown signal"
-    )]
-    let _ = shutdown_tx.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server join during teardown"
-    )]
-    let _ = task_handle.await;
+    running.shutdown().await;
 
     let (_, replay_report) =
         Store::replay_from_empty(&seeded.state_dir).expect("replay_from_empty");
@@ -4330,22 +4102,7 @@ async fn server_tdd_v04_t009_bearer_api_key_auth_protected_file_sse_writes_and_z
     let csrf = bound.csrf_token().expect("csrf token").to_owned();
     let router = bound.router();
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let srv_handle = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
+    let running = RunningServer::start(bound);
 
     let get_req_with = |uri: &str, host: &str, auth: Option<&str>| {
         let mut b = Request::builder()
@@ -4638,16 +4395,7 @@ async fn server_tdd_v04_t009_bearer_api_key_auth_protected_file_sse_writes_and_z
     assert!(!chunk_buf.contains(bearer_key));
 
     drop(reader);
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server shutdown signal"
-    )]
-    let _ = shutdown_tx.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server join during teardown"
-    )]
-    let _ = srv_handle.await;
+    running.shutdown().await;
 }
 
 #[tokio::test]
@@ -4723,22 +4471,7 @@ async fn server_tdd_v04_t010_tailscale_serve_trusted_ingress_allowlist_tagged_cl
     let csrf = bound.csrf_token().expect("csrf").to_owned();
     let router = bound.router();
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let srv_handle = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
+    let running = RunningServer::start(bound);
 
     let trusted_peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 54321));
     let mapped_v6_trusted_peer =
@@ -5076,16 +4809,7 @@ async fn server_tdd_v04_t010_tailscale_serve_trusted_ingress_allowlist_tagged_cl
     }
     assert_eq!(ev_name, "hello");
     drop(reader);
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server shutdown signal"
-    )]
-    let _ = shutdown_tx.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server join during teardown"
-    )]
-    let _ = srv_handle.await;
+    running.shutdown().await;
 
     // 3. AC2: Tagged-device traffic (no user identity) on explicitly configured `api-key` mode
     //    returns 401 without/wrong key (even if forged Tailscale header is present — zero silent
@@ -5816,22 +5540,7 @@ async fn server_tdd_sse_startup_does_not_503_under_concurrent_subprocess_forks()
         .expect("bind");
     let addr = bound.local_addr();
     let router = bound.router();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server_handle = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
+    let running = RunningServer::start(bound);
     let store = Store::open(&seeded.state_dir).expect("open store");
     let prd_id = PrdId::new("PRD-default").expect("prd");
 
@@ -5897,16 +5606,7 @@ async fn server_tdd_sse_startup_does_not_503_under_concurrent_subprocess_forks()
         )]
         let _ = h.join();
     }
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server shutdown signal"
-    )]
-    let _ = shutdown_tx.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server join during teardown"
-    )]
-    let _ = server_handle.await;
+    running.shutdown().await;
 }
 
 #[tokio::test]
@@ -5923,22 +5623,7 @@ async fn server_tdd_read_pool_and_sse_connection_exhaustion_remain_observable_as
         .expect("bind");
     let addr = bound.local_addr();
     let router = bound.router();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server_handle = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
+    let running = RunningServer::start(bound);
 
     // Hold the sole SSE connection slot so genuine saturation is observable on the first attempt.
     let mut first = connect_sse(addr, "/api/v2/events").await;
@@ -5957,199 +5642,264 @@ async fn server_tdd_read_pool_and_sse_connection_exhaustion_remain_observable_as
     assert_eq!(err.error.code, "too_many_connections");
 
     drop(first);
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server shutdown signal"
-    )]
-    let _ = shutdown_tx.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server join during teardown"
-    )]
-    let _ = server_handle.await;
+    running.shutdown().await;
+}
+
+#[path = "support/windows_sse.rs"]
+mod windows_sse;
+
+enum ExpectedUpdate {
+    Write,
+    Checkpoint,
+    AmbiguousClose,
+}
+
+struct FrontierProbe {
+    stream: SseClient,
+    previous: FrontierRepoStateV2,
+    repositories: Vec<EnrolledRepository>,
+}
+
+impl FrontierProbe {
+    fn record_change(&mut self, event: FrontierEventV2) {
+        let current = event
+            .repositories
+            .into_iter()
+            .find(|repo| repo.repository_id == self.previous.repository_id)
+            .expect("missing target");
+        assert!(current.available && current.state_revision_tag.is_some());
+        assert_ne!(current.state_revision_tag, self.previous.state_revision_tag);
+        assert_eq!(current.event_count, self.previous.event_count);
+        assert_eq!(current.frontier_sha256, self.previous.frontier_sha256);
+        self.previous = current;
+    }
+
+    async fn count_frames(&mut self, milliseconds: u64) -> usize {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(milliseconds);
+        let mut count = 0;
+        while let Ok((event, frame)) =
+            tokio::time::timeout_at(deadline, self.stream.next_event()).await
+        {
+            assert_eq!(event, "frontier");
+            self.record_change(frame);
+            count += 1;
+            assert!(count <= 1, "multiple refreshes after one checkpoint");
+        }
+        count
+    }
+
+    async fn observe(&mut self, lock: &std::fs::File, expected: ExpectedUpdate) -> Value {
+        let early = self.count_frames(200).await;
+        assert_eq!(early, 0, "update while the writer held state.lock");
+        lock.unlock().expect("release writer");
+
+        // Measure a fresh public scan independently of loopback wait time. The
+        // scanner unit test also times close with the previous sample retained.
+        let started = std::time::Instant::now();
+        let scan = anvil_server::snapshot::scan_frontier(self.repositories.clone(), None).await;
+        let scan_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            scan.repositories
+                .iter()
+                .any(|repo| repo.repository_id == self.previous.repository_id && repo.available)
+        );
+        let mut measured = json!({
+            "early_frames": early, "scan_ms": scan_ms, "passed": true,
+            "blocking_handle_detected": false,
+        });
+        if matches!(expected, ExpectedUpdate::Write) {
+            let (event, frame) =
+                read_next_sse_event(&mut self.stream, Duration::from_secs(3)).await;
+            assert_eq!(event, "frontier");
+            self.record_change(frame);
+            measured["genuine_change_delivered"] = json!(true);
+        }
+        let extra = self.count_frames(250).await;
+        if !matches!(expected, ExpectedUpdate::AmbiguousClose) {
+            assert_eq!(extra, 0, "unexpected checkpoint or duplicate frame");
+        }
+        measured[if matches!(expected, ExpectedUpdate::Write) {
+            "duplicate_frames"
+        } else {
+            "extra_refreshes"
+        }] = json!(extra);
+        measured
+    }
 }
 
 #[tokio::test]
-async fn server_tdd_sse_last_writer_close_reopen_truncate_restart_and_busy_isolation() {
-    let target = SeededRepo::new("win-target", "win-target-proj");
-    let busy = SeededRepo::new("win-busy", "win-busy-proj");
-    let settings = TempDir::new().expect("settings");
-    let mut cfg = ServerConfig::loopback(settings.path().join("settings.yaml"));
-    cfg.repositories = vec![target.enrolled.clone(), busy.enrolled.clone()];
-    cfg.enable_fs_watcher = false;
-    cfg.frontier_rescan_interval = Duration::from_millis(50);
+async fn server_tdd_sse_last_writer_close_reopen_truncate_restart_and_busy_isolation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ExpectedUpdate::{AmbiguousClose, Checkpoint, Write};
+    use windows_sse::{ScanCase, checkpoint};
 
-    let bound = AnvilServer::new(cfg)
-        .expect("server")
-        .bind_loopback()
-        .await
-        .expect("bind");
-    let addr = bound.local_addr();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "background test server exits on shutdown signal"
-        )]
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "shutdown signal resolves on send or sender drop"
-                )]
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
+    let mut scenarios = json!({});
+    for case in ScanCase::ALL {
+        let target = SeededRepo::new("win-target", "win-target-proj");
+        let busy = SeededRepo::new("win-busy", "win-busy-proj");
+        let path = target.state_dir.join("state.db");
+        let index = target.state_dir.join("state.db-shm");
+        let lock = std::fs::File::open(target.state_dir.join("state.lock"))?;
+        let mut writer = anvil_store::open_connection(&path, false)?;
+        case.prepare(&writer)?;
+        let mut cfg = ServerConfig::loopback(target._tmp.path().join("settings.yaml"));
+        let repositories = vec![target.enrolled.clone(), busy.enrolled.clone()];
+        cfg.repositories = repositories.clone();
+        cfg.enable_fs_watcher = false;
+        cfg.frontier_rescan_interval = Duration::from_millis(50);
 
-    let timeout = Duration::from_secs(3);
-    let mut sse = connect_sse(addr, "/api/v2/events").await;
-    let (ev0, hello) = read_next_sse_event(&mut sse, timeout).await;
-    assert_eq!(ev0, "hello");
-    let state_of = |event: &FrontierEventV2, repo: &SeededRepo| {
-        event
+        let bound = AnvilServer::new(cfg)?.bind_loopback().await?;
+        let addr = bound.local_addr();
+        let running = RunningServer::start(bound);
+        let timeout = Duration::from_secs(3);
+        let mut stream = connect_sse(addr, "/api/v2/events").await;
+        let (event, hello) = read_next_sse_event(&mut stream, timeout).await;
+        assert_eq!(event, "hello");
+        let previous = hello
             .repositories
-            .iter()
-            .find(|s| s.repository_id == repo.enrolled.id)
-            .expect("repo in frontier")
-            .clone()
-    };
-    let mut prev_target = state_of(&hello, &target);
+            .into_iter()
+            .find(|repo| repo.repository_id == target.enrolled.id)
+            .ok_or("missing target")?;
+        let mut probe = FrontierProbe {
+            stream,
+            previous,
+            repositories,
+        };
 
-    // 1. Writer updates DB while holding state.lock: no early frame before unlock.
-    let db_path = target.state_dir.join("state.db");
-    let lock = std::fs::File::open(target.state_dir.join("state.lock")).expect("open lock");
-    let writer = anvil_store::open_connection(&db_path, false).expect("open writer");
-    lock.lock().expect("acquire state.lock");
-    writer
-        .execute("UPDATE tasks SET title = ?1", ["t009-step1"])
-        .expect("update step1");
-    assert_eq!(
-        sse_data_within(&mut sse, Duration::from_millis(200)).await,
-        None,
-        "must not emit an early frame while state.lock is held"
-    );
-    lock.unlock().expect("release state.lock");
+        if case == ScanCase::UnderLimits {
+            lock.lock()?;
+            writer.execute("UPDATE tasks SET title = 't009-step1'", [])?;
+            probe.observe(&lock, Write).await;
+            lock.lock()?;
+            checkpoint(&writer, "TRUNCATE")?;
+            scenarios["ordinary_truncate"] = probe.observe(&lock, Checkpoint).await;
+            lock.lock()?;
+            writer.execute("UPDATE tasks SET title = 't009-step2'", [])?;
+            probe.observe(&lock, Write).await;
 
-    let (ev1, f1) = read_next_sse_event(&mut sse, timeout).await;
-    assert_eq!(ev1, "frontier");
-    let cur1 = state_of(&f1, &target);
-    assert_ne!(cur1.state_revision_tag, prev_target.state_revision_tag);
-    prev_target = cur1;
+            // No intermediate sample between last close and this read-only reopen.
+            lock.lock()?;
+            drop(writer);
+            assert!(!index.try_exists()?);
+            let reader = anvil_store::open_readonly_connection(&path)?;
+            let title: String =
+                reader.query_row("SELECT title FROM tasks LIMIT 1", [], |r| r.get(0))?;
+            assert_eq!(title, "t009-step2");
+            scenarios["immediate_readonly_reopen"] = probe.observe(&lock, Checkpoint).await;
+            drop(reader);
 
-    // 2. Ordinary TRUNCATE checkpoint must emit 0 extra frames.
-    writer
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-        .expect("truncate");
-    assert_eq!(
-        sse_data_within(&mut sse, Duration::from_millis(250)).await,
-        None,
-        "ordinary TRUNCATE checkpoint must not emit a duplicate frame"
-    );
+            lock.lock()?;
+            writer = anvil_store::open_connection(&path, false)?;
+            writer.execute("UPDATE prds SET title='other-page-1'", [])?;
+            scenarios["another_page_change"] = probe.observe(&lock, Write).await;
+            lock.lock()?;
+            checkpoint(&writer, "RESTART")?;
+            let mut restart = probe.observe(&lock, Checkpoint).await;
+            lock.lock()?;
+            writer.execute("UPDATE prds SET title='other-page-2'", [])?;
+            let changed = probe.observe(&lock, Write).await;
+            restart["genuine_change_delivered"] = changed["genuine_change_delivered"].clone();
+            restart["duplicate_frames"] = changed["duplicate_frames"].clone();
+            scenarios["ordinary_restart"] = restart;
+        }
 
-    // 3. Another write, then close the last writer and immediately reopen read-only.
-    lock.lock().expect("lock step2");
-    writer
-        .execute("UPDATE tasks SET title = ?1", ["t009-step2"])
-        .expect("update step2");
-    lock.unlock().expect("unlock step2");
-    let (ev2, f2) = read_next_sse_event(&mut sse, timeout).await;
-    assert_eq!(ev2, "frontier");
-    let cur2 = state_of(&f2, &target);
-    assert_ne!(cur2.state_revision_tag, prev_target.state_revision_tag);
-    prev_target = cur2;
+        // Observe a standalone close, then a read-only reopen across repeated polls.
+        lock.lock()?;
+        writer.execute("UPDATE tasks SET title='before-close'", [])?;
+        case.grow_wal(&writer)?;
+        let (database_bytes, wal_bytes) = case.sizes(&writer)?;
+        assert!(index.try_exists()?, "missing live WAL index");
+        probe.observe(&lock, Write).await;
+        lock.lock()?;
+        drop(writer);
+        let index_lost = !index.try_exists()?;
+        assert!(index_lost, "last writer did not remove the WAL index");
+        let expectation = if case == ScanCase::UnderLimits {
+            Checkpoint
+        } else {
+            AmbiguousClose
+        };
+        let mut close = probe.observe(&lock, expectation).await;
+        close["index_lost"] = json!(index_lost);
+        close["logical_database_image_bytes"] = json!(database_bytes);
+        close["committed_wal_prefix_bytes"] = json!(wal_bytes);
+        let reader = anvil_store::open_readonly_connection(&path)?;
+        let title: String =
+            reader.query_row("SELECT title FROM tasks LIMIT 1", [], |r| r.get(0))?;
+        assert_eq!(title, "before-close");
+        let repeats = probe.count_frames(250).await;
+        assert_eq!(repeats, 0, "repeated polls duplicated the close");
+        close["repeated_poll_extra_refreshes"] = json!(repeats);
+        drop(reader);
 
-    drop(writer);
-    let reader = anvil_store::open_readonly_connection(&db_path).expect("immediate readonly open");
-    let title: String = reader
-        .query_row("SELECT title FROM tasks LIMIT 1", [], |r| r.get(0))
-        .expect("read title");
-    assert_eq!(title, "t009-step2");
-    assert_eq!(
-        sse_data_within(&mut sse, Duration::from_millis(250)).await,
-        None,
-        "last writer close + immediate read-only reopen under 64 MiB must emit 0 extra frames"
-    );
-    drop(reader);
+        lock.lock()?;
+        let writer = anvil_store::open_connection(&path, false)?;
+        writer.execute("UPDATE prds SET title='other-page-3'", [])?;
+        let subsequent = probe.observe(&lock, Write).await;
+        close["next_genuine_change_delivered"] = subsequent["genuine_change_delivered"].clone();
+        scenarios[case.name()] = close;
 
-    // 4. Subsequent writer opens cleanly (zero retained blocking handles), updates another
-    //    table/page (`prds`), and exercises RESTART + same-size update.
-    let writer2 = anvil_store::open_connection(&db_path, false).expect("open subsequent writer");
-    lock.lock().expect("lock other page");
-    writer2
-        .execute("UPDATE prds SET title = ?1", ["t009-other-page-1"])
-        .expect("update prds page");
-    lock.unlock().expect("unlock other page");
-    let (ev3, f3) = read_next_sse_event(&mut sse, timeout).await;
-    assert_eq!(ev3, "frontier");
-    let cur3 = state_of(&f3, &target);
-    assert_ne!(cur3.state_revision_tag, prev_target.state_revision_tag);
-    prev_target = cur3;
+        if case == ScanCase::UnderLimits {
+            scenarios["subsequent_writer"] = subsequent;
 
-    writer2
-        .execute_batch("PRAGMA wal_checkpoint(RESTART)")
-        .expect("restart checkpoint");
-    assert_eq!(
-        sse_data_within(&mut sse, Duration::from_millis(200)).await,
-        None,
-        "RESTART checkpoint without a new write must not emit a duplicate frame"
-    );
-    lock.lock().expect("lock post-restart");
-    writer2
-        .execute("UPDATE prds SET title = ?1", ["t009-other-page-2"])
-        .expect("same-size update after RESTART");
-    lock.unlock().expect("unlock post-restart");
-    let (ev4, f4) = read_next_sse_event(&mut sse, timeout).await;
-    assert_eq!(ev4, "frontier");
-    let cur4 = state_of(&f4, &target);
-    assert_ne!(cur4.state_revision_tag, prev_target.state_revision_tag);
-    prev_target = cur4;
+            // Force a new generation with the same creation timestamp between scans.
+            lock.lock()?;
+            let previous_created = index.metadata()?.created().ok();
+            drop(writer);
+            assert!(!index.try_exists()?);
+            let writer = anvil_store::open_connection(&path, false)?;
+            writer.execute("UPDATE prds SET title='other-page-4'", [])?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileTimesExt;
+                let created = previous_created.ok_or("missing Windows index creation time")?;
+                let file = std::fs::File::options().write(true).open(&index)?;
+                file.set_times(std::fs::FileTimes::new().set_created(created))?;
+            }
+            let reused =
+                previous_created.is_some() && index.metadata()?.created().ok() == previous_created;
+            assert!(
+                !cfg!(windows) || reused,
+                "index creation time was not reused"
+            );
+            let mut recreation = probe.observe(&lock, Write).await;
+            if reused {
+                recreation["creation_time_reused"] = json!(reused);
+                scenarios["reused_creation_time"] = recreation;
+            }
 
-    // 5. While `busy` holds its state.lock, `target` continues making independent progress
-    //    on both the existing stream and a newly opened filtered SSE stream.
-    let busy_lock = std::fs::File::open(busy.state_dir.join("state.lock")).expect("busy lock");
-    busy_lock.lock().expect("hold busy state.lock");
-
-    let mut filtered = connect_sse(
-        addr,
-        &format!("/api/v2/events?repository_id={}", target.enrolled.id),
-    )
-    .await;
-    let (fev0, fhello) = read_next_sse_event(&mut filtered, timeout).await;
-    assert_eq!(fev0, "hello");
-    assert_eq!(fhello.repositories.len(), 1);
-
-    lock.lock().expect("lock independent update");
-    writer2
-        .execute("UPDATE prds SET title = ?1", ["t009-other-page-3"])
-        .expect("independent update while sibling repo busy");
-    lock.unlock().expect("unlock independent update");
-    let (ev5, f5) = read_next_sse_event(&mut sse, timeout).await;
-    assert_eq!(ev5, "frontier");
-    assert_ne!(
-        state_of(&f5, &target).state_revision_tag,
-        prev_target.state_revision_tag
-    );
-    let (fev1, ff1) = read_next_sse_event(&mut filtered, timeout).await;
-    assert_eq!(fev1, "frontier");
-    assert_eq!(ff1.repositories.len(), 1);
-    assert_ne!(
-        ff1.repositories[0].state_revision_tag,
-        prev_target.state_revision_tag
-    );
-
-    busy_lock.unlock().expect("release busy lock");
-    drop(writer2);
-    drop(filtered);
-    drop(sse);
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server shutdown signal"
-    )]
-    let _ = shutdown_tx.send(());
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort test server join during teardown"
-    )]
-    let _ = server.await;
+            // The open unfiltered stream and a new filtered one must both progress.
+            let busy_lock = std::fs::File::open(busy.state_dir.join("state.lock"))?;
+            busy_lock.lock()?;
+            let url = format!("/api/v2/events?repository_id={}", target.enrolled.id);
+            let mut filtered = connect_sse(addr, &url).await;
+            let (event, hello) = read_next_sse_event(&mut filtered, timeout).await;
+            assert_eq!(event, "hello");
+            assert_eq!(hello.repositories.len(), 1);
+            assert_eq!(hello.repositories[0].repository_id, target.enrolled.id);
+            lock.lock()?;
+            writer.execute("UPDATE prds SET title='other-page-5'", [])?;
+            assert!(
+                sse_data_within(&mut filtered, Duration::from_millis(200))
+                    .await
+                    .is_none()
+            );
+            let mut isolated = probe.observe(&lock, Write).await;
+            let (event, changed) = read_next_sse_event(&mut filtered, timeout).await;
+            assert_eq!(event, "frontier");
+            assert_eq!(changed.repositories, [probe.previous.clone()]);
+            isolated["other_repo_stream_opened"] = json!(true);
+            isolated["other_repo_change_delivered"] = json!(true);
+            scenarios["busy_repo_isolation"] = isolated;
+            busy_lock.unlock()?;
+        }
+        drop(probe);
+        running.shutdown().await;
+    }
+    let measurement = json!({
+        "os": std::env::consts::OS, "portable_only": !cfg!(windows), "scenarios": scenarios,
+    });
+    let platform = if cfg!(windows) { "WINDOWS" } else { "PORTABLE" };
+    println!("{platform}_SSE_QUALIFICATION_JSON={measurement}");
+    Ok(())
 }

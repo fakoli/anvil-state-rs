@@ -1,3 +1,4 @@
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type { ActionConfirmation, PreviewResolutionV2 } from "../api/schema.generated";
@@ -40,8 +41,7 @@ export function ActionConfirmModal({
   const reasonRef = useRef<HTMLTextAreaElement | null>(null);
   const resolutionRef = useRef<HTMLSelectElement | null>(null);
   const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  const isOpen = preview !== null;
+  const dialogRef = useDialogFocus(preview !== null, busy ? undefined : onCancel);
 
   useEffect(() => {
     setReason("");
@@ -49,19 +49,6 @@ export function ActionConfirmModal({
     setDuplicateOf("");
     setValidationError(null);
   }, [preview]);
-
-  useEffect(() => {
-    if (!isOpen) {
-      return;
-    }
-    const previousFocus =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    return () => {
-      if (previousFocus && previousFocus.isConnected) {
-        previousFocus.focus();
-      }
-    };
-  }, [isOpen]);
 
   useEffect(() => {
     if (!preview) {
@@ -75,45 +62,6 @@ export function ActionConfirmModal({
       confirmButtonRef.current?.focus();
     }
   }, [preview]);
-
-  useEffect(() => {
-    if (!preview) {
-      return;
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) {
-        event.preventDefault();
-        onCancel();
-        return;
-      }
-      if (event.key === "Tab" && dialogRef.current) {
-        const focusable = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>(
-            'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
-          ),
-        );
-        if (focusable.length === 0) {
-          event.preventDefault();
-          return;
-        }
-        const first = focusable[0]!;
-        const last = focusable[focusable.length - 1]!;
-        const active = document.activeElement as HTMLElement | null;
-        if (!active || active === dialogRef.current || !dialogRef.current.contains(active)) {
-          event.preventDefault();
-          (event.shiftKey ? last : first).focus();
-        } else if (event.shiftKey && active === first) {
-          event.preventDefault();
-          last.focus();
-        } else if (!event.shiftKey && active === last) {
-          event.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [preview, busy, onCancel]);
 
   if (!preview) {
     return null;

@@ -5,15 +5,18 @@
     clippy::too_many_lines
 )]
 
+mod support;
+
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+use support::{actor, test_store, ts};
 
 use anvil_core::{
-    ActorId, Event, EventPayload, EvidenceGatePolicy, PrdCreatedData, PrdId, PrdStatus, ProjectId,
-    TaskId, Timestamp, VerificationContract, canonical_json_bytes, sha256_hex,
+    Event, EventPayload, EvidenceGatePolicy, PrdCreatedData, PrdId, PrdStatus, ProjectId, TaskId,
+    VerificationContract, canonical_json_bytes, sha256_hex,
 };
 use anvil_store::{
     AUDIT_LOG_FILENAME, AuditKind, AuditRecord, CreateTaskInput, EVENTS_LOG_FILENAME, Store,
@@ -24,24 +27,30 @@ use anvil_store::{STATE_DB_FILENAME, STATE_LOCK_FILENAME};
 use rusqlite::Connection;
 use tempfile::TempDir;
 
-fn ts(s: &str) -> Timestamp {
-    Timestamp::parse_rfc3339_z(s).unwrap()
-}
-
-fn actor(s: &str) -> ActorId {
-    ActorId::new(s).unwrap()
-}
-
 fn init_store(dir: &TempDir) -> Store {
-    Store::init(
+    test_store(
         dir.path(),
-        ProjectId::new("prj-t0062").unwrap(),
+        "prj-t0062",
         "Write Coordinator Test",
         actor("human:lead"),
         ts("2026-01-01T00:00:00Z"),
-        EvidenceGatePolicy::default(),
     )
-    .unwrap()
+}
+
+fn write_prd(
+    store: &Store,
+    id: &str,
+    title: impl Into<String>,
+    source: &[u8],
+    offset_secs: i64,
+) -> Result<Event, StoreError> {
+    store.create_prd(
+        PrdId::new(id).unwrap(),
+        title,
+        sha256_hex(source),
+        actor("human:lead"),
+        support::seconds_after(ts("2026-01-01T00:00:00Z"), offset_secs),
+    )
 }
 
 fn non_empty_lines(path: &std::path::Path) -> Vec<String> {
@@ -85,15 +94,14 @@ fn sidecar_state_lock_serializes_mutations_without_locking_events_jsonl() {
     let (done_tx, done_rx) = mpsc::channel();
     let handle = thread::spawn(move || {
         started_tx.send(()).unwrap();
-        let ev = store_clone
-            .create_prd(
-                PrdId::new("PRD-BLOCKED").unwrap(),
-                "Blocked behind state.lock",
-                sha256_hex(b"blocked"),
-                actor("human:lead"),
-                ts("2026-01-01T00:00:10Z"),
-            )
-            .unwrap();
+        let ev = write_prd(
+            &store_clone,
+            "PRD-BLOCKED",
+            "Blocked behind state.lock",
+            b"blocked",
+            10,
+        )
+        .unwrap();
         done_tx.send(ev).unwrap();
     });
 
@@ -130,15 +138,7 @@ fn sidecar_state_lock_serializes_mutations_without_locking_events_jsonl() {
 fn log_first_append_and_fsync_precedes_sqlite_commit_and_logs_write_failed_after_log() {
     let dir = TempDir::new().unwrap();
     let store = init_store(&dir);
-    let prd1_ev = store
-        .create_prd(
-            PrdId::new("PRD-1").unwrap(),
-            "Healthy PRD",
-            sha256_hex(b"prd1"),
-            actor("human:lead"),
-            ts("2026-01-01T00:00:01Z"),
-        )
-        .unwrap();
+    let prd1_ev = write_prd(&store, "PRD-1", "Healthy PRD", b"prd1", 1).unwrap();
     assert_eq!(prd1_ev.seq, 2);
 
     // Inject a deterministic SQLite failure triggered inside `BEGIN IMMEDIATE` projection.
@@ -157,15 +157,14 @@ fn log_first_append_and_fsync_precedes_sqlite_commit_and_logs_write_failed_after
 
     // Under R008 / T107, SQLite projection validates inside `BEGIN IMMEDIATE` BEFORE appending
     // to `events.jsonl`, so a projection error preserves prior state cleanly with zero divergence.
-    let err = store
-        .create_prd(
-            PrdId::new("PRD-FAULT").unwrap(),
-            "Should roll back before log append",
-            sha256_hex(b"fault"),
-            actor("human:lead"),
-            ts("2026-01-01T00:00:02Z"),
-        )
-        .unwrap_err();
+    let err = write_prd(
+        &store,
+        "PRD-FAULT",
+        "Should roll back before log append",
+        b"fault",
+        2,
+    )
+    .unwrap_err();
     assert!(
         err.to_string()
             .contains("simulated sqlite projection crash"),
@@ -189,15 +188,14 @@ fn log_first_append_and_fsync_precedes_sqlite_commit_and_logs_write_failed_after
     assert_eq!(audit[0].target_id, "PRD-FAULT");
 
     // 4. Subsequent normal writes continue cleanly at seq=3 with zero divergence.
-    let next_ev = store
-        .create_prd(
-            PrdId::new("PRD-RECOVERED").unwrap(),
-            "Post-recovery PRD",
-            sha256_hex(b"recovered"),
-            actor("human:lead"),
-            ts("2026-01-01T00:00:04Z"),
-        )
-        .unwrap();
+    let next_ev = write_prd(
+        &store,
+        "PRD-RECOVERED",
+        "Post-recovery PRD",
+        b"recovered",
+        4,
+    )
+    .unwrap();
     assert_eq!(next_ev.seq, 3);
     assert_eq!(next_ev.parent_id, Some(prd1_ev.id));
 }
@@ -208,15 +206,7 @@ fn divergence_guard_fails_closed_across_all_divergence_and_corruption_shapes() {
     {
         let dir = TempDir::new().unwrap();
         let store = init_store(&dir);
-        store
-            .create_prd(
-                PrdId::new("PRD-1").unwrap(),
-                "One",
-                sha256_hex(b"1"),
-                actor("human:lead"),
-                ts("2026-01-01T00:00:01Z"),
-            )
-            .unwrap();
+        write_prd(&store, "PRD-1", "One", b"1", 1).unwrap();
         let lines = non_empty_lines(&store.events_log_path());
         fs::write(store.events_log_path(), format!("{}\n", lines[0])).unwrap();
 
@@ -229,15 +219,7 @@ fn divergence_guard_fails_closed_across_all_divergence_and_corruption_shapes() {
                 ..
             }
         ));
-        let write_err = store
-            .create_prd(
-                PrdId::new("PRD-2").unwrap(),
-                "Two",
-                sha256_hex(b"2"),
-                actor("human:lead"),
-                ts("2026-01-01T00:00:02Z"),
-            )
-            .unwrap_err();
+        let write_err = write_prd(&store, "PRD-2", "Two", b"2", 2).unwrap_err();
         assert!(matches!(
             write_err,
             StoreError::LogDbDivergence {
@@ -252,15 +234,7 @@ fn divergence_guard_fails_closed_across_all_divergence_and_corruption_shapes() {
     {
         let dir = TempDir::new().unwrap();
         let store = init_store(&dir);
-        let ev2 = store
-            .create_prd(
-                PrdId::new("PRD-1").unwrap(),
-                "Original",
-                sha256_hex(b"orig"),
-                actor("human:lead"),
-                ts("2026-01-01T00:00:01Z"),
-            )
-            .unwrap();
+        let ev2 = write_prd(&store, "PRD-1", "Original", b"orig", 1).unwrap();
         let lines = non_empty_lines(&store.events_log_path());
         let ev1: Event = serde_json::from_str(&lines[0]).unwrap();
         let alt_ev2 = Event::new(
@@ -332,15 +306,7 @@ fn divergence_guard_fails_closed_across_all_divergence_and_corruption_shapes() {
     {
         let dir = TempDir::new().unwrap();
         let store = init_store(&dir);
-        store
-            .create_prd(
-                PrdId::new("PRD-1").unwrap(),
-                "One",
-                sha256_hex(b"1"),
-                actor("human:lead"),
-                ts("2026-01-01T00:00:01Z"),
-            )
-            .unwrap();
+        write_prd(&store, "PRD-1", "One", b"1", 1).unwrap();
         let conn = Connection::open(store.db_path()).unwrap();
         conn.execute(
             "UPDATE meta SET value = '1' WHERE key = 'last_event_seq'",
@@ -407,29 +373,13 @@ fn divergence_guard_fails_closed_across_all_divergence_and_corruption_shapes() {
         let dir = TempDir::new().unwrap();
         let store = init_store(&dir);
         let large_title = "L".repeat(16 * 1024);
-        let ev = store
-            .create_prd(
-                PrdId::new("PRD-LARGE").unwrap(),
-                large_title,
-                sha256_hex(b"large"),
-                actor("human:lead"),
-                ts("2026-01-01T00:00:01Z"),
-            )
-            .unwrap();
+        let ev = write_prd(&store, "PRD-LARGE", large_title, b"large", 1).unwrap();
         assert_eq!(ev.seq, 2);
         let (seq, id) = store.verify_head_parity().unwrap();
         assert_eq!(seq, 2);
         assert_eq!(id, Some(ev.id));
 
-        let ev3 = store
-            .create_prd(
-                PrdId::new("PRD-AFTER-LARGE").unwrap(),
-                "Follow-up",
-                sha256_hex(b"follow"),
-                actor("human:lead"),
-                ts("2026-01-01T00:00:02Z"),
-            )
-            .unwrap();
+        let ev3 = write_prd(&store, "PRD-AFTER-LARGE", "Follow-up", b"follow", 2).unwrap();
         assert_eq!(ev3.seq, 3);
     }
 }
@@ -440,29 +390,13 @@ fn sibling_audit_jsonl_routes_rejections_and_noops_without_touching_events_or_re
     let store = init_store(&dir);
     assert!(store.read_audit_log().unwrap().is_empty());
 
-    store
-        .create_prd(
-            PrdId::new("PRD-1").unwrap(),
-            "Base PRD",
-            sha256_hex(b"base"),
-            actor("human:lead"),
-            ts("2026-01-01T00:00:01Z"),
-        )
-        .unwrap();
+    write_prd(&store, "PRD-1", "Base PRD", b"base", 1).unwrap();
 
     let before_snap = store.canonical_snapshot().unwrap();
     let before_log_lines = non_empty_lines(&store.events_log_path()).len();
 
     // 1. Rejected duplicate PRD -> routed to `audit.jsonl`, zero change to `events.jsonl`.
-    let dup_err = store
-        .create_prd(
-            PrdId::new("PRD-1").unwrap(),
-            "Duplicate",
-            sha256_hex(b"dup"),
-            actor("human:lead"),
-            ts("2026-01-01T00:00:02Z"),
-        )
-        .unwrap_err();
+    let dup_err = write_prd(&store, "PRD-1", "Duplicate", b"dup", 2).unwrap_err();
     assert!(matches!(dup_err, StoreError::AlreadyExists { .. }));
 
     // 2. Rejected invalid PRD transition (`draft -> approved` without reviewed/authority).
@@ -580,15 +514,7 @@ fn replay_from_empty_rejects_empty_log_and_cleans_up_rebuilding_db_on_failure() 
     {
         let dir = TempDir::new().unwrap();
         let store = init_store(&dir);
-        let ev2 = store
-            .create_prd(
-                PrdId::new("PRD-DUP").unwrap(),
-                "First",
-                sha256_hex(b"first"),
-                actor("human:lead"),
-                ts("2026-01-01T00:00:01Z"),
-            )
-            .unwrap();
+        let ev2 = write_prd(&store, "PRD-DUP", "First", b"first", 1).unwrap();
         let before_snap = store.canonical_snapshot().unwrap();
 
         // Append a hash-valid seq=3 event with duplicate `PRD-DUP` primary key.
@@ -776,15 +702,14 @@ fn event_line_size_cap_matches_readers_exactly_and_never_bricks_log() {
 
     // 1. Over-limit by 1 byte (`MAX_LINE_BYTES + 1`) MUST fail BEFORE writing `events.jsonl`
     //    or mutating `state.db`, leaving the store completely healthy and unbricked.
-    let over_err = store
-        .create_prd(
-            PrdId::new("PRD-BOUNDARY").unwrap(),
-            "A".repeat(exact_title_len + 1),
-            sha256_hex(b"boundary"),
-            actor("human:lead"),
-            ts("2026-01-01T00:00:01Z"),
-        )
-        .unwrap_err();
+    let over_err = write_prd(
+        &store,
+        "PRD-BOUNDARY",
+        "A".repeat(exact_title_len + 1),
+        b"boundary",
+        1,
+    )
+    .unwrap_err();
     assert!(matches!(
         over_err,
         StoreError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput
@@ -795,15 +720,14 @@ fn event_line_size_cap_matches_readers_exactly_and_never_bricks_log() {
 
     // 2. Exact `MAX_LINE_BYTES` (including trailing `\n`) MUST succeed on write,
     //    pass O(1) `verify_head_parity()`, and survive full `replay_from_empty()`!
-    let ev = store
-        .create_prd(
-            PrdId::new("PRD-BOUNDARY").unwrap(),
-            "B".repeat(exact_title_len),
-            sha256_hex(b"boundary"),
-            actor("human:lead"),
-            ts("2026-01-01T00:00:01Z"),
-        )
-        .unwrap();
+    let ev = write_prd(
+        &store,
+        "PRD-BOUNDARY",
+        "B".repeat(exact_title_len),
+        b"boundary",
+        1,
+    )
+    .unwrap();
     assert_eq!(ev.seq, 2);
     let log_lines = non_empty_lines(&store.events_log_path());
     assert_eq!(log_lines.len(), 2);
@@ -823,15 +747,7 @@ fn event_line_size_cap_matches_readers_exactly_and_never_bricks_log() {
 fn audit_jsonl_redacts_secrets_from_rejected_errors_and_noops_before_truncation() {
     let dir = TempDir::new().unwrap();
     let store = init_store(&dir);
-    store
-        .create_prd(
-            PrdId::new("PRD-SEC").unwrap(),
-            "Security Redaction PRD",
-            sha256_hex(b"sec"),
-            actor("human:lead"),
-            ts("2026-01-01T00:00:01Z"),
-        )
-        .unwrap();
+    write_prd(&store, "PRD-SEC", "Security Redaction PRD", b"sec", 1).unwrap();
 
     let url_secret = "s3cr3tUrlPassword99";
     let ghp_secret = "ghp_1234567890abcdefghij1234567890abcd";

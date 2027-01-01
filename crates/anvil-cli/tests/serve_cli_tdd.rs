@@ -3824,7 +3824,8 @@ fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_e
 {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
-    let rust_home = tmp.path().join("rust-home");
+    // These paths push the refusal past 512 bytes while keeping the Windows path short.
+    let rust_home = tmp.path().join(format!("rust-home-{}", "界".repeat(48)));
     let home_repo = tmp.path().join("repo-in-home");
     let outside_mount = tmp.path().join("outside-mount");
     let outside_repo = outside_mount.join("repo-outside-home");
@@ -3961,15 +3962,20 @@ fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_e
     assert_eq!(j_refuse_home["error"]["code"], "invalid_server_config");
     let refuse_home_msg = j_refuse_home["error"]["message"].as_str().unwrap();
     assert!(
-        refuse_home_msg.contains("virtiofs")
+        refuse_home_msg.matches("fs_type=virtiofs").count() >= 2
             && refuse_home_msg.contains("--allow-unsafe-wal-mount"),
-        "refusal message must name fs_type and override flag: {refuse_home_msg}"
+        "refusal must identify both unsafe mounts and the override flag: {refuse_home_msg}"
+    );
+    assert!(
+        refuse_home_msg.ends_with("..."),
+        "paths must remain bounded"
     );
     let diag_home: Value = serde_json::from_str(err_refuse_home.trim()).unwrap_or_else(|e| {
         panic!("expected structured stderr refusal JSON ({e}): {err_refuse_home}")
     });
     assert_eq!(diag_home["event"], "wal_mount_refused");
     assert_eq!(diag_home["unsafe_wal_mount_override"], false);
+    assert!(refuse_home_msg.contains(diag_home["remediation"].as_str().unwrap()));
 
     // Read-only startup on the same `virtiofs` mount succeeds and emits diagnostic status.
     {

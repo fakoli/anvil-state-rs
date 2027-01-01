@@ -1,206 +1,125 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { App } from "../App";
-import { AnvilApiClient } from "../api/client";
-import type { FrontierEventSourceLike } from "../api/useFrontierEvents";
+import { renderWorkbench } from "./renderWorkbench";
 import { formatRemainingLease, inferHarnessLabel } from "../utils/claimTelemetry";
-
-const REPO_ID = "0123456789abcdef01234567";
-
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
-
-function passiveSource(): FrontierEventSourceLike {
-  return {
-    onopen: null,
-    onmessage: null,
-    onerror: null,
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-    close: vi.fn(),
-  };
-}
+import {
+  REPO_ID,
+  jsonResponse,
+  makeCatalog,
+  makeInbox,
+  makeInspection,
+  makeSnapshot,
+  makeTask,
+} from "./fixtures";
 
 describe("Review & Evidence cockpit and retired launcher removal", () => {
   it("renders 3-reviewer gate, command proofs, escaped unified git diff, and exposes no launcher controls", async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repositories: [
-            {
-              id: REPO_ID,
-              label: "anvil",
-              project_id: "anvil-ui-v2",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
+    const { fetchMock } = renderWorkbench({
+      catalog: () => makeCatalog({ csrf_token: "csrf-cockpit" }),
+      inbox: () => makeInbox({ summary: { needs_review_count: 1 } }),
+      snapshot: () => makeSnapshot({
+        prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
+        tasks: [
+          makeTask("T001", "Verify review cockpit", { status: "needs_review", acceptance_criteria: ["All 3 PASS"] }),
+        ],
+      }, {
+        task_revisions: { "default:T001": 1 },
+        task_editability: { "default:T001": { editable: false, reason: "Pending review" } },
+        workflow: {
+          enabled: true,
+          versions: { "default:T001": "a".repeat(64) },
+          actions: {
+            "default:T001": [
+              { id: "approve", label: "Approve", column: "closed", requires_reason: false },
+            ],
+          },
+        },
+      }),
+      request(url) {
+        if (url.endsWith(`/tasks/default/T001/inspection`)) {
+          return jsonResponse(makeInspection({
+            editable: false,
+            editability_reason: "Pending review",
+            task: {
+              unplanned: false,
+              id: "T001",
+              title: "Verify review cockpit",
+              status: "needs_review",
+              priority: "high",
+              description: "Cockpit test task",
+              updated_at: "2026-12-07T15:00:00Z",
             },
-          ],
-          workflow: { enabled: true, actor: "operator", reason: null },
-          csrf_token: "csrf-cockpit",
-        });
-      }
-      if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 1,
-            decision_count: 0,
-          },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
-      }
-      if (url.includes(`/repositories/${REPO_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repository: {
-            id: REPO_ID,
-            label: "anvil",
-            project_id: "anvil-ui-v2",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
-              features: [],
-              tasks: [
-                {
-                  ref: { prd_id: "default", task_id: "T001" },
-                  unplanned: false,
-                  local_id: "T001",
-                  prd_ref: { prd_id: "default" },
-                  title: "Verify review cockpit",
-                  status: "needs_review",
-                  priority: "high",
-                  dependency_refs: [],
-                  acceptance_criteria: ["All 3 PASS"],
-                },
-              ],
+            actions: [{ id: "approve", label: "Approve", column: "closed", requires_reason: false }],
+            execution: { run: true },
+            evidence: {
+              evidence_id: "EV1001",
+              submitted_by: "agent-1",
+              commands_run: ["pytest -q"],
+              files_changed: ["src/main.py"],
             },
-          },
-          task_revisions: { "default:T001": 1 },
-          task_editability: { "default:T001": { editable: false, reason: "Pending review" } },
-          workflow: {
-            enabled: true,
-            versions: { "default:T001": "a".repeat(64) },
-            actions: {
-              "default:T001": [
-                { id: "approve", label: "Approve", column: "closed", requires_reason: false },
-              ],
+            attempt_view: {
+              current: {
+                reviews: [
+                  {
+                    reviewed_by: "critic",
+                    angle: "Correctness",
+                    decision: "accepted",
+                    reason: "Solid.",
+                  },
+                  {
+                    reviewed_by: "security",
+                    angle: "CSP",
+                    decision: "accepted",
+                    reason: "Safe.",
+                  },
+                  {
+                    reviewed_by: "sentinel",
+                    angle: "Evidence",
+                    decision: "accepted",
+                    reason: "Verified.",
+                  },
+                ],
+              },
+              history: {
+                reviews: [
+                  {
+                    kind: "acceptance_invalidation",
+                    reviewed_by: "stale-reviewer",
+                    angle: "Prior",
+                    decision: "rejected",
+                    reason: "Prior attempt",
+                  },
+                ],
+              },
             },
-          },
-        });
-      }
-      if (url.endsWith(`/tasks/default/T001/inspection`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          prd_id: "default",
-          task_id: "T001",
-          stored_task_id: "T001",
-          revision: 1,
-          editable: false,
-          editability_reason: "Pending review",
-          task: {
-            unplanned: false,
-            id: "T001",
-            title: "Verify review cockpit",
-            status: "needs_review",
-            priority: "high",
-            description: "Cockpit test task",
-            updated_at: "2026-12-07T15:00:00Z",
-          },
-          actions: [{ id: "approve", label: "Approve", column: "closed", requires_reason: false }],
-          execution: { run: true },
-          evidence: {
-            evidence_id: "EV1001",
-            submitted_by: "agent-1",
-            commands_run: ["pytest -q"],
-            files_changed: ["src/main.py"],
-          },
-          attempt_view: {
-            current: {
-              reviews: [
-                {
-                  reviewed_by: "critic",
-                  angle: "Correctness",
-                  decision: "accepted",
-                  reason: "Solid.",
-                },
-                {
-                  reviewed_by: "security",
-                  angle: "CSP",
-                  decision: "accepted",
-                  reason: "Safe.",
-                },
-                {
-                  reviewed_by: "sentinel",
-                  angle: "Evidence",
-                  decision: "accepted",
-                  reason: "Verified.",
-                },
-              ],
+            evidence_preflight: {
+              problems: [],
+              required_command_proofs: [{ command: "pytest -q", satisfied: true }],
             },
-            history: {
-              reviews: [
-                {
-                  kind: "acceptance_invalidation",
-                  reviewed_by: "stale-reviewer",
-                  angle: "Prior",
-                  decision: "rejected",
-                  reason: "Prior attempt",
-                },
-              ],
+            reviews: [
+              { reviewed_by: "critic", angle: "Correctness", decision: "accepted", reason: "Solid." },
+              { reviewed_by: "security", angle: "CSP", decision: "accepted", reason: "Safe." },
+              { reviewed_by: "sentinel", angle: "Evidence", decision: "accepted", reason: "Verified." },
+              {
+                kind: "acceptance_invalidation",
+                reviewed_by: "stale-reviewer",
+                angle: "Prior",
+                decision: "rejected",
+                reason: "Prior attempt",
+              },
+            ],
+            git_diff: {
+              available: true,
+              base_ref: "main",
+              files_changed_count: 1,
+              files: [{ path: "src/main.py", additions: 2, deletions: 1, binary: false }],
+              patch:
+                "diff --git a/src/main.py b/src/main.py\n@@ -1,2 +1,3 @@\n-old\n+<img src=x onerror=alert(1)>\n+new",
             },
-          },
-          evidence_preflight: {
-            problems: [],
-            required_command_proofs: [{ command: "pytest -q", satisfied: true }],
-          },
-          reviews: [
-            { reviewed_by: "critic", angle: "Correctness", decision: "accepted", reason: "Solid." },
-            { reviewed_by: "security", angle: "CSP", decision: "accepted", reason: "Safe." },
-            { reviewed_by: "sentinel", angle: "Evidence", decision: "accepted", reason: "Verified." },
-            {
-              kind: "acceptance_invalidation",
-              reviewed_by: "stale-reviewer",
-              angle: "Prior",
-              decision: "rejected",
-              reason: "Prior attempt",
-            },
-          ],
-          git_diff: {
-            available: true,
-            base_ref: "main",
-            files_changed_count: 1,
-            files: [{ path: "src/main.py", additions: 2, deletions: 1, binary: false }],
-            patch:
-              "diff --git a/src/main.py b/src/main.py\n@@ -1,2 +1,3 @@\n-old\n+<img src=x onerror=alert(1)>\n+new",
-          },
-        });
-      }
-      return jsonResponse({});
+          }));
+        }
+      },
     });
-
-    const client = new AnvilApiClient({ fetchImpl: fetchMock });
-    render(<App client={client} createEventSource={passiveSource} />);
 
     fireEvent.click(await screen.findByRole("button", { name: /T001/ }));
     fireEvent.click(await screen.findByRole("tab", { name: "Review & Evidence" }));
@@ -234,83 +153,28 @@ describe("Review & Evidence cockpit and retired launcher removal", () => {
     window.history.replaceState(null, "", "/execution/run?lens=execution");
     onTestFinished(() => window.history.replaceState(null, "", originalUrl));
 
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repositories: [
-            {
-              id: REPO_ID,
-              label: "anvil",
-              project_id: "anvil-ui-v2",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
-            },
-          ],
-          workflow: { enabled: true, actor: "operator", reason: null },
-          csrf_token: "csrf-recovery-1",
-        });
-      }
-      if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            decision_count: 0,
+    const { fetchMock } = renderWorkbench({
+      catalog: () => makeCatalog({ csrf_token: "csrf-recovery-1" }),
+      snapshot: () => makeSnapshot({
+        prds: [{ ref: { prd_id: "default" }, title: "Main PRD", status: "approved" }],
+        tasks: [
+          {
+            ref: { prd_id: "default", task_id: "T001" },
+            unplanned: false,
+            local_id: "T001",
+            prd_ref: { prd_id: "default" },
+            title: "Verify supported recovery view",
+            status: "ready",
+            priority: "high",
+            dependency_refs: [],
           },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
-      }
-      if (url.includes(`/repositories/${REPO_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repository: {
-            id: REPO_ID,
-            label: "anvil",
-            project_id: "anvil-ui-v2",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Main PRD", status: "approved" }],
-              features: [],
-              tasks: [
-                {
-                  ref: { prd_id: "default", task_id: "T001" },
-                  unplanned: false,
-                  local_id: "T001",
-                  prd_ref: { prd_id: "default" },
-                  title: "Verify supported recovery view",
-                  status: "ready",
-                  priority: "high",
-                  dependency_refs: [],
-                },
-              ],
-            },
-          },
-          task_revisions: { "default:T001": 1 },
-          task_editability: { "default:T001": { editable: true, reason: null } },
-          workflow: { enabled: true, versions: { "default:T001": "v".repeat(64) }, actions: {} },
-        });
-      }
-      return jsonResponse({});
+        ],
+      }, {
+        task_revisions: { "default:T001": 1 },
+        task_editability: { "default:T001": { editable: true, reason: null } },
+        workflow: { enabled: true, versions: { "default:T001": "v".repeat(64) }, actions: {} },
+      }),
     });
-
-    const client = new AnvilApiClient({ fetchImpl: fetchMock });
-    render(<App client={client} createEventSource={passiveSource} />);
 
     expect(await screen.findByText(/Verify supported recovery view/i)).toBeTruthy();
     expect(
@@ -327,129 +191,51 @@ describe("Review & Evidence cockpit and retired launcher removal", () => {
   });
 
   it("excludes acceptance_invalidation markers and invalidated accepted reviews inside attempt_view.current.reviews", async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repositories: [
-            {
-              id: REPO_ID,
-              label: "anvil",
-              project_id: "anvil-ui-v2",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
+    renderWorkbench({
+      catalog: () => makeCatalog({ csrf_token: "csrf-cockpit-2" }),
+      snapshot: () => makeSnapshot({
+        prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
+        tasks: [
+          makeTask("T002", "Invalidated task", { status: "needs_review" }),
+        ],
+      }, { task_revisions: { "default:T002": 1 } }),
+      request(url) {
+        if (url.endsWith(`/tasks/default/T002/inspection`)) {
+          return jsonResponse(makeInspection({
+            task_id: "T002",
+            editable: false,
+            task: {
+              unplanned: false,
+              id: "T002",
+              title: "Invalidated task",
+              status: "needs_review",
+              priority: "high",
+              description: "Desc",
+              updated_at: "2026-12-07T15:00:00Z",
             },
-          ],
-          workflow: { enabled: true, actor: "operator", reason: null },
-          csrf_token: "csrf-cockpit-2",
-        });
-      }
-      if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            decision_count: 0,
-          },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
-      }
-      if (url.includes(`/repositories/${REPO_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repository: {
-            id: REPO_ID,
-            label: "anvil",
-            project_id: "anvil-ui-v2",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
-              features: [],
-              tasks: [
-                {
-                  ref: { prd_id: "default", task_id: "T002" },
-                  unplanned: false,
-                  local_id: "T002",
-                  prd_ref: { prd_id: "default" },
-                  title: "Invalidated task",
-                  status: "needs_review",
-                  priority: "high",
-                  dependency_refs: [],
-                  acceptance_criteria: [],
-                },
-              ],
+            attempt_view: {
+              current: {
+                reviews: [
+                  {
+                    event_id: "EV-ACC-1",
+                    reviewed_by: "stale-accepter",
+                    angle: "Correctness",
+                    decision: "accepted",
+                    reason: "Accepted before invalidation",
+                  },
+                  {
+                    kind: "acceptance_invalidation",
+                    reviewed_by: "reopener",
+                    decision: "rejected",
+                    invalidation: { accepted_event_id: "EV-ACC-1" },
+                  },
+                ],
+              },
             },
-          },
-          task_revisions: { "default:T002": 1 },
-          task_editability: {},
-          workflow: { enabled: true, versions: {}, actions: {} },
-        });
-      }
-      if (url.endsWith(`/tasks/default/T002/inspection`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          prd_id: "default",
-          task_id: "T002",
-          stored_task_id: "T002",
-          revision: 1,
-          editable: false,
-          task: {
-            unplanned: false,
-            id: "T002",
-            title: "Invalidated task",
-            status: "needs_review",
-            priority: "high",
-            description: "Desc",
-            updated_at: "2026-12-07T15:00:00Z",
-          },
-          actions: [],
-          execution: {},
-          evidence: null,
-          attempt_view: {
-            current: {
-              reviews: [
-                {
-                  event_id: "EV-ACC-1",
-                  reviewed_by: "stale-accepter",
-                  angle: "Correctness",
-                  decision: "accepted",
-                  reason: "Accepted before invalidation",
-                },
-                {
-                  kind: "acceptance_invalidation",
-                  reviewed_by: "reopener",
-                  decision: "rejected",
-                  invalidation: { accepted_event_id: "EV-ACC-1" },
-                },
-              ],
-            },
-          },
-          evidence_preflight: {},
-          reviews: [],
-          git_diff: { available: false, files_changed_count: 0 },
-        });
-      }
-      return jsonResponse({});
+          }));
+        }
+      },
     });
-
-    const client = new AnvilApiClient({ fetchImpl: fetchMock });
-    render(<App client={client} createEventSource={passiveSource} />);
 
     fireEvent.click(await screen.findByRole("button", { name: /T002/ }));
     fireEvent.click(await screen.findByRole("tab", { name: "Review & Evidence" }));
@@ -462,6 +248,7 @@ describe("Review & Evidence cockpit and retired launcher removal", () => {
 
   it.each([true, false])("allows web lease actions only for unbound claims (session-bound=%s)", async (bound) => {
     const now = Date.now();
+    let mergeCheckFails = false;
     let currentTelemetry = {
       claim_id: "C9001",
       claimed_by: "codex-dev",
@@ -474,242 +261,173 @@ describe("Review & Evidence cockpit and retired launcher removal", () => {
       latest_progress_phase: "implementing_ui",
     };
 
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repositories: [
-            {
-              id: REPO_ID,
-              label: "anvil",
-              project_id: "anvil-ui-v2",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
-            },
-          ],
-          workflow: { enabled: true, actor: "operator", reason: null },
-          csrf_token: "csrf-claims-1",
-        });
-      }
-      if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: new Date(now).toISOString(),
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            decision_count: 0,
-          },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
-      }
-      if (url.includes(`/repositories/${REPO_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: new Date(now).toISOString(),
-          machine: { id: "local", kind: "local", label: "dev" },
-          repository: {
-            id: REPO_ID,
-            label: "anvil",
-            project_id: "anvil-ui-v2",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
-              features: [],
-              tasks: [
-                {
-                  ref: { prd_id: "default", task_id: "T010" },
-                  unplanned: false,
-                  local_id: "T010",
-                  prd_ref: { prd_id: "default" },
-                  title: "Claimed UI Task",
-                  status: "claimed",
-                  priority: "high",
-                  dependency_refs: [],
-                  acceptance_criteria: ["Show telemetry"],
-                },
-              ],
-            },
-          },
-          claim_telemetry: {
-            "default:T010": currentTelemetry,
-          },
-          task_revisions: { "default:T010": 1 },
-          task_editability: { "default:T010": { editable: true, reason: null } },
-          workflow: {
-            enabled: true,
-            versions: { "default:T010": "v".repeat(64) },
-            actions: {
-              "default:T010": [
-                { id: "start", label: "Start", column: "active", requires_reason: false },
-                { id: "release", label: "Release", column: "ready", requires_reason: false },
-              ],
-            },
-          },
-        });
-      }
-      if (url.endsWith(`/tasks/default/T010/inspection`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          prd_id: "default",
-          task_id: "T010",
-          stored_task_id: "T010",
-          revision: 1,
-          editable: true,
-          task: {
-            unplanned: false,
-            id: "T010",
-            title: "Claimed UI Task",
-            status: "claimed",
-            priority: "high",
-            description: "Inspect claim telemetry",
-            updated_at: new Date(now).toISOString(),
-          },
-          actions: [
-            { id: "start", label: "Start", column: "active", requires_reason: false },
-            { id: "release", label: "Release", column: "ready", requires_reason: false },
-          ],
-          execution: {},
-          evidence: null,
-          claim_telemetry: currentTelemetry,
-          attempt_view: { current: { claim: { id: "C9001", claimed_by: "codex-dev" } } },
-          evidence_preflight: {},
-          reviews: [],
-          git_diff: { available: false, files_changed_count: 0 },
-        });
-      }
-      if (url.endsWith(`/tasks/default/T010/claim/renew/preview`)) {
-        return jsonResponse({
-          preview_id: "r".repeat(43),
-          title: "Renew claim C9001",
-          details: ["Task: default:T010", "Claim: C9001"],
-          requires_confirmation: true,
-          requires_reason: false,
-          resolutions: [],
-        });
-      }
-      if (url.endsWith(`/tasks/default/T010/claim/renew/confirm`)) {
-        const renewedExpiry = new Date(now + 240 * 60_000).toISOString();
-        const renewedAt = new Date(now).toISOString();
-        currentTelemetry = {
-          ...currentTelemetry,
-          lease_expires_at: renewedExpiry,
-          last_heartbeat_at: renewedAt,
-          last_renewed_at: renewedAt,
-          renewal_count: 3,
-        };
-        return jsonResponse({
-          ok: true,
-          claim_id: "C9001",
-          renewed: true,
-          lease_expires_at: renewedExpiry,
-          last_heartbeat_at: renewedAt,
-          last_renewed_at: renewedAt,
-          renewal_count: 3,
-          progress_source: "explicit",
-        });
-      }
-      if (url.endsWith(`/tasks/default/T010/preview`)) {
-        return jsonResponse({
-          preview_id: "x".repeat(43),
-          title: "Release claim C9001",
-          details: ["Task: default:T010"],
-          requires_confirmation: true,
-          requires_reason: false,
-          resolutions: [],
-        });
-      }
-      if (url.endsWith(`/tasks/default/T010/confirm`)) {
-        return jsonResponse({ ok: true, action: "release", claim_id: "C9001" });
-      }
-      if (url.includes(`/repositories/${REPO_ID}/conflicts`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          project_id: "anvil-ui-v2",
-          prd_id: "default",
-          count: 1,
-          conflict_groups: [
-            {
-              id: "CG-1",
-              name: "Web Shared UI",
-              reason: "Shares App.tsx",
-              task_ids: ["T010", "T011"],
-              active_task_ids: ["T010"],
-            },
-          ],
-          active_claims: [
-            {
-              ...currentTelemetry,
-              prd_id: "PRD-default",
-              task_id: "T010",
-              local_task_id: "T010",
-              branch: "agent/t010-ui",
-            },
-          ],
-        });
-      }
-      if (url.endsWith(`/tasks/default/T010/merge-check`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          prd_id: "default",
-          task_id: "T010",
-          stored_task_id: "T010",
-          available: true,
-          ok: false,
-          branch: "agent/t010-ui",
-          base_ref: "main",
-          behind_count: 2,
-          has_conflicts: true,
-          conflict_probe: "merge-tree",
-          reason: "Overlaps with sibling branch",
-          siblings: {
-            conflicts: [
-              {
-                branch: "agent/t011-other",
-                files: ["apps/web/src/App.tsx"],
-                tasks: [{ task_id: "T011", claimed_by: "other-dev", claim_id: "C9002" }],
-              },
-            ],
-            shared_surfaces: [
-              {
-                branch: "agent/t012-css",
-                surfaces: [
-                  {
-                    surface: "styles",
-                    files: ["apps/web/src/styles/global.css"],
-                    sibling_files: ["apps/web/src/styles/global.css"],
-                  },
-                ],
-                tasks: [{ task_id: "T012", claimed_by: "css-dev", claim_id: "C9003" }],
-              },
-            ],
-          },
-        });
-      }
-      return jsonResponse({});
-    });
-
     expect(inferHarnessLabel("codex-dev", "codex:sess-42")).toBe("codex");
     expect(formatRemainingLease(new Date(now + 10 * 60_000).toISOString(), now).isExpiring).toBe(
       true,
     );
 
-    const client = new AnvilApiClient({ fetchImpl: fetchMock });
-    render(<App client={client} createEventSource={passiveSource} />);
+    renderWorkbench({
+      catalog: () => makeCatalog({ csrf_token: "csrf-claims-1" }),
+      inbox: () => makeInbox({ observed_at: new Date(now).toISOString() }),
+      snapshot: () => makeSnapshot({
+        prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
+        tasks: [
+          makeTask("T010", "Claimed UI Task", { status: "claimed", acceptance_criteria: ["Show telemetry"] }),
+        ],
+      }, {
+        observed_at: new Date(now).toISOString(),
+        claim_telemetry: {
+          "default:T010": currentTelemetry,
+        },
+        task_revisions: { "default:T010": 1 },
+        task_editability: { "default:T010": { editable: true, reason: null } },
+        workflow: {
+          enabled: true,
+          versions: { "default:T010": "v".repeat(64) },
+          actions: {
+            "default:T010": [
+              { id: "start", label: "Start", column: "active", requires_reason: false },
+              { id: "release", label: "Release", column: "ready", requires_reason: false },
+            ],
+          },
+        },
+      }),
+      request(url) {
+        if (url.endsWith(`/tasks/default/T010/inspection`)) {
+          return jsonResponse(makeInspection({
+            task_id: "T010",
+            task: {
+              unplanned: false,
+              id: "T010",
+              title: "Claimed UI Task",
+              status: "claimed",
+              priority: "high",
+              description: "Inspect claim telemetry",
+              updated_at: new Date(now).toISOString(),
+            },
+            actions: [
+              { id: "start", label: "Start", column: "active", requires_reason: false },
+              { id: "release", label: "Release", column: "ready", requires_reason: false },
+            ],
+            claim_telemetry: currentTelemetry,
+            attempt_view: { current: { claim: { id: "C9001", claimed_by: "codex-dev" } } },
+          }));
+        }
+        if (url.endsWith(`/tasks/default/T010/claim/renew/preview`)) {
+          return jsonResponse({
+            preview_id: "r".repeat(43),
+            title: "Renew claim C9001",
+            details: ["Task: default:T010", "Claim: C9001"],
+            requires_confirmation: true,
+            requires_reason: false,
+            resolutions: [],
+          });
+        }
+        if (url.endsWith(`/tasks/default/T010/claim/renew/confirm`)) {
+          const renewedExpiry = new Date(now + 240 * 60_000).toISOString();
+          const renewedAt = new Date(now).toISOString();
+          currentTelemetry = {
+            ...currentTelemetry,
+            lease_expires_at: renewedExpiry,
+            last_heartbeat_at: renewedAt,
+            last_renewed_at: renewedAt,
+            renewal_count: 3,
+          };
+          return jsonResponse({
+            ok: true,
+            claim_id: "C9001",
+            renewed: true,
+            lease_expires_at: renewedExpiry,
+            last_heartbeat_at: renewedAt,
+            last_renewed_at: renewedAt,
+            renewal_count: 3,
+            progress_source: "explicit",
+          });
+        }
+        if (url.endsWith(`/tasks/default/T010/preview`)) {
+          return jsonResponse({
+            preview_id: "x".repeat(43),
+            title: "Release claim C9001",
+            details: ["Task: default:T010"],
+            requires_confirmation: true,
+            requires_reason: false,
+            resolutions: [],
+          });
+        }
+        if (url.endsWith(`/tasks/default/T010/confirm`)) {
+          return jsonResponse({ ok: true, action: "release", claim_id: "C9001" });
+        }
+        if (url.includes(`/repositories/${REPO_ID}/conflicts`)) {
+          return jsonResponse({
+            api_version: "2.0",
+            repository_id: REPO_ID,
+            project_id: "anvil-ui-v2",
+            prd_id: "default",
+            count: 1,
+            conflict_groups: [
+              {
+                id: "CG-1",
+                name: "Web Shared UI",
+                reason: "Shares App.tsx",
+                task_ids: ["T010", "T011"],
+                active_task_ids: ["T010"],
+              },
+            ],
+            active_claims: [
+              {
+                ...currentTelemetry,
+                prd_id: "PRD-default",
+                task_id: "T010",
+                local_task_id: "T010",
+                branch: "agent/t010-ui",
+              },
+            ],
+          });
+        }
+        if (url.endsWith(`/tasks/default/T010/merge-check`)) {
+          if (mergeCheckFails) {
+            return jsonResponse({ ok: false, error: { code: "unavailable", message: "Retry later." } }, 503);
+          }
+          return jsonResponse({
+            api_version: "2.0",
+            repository_id: REPO_ID,
+            prd_id: "default",
+            task_id: "T010",
+            stored_task_id: "T010",
+            available: true,
+            ok: false,
+            branch: "agent/t010-ui",
+            base_ref: "main",
+            behind_count: 2,
+            has_conflicts: true,
+            conflict_probe: "merge-tree",
+            reason: "Overlaps with sibling branch",
+            siblings: {
+              conflicts: [
+                {
+                  branch: "agent/t011-other",
+                  files: ["apps/web/src/App.tsx"],
+                  tasks: [{ task_id: "T011", claimed_by: "other-dev", claim_id: "C9002" }],
+                },
+              ],
+              shared_surfaces: [
+                {
+                  branch: "agent/t012-css",
+                  surfaces: [
+                    {
+                      surface: "styles",
+                      files: ["apps/web/src/styles/global.css"],
+                      sibling_files: ["apps/web/src/styles/global.css"],
+                    },
+                  ],
+                  tasks: [{ task_id: "T012", claimed_by: "css-dev", claim_id: "C9003" }],
+                },
+              ],
+            },
+          });
+        }
+      },
+    });
 
     // List row shows harness/actor badge, expiring TTL warning, 2x renewed, and progress phase
     const listTelemetry = await screen.findByTestId("claim-telemetry-list");
@@ -776,6 +494,15 @@ describe("Review & Evidence cockpit and retired launcher removal", () => {
     expect(within(screen.getByRole("region", { name: "Active claims" })).getByText("T010")).toBeTruthy();
     expect(within(claimsRegion).getByText("1 active")).toBeTruthy();
     expect(within(claimsRegion).getAllByText("agent/t010-ui").length).toBeGreaterThanOrEqual(1);
+
+    // Re-checking from Claims updates both panels and retires the old verdict on failure.
+    const claimsMerge = within(within(claimsRegion).getByTestId("merge-check-panel"));
+    expect(claimsMerge.getByText("CONFLICTS")).toBeTruthy();
+    mergeCheckFails = true;
+    fireEvent.click(claimsMerge.getByRole("button", { name: "Re-check Merge" }));
+    expect((await claimsMerge.findByRole("alert")).textContent).toContain("Retry later.");
+    expect(claimsMerge.queryByText("CONFLICTS")).toBeNull();
+    expect(within(cockpitMergePanel).queryByText("CONFLICTS")).toBeNull();
 
     // Release from Claims & Conflicts routes through Preview -> Confirm
     fireEvent.click(within(claimsRegion).getByRole("button", { name: "Release claim" }));
@@ -904,192 +631,123 @@ describe("Review & Evidence cockpit and retired launcher removal", () => {
   it("f001_app_executes_dismiss_label_and_accept_failure_from_inspection_actions_via_preview_confirm", async () => {
     const previewBodies: unknown[] = [];
     const confirmBodies: unknown[] = [];
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
-      const url = String(input);
-      if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repositories: [
-            {
-              id: REPO_ID,
-              label: "anvil",
-              project_id: "anvil-ui-v2",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
+    renderWorkbench({
+      catalog: () => makeCatalog({
+        workflow: { enabled: true, actor: "owner-alice", reason: null },
+        csrf_token: "csrf-f001",
+      }),
+      inbox: () => makeInbox({
+        observed_at: "2026-12-14T06:00:00Z",
+        summary: { blocked_count: 1, labelled_count: 0, notice_count: 0 },
+        notices: [],
+      }),
+      snapshot: () => makeSnapshot({
+        prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
+        tasks: [
+          makeTask("T001", "Blocked labelled task", { status: "blocked" }),
+        ],
+      }, {
+        observed_at: "2026-12-14T06:00:00Z",
+        task_revisions: { "default:T001": 1 },
+        task_editability: { "default:T001": { editable: false, reason: "Blocked" } },
+        workflow: {
+          enabled: true,
+          versions: { "default:T001": "b".repeat(64) },
+          // Snapshot intentionally omits dismiss_label and accept_failure to keep snapshot lean!
+          actions: {
+            "default:T001": [
+              { id: "resume", label: "Resume to ready", column: "ready", requires_reason: false },
+            ],
+          },
+        },
+      }),
+      request(url, init) {
+        if (url.endsWith(`/tasks/default/T001/inspection`)) {
+          return jsonResponse(makeInspection({
+            editable: false,
+            editability_reason: "Blocked",
+            task: {
+              unplanned: false,
+              id: "T001",
+              title: "Blocked labelled task",
+              status: "blocked",
+              priority: "high",
+              description: "F001 live wiring test",
+              updated_at: "2026-12-14T06:00:00Z",
             },
-          ],
-          workflow: { enabled: true, actor: "owner-alice", reason: null },
-          csrf_token: "csrf-f001",
-        });
-      }
-      if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-14T06:00:00Z",
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            blocked_count: 1,
-            labelled_count: 0,
-            notice_count: 0,
-            decision_count: 0,
-          },
-          tasks: [],
-          decisions: [],
-          notices: [],
-          repository_errors: [],
-        });
-      }
-      if (url.includes(`/repositories/${REPO_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-14T06:00:00Z",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repository: {
-            id: REPO_ID,
-            label: "anvil",
-            project_id: "anvil-ui-v2",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
-              features: [],
-              tasks: [
+            actions: [
+              { id: "resume", label: "Resume to ready", column: "ready", requires_reason: false },
+              { id: "dismiss_label", label: "Dismiss label", column: "active", requires_reason: false },
+              { id: "accept_failure", label: "Accept failure", column: "closed", requires_reason: true },
+            ],
+            execution: { run: false },
+            proof: {
+              checked_commit: null,
+              head_commit: null,
+              head_unchecked: false,
+              checks: [
                 {
-                  ref: { prd_id: "default", task_id: "T001" },
-                  unplanned: false,
-                  local_id: "T001",
-                  prd_ref: { prd_id: "default" },
-                  title: "Blocked labelled task",
-                  status: "blocked",
-                  priority: "high",
-                  dependency_refs: [],
-                  acceptance_criteria: [],
+                  command: "cargo test",
+                  outcome: "check_failed",
+                  display_label: "check failed",
+                  reused: false,
+                  flaky: false,
+                  attempt_count: 1,
+                  retries: 0,
+                  test_count: 3,
+                  exit_code: 1,
+                  duration_ms: 50,
+                  output_extract: "boom",
+                  recorded_at: "2026-12-14T06:00:00Z",
                 },
               ],
-            },
-          },
-          task_revisions: { "default:T001": 1 },
-          task_editability: { "default:T001": { editable: false, reason: "Blocked" } },
-          workflow: {
-            enabled: true,
-            versions: { "default:T001": "b".repeat(64) },
-            // Snapshot intentionally omits dismiss_label and accept_failure to keep snapshot lean!
-            actions: {
-              "default:T001": [
-                { id: "resume", label: "Resume to ready", column: "ready", requires_reason: false },
+              reused_count: 0,
+              flaky_count: 0,
+              total_retries: 0,
+              changed_tests: [],
+              labels: [
+                {
+                  label: "tests changed",
+                  active: true,
+                  dismissed: false,
+                  recorded_by: "agent-1",
+                  recorded_at: "2026-12-14T06:00:00Z",
+                },
+                {
+                  label: "check replaced",
+                  active: false,
+                  dismissed: false,
+                  recorded_by: "agent-1",
+                  recorded_at: "2026-12-14T06:00:00Z",
+                },
               ],
+              undeclared_changed_files: [],
+              local_machine_statement:
+                "Checks ran on this local machine, not in an external CI environment.",
+              owner_decisions: [],
+              landed: false,
             },
-          },
-        });
-      }
-      if (url.endsWith(`/tasks/default/T001/inspection`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          prd_id: "default",
-          task_id: "T001",
-          stored_task_id: "T001",
-          revision: 1,
-          editable: false,
-          editability_reason: "Blocked",
-          task: {
-            unplanned: false,
-            id: "T001",
-            title: "Blocked labelled task",
-            status: "blocked",
-            priority: "high",
-            description: "F001 live wiring test",
-            updated_at: "2026-12-14T06:00:00Z",
-          },
-          actions: [
-            { id: "resume", label: "Resume to ready", column: "ready", requires_reason: false },
-            { id: "dismiss_label", label: "Dismiss label", column: "active", requires_reason: false },
-            { id: "accept_failure", label: "Accept failure", column: "closed", requires_reason: true },
-          ],
-          execution: { run: false },
-          evidence: null,
-          attempt_view: {},
-          evidence_preflight: {},
-          reviews: [],
-          git_diff: { available: false, files_changed_count: 0 },
-          proof: {
-            checked_commit: null,
-            head_commit: null,
-            head_unchecked: false,
-            checks: [
-              {
-                command: "cargo test",
-                outcome: "check_failed",
-                display_label: "check failed",
-                reused: false,
-                flaky: false,
-                attempt_count: 1,
-                retries: 0,
-                test_count: 3,
-                exit_code: 1,
-                duration_ms: 50,
-                output_extract: "boom",
-                recorded_at: "2026-12-14T06:00:00Z",
-              },
-            ],
-            reused_count: 0,
-            flaky_count: 0,
-            total_retries: 0,
-            changed_tests: [],
-            labels: [
-              {
-                label: "tests changed",
-                active: true,
-                dismissed: false,
-                recorded_by: "agent-1",
-                recorded_at: "2026-12-14T06:00:00Z",
-              },
-              {
-                label: "check replaced",
-                active: false,
-                dismissed: false,
-                recorded_by: "agent-1",
-                recorded_at: "2026-12-14T06:00:00Z",
-              },
-            ],
-            undeclared_changed_files: [],
-            local_machine_statement:
-              "Checks ran on this local machine, not in an external CI environment.",
-            owner_decisions: [],
-            landed: false,
-          },
-        });
-      }
-      if (url.endsWith(`/tasks/default/T001/preview`)) {
-        const body = JSON.parse(String(init?.body ?? "{}")) as { action?: string };
-        previewBodies.push(body);
-        const isAccept = body.action === "accept_failure";
-        return jsonResponse({
-          preview_id: (isAccept ? "a" : "d").repeat(43),
-          title: isAccept ? "AcceptFailure task T001" : "DismissLabel task T001",
-          details: ["Task: T001"],
-          requires_confirmation: true,
-          requires_reason: isAccept,
-        });
-      }
-      if (url.endsWith(`/tasks/default/T001/confirm`)) {
-        const body = JSON.parse(String(init?.body ?? "{}"));
-        confirmBodies.push(body);
-        return jsonResponse({ ok: true });
-      }
-      return jsonResponse({});
+          }));
+        }
+        if (url.endsWith(`/tasks/default/T001/preview`)) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { action?: string };
+          previewBodies.push(body);
+          const isAccept = body.action === "accept_failure";
+          return jsonResponse({
+            preview_id: (isAccept ? "a" : "d").repeat(43),
+            title: isAccept ? "AcceptFailure task T001" : "DismissLabel task T001",
+            details: ["Task: T001"],
+            requires_confirmation: true,
+            requires_reason: isAccept,
+          });
+        }
+        if (url.endsWith(`/tasks/default/T001/confirm`)) {
+          const body = JSON.parse(String(init?.body ?? "{}"));
+          confirmBodies.push(body);
+          return jsonResponse({ ok: true });
+        }
+      },
     });
-
-    const client = new AnvilApiClient({ fetchImpl: fetchMock });
-    render(<App client={client} createEventSource={passiveSource} />);
 
     fireEvent.click(await screen.findByRole("button", { name: /T001/ }));
     fireEvent.click(await screen.findByRole("tab", { name: "Review & Evidence" }));

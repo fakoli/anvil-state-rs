@@ -13,32 +13,28 @@
 //! - Bounded fail-closed limits: `1..=32` selected tasks and at most `10_000` native timeline
 //!   items per report. Exceeding any bound fails closed without returning partial totals.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
     AcceptanceDecision, CheckOutcomeKind, ClaimId, MAX_TIMELINE_LIMIT, PrdId, ProjectId, TaskId,
-    TaskStatus, TimelineEvidenceKind, TimelineField, TimelineItem, TimelineItemKind, Timestamp,
-    redact_text,
+    TaskStatus, TimelineEvidenceKind, TimelineItem, TimelineItemKind, Timestamp,
 };
-use anvil_store::{
-    CheckResultView, ReadOnlyStore, StoreError, TimelinePageQuery, map_store_error_to_unavailable,
-};
+use anvil_store::{CheckResultView, ReadOnlyStore, StoreError, TimelinePageQuery};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::observations::{
-    ChangeReason, HarnessObservation, MAX_OBSERVATION_FILE_BYTES, MAX_OBSERVATION_TASKS,
-    ObservationDiagnostic, ObservationError, ObservationKind, ObservationLoadReport,
-    ObservationOutcome, ObservationSourceStatus, ObservationTaskAttempt,
-    ObservationValidationContext, ResourceWaitReason, SlotCapacity, TokenDelta,
-    ValidatedObservation, parse_observations_jsonl,
+    ChangeReason, HarnessObservation, MAX_OBSERVATION_TASKS, ObservationDiagnostic,
+    ObservationError, ObservationKind, ObservationLoadReport, ObservationOutcome,
+    ObservationSourceStatus, ObservationTaskAttempt, ObservationValidationContext,
+    ResourceWaitReason, SlotCapacity, TokenDelta, ValidatedObservation, earliest_timestamp,
+    load_observations_with_lines, validate_associations,
 };
 use crate::timeline::{
     CurrentEligibilityExplanation, TaskClosingReviewExplanation, TaskReconciliationSummary,
-    TaskTimelineRequest, TimelineActionError, explain_task_timeline_with_reader,
+    TaskTimelineRequest, TimelineActionError, explain_task_timeline_with_reader, map_store_err,
 };
 use crate::{Refusal, RefusalKind};
 
@@ -585,11 +581,8 @@ pub fn correlate_delivery_runs(
     state_dir: &Path,
     request: &DeliveryRunsRequest,
 ) -> Result<DeliveryRunsCorrelation, DeliveryRunError> {
-    let reader = ReadOnlyStore::open_consistent_read(state_dir).map_err(|err| {
-        DeliveryRunError::Timeline(TimelineActionError::Timeline(
-            map_store_error_to_unavailable(err, "open read-only delivery runs state"),
-        ))
-    })?;
+    let reader = ReadOnlyStore::open_consistent_read(state_dir)
+        .map_err(|err| map_store_err(err, "open read-only delivery runs state"))?;
     correlate_delivery_runs_with_reader(&reader, request)
 }
 
@@ -601,17 +594,13 @@ pub fn correlate_delivery_runs_with_reader(
     let selected_tasks = deduplicate_selected_tasks(&request.task_ids)?;
 
     // Fail closed immediately if `events.jsonl` and `state.db` are stale or diverged.
-    let (head_seq, _) = reader.verify_head_parity_readonly().map_err(|err| {
-        DeliveryRunError::Timeline(TimelineActionError::Timeline(
-            map_store_error_to_unavailable(err, "verify read-only delivery runs parity"),
-        ))
-    })?;
+    let (head_seq, _) = reader
+        .verify_head_parity_readonly()
+        .map_err(|err| map_store_err(err, "verify read-only delivery runs parity"))?;
 
-    let status = reader.status().map_err(|err| {
-        DeliveryRunError::Timeline(TimelineActionError::Timeline(
-            map_store_error_to_unavailable(err, "load project status"),
-        ))
-    })?;
+    let status = reader
+        .status()
+        .map_err(|err| map_store_err(err, "load project status"))?;
     let project_id = status.project_id;
 
     let mut total_native_timeline_items: usize = 0;
@@ -633,11 +622,7 @@ pub fn correlate_delivery_runs_with_reader(
                     },
                 ));
             }
-            Err(err) => {
-                return Err(DeliveryRunError::Timeline(TimelineActionError::Timeline(
-                    map_store_error_to_unavailable(err, "load selected task"),
-                )));
-            }
+            Err(err) => return Err(map_store_err(err, "load selected task").into()),
         };
 
         // Page 1 via `explain_task_timeline_with_reader` reuses the single source of truth for
@@ -647,28 +632,11 @@ pub fn correlate_delivery_runs_with_reader(
         let explained = explain_task_timeline_with_reader(reader, &page1_req)?;
         high_water_seq = explained.page.snapshot.high_water_seq;
 
-        let mut all_items = explained.page.items;
-        total_native_timeline_items = total_native_timeline_items.saturating_add(all_items.len());
-        if total_native_timeline_items > MAX_REPORT_TIMELINE_ITEMS {
-            return Err(DeliveryRunError::TooManyTimelineItems {
-                limit: MAX_REPORT_TIMELINE_ITEMS,
-                observed: total_native_timeline_items,
-                recovery_hint:
-                    "Narrow the `--timeline` task selection so total native timeline items stay within 10,000."
-                        .to_owned(),
-            });
-        }
-
-        let mut next_cursor = explained.page.next_cursor;
-        while let Some(cursor) = next_cursor {
-            let next_query = TimelinePageQuery::for_task(task_view.prd_id.clone(), task_id.clone())
-                .with_limit(MAX_TIMELINE_LIMIT)
-                .with_cursor(cursor);
-            let page_out = reader
-                .read_timeline_page(&next_query)
-                .map_err(|err| DeliveryRunError::Timeline(TimelineActionError::Timeline(err)))?;
+        let mut page = explained.page;
+        let mut all_items = Vec::new();
+        loop {
             total_native_timeline_items =
-                total_native_timeline_items.saturating_add(page_out.page.items.len());
+                total_native_timeline_items.saturating_add(page.items.len());
             if total_native_timeline_items > MAX_REPORT_TIMELINE_ITEMS {
                 return Err(DeliveryRunError::TooManyTimelineItems {
                     limit: MAX_REPORT_TIMELINE_ITEMS,
@@ -678,15 +646,22 @@ pub fn correlate_delivery_runs_with_reader(
                             .to_owned(),
                 });
             }
-            all_items.extend(page_out.page.items);
-            next_cursor = page_out.page.next_cursor;
+            all_items.extend(page.items);
+            let Some(cursor) = page.next_cursor else {
+                break;
+            };
+            let query = TimelinePageQuery::for_task(task_view.prd_id.clone(), task_id.clone())
+                .with_limit(MAX_TIMELINE_LIMIT)
+                .with_cursor(cursor);
+            page = reader
+                .read_timeline_page(&query)
+                .map_err(TimelineActionError::Timeline)?
+                .page;
         }
 
-        let task_checks = reader.list_check_results(Some(task_id)).map_err(|err| {
-            DeliveryRunError::Timeline(TimelineActionError::Timeline(
-                map_store_error_to_unavailable(err, "load native check results"),
-            ))
-        })?;
+        let task_checks = reader
+            .list_check_results(Some(task_id))
+            .map_err(|err| map_store_err(err, "load native check results"))?;
         let current_candidate_head = derive_current_candidate_head(
             &all_items,
             &task_checks,
@@ -752,171 +727,86 @@ pub fn correlate_delivery_runs_with_reader(
         &current_head_by_task,
     )?;
 
-    let selected_set: BTreeSet<TaskId> = selected_tasks.iter().cloned().collect();
-    let closing_by_task: BTreeMap<TaskId, &[TaskClosingReviewExplanation]> = task_summaries
+    let mut selected: BTreeMap<_, _> = task_summaries
+        .iter_mut()
+        .map(|summary| (summary.task_id.clone(), summary))
+        .collect();
+    let mut groups = BTreeMap::new();
+    let mut matched_observations = 0;
+    for validated in obs_report.observations {
+        let obs = &validated.observation;
+        // A shared run can report different PRs for each task. Attribute those before grouping.
+        let mut matched = false;
+        for assoc in &obs.task_attempts {
+            let Some(summary) = selected.get_mut(&assoc.task_id) else {
+                continue;
+            };
+            matched = true;
+            if let Some(pr) = obs.pr_number {
+                summary.reported_pr_numbers.push(pr);
+            }
+            if obs.kind == ObservationKind::Integration && obs.outcome == ObservationOutcome::Merged
+            {
+                let merged_at = obs.finished_at.or(obs.started_at).or(obs.queued_at);
+                summary.reported_merge_at = summary.reported_merge_at.max(merged_at);
+            }
+        }
+        if matched {
+            matched_observations += 1;
+            match groups.entry(RunKey::from(obs)) {
+                Entry::Vacant(entry) => {
+                    entry.insert(RunGroup::new(validated));
+                }
+                Entry::Occupied(mut entry) => entry.get_mut().merge(validated),
+            }
+        }
+    }
+    for summary in &mut task_summaries {
+        summary.reported_pr_numbers.sort_unstable();
+        summary.reported_pr_numbers.dedup();
+    }
+
+    let closing_by_task = task_summaries
         .iter()
         .map(|summary| (summary.task_id.clone(), summary.closing_reviews.as_slice()))
         .collect();
+    let duplicate_observations_collapsed =
+        obs_report.duplicate_exact_skipped + (matched_observations - groups.len());
+    let mut groups: Vec<_> = groups.into_values().collect();
+    groups.sort_by(|left, right| left.order().cmp(&right.order()));
 
-    let mut matched_observations: usize = 0;
-    let mut duplicate_observations_collapsed = obs_report.duplicate_exact_skipped;
-    let mut review_groups: BTreeMap<ReviewDedupKey, CorrelatedReviewAttempt> = BTreeMap::new();
-    let mut ci_groups: BTreeMap<CiDedupKey, CorrelatedCiAttempt> = BTreeMap::new();
-    let mut general_groups: BTreeMap<GeneralDedupKey, CorrelatedObservationRun> = BTreeMap::new();
-    let mut reported_merge_by_task: BTreeMap<TaskId, Timestamp> = BTreeMap::new();
-    let mut reported_prs_by_task: BTreeMap<TaskId, BTreeSet<u64>> = BTreeMap::new();
-
-    for validated in &obs_report.observations {
-        if !validated
-            .observation
-            .task_attempts
-            .iter()
-            .any(|assoc| selected_set.contains(&assoc.task_id))
-        {
-            continue;
-        }
-        matched_observations = matched_observations.saturating_add(1);
-        let obs = &validated.observation;
-
-        if let Some(pr) = obs.pr_number {
-            for assoc in &obs.task_attempts {
-                if selected_set.contains(&assoc.task_id) {
-                    reported_prs_by_task
-                        .entry(assoc.task_id.clone())
-                        .or_default()
-                        .insert(pr);
-                }
-            }
-        }
-
-        if obs.kind == ObservationKind::Integration
-            && obs.outcome == ObservationOutcome::Merged
-            && let Some(merge_ts) = obs.finished_at.or(obs.started_at).or(obs.queued_at)
-        {
-            for assoc in &obs.task_attempts {
-                if selected_set.contains(&assoc.task_id) {
-                    reported_merge_by_task
-                        .entry(assoc.task_id.clone())
-                        .and_modify(|existing| {
-                            if merge_ts > *existing {
-                                *existing = merge_ts;
-                            }
-                        })
-                        .or_insert(merge_ts);
-                }
-            }
-        }
-
-        match obs.kind {
-            ObservationKind::ReviewAttempt => {
-                let key = ReviewDedupKey::from_obs(obs);
-                if let Some(existing) = review_groups.get_mut(&key) {
-                    duplicate_observations_collapsed =
-                        duplicate_observations_collapsed.saturating_add(1);
-                    merge_review_attempt(
-                        existing,
-                        validated,
-                        &selected_set,
-                        &current_head_by_task,
-                        &closing_by_task,
-                    );
-                } else {
-                    review_groups.insert(
-                        key,
-                        build_review_attempt(
-                            validated,
-                            &selected_set,
-                            &current_head_by_task,
-                            &closing_by_task,
-                        ),
-                    );
-                }
-            }
-            ObservationKind::CiAttempt => {
-                let key = CiDedupKey::from_obs(obs);
-                if let Some(existing) = ci_groups.get_mut(&key) {
-                    duplicate_observations_collapsed =
-                        duplicate_observations_collapsed.saturating_add(1);
-                    merge_ci_attempt(existing, validated, &selected_set, &current_head_by_task);
-                } else {
-                    ci_groups.insert(
-                        key,
-                        build_ci_attempt(validated, &selected_set, &current_head_by_task),
-                    );
-                }
-            }
-            _ => {
-                let key = GeneralDedupKey::from_obs(obs);
-                if let Some(existing) = general_groups.get_mut(&key) {
-                    duplicate_observations_collapsed =
-                        duplicate_observations_collapsed.saturating_add(1);
-                    merge_general_run(existing, validated);
-                } else {
-                    general_groups.insert(key, build_general_run(validated));
-                }
-            }
-        }
-    }
-
-    // Attach reported merge timestamps & PR numbers strictly separately from native landings.
-    for summary in &mut task_summaries {
-        summary.reported_merge_at = reported_merge_by_task.get(&summary.task_id).copied();
-        if let Some(prs) = reported_prs_by_task.get(&summary.task_id) {
-            summary.reported_pr_numbers = prs.iter().copied().collect();
-        }
-    }
-
-    let mut review_attempts: Vec<CorrelatedReviewAttempt> = review_groups.into_values().collect();
-    review_attempts.sort_by(|a, b| {
-        earliest_opt_ts(a.queued_at, a.started_at, a.finished_at)
-            .cmp(&earliest_opt_ts(b.queued_at, b.started_at, b.finished_at))
-            .then_with(|| a.source.cmp(&b.source))
-            .then_with(|| a.run_id.cmp(&b.run_id))
-            .then_with(|| a.observation_id.cmp(&b.observation_id))
-    });
-
-    let mut ci_attempts: Vec<CorrelatedCiAttempt> = ci_groups.into_values().collect();
-    ci_attempts.sort_by(|a, b| {
-        earliest_opt_ts(a.queued_at, a.started_at, a.finished_at)
-            .cmp(&earliest_opt_ts(b.queued_at, b.started_at, b.finished_at))
-            .then_with(|| a.source.cmp(&b.source))
-            .then_with(|| a.run_id.cmp(&b.run_id))
-            .then_with(|| a.observation_id.cmp(&b.observation_id))
-    });
-
+    let mut review_attempts = Vec::new();
+    let mut ci_attempts = Vec::new();
     let mut dispatches = Vec::new();
     let mut slot_capacities = Vec::new();
     let mut resource_waits = Vec::new();
     let mut pr_openings = Vec::new();
     let mut candidate_publications = Vec::new();
     let mut integrations = Vec::new();
-
-    for run in general_groups.into_values() {
-        match run.kind {
-            ObservationKind::Dispatch => dispatches.push(run),
-            ObservationKind::SlotCapacity => slot_capacities.push(run),
-            ObservationKind::ResourceWait => resource_waits.push(run),
-            ObservationKind::PrOpened => pr_openings.push(run),
-            ObservationKind::CandidatePublished => candidate_publications.push(run),
-            ObservationKind::Integration => integrations.push(run),
-            ObservationKind::ReviewAttempt | ObservationKind::CiAttempt => {}
-        }
-    }
-    for bucket in [
-        &mut dispatches,
-        &mut slot_capacities,
-        &mut resource_waits,
-        &mut pr_openings,
-        &mut candidate_publications,
-        &mut integrations,
-    ] {
-        bucket.sort_by(|a, b| {
-            earliest_opt_ts(a.queued_at, a.started_at, a.finished_at)
-                .cmp(&earliest_opt_ts(b.queued_at, b.started_at, b.finished_at))
-                .then_with(|| a.source.cmp(&b.source))
-                .then_with(|| a.run_id.cmp(&b.run_id))
-                .then_with(|| a.observation_id.cmp(&b.observation_id))
+    for mut group in groups {
+        group.observation_ids.sort_unstable();
+        let obs = &mut group.first.observation;
+        obs.task_attempts.sort_unstable();
+        obs.task_attempts.dedup();
+        // Groups always contain a selected task. Every selected association must match its head.
+        let applies = obs.head_sha.as_ref().is_some_and(|head| {
+            obs.task_attempts
+                .iter()
+                .filter(|attempt| selected_tasks.contains(&attempt.task_id))
+                .all(|attempt| current_head_by_task.get(&attempt.task_id) == Some(head))
         });
+        match obs.kind {
+            ObservationKind::ReviewAttempt => {
+                review_attempts.push(group.into_review(applies, &closing_by_task))
+            }
+            ObservationKind::CiAttempt => ci_attempts.push(group.into_ci(applies)),
+            ObservationKind::Dispatch => dispatches.push(group.into_run()),
+            ObservationKind::SlotCapacity => slot_capacities.push(group.into_run()),
+            ObservationKind::ResourceWait => resource_waits.push(group.into_run()),
+            ObservationKind::PrOpened => pr_openings.push(group.into_run()),
+            ObservationKind::CandidatePublished => candidate_publications.push(group.into_run()),
+            ObservationKind::Integration => integrations.push(group.into_run()),
+        }
     }
 
     Ok(DeliveryRunsCorrelation {
@@ -955,7 +845,7 @@ fn deduplicate_selected_tasks(task_ids: &[TaskId]) -> Result<Vec<TaskId>, Delive
     let mut seen = BTreeSet::new();
     let mut deduped = Vec::with_capacity(task_ids.len());
     for tid in task_ids {
-        if seen.insert(tid.clone()) {
+        if seen.insert(tid) {
             deduped.push(tid.clone());
             if deduped.len() > MAX_REPORT_TASKS {
                 return Err(DeliveryRunError::InvalidSelection {
@@ -975,23 +865,19 @@ fn derive_current_candidate_head(
     checks: &[CheckResultView],
     landed_commit: Option<&str>,
 ) -> Option<String> {
-    if let Some(sha) = items.iter().rev().find_map(|item| {
-        if let TimelineField::Known { ref value } = item.candidate.candidate_sha {
-            Some(value.clone())
-        } else {
-            None
-        }
-    }) {
-        return Some(sha);
-    }
-    if let Some(sha) = checks
+    items
         .iter()
         .rev()
-        .find_map(|chk| chk.commit_sha.as_ref().cloned())
-    {
-        return Some(sha);
-    }
-    landed_commit.map(str::to_owned)
+        .find_map(|item| item.candidate.candidate_sha.value())
+        .or_else(|| {
+            checks
+                .iter()
+                .rev()
+                .find_map(|check| check.commit_sha.as_ref())
+        })
+        .map(String::as_str)
+        .or(landed_commit)
+        .map(str::to_owned)
 }
 
 fn extract_native_review_decisions(
@@ -1001,38 +887,27 @@ fn extract_native_review_decisions(
 ) -> Vec<NativeReviewDecision> {
     let mut out = Vec::new();
     for item in items {
-        let decision = match item.kind {
-            TimelineItemKind::Accepted => AcceptanceDecision::Approved,
-            TimelineItemKind::Refused
-                if item
-                    .evidence
-                    .iter()
-                    .any(|e| e.kind == TimelineEvidenceKind::AcceptanceProof) =>
-            {
-                AcceptanceDecision::Rejected
-            }
-            _ => continue,
-        };
-        let proof_id = item
+        let proof = item
             .evidence
             .iter()
-            .find(|e| e.kind == TimelineEvidenceKind::AcceptanceProof)
-            .map(|e| e.id.clone());
-        let candidate_sha = match item.candidate.candidate_sha {
-            TimelineField::Known { ref value } => Some(value.clone()),
-            TimelineField::Unknown { .. } => None,
+            .find(|ev| ev.kind == TimelineEvidenceKind::AcceptanceProof);
+        let decision = match item.kind {
+            TimelineItemKind::Accepted => AcceptanceDecision::Approved,
+            TimelineItemKind::Refused if proof.is_some() => AcceptanceDecision::Rejected,
+            _ => continue,
         };
+        let candidate_sha = item.candidate.candidate_sha.value().cloned();
         let approves_current_candidate = decision == AcceptanceDecision::Approved
-            && match (candidate_sha.as_deref(), current_candidate_head) {
-                (Some(rev_sha), Some(cur_sha)) => rev_sha == cur_sha,
-                _ => true,
-            };
+            && candidate_sha
+                .as_deref()
+                .zip(current_candidate_head)
+                .is_none_or(|(reviewed, current)| reviewed == current);
         out.push(NativeReviewDecision {
             provenance: RunProvenance::Native,
             task_id: task_id.clone(),
             claim_id: item.attempt.as_ref().map(|a| a.claim_id.clone()),
             generation: item.attempt.as_ref().map(|a| a.generation),
-            proof_id,
+            proof_id: proof.map(|ev| ev.id.clone()),
             decision,
             candidate_sha,
             recorded_at: item.recorded_at,
@@ -1060,60 +935,45 @@ fn correlate_native_proofs(
 
     let mut seen_result_ids: BTreeSet<String> = BTreeSet::new();
     let mut records: Vec<NativeProofRecord> = Vec::with_capacity(raw_checks.len());
-    let mut distinct_executions: usize = 0;
-    let mut verified_reuses: usize = 0;
-    let mut failed_executions: usize = 0;
-
-    struct GroupAcc {
-        origin_result_id: String,
-        reuse_key: String,
-        tree_sha: String,
-        origin_in_selection: bool,
-        execution_count: usize,
-        reuse_count: usize,
-        linked_tasks: Vec<NativeProofTaskLink>,
-    }
-    let mut groups: BTreeMap<String, GroupAcc> = BTreeMap::new();
+    let mut verified_reuses = 0;
+    let mut failed_executions = 0;
+    let mut groups = BTreeMap::new();
 
     for chk in raw_checks {
         if !seen_result_ids.insert(chk.result_id.clone()) {
             continue;
         }
         let is_reuse = chk.reused_from_result_id.is_some();
-        if is_reuse {
-            verified_reuses = verified_reuses.saturating_add(1);
-        } else {
-            distinct_executions = distinct_executions.saturating_add(1);
-            if !chk.outcome.is_reusable_pass() {
-                failed_executions = failed_executions.saturating_add(1);
-            }
-        }
-        let stale_for_current_head = match (
-            chk.commit_sha.as_deref(),
-            current_head_by_task.get(&chk.task_id).map(String::as_str),
-        ) {
-            (Some(checked_sha), Some(cur_sha)) => checked_sha != cur_sha,
-            _ => false,
-        };
+        let stale_for_current_head = chk
+            .commit_sha
+            .as_ref()
+            .zip(current_head_by_task.get(&chk.task_id))
+            .is_some_and(|(checked, current)| checked != current);
 
         let origin_id = chk
             .reused_from_result_id
             .clone()
             .unwrap_or_else(|| chk.result_id.clone());
-        let group = groups.entry(origin_id.clone()).or_insert_with(|| GroupAcc {
-            origin_result_id: origin_id,
-            reuse_key: chk.reuse_key.clone(),
-            tree_sha: chk.tree_sha.clone(),
-            origin_in_selection: false,
-            execution_count: 0,
-            reuse_count: 0,
-            linked_tasks: Vec::new(),
-        });
+        let group = groups
+            .entry(origin_id.clone())
+            .or_insert_with(|| SharedProofGroup {
+                origin_result_id: origin_id,
+                reuse_key: chk.reuse_key.clone(),
+                tree_sha: chk.tree_sha.clone(),
+                origin_in_selection: false,
+                execution_count: 0,
+                reuse_count: 0,
+                linked_tasks: Vec::new(),
+            });
         if is_reuse {
-            group.reuse_count = group.reuse_count.saturating_add(1);
+            verified_reuses += 1;
+            group.reuse_count += 1;
         } else {
             group.origin_in_selection = true;
-            group.execution_count = group.execution_count.saturating_add(1);
+            group.execution_count += 1;
+            if !chk.outcome.is_reusable_pass() {
+                failed_executions += 1;
+            }
         }
         group.linked_tasks.push(NativeProofTaskLink {
             task_id: chk.task_id.clone(),
@@ -1145,27 +1005,18 @@ fn correlate_native_proofs(
         });
     }
 
-    let shared_groups: Vec<SharedProofGroup> = groups
-        .into_values()
-        .map(|mut acc| {
-            acc.linked_tasks.sort_by(|a, b| {
-                a.is_reuse
-                    .cmp(&b.is_reuse)
-                    .then_with(|| a.recorded_at.cmp(&b.recorded_at))
-                    .then_with(|| a.task_id.cmp(&b.task_id))
-                    .then_with(|| a.result_id.cmp(&b.result_id))
-            });
-            SharedProofGroup {
-                origin_result_id: acc.origin_result_id,
-                reuse_key: acc.reuse_key,
-                tree_sha: acc.tree_sha,
-                origin_in_selection: acc.origin_in_selection,
-                execution_count: acc.execution_count,
-                reuse_count: acc.reuse_count,
-                linked_tasks: acc.linked_tasks,
-            }
-        })
-        .collect();
+    let distinct_executions = records.len() - verified_reuses;
+    let mut shared_groups: Vec<_> = groups.into_values().collect();
+    for group in &mut shared_groups {
+        group.linked_tasks.sort_by(|a, b| {
+            (a.is_reuse, a.recorded_at, &a.task_id, &a.result_id).cmp(&(
+                b.is_reuse,
+                b.recorded_at,
+                &b.task_id,
+                &b.result_id,
+            ))
+        });
+    }
 
     (
         records,
@@ -1184,173 +1035,107 @@ fn load_and_validate_scoped_observations(
     project_id: &ProjectId,
     current_head_by_task: &BTreeMap<TaskId, String>,
 ) -> Result<ObservationLoadReport, DeliveryRunError> {
-    let Some(path) = observations_path else {
-        return Ok(ObservationLoadReport::not_provided());
-    };
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ObservationLoadReport::unavailable_not_found());
-        }
-        Err(err) => {
-            return Err(DeliveryRunError::Observations(ObservationError::Io(
-                redact_text(&err.to_string()),
-            )));
-        }
-    };
-    let metadata = file.metadata().map_err(|err| {
-        DeliveryRunError::Observations(ObservationError::Io(redact_text(&err.to_string())))
-    })?;
-    if !metadata.is_file() {
-        return Err(DeliveryRunError::Observations(ObservationError::Io(
-            "observation source must be a regular file".to_owned(),
-        )));
-    }
-    let mut bytes = Vec::new();
-    let max_read = (MAX_OBSERVATION_FILE_BYTES as u64).saturating_add(1);
-    file.take(max_read).read_to_end(&mut bytes).map_err(|err| {
-        DeliveryRunError::Observations(ObservationError::Io(redact_text(&err.to_string())))
-    })?;
-
-    // Pass 1: validate file/line bounds, UTF-8, schema, project_id, duplicate IDs, <=32 distinct
-    // tasks, and <=10,000 observations before touching SQLite.
-    let base_ctx = ObservationValidationContext::for_project(project_id.clone());
-    let preliminary = parse_observations_jsonl(&bytes, &base_ctx)?;
-
-    // Pass 2: build strictly O(1) scoped PK validation context for only the <=32 tasks and claims
-    // referenced in the validated observations (plus current candidate heads).
     let mut ctx = ObservationValidationContext::for_project(project_id.clone());
     ctx.current_head_by_task = current_head_by_task.clone();
 
-    let mut checked_tasks: BTreeMap<TaskId, Option<PrdId>> = BTreeMap::new();
-    let mut checked_claims: BTreeSet<ClaimId> = BTreeSet::new();
-
-    for v in &preliminary.observations {
-        for assoc in &v.observation.task_attempts {
-            if !checked_tasks.contains_key(&assoc.task_id) {
-                match reader.get_task(&assoc.task_id) {
-                    Ok(tv) => {
-                        ctx.known_tasks.insert(tv.task_id.clone());
-                        checked_tasks.insert(tv.task_id, Some(tv.prd_id));
-                    }
-                    Err(StoreError::NotFound { .. }) => {
-                        checked_tasks.insert(assoc.task_id.clone(), None);
-                    }
-                    Err(err) => {
-                        return Err(DeliveryRunError::Timeline(TimelineActionError::Timeline(
-                            map_store_error_to_unavailable(
-                                err,
-                                "validate observation task association",
-                            ),
-                        )));
-                    }
-                }
-            }
-            if let Some(Some(actual_prd)) = checked_tasks.get(&assoc.task_id)
-                && let Some(ref obs_prd) = assoc.prd_id
-                && obs_prd != actual_prd
-            {
-                return Err(DeliveryRunError::Observations(
-                    ObservationError::ImpossibleAssociation {
-                        line: 0,
-                        observation_id: v.observation.observation_id.clone(),
-                        detail: format!(
-                            "task {} belongs to {actual_prd}, not {obs_prd}",
-                            assoc.task_id
-                        ),
-                    },
-                ));
-            }
-            if let Some(ref cid) = assoc.claim_id
-                && checked_claims.insert(cid.clone())
-            {
-                match reader.get_claim(cid) {
-                    Ok(cv) => {
-                        ctx.known_claims
-                            .insert(cv.claim_id, (cv.task_id, cv.generation));
-                    }
-                    Err(StoreError::NotFound { .. }) => {}
-                    Err(err) => {
-                        return Err(DeliveryRunError::Timeline(TimelineActionError::Timeline(
-                            map_store_error_to_unavailable(
-                                err,
-                                "validate observation claim association",
-                            ),
-                        )));
-                    }
-                }
-            }
-        }
-    }
-
-    // Ensure non-empty `known_tasks`/`known_claims` checks trigger even when EVERY referenced task
-    // or claim was missing from the store.
-    if let Some((missing_tid, _)) = checked_tasks.iter().find(|(_, prd)| prd.is_none()) {
-        let obs_id = preliminary
-            .observations
-            .iter()
-            .find(|v| {
-                v.observation
-                    .task_attempts
-                    .iter()
-                    .any(|a| &a.task_id == missing_tid)
+    // Validate the complete file and its bounds before making any association lookups.
+    let (report, lines) = load_observations_with_lines(observations_path, &ctx)?;
+    let mut task_prds = BTreeMap::new();
+    for (row, line) in report.observations.iter().zip(lines) {
+        let obs = &row.observation;
+        let invalid = |detail| {
+            DeliveryRunError::Observations(ObservationError::ImpossibleAssociation {
+                line,
+                observation_id: obs.observation_id.clone(),
+                detail,
             })
-            .map_or_else(String::new, |v| v.observation.observation_id.clone());
-        return Err(DeliveryRunError::Observations(
-            ObservationError::ImpossibleAssociation {
-                line: 0,
-                observation_id: obs_id,
-                detail: format!("unknown task_id {missing_tid}"),
+        };
+        let lookup_error = |err, kind: &str, id: &str| match err {
+            StoreError::NotFound { .. } => invalid(format!("unknown {kind}_id {id}")),
+            other => {
+                map_store_err(other, &format!("validate observation {kind} association")).into()
+            }
+        };
+
+        for assoc in &obs.task_attempts {
+            let task = &assoc.task_id;
+            let actual_prd = match task_prds.entry(task) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let view = reader
+                        .get_task(task)
+                        .map_err(|err| lookup_error(err, "task", task.as_str()))?;
+                    entry.insert(view.prd_id)
+                }
+            };
+            if let Some(prd) = &assoc.prd_id
+                && prd != actual_prd
+            {
+                return Err(invalid(format!(
+                    "task {task} belongs to {actual_prd}, not {prd}"
+                )));
+            }
+            if let Some(id) = &assoc.claim_id
+                && let Entry::Vacant(entry) = ctx.known_claims.entry(id.clone())
+            {
+                let claim = reader
+                    .get_claim(id)
+                    .map_err(|err| lookup_error(err, "claim", id.as_str()))?;
+                entry.insert((claim.task_id, claim.generation));
+            }
+        }
+        validate_associations(obs, line, &ctx)?;
+    }
+    Ok(report)
+}
+
+/// Only the stage-specific fields below distinguish otherwise identical runs.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum RunStage {
+    Review {
+        round: Option<u32>,
+        stage: Option<String>,
+    },
+    Ci(Option<u32>),
+    Other {
+        kind: ObservationKind,
+        wait: Option<ResourceWaitReason>,
+        change: Option<ChangeReason>,
+    },
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct RunKey {
+    source: String,
+    run_id: String,
+    head_sha: Option<String>,
+    stage: RunStage,
+    outcome: ObservationOutcome,
+    queued_at: Option<Timestamp>,
+    started_at: Option<Timestamp>,
+    finished_at: Option<Timestamp>,
+    token_delta: Option<TokenDelta>,
+}
+
+impl From<&HarnessObservation> for RunKey {
+    fn from(obs: &HarnessObservation) -> Self {
+        let stage = match obs.kind {
+            ObservationKind::ReviewAttempt => RunStage::Review {
+                round: obs.review_round,
+                stage: obs.review_stage.clone(),
             },
-        ));
-    }
-    for cid in &checked_claims {
-        if !ctx.known_claims.contains_key(cid) {
-            let obs_id = preliminary
-                .observations
-                .iter()
-                .find(|v| {
-                    v.observation
-                        .task_attempts
-                        .iter()
-                        .any(|a| a.claim_id.as_ref() == Some(cid))
-                })
-                .map_or_else(String::new, |v| v.observation.observation_id.clone());
-            return Err(DeliveryRunError::Observations(
-                ObservationError::ImpossibleAssociation {
-                    line: 0,
-                    observation_id: obs_id,
-                    detail: format!("unknown claim_id {cid}"),
-                },
-            ));
-        }
-    }
-
-    Ok(parse_observations_jsonl(&bytes, &ctx)?)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct ReviewDedupKey {
-    source: String,
-    run_id: String,
-    head_sha: Option<String>,
-    review_round: Option<u32>,
-    review_stage: Option<String>,
-    outcome: ObservationOutcome,
-    queued_at: Option<Timestamp>,
-    started_at: Option<Timestamp>,
-    finished_at: Option<Timestamp>,
-    token_delta: Option<TokenDelta>,
-}
-
-impl ReviewDedupKey {
-    fn from_obs(obs: &HarnessObservation) -> Self {
+            ObservationKind::CiAttempt => RunStage::Ci(obs.ci_attempt),
+            kind => RunStage::Other {
+                kind,
+                wait: obs.wait_reason,
+                change: obs.change_reason,
+            },
+        };
         Self {
             source: obs.source.clone(),
             run_id: obs.run_id.clone(),
             head_sha: obs.head_sha.clone(),
-            review_round: obs.review_round,
-            review_stage: obs.review_stage.clone(),
+            stage,
             outcome: obs.outcome,
             queued_at: obs.queued_at,
             started_at: obs.started_at,
@@ -1358,100 +1143,15 @@ impl ReviewDedupKey {
             token_delta: obs.token_delta,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct CiDedupKey {
-    source: String,
-    run_id: String,
-    head_sha: Option<String>,
-    ci_attempt: Option<u32>,
-    outcome: ObservationOutcome,
-    queued_at: Option<Timestamp>,
-    started_at: Option<Timestamp>,
-    finished_at: Option<Timestamp>,
-    token_delta: Option<TokenDelta>,
-}
-
-impl CiDedupKey {
-    fn from_obs(obs: &HarnessObservation) -> Self {
-        Self {
-            source: obs.source.clone(),
-            run_id: obs.run_id.clone(),
-            head_sha: obs.head_sha.clone(),
-            ci_attempt: obs.ci_attempt,
-            outcome: obs.outcome,
-            queued_at: obs.queued_at,
-            started_at: obs.started_at,
-            finished_at: obs.finished_at,
-            token_delta: obs.token_delta,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct GeneralDedupKey {
-    kind: ObservationKind,
-    source: String,
-    run_id: String,
-    head_sha: Option<String>,
-    outcome: ObservationOutcome,
-    wait_reason: Option<ResourceWaitReason>,
-    change_reason: Option<ChangeReason>,
-    queued_at: Option<Timestamp>,
-    started_at: Option<Timestamp>,
-    finished_at: Option<Timestamp>,
-    token_delta: Option<TokenDelta>,
-}
-
-impl GeneralDedupKey {
-    fn from_obs(obs: &HarnessObservation) -> Self {
-        Self {
-            kind: obs.kind,
-            source: obs.source.clone(),
-            run_id: obs.run_id.clone(),
-            head_sha: obs.head_sha.clone(),
-            outcome: obs.outcome,
-            wait_reason: obs.wait_reason,
-            change_reason: obs.change_reason,
-            queued_at: obs.queued_at,
-            started_at: obs.started_at,
-            finished_at: obs.finished_at,
-            token_delta: obs.token_delta,
-        }
-    }
-}
-
-fn compute_applies_to_current_candidate(
-    head_sha: Option<&str>,
-    task_attempts: &[ObservationTaskAttempt],
-    selected_set: &BTreeSet<TaskId>,
-    current_head_by_task: &BTreeMap<TaskId, String>,
-) -> bool {
-    let Some(obs_sha) = head_sha else {
-        return false;
-    };
-    let mut matched_any_selected = false;
-    for assoc in task_attempts {
-        if !selected_set.contains(&assoc.task_id) {
-            continue;
-        }
-        matched_any_selected = true;
-        match current_head_by_task.get(&assoc.task_id) {
-            Some(cur_sha) if cur_sha == obs_sha => {}
-            _ => return false,
-        }
-    }
-    matched_any_selected
 }
 
 fn collect_linked_closing_info(
     task_attempts: &[ObservationTaskAttempt],
-    obs_followups: &[String],
+    obs_followups: Vec<String>,
     closing_by_task: &BTreeMap<TaskId, &[TaskClosingReviewExplanation]>,
 ) -> (Vec<String>, Vec<String>) {
     let mut review_ids: BTreeSet<String> = BTreeSet::new();
-    let mut followups: BTreeSet<String> = obs_followups.iter().cloned().collect();
+    let mut followups: BTreeSet<String> = obs_followups.into_iter().collect();
     for assoc in task_attempts {
         if let Some(reviews) = closing_by_task.get(&assoc.task_id) {
             for rev in *reviews {
@@ -1470,218 +1170,145 @@ fn collect_linked_closing_info(
     )
 }
 
-fn build_review_attempt(
-    v: &ValidatedObservation,
-    selected_set: &BTreeSet<TaskId>,
-    current_head_by_task: &BTreeMap<TaskId, String>,
-    closing_by_task: &BTreeMap<TaskId, &[TaskClosingReviewExplanation]>,
-) -> CorrelatedReviewAttempt {
-    let obs = &v.observation;
-    let mut task_attempts = obs.task_attempts.clone();
-    task_attempts.sort();
-    task_attempts.dedup();
-
-    let (linked_closing_review_ids, followup_ids) =
-        collect_linked_closing_info(&task_attempts, &obs.followup_ids, closing_by_task);
-    let applies = compute_applies_to_current_candidate(
-        obs.head_sha.as_deref(),
-        &task_attempts,
-        selected_set,
-        current_head_by_task,
-    );
-
-    CorrelatedReviewAttempt {
-        provenance: RunProvenance::Reported,
-        grants_native_approval: false,
-        observation_id: obs.observation_id.clone(),
-        observation_ids: vec![obs.observation_id.clone()],
-        source: obs.source.clone(),
-        run_id: obs.run_id.clone(),
-        head_sha: obs.head_sha.clone(),
-        review_round: obs.review_round,
-        review_stage: obs.review_stage.clone(),
-        outcome: obs.outcome,
-        recovery_ref: obs.recovery_ref.clone(),
-        case_id: obs.case_id.clone(),
-        artifact_id: obs.artifact_id.clone(),
-        pr_number: obs.pr_number,
-        change_reason: obs.change_reason,
-        finding_ids: obs.finding_ids.clone(),
-        closing_disposition_ref: obs.closing_disposition_ref.clone(),
-        followup_ids,
-        linked_closing_review_ids,
-        task_attempts,
-        queued_at: obs.queued_at,
-        started_at: obs.started_at,
-        finished_at: obs.finished_at,
-        queue_wait_ms: v.queue_wait_ms,
-        execution_ms: v.execution_ms,
-        agent_role: obs.agent_role.clone(),
-        harness: obs.harness.clone(),
-        stale_for_current_head: v.stale_for_current_head,
-        applies_to_current_candidate: applies,
-        token_delta: obs.token_delta,
-    }
+/// The parser has already removed exact repeats and ordered records by timestamp and ID.
+/// Keep the first record's metadata while combining links from all matching tasks.
+struct RunGroup {
+    first: ValidatedObservation,
+    observation_ids: Vec<String>,
+    seen_findings: BTreeSet<String>,
 }
 
-fn merge_review_attempt(
-    existing: &mut CorrelatedReviewAttempt,
-    v: &ValidatedObservation,
-    selected_set: &BTreeSet<TaskId>,
-    current_head_by_task: &BTreeMap<TaskId, String>,
-    closing_by_task: &BTreeMap<TaskId, &[TaskClosingReviewExplanation]>,
-) {
-    let obs = &v.observation;
-    if !existing.observation_ids.contains(&obs.observation_id) {
-        existing.observation_ids.push(obs.observation_id.clone());
-        existing.observation_ids.sort();
-    }
-    existing.task_attempts.extend(obs.task_attempts.clone());
-    existing.task_attempts.sort();
-    existing.task_attempts.dedup();
-
-    for fid in &obs.finding_ids {
-        if !existing.finding_ids.contains(fid) {
-            existing.finding_ids.push(fid.clone());
+impl RunGroup {
+    fn new(first: ValidatedObservation) -> Self {
+        Self {
+            observation_ids: vec![first.observation.observation_id.clone()],
+            seen_findings: first.observation.finding_ids.iter().cloned().collect(),
+            first,
         }
     }
-    let (linked_reviews, followups) =
-        collect_linked_closing_info(&existing.task_attempts, &obs.followup_ids, closing_by_task);
-    let mut merged_followups: BTreeSet<String> = existing.followup_ids.iter().cloned().collect();
-    merged_followups.extend(followups);
-    existing.followup_ids = merged_followups.into_iter().collect();
-    let mut merged_reviews: BTreeSet<String> =
-        existing.linked_closing_review_ids.iter().cloned().collect();
-    merged_reviews.extend(linked_reviews);
-    existing.linked_closing_review_ids = merged_reviews.into_iter().collect();
 
-    existing.stale_for_current_head |= v.stale_for_current_head;
-    existing.applies_to_current_candidate = compute_applies_to_current_candidate(
-        existing.head_sha.as_deref(),
-        &existing.task_attempts,
-        selected_set,
-        current_head_by_task,
-    );
-}
-
-fn build_ci_attempt(
-    v: &ValidatedObservation,
-    selected_set: &BTreeSet<TaskId>,
-    current_head_by_task: &BTreeMap<TaskId, String>,
-) -> CorrelatedCiAttempt {
-    let obs = &v.observation;
-    let mut task_attempts = obs.task_attempts.clone();
-    task_attempts.sort();
-    task_attempts.dedup();
-    let applies = compute_applies_to_current_candidate(
-        obs.head_sha.as_deref(),
-        &task_attempts,
-        selected_set,
-        current_head_by_task,
-    );
-    CorrelatedCiAttempt {
-        provenance: RunProvenance::Reported,
-        observation_id: obs.observation_id.clone(),
-        observation_ids: vec![obs.observation_id.clone()],
-        source: obs.source.clone(),
-        run_id: obs.run_id.clone(),
-        head_sha: obs.head_sha.clone(),
-        ci_attempt: obs.ci_attempt,
-        outcome: obs.outcome,
-        recovery_ref: obs.recovery_ref.clone(),
-        artifact_id: obs.artifact_id.clone(),
-        pr_number: obs.pr_number,
-        task_attempts,
-        queued_at: obs.queued_at,
-        started_at: obs.started_at,
-        finished_at: obs.finished_at,
-        queue_wait_ms: v.queue_wait_ms,
-        execution_ms: v.execution_ms,
-        stale_for_current_head: v.stale_for_current_head,
-        applies_to_current_candidate: applies,
-        token_delta: obs.token_delta,
-    }
-}
-
-fn merge_ci_attempt(
-    existing: &mut CorrelatedCiAttempt,
-    v: &ValidatedObservation,
-    selected_set: &BTreeSet<TaskId>,
-    current_head_by_task: &BTreeMap<TaskId, String>,
-) {
-    let obs = &v.observation;
-    if !existing.observation_ids.contains(&obs.observation_id) {
-        existing.observation_ids.push(obs.observation_id.clone());
-        existing.observation_ids.sort();
-    }
-    existing.task_attempts.extend(obs.task_attempts.clone());
-    existing.task_attempts.sort();
-    existing.task_attempts.dedup();
-    existing.stale_for_current_head |= v.stale_for_current_head;
-    existing.applies_to_current_candidate = compute_applies_to_current_candidate(
-        existing.head_sha.as_deref(),
-        &existing.task_attempts,
-        selected_set,
-        current_head_by_task,
-    );
-}
-
-fn build_general_run(v: &ValidatedObservation) -> CorrelatedObservationRun {
-    let obs = &v.observation;
-    let mut task_attempts = obs.task_attempts.clone();
-    task_attempts.sort();
-    task_attempts.dedup();
-    CorrelatedObservationRun {
-        provenance: RunProvenance::Reported,
-        observation_id: obs.observation_id.clone(),
-        observation_ids: vec![obs.observation_id.clone()],
-        kind: obs.kind,
-        source: obs.source.clone(),
-        run_id: obs.run_id.clone(),
-        task_attempts,
-        head_sha: obs.head_sha.clone(),
-        queued_at: obs.queued_at,
-        started_at: obs.started_at,
-        finished_at: obs.finished_at,
-        queue_wait_ms: v.queue_wait_ms,
-        execution_ms: v.execution_ms,
-        outcome: obs.outcome,
-        agent_role: obs.agent_role.clone(),
-        harness: obs.harness.clone(),
-        slot_capacity: obs.slot_capacity,
-        wait_reason: obs.wait_reason,
-        change_reason: obs.change_reason,
-        finding_ids: obs.finding_ids.clone(),
-        pr_number: obs.pr_number,
-        recovery_ref: obs.recovery_ref.clone(),
-        case_id: obs.case_id.clone(),
-        artifact_id: obs.artifact_id.clone(),
-        stale_for_current_head: v.stale_for_current_head,
-        token_delta: obs.token_delta,
-    }
-}
-
-fn merge_general_run(existing: &mut CorrelatedObservationRun, v: &ValidatedObservation) {
-    let obs = &v.observation;
-    if !existing.observation_ids.contains(&obs.observation_id) {
-        existing.observation_ids.push(obs.observation_id.clone());
-        existing.observation_ids.sort();
-    }
-    existing.task_attempts.extend(obs.task_attempts.clone());
-    existing.task_attempts.sort();
-    existing.task_attempts.dedup();
-    for fid in &obs.finding_ids {
-        if !existing.finding_ids.contains(fid) {
-            existing.finding_ids.push(fid.clone());
+    fn merge(&mut self, other: ValidatedObservation) {
+        self.first.stale_for_current_head |= other.stale_for_current_head;
+        let first = &mut self.first.observation;
+        let additional = other.observation;
+        self.observation_ids.push(additional.observation_id);
+        first.task_attempts.extend(additional.task_attempts);
+        first.followup_ids.extend(additional.followup_ids);
+        for finding in additional.finding_ids {
+            if self.seen_findings.insert(finding.clone()) {
+                first.finding_ids.push(finding);
+            }
         }
     }
-    existing.stale_for_current_head |= v.stale_for_current_head;
-}
 
-fn earliest_opt_ts(
-    a: Option<Timestamp>,
-    b: Option<Timestamp>,
-    c: Option<Timestamp>,
-) -> Option<Timestamp> {
-    [a, b, c].into_iter().flatten().min()
+    fn order(&self) -> (Option<Timestamp>, &str, &str, &str) {
+        let obs = &self.first.observation;
+        (
+            earliest_timestamp(obs),
+            &obs.source,
+            &obs.run_id,
+            &obs.observation_id,
+        )
+    }
+
+    fn into_review(
+        self,
+        applies: bool,
+        closing_by_task: &BTreeMap<TaskId, &[TaskClosingReviewExplanation]>,
+    ) -> CorrelatedReviewAttempt {
+        let obs = self.first.observation;
+        let (linked_closing_review_ids, followup_ids) =
+            collect_linked_closing_info(&obs.task_attempts, obs.followup_ids, closing_by_task);
+
+        CorrelatedReviewAttempt {
+            provenance: RunProvenance::Reported,
+            grants_native_approval: false,
+            observation_id: obs.observation_id,
+            observation_ids: self.observation_ids,
+            source: obs.source,
+            run_id: obs.run_id,
+            head_sha: obs.head_sha,
+            review_round: obs.review_round,
+            review_stage: obs.review_stage,
+            outcome: obs.outcome,
+            recovery_ref: obs.recovery_ref,
+            case_id: obs.case_id,
+            artifact_id: obs.artifact_id,
+            pr_number: obs.pr_number,
+            change_reason: obs.change_reason,
+            finding_ids: obs.finding_ids,
+            closing_disposition_ref: obs.closing_disposition_ref,
+            followup_ids,
+            linked_closing_review_ids,
+            task_attempts: obs.task_attempts,
+            queued_at: obs.queued_at,
+            started_at: obs.started_at,
+            finished_at: obs.finished_at,
+            queue_wait_ms: self.first.queue_wait_ms,
+            execution_ms: self.first.execution_ms,
+            agent_role: obs.agent_role,
+            harness: obs.harness,
+            stale_for_current_head: self.first.stale_for_current_head,
+            applies_to_current_candidate: applies,
+            token_delta: obs.token_delta,
+        }
+    }
+
+    fn into_ci(self, applies: bool) -> CorrelatedCiAttempt {
+        let obs = self.first.observation;
+        CorrelatedCiAttempt {
+            provenance: RunProvenance::Reported,
+            observation_id: obs.observation_id,
+            observation_ids: self.observation_ids,
+            source: obs.source,
+            run_id: obs.run_id,
+            head_sha: obs.head_sha,
+            ci_attempt: obs.ci_attempt,
+            outcome: obs.outcome,
+            recovery_ref: obs.recovery_ref,
+            artifact_id: obs.artifact_id,
+            pr_number: obs.pr_number,
+            task_attempts: obs.task_attempts,
+            queued_at: obs.queued_at,
+            started_at: obs.started_at,
+            finished_at: obs.finished_at,
+            queue_wait_ms: self.first.queue_wait_ms,
+            execution_ms: self.first.execution_ms,
+            stale_for_current_head: self.first.stale_for_current_head,
+            applies_to_current_candidate: applies,
+            token_delta: obs.token_delta,
+        }
+    }
+
+    fn into_run(self) -> CorrelatedObservationRun {
+        let obs = self.first.observation;
+        CorrelatedObservationRun {
+            provenance: RunProvenance::Reported,
+            observation_id: obs.observation_id,
+            observation_ids: self.observation_ids,
+            kind: obs.kind,
+            source: obs.source,
+            run_id: obs.run_id,
+            task_attempts: obs.task_attempts,
+            head_sha: obs.head_sha,
+            queued_at: obs.queued_at,
+            started_at: obs.started_at,
+            finished_at: obs.finished_at,
+            queue_wait_ms: self.first.queue_wait_ms,
+            execution_ms: self.first.execution_ms,
+            outcome: obs.outcome,
+            agent_role: obs.agent_role,
+            harness: obs.harness,
+            slot_capacity: obs.slot_capacity,
+            wait_reason: obs.wait_reason,
+            change_reason: obs.change_reason,
+            finding_ids: obs.finding_ids,
+            pr_number: obs.pr_number,
+            recovery_ref: obs.recovery_ref,
+            case_id: obs.case_id,
+            artifact_id: obs.artifact_id,
+            stale_for_current_head: self.first.stale_for_current_head,
+            token_delta: obs.token_delta,
+        }
+    }
 }

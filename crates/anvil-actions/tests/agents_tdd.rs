@@ -54,6 +54,17 @@ fn disallowed_program_names_and_models_are_rejected_before_launch() {
     ];
     let empty_extra = BTreeMap::new();
 
+    let prepare = |program: &str, model: Option<&str>, thinking: Option<&str>| {
+        prepare_bounded_command(
+            program,
+            model,
+            thinking,
+            &parent_env,
+            &empty_extra,
+            Some(bin_dir.path().as_os_str()),
+        )
+    };
+
     for bad_program in [
         "",
         "   ",
@@ -66,15 +77,7 @@ fn disallowed_program_names_and_models_are_rejected_before_launch() {
         "claude\nrm",
         "unknown-cli",
     ] {
-        let err = prepare_bounded_command(
-            bad_program,
-            None,
-            None,
-            &parent_env,
-            &empty_extra,
-            Some(bin_dir.path().as_os_str()),
-        )
-        .expect_err(&format!(
+        let err = prepare(bad_program, None, None).expect_err(&format!(
             "disallowed program {bad_program:?} must be rejected"
         ));
         assert!(
@@ -97,45 +100,24 @@ fn disallowed_program_names_and_models_are_rejected_before_launch() {
         "http://127.0.0.1:8080/model",
         "https://api.example.test/model",
     ] {
-        let err = prepare_bounded_command(
-            "claude",
-            Some(bad_model),
-            None,
-            &parent_env,
-            &empty_extra,
-            Some(bin_dir.path().as_os_str()),
-        )
-        .expect_err(&format!("disallowed model {bad_model:?} must be rejected"));
+        let err = prepare("claude", Some(bad_model), None)
+            .expect_err(&format!("disallowed model {bad_model:?} must be rejected"));
         assert!(
             matches!(err, AgentHelperError::InvalidModel { .. }),
             "expected InvalidModel for {bad_model:?}, got {err:?}"
         );
     }
 
-    let bad_thinking = prepare_bounded_command(
-        "codex",
-        Some("gpt-5.4"),
-        Some("ultra-secret"),
-        &parent_env,
-        &empty_extra,
-        Some(bin_dir.path().as_os_str()),
-    )
-    .expect_err("disallowed thinking level must be rejected");
+    let bad_thinking = prepare("codex", Some("gpt-5.4"), Some("ultra-secret"))
+        .expect_err("disallowed thinking level must be rejected");
     assert!(matches!(
         bad_thinking,
         AgentHelperError::InvalidThinking { .. }
     ));
 
     // Valid program + valid model + valid thinking succeeds and builds fixed headless args.
-    let prepared = prepare_bounded_command(
-        "claude-code",
-        Some("claude-sonnet-4-6"),
-        Some("medium"),
-        &parent_env,
-        &empty_extra,
-        Some(bin_dir.path().as_os_str()),
-    )
-    .expect("valid allowlisted program and model must prepare cleanly");
+    let prepared = prepare("claude-code", Some("claude-sonnet-4-6"), Some("medium"))
+        .expect("valid allowlisted program and model must prepare cleanly");
     assert_eq!(prepared.cli, AllowlistedAgentCli::Claude);
     assert!(prepared.args.contains(&"--model".to_owned()));
     assert!(prepared.args.contains(&"claude-sonnet-4-6".to_owned()));
@@ -273,42 +255,35 @@ fn allowed_test_program_receives_zero_unrelated_credentials_in_spawned_environme
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut received_keys = BTreeSet::new();
-    let mut received_map = BTreeMap::new();
-    for line in stdout.lines() {
-        if let Some((k, v)) = line.split_once('=') {
-            received_keys.insert(k.to_owned());
-            received_map.insert(k.to_owned(), v.to_owned());
-        }
-    }
+    let received: BTreeMap<_, _> = stdout
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
 
     // Zero unrelated credentials or scrubbed env vars may reach the child process.
     for (cred_key, cred_val) in unrelated_credentials {
         assert!(
-            !received_keys.contains(cred_key),
-            "credential {cred_key} leaked to child process! received={received_keys:?}"
+            !received.contains_key(cred_key),
+            "credential {cred_key} leaked to child process!"
         );
         assert!(
             !stdout.contains(cred_val),
             "credential value for {cred_key} leaked in child env output!"
         );
     }
-    assert!(!received_keys.contains("XDG_CONFIG_HOME"));
-    assert!(!received_keys.contains("BAD-KEY"));
-    assert_eq!(
-        received_map.get("SAFE_REVIEW_FLAG").map(String::as_str),
-        Some("enabled")
-    );
-    let child_path = received_map
+    assert!(!received.contains_key("XDG_CONFIG_HOME"));
+    assert!(!received.contains_key("BAD-KEY"));
+    assert_eq!(received.get("SAFE_REVIEW_FLAG").copied(), Some("enabled"));
+    let child_path = received
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-        .map(|(_, v)| v.as_str());
+        .map(|(_, value)| *value);
     assert_eq!(child_path, Some(pinned_path.to_str().unwrap()));
-    assert_eq!(received_map.get("NO_COLOR").map(String::as_str), Some("1"));
+    assert_eq!(received.get("NO_COLOR").copied(), Some("1"));
 
     // Every received key (other than shell-set variables and our explicit `SAFE_REVIEW_FLAG`)
     // must belong to ALLOWED_INHERITED_ENV_VARS and never be scrubbed.
-    for key in &received_keys {
+    for &key in received.keys() {
         let upper = key.to_ascii_uppercase();
         #[cfg(windows)]
         if matches!(upper.as_str(), "COMSPEC" | "PROMPT" | "PATHEXT") {
@@ -318,7 +293,7 @@ fn allowed_test_program_receives_zero_unrelated_credentials_in_spawned_environme
             !is_scrubbed_execution_env_var(key),
             "scrubbed env var {key} appeared in child environment"
         );
-        if matches!(key.as_str(), "PWD" | "SHLVL" | "_" | "SAFE_REVIEW_FLAG") {
+        if matches!(key, "PWD" | "SHLVL" | "_" | "SAFE_REVIEW_FLAG") {
             continue;
         }
         assert!(
@@ -358,4 +333,58 @@ fn model_thinking_and_env_scrubbing_unit_helpers_stay_strict() {
     assert!(keys.contains("HOME"));
     assert!(keys.contains("PATH"));
     assert!(!keys.contains("OPENAI_API_KEY"));
+}
+
+#[test]
+fn reviewer_arguments_pin_the_exact_read_only_and_closing_modes() {
+    use AllowlistedAgentCli::{Agy, Claude, Codex, Pi};
+
+    // Split on a single space to retain the empty argument after --setting-sources.
+    let cases = [
+        (
+            Claude,
+            "-p --output-format text --setting-sources  --no-session-persistence --permission-mode plan --disable-slash-commands --model fixture",
+            "-p --output-format text --setting-sources  --no-session-persistence --permission-mode acceptEdits --disable-slash-commands --model fixture --effort high",
+        ),
+        (
+            Codex,
+            r#"exec --sandbox read-only -m fixture -c model_reasoning_effort="high" -"#,
+            r#"exec --sandbox workspace-write --ephemeral -m fixture -c model_reasoning_effort="high" -"#,
+        ),
+        (
+            Agy,
+            "--print --output-format text --mode plan --sandbox --disable-slash-commands --model fixture --effort high",
+            "--print --output-format text --mode accept-edits --sandbox --disable-slash-commands --model fixture --effort high",
+        ),
+        (
+            Pi,
+            "--print --no-session --no-tools --no-extensions --no-skills --model fixture --thinking high",
+            "--print --no-session --no-extensions --no-mcp --no-skills --tools read,bash,edit,write --model fixture --thinking high --offline --no-context-files --no-prompt-templates --no-themes --no-approve",
+        ),
+    ];
+    assert_eq!(cases.map(|(cli, _, _)| cli), AllowlistedAgentCli::ALL);
+    for (cli, read_only, closing) in cases {
+        assert_eq!(
+            cli.build_headless_args(Some("fixture"), Some("HIGH"))
+                .unwrap(),
+            read_only.split(' ').collect::<Vec<_>>(),
+            "{cli:?}"
+        );
+        assert_eq!(
+            cli.build_closing_review_args("fixture", "HIGH").unwrap(),
+            closing.split(' ').collect::<Vec<_>>(),
+            "{cli:?}"
+        );
+        let defaults = cli.build_headless_args(None, None).unwrap();
+        assert!(!defaults.iter().any(|arg| matches!(
+            arg.as_str(),
+            "--model" | "-m" | "--effort" | "--thinking" | "-c"
+        )));
+    }
+    for effort in ["off", "minimal"] {
+        assert_eq!(
+            Agy.build_headless_args(None, Some(effort)),
+            Agy.build_headless_args(None, None)
+        );
+    }
 }

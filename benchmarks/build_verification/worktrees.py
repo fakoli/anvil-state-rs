@@ -255,7 +255,7 @@ def summarize(evidence):
     if "partial" in evidence:
         raise ValueError("Incomplete sample retained in local.json")
     settings = evidence["settings"]
-    baseline = json.loads(run.BASELINE.read_text(), object_pairs_hook=run.unique_fields)
+    baseline = run.read_json(run.BASELINE)
     run.verify(baseline)
     pinned = baseline["evidence"]["local"]["settings"]
     if (any(settings[key] != pinned[key] for key in (
@@ -377,7 +377,7 @@ def main():
     if args.collect:
         report = summarize(collect(args.collect.resolve()))
     else:
-        report = verify(json.loads(args.check.read_text(), object_pairs_hook=run.unique_fields))
+        report = verify(run.read_json(args.check))
     print(json.dumps(report, indent=2))
     if args.collect and report["failures"]:
         sys.exit("Failed checks retained in local.json")

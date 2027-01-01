@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { normalizePrdTargetKey } from "../api/snapshotTypes";
-import type { ConflictsResponseV2, MergeCheckResponseV2 } from "../api/schema.generated";
+import type { ConflictsResponseV2 } from "../api/schema.generated";
 import { collectDistinctHostIds, normalizeHostId } from "../utils/claimTelemetry";
 import { ClaimTelemetryStrip } from "./ClaimTelemetryStrip";
-import { MergeCheckPanel } from "./MergeCheckPanel";
+import { MergeCheckPanel, type MergeCheckState } from "./MergeCheckPanel";
 
 export interface ClaimsLensProps {
   repositoryId: string | null;
@@ -13,9 +13,7 @@ export interface ClaimsLensProps {
   loading: boolean;
   workflowEnabled: boolean;
   releasableTaskKeys: Set<string>;
-  mergeCheckByTaskKey: Record<string, MergeCheckResponseV2>;
-  mergeCheckLoadingByTaskKey: Record<string, boolean>;
-  mergeCheckErrorByTaskKey: Record<string, string>;
+  mergeCheckByTaskKey: Record<string, MergeCheckState>;
   onRefresh: () => void;
   onOpenTask: (prdId: string, taskId: string) => void;
   onRenewClaim: (prdId: string, taskId: string, claimId: string) => void;
@@ -32,8 +30,6 @@ export function ClaimsLens({
   workflowEnabled,
   releasableTaskKeys,
   mergeCheckByTaskKey,
-  mergeCheckLoadingByTaskKey,
-  mergeCheckErrorByTaskKey,
   onRefresh,
   onOpenTask,
   onRenewClaim,
@@ -181,9 +177,7 @@ export function ClaimsLens({
                       />
 
                       <MergeCheckPanel
-                        result={mergeCheckByTaskKey[scopedKey] ?? null}
-                        loading={Boolean(mergeCheckLoadingByTaskKey[scopedKey])}
-                        error={mergeCheckErrorByTaskKey[scopedKey] ?? null}
+                        check={mergeCheckByTaskKey[scopedKey]}
                         onRunCheck={() => onCheckMerge(prdId, claim.local_task_id)}
                       />
                     </div>

@@ -8,11 +8,12 @@ use std::collections::BTreeMap;
 use std::fs;
 
 use anvil_actions::timeline::{
-    AttemptTimelineOutcome, ReconciliationOrder, TaskTimelineRequest, explain_task_timeline,
+    AttemptTimelineOutcome, ReconciliationOrder, TaskTimelineExplanation, TaskTimelineRequest,
+    explain_task_timeline, explain_task_timeline_with_backend,
 };
 use anvil_core::{
     AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, CheckCompletedData,
-    CheckOutcomeKind, CheckReuseInputs, ClaimId, ClosingFindingRecordedData, ClosingFindingStatus,
+    CheckOutcomeKind, ClaimId, ClosingFindingRecordedData, ClosingFindingStatus,
     ClosingOwnerDecisionKind, ClosingOwnerDecisionRecordedData, ClosingResultIdentity,
     ClosingReviewRecordedData, ClosingReviewStatus, CommandProof, DiffProof,
     EligibilityObservationKind, EvidenceBundle, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId,
@@ -24,6 +25,9 @@ use anvil_store::{
     STATE_DB_FILENAME, Store,
 };
 use tempfile::TempDir;
+
+#[path = "support/task.rs"]
+mod task;
 
 fn ts(iso: &str) -> Timestamp {
     Timestamp::parse_rfc3339_z(iso).unwrap()
@@ -63,136 +67,225 @@ fn seed_approved_prd(store: &Store, prd_id: &PrdId, lead: &ActorId, t0: Timestam
         .unwrap();
 }
 
-#[allow(clippy::too_many_arguments)]
-fn complete_task_with_proof(
-    store: &Store,
-    project_id: &ProjectId,
-    prd_id: &PrdId,
-    task_id: &TaskId,
-    claim_id: &ClaimId,
-    proof_id: &str,
-    check_result_id: &str,
-    commit_sha: &str,
-    worker: &ActorId,
-    lead: &ActorId,
-    t_start: Timestamp,
-) {
-    let auth = ApprovalAuthority::human_confirmed(lead.clone());
-    let reuse_inputs = CheckReuseInputs {
-        tree: sha40("de"),
-        command: "cargo test".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "rustc-1.98".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: BTreeMap::new(),
-    };
-    let reuse_key = reuse_inputs.reuse_key().unwrap();
-    store
-        .record_check_completed(
-            CheckCompletedData {
-                result_id: check_result_id.to_owned(),
-                check_id: None,
-                task_id: task_id.clone(),
-                claim_id: Some(claim_id.clone()),
-                commit_sha: Some(commit_sha.to_owned()),
-                reuse_inputs,
-                reuse_key,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
-                test_count: Some(3),
-                output_extract: "3 passed".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
-                duration_ms: 120,
-                host_id: None,
-                os: None,
-                arch: None,
-            },
-            worker.clone(),
-            t_start.checked_add_secs(5).unwrap(),
-        )
-        .unwrap();
+struct TimelineProject {
+    store: Store,
+    tmp: TempDir,
+    project_id: ProjectId,
+    prd_id: PrdId,
+    lead: ActorId,
+    start: Timestamp,
+}
 
-    let ev_time = t_start.checked_add_secs(10).unwrap();
-    let bundle = EvidenceBundle {
-        command_proofs: vec![CommandProof {
-            id: ProofId::new(proof_id).unwrap(),
-            command: "cargo test".to_owned(),
-            exit_code: 0,
-            stdout_sha256: sha256_hex(b"ok"),
-            stderr_sha256: sha256_hex(b""),
-            duration_ms: 120,
-            recorded_at: ev_time,
-            working_dir_rel: None,
-        }],
-        diff_proofs: vec![DiffProof {
-            id: ProofId::new(format!("{proof_id}-diff")).unwrap(),
-            base_commit: Some(sha40("11")),
-            head_commit: Some(commit_sha.to_owned()),
-            files_changed: vec!["crates/anvil-actions/src/timeline.rs".to_owned()],
-            diff_sha256: sha256_hex(commit_sha.as_bytes()),
-            recorded_at: ev_time,
-        }],
-        assertion_proofs: Vec::new(),
-    };
-    let evidence_digest = bundle.digest().unwrap();
-    store
-        .submit_evidence(task_id, claim_id, bundle, worker.clone(), ev_time)
-        .unwrap();
-
-    let review_time = t_start.checked_add_secs(15).unwrap();
-    let acceptance = AcceptanceProof {
-        id: ProofId::new(format!("{proof_id}-acc")).unwrap(),
-        project_id: project_id.clone(),
-        prd_id: prd_id.clone(),
-        task_id: task_id.clone(),
-        claim_id: claim_id.clone(),
-        decision: AcceptanceDecision::Approved,
-        reviewer_id: lead.clone(),
-        accepted_at: review_time,
-        evidence_digest,
-        verified_proof_id: None,
-        rationale: Some("verified checks passed".to_owned()),
-        algorithm: String::new(),
-        public_key: String::new(),
-        signer_id: String::new(),
-        signature: String::new(),
-    };
-    store
-        .apply_review(acceptance, Some(&auth), lead.clone(), review_time)
-        .unwrap();
-    store
-        .complete_task(
-            task_id,
-            claim_id,
+impl TimelineProject {
+    fn new(name: &str, prd: &str, start: &str) -> Self {
+        let tmp = TempDir::new().unwrap();
+        let start = ts(start);
+        let lead = actor("human:lead");
+        let project_id = ProjectId::new(format!("prj-timeline-t003-{name}")).unwrap();
+        let store = Store::init(
+            tmp.path(),
+            project_id.clone(),
+            format!("Timeline T003 {name}"),
             lead.clone(),
-            t_start.checked_add_secs(20).unwrap(),
+            start,
+            EvidenceGatePolicy::default(),
         )
         .unwrap();
+        let prd_id = PrdId::new(prd).unwrap();
+        seed_approved_prd(&store, &prd_id, &lead, start.checked_add_secs(1).unwrap());
+        Self {
+            store,
+            tmp,
+            project_id,
+            prd_id,
+            lead,
+            start,
+        }
+    }
+
+    fn at(&self, seconds: i64) -> Timestamp {
+        self.start.checked_add_secs(seconds).unwrap()
+    }
+
+    fn ready_task(
+        &self,
+        task: &TaskId,
+        criterion: &str,
+        depends_on: Vec<TaskId>,
+        conflict_files: Vec<String>,
+        created_at: i64,
+    ) {
+        self.store
+            .create_task(
+                CreateTaskInput {
+                    task_id: task.clone(),
+                    prd_id: self.prd_id.clone(),
+                    title: format!("Task {task}"),
+                    acceptance_criteria: vec![criterion.to_owned()],
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["cargo test".to_owned()],
+                        ..Default::default()
+                    },
+                    depends_on,
+                    conflict_files,
+                    conflict_groups: Vec::new(),
+                },
+                self.lead.clone(),
+                self.at(created_at),
+            )
+            .unwrap();
+        for (offset, status) in [(1, TaskStatus::Reviewed), (2, TaskStatus::Ready)] {
+            self.store
+                .transition_task(
+                    task,
+                    status,
+                    None,
+                    self.lead.clone(),
+                    self.at(created_at + offset),
+                )
+                .unwrap();
+        }
+    }
+
+    fn claim(&self, task: &TaskId, id: &str, holder: &ActorId, now: Timestamp) -> ClaimId {
+        let claim_id = ClaimId::new(id).unwrap();
+        self.store
+            .claim_task(ClaimTaskInput {
+                task_id: task.clone(),
+                claim_id: claim_id.clone(),
+                holder: holder.clone(),
+                lease_ttl_secs: 600,
+                max_claim_age_secs: 1800,
+                identity: ClaimIdentity::default(),
+                now,
+            })
+            .unwrap();
+        claim_id
+    }
+
+    fn land(&self, task: &TaskId, commit: &str, reason: &str, at: Timestamp) {
+        self.store
+            .record_task_landed(
+                TaskLandedRecordedData {
+                    task_id: task.clone(),
+                    commit_sha: Some(commit.to_owned()),
+                    manual: false,
+                    unchecked_commits: false,
+                    reason: Some(reason.to_owned()),
+                },
+                self.lead.clone(),
+                at,
+            )
+            .unwrap();
+    }
+
+    fn explain(&self, request: TaskTimelineRequest) -> TaskTimelineExplanation {
+        let direct = explain_task_timeline(self.tmp.path(), &request).unwrap();
+        let backend = explain_task_timeline_with_backend(&self.store, &request).unwrap();
+        assert_eq!(direct, backend, "reader mismatch for {}", request.task_id);
+        direct
+    }
+
+    /// Record the check at +5, submit at +10, approve at +15 and complete at +20 seconds.
+    fn complete(
+        &self,
+        task_id: &TaskId,
+        claim_id: &ClaimId,
+        suffix: &str,
+        commit_sha: &str,
+        worker: &ActorId,
+        t_start: Timestamp,
+    ) {
+        let store = &self.store;
+        let lead = &self.lead;
+        let auth = ApprovalAuthority::human_confirmed(lead.clone());
+        let proof_id = format!("PRF-{suffix}");
+        let result = task::check_result(
+            format!("chkres-{suffix}"),
+            task_id,
+            Some(claim_id),
+            commit_sha,
+            task::inputs(sha40("de"), "cargo test", "rustc-1.98"),
+            CheckOutcomeKind::Passed,
+        );
+        store
+            .record_check_completed(
+                CheckCompletedData {
+                    test_count: Some(3),
+                    output_extract: "3 passed".to_owned(),
+                    duration_ms: 120,
+                    ..result
+                },
+                worker.clone(),
+                t_start.checked_add_secs(5).unwrap(),
+            )
+            .unwrap();
+
+        let ev_time = t_start.checked_add_secs(10).unwrap();
+        let bundle = EvidenceBundle {
+            command_proofs: vec![CommandProof {
+                id: ProofId::new(&proof_id).unwrap(),
+                command: "cargo test".to_owned(),
+                exit_code: 0,
+                stdout_sha256: sha256_hex(b"ok"),
+                stderr_sha256: sha256_hex(b""),
+                duration_ms: 120,
+                recorded_at: ev_time,
+                working_dir_rel: None,
+            }],
+            diff_proofs: vec![DiffProof {
+                id: ProofId::new(format!("{proof_id}-diff")).unwrap(),
+                base_commit: Some(sha40("11")),
+                head_commit: Some(commit_sha.to_owned()),
+                files_changed: vec!["crates/anvil-actions/src/timeline.rs".to_owned()],
+                diff_sha256: sha256_hex(commit_sha.as_bytes()),
+                recorded_at: ev_time,
+            }],
+            assertion_proofs: Vec::new(),
+        };
+        let evidence_digest = bundle.digest().unwrap();
+        store
+            .submit_evidence(task_id, claim_id, bundle, worker.clone(), ev_time)
+            .unwrap();
+
+        let review_time = t_start.checked_add_secs(15).unwrap();
+        let acceptance = AcceptanceProof {
+            id: ProofId::new(format!("{proof_id}-acc")).unwrap(),
+            project_id: self.project_id.clone(),
+            prd_id: self.prd_id.clone(),
+            task_id: task_id.clone(),
+            claim_id: claim_id.clone(),
+            decision: AcceptanceDecision::Approved,
+            reviewer_id: lead.clone(),
+            accepted_at: review_time,
+            evidence_digest,
+            verified_proof_id: None,
+            rationale: Some("verified checks passed".to_owned()),
+            algorithm: String::new(),
+            public_key: String::new(),
+            signer_id: String::new(),
+            signature: String::new(),
+        };
+        store
+            .apply_review(acceptance, Some(&auth), lead.clone(), review_time)
+            .unwrap();
+        store
+            .complete_task(
+                task_id,
+                claim_id,
+                lead.clone(),
+                t_start.checked_add_secs(20).unwrap(),
+            )
+            .unwrap();
+    }
 }
 
 #[test]
 fn dependency_landing_while_file_conflict_persists_blocks_eligibility_until_conflict_clears() {
-    let tmp = TempDir::new().unwrap();
-    let t0 = ts("2026-12-20T10:00:00Z");
-    let lead = actor("human:lead");
+    let project = TimelineProject::new("ac1", "PRD-ac1", "2026-12-20T10:00:00Z");
+    let store = &project.store;
     let worker_a = actor("agent:worker-a");
     let worker_b = actor("agent:worker-b");
-    let project_id = ProjectId::new("prj-timeline-t003-ac1").unwrap();
-    let store = Store::init(
-        tmp.path(),
-        project_id.clone(),
-        "Timeline T003 AC1",
-        lead.clone(),
-        t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
-
-    let prd_id = PrdId::new("PRD-ac1").unwrap();
-    seed_approved_prd(&store, &prd_id, &lead, t0.checked_add_secs(1).unwrap());
 
     let dep_task = TaskId::new("ac1:T001").unwrap();
     let target_task = TaskId::new("ac1:T002").unwrap();
@@ -207,65 +300,22 @@ fn dependency_landing_while_file_conflict_persists_blocks_eligibility_until_conf
         ),
         (&conflict_task, vec![], vec!["src/shared.rs".to_owned()]),
     ] {
-        store
-            .create_task(
-                CreateTaskInput {
-                    task_id: tid.clone(),
-                    prd_id: prd_id.clone(),
-                    title: format!("Task {tid}"),
-                    acceptance_criteria: vec!["Works".to_owned()],
-                    verification_contract: VerificationContract {
-                        required_commands: vec!["cargo test".to_owned()],
-                        ..VerificationContract::default()
-                    },
-                    depends_on: deps,
-                    conflict_files: files,
-                    conflict_groups: Vec::new(),
-                },
-                lead.clone(),
-                t0.checked_add_secs(5).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_task(
-                tid,
-                TaskStatus::Reviewed,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(6).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_task(
-                tid,
-                TaskStatus::Ready,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(7).unwrap(),
-            )
-            .unwrap();
+        project.ready_task(tid, "Works", deps, files, 5);
     }
 
     // Active claim on `ac1:T003` holds `src/shared.rs` (same conflict file as `ac1:T002`).
-    let conflict_clm = ClaimId::new("CLM-conflict-holder").unwrap();
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: conflict_task.clone(),
-            claim_id: conflict_clm.clone(),
-            holder: worker_b.clone(),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 1800,
-            identity: ClaimIdentity::default(),
-            now: t0.checked_add_secs(10).unwrap(),
-        })
-        .unwrap();
+    let conflict_clm = project.claim(
+        &conflict_task,
+        "CLM-conflict-holder",
+        &worker_b,
+        project.at(10),
+    );
 
     // Before dependency finishes: BOTH dependency wait and file conflict are visible, no eligible time.
-    let before_dep = explain_task_timeline(
-        tmp.path(),
-        &TaskTimelineRequest::for_task(target_task.clone(), t0.checked_add_secs(12).unwrap()),
-    )
-    .unwrap();
+    let before_dep = project.explain(TaskTimelineRequest::for_task(
+        target_task.clone(),
+        project.at(12),
+    ));
     assert_eq!(
         before_dep.current_eligibility.observation.observation,
         EligibilityObservationKind::Blocked
@@ -293,52 +343,23 @@ fn dependency_landing_while_file_conflict_persists_blocks_eligibility_until_conf
     );
 
     // Complete & land the last dependency `ac1:T001` while `ac1:T003` STILL holds `src/shared.rs`!
-    let dep_clm = ClaimId::new("CLM-dep-1").unwrap();
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: dep_task.clone(),
-            claim_id: dep_clm.clone(),
-            holder: worker_a.clone(),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 1800,
-            identity: ClaimIdentity::default(),
-            now: t0.checked_add_secs(20).unwrap(),
-        })
-        .unwrap();
-    complete_task_with_proof(
-        &store,
-        &project_id,
-        &prd_id,
+    let dep_clm = project.claim(&dep_task, "CLM-dep-1", &worker_a, project.at(20));
+    project.complete(
         &dep_task,
         &dep_clm,
-        "PRF-dep-1",
-        "chkres-dep-1",
+        "dep-1",
         &sha40("aa"),
         &worker_a,
-        &lead,
-        t0.checked_add_secs(25).unwrap(),
+        project.at(25),
     );
-    store
-        .record_task_landed(
-            TaskLandedRecordedData {
-                task_id: dep_task,
-                commit_sha: Some(sha40("aa")),
-                manual: false,
-                unchecked_commits: false,
-                reason: Some("merged to main".to_owned()),
-            },
-            lead,
-            t0.checked_add_secs(50).unwrap(),
-        )
-        .unwrap();
+    project.land(&dep_task, &sha40("aa"), "merged to main", project.at(50));
 
     // AC #1: Last dependency landed, BUT file conflict persists -> MUST display file conflict
     // and NO eligible time!
-    let while_conflicted = explain_task_timeline(
-        tmp.path(),
-        &TaskTimelineRequest::for_task(target_task.clone(), t0.checked_add_secs(60).unwrap()),
-    )
-    .unwrap();
+    let while_conflicted = project.explain(TaskTimelineRequest::for_task(
+        target_task.clone(),
+        project.at(60),
+    ));
     assert_eq!(
         while_conflicted.current_eligibility.observation.observation,
         EligibilityObservationKind::Blocked
@@ -385,15 +406,11 @@ fn dependency_landing_while_file_conflict_persists_blocks_eligibility_until_conf
             &conflict_clm,
             "done with shared file",
             worker_b,
-            t0.checked_add_secs(70).unwrap(),
+            project.at(70),
         )
         .unwrap();
-    let ready_at = t0.checked_add_secs(75).unwrap();
-    let after_clear = explain_task_timeline(
-        tmp.path(),
-        &TaskTimelineRequest::for_task(target_task, ready_at),
-    )
-    .unwrap();
+    let ready_at = project.at(75);
+    let after_clear = project.explain(TaskTimelineRequest::for_task(target_task, ready_at));
     assert_eq!(
         after_clear.current_eligibility.observation.observation,
         EligibilityObservationKind::FirstObserved
@@ -415,77 +432,23 @@ fn dependency_landing_while_file_conflict_persists_blocks_eligibility_until_conf
 #[test]
 fn refused_rechecked_and_completed_before_landing_shows_two_attempts_proofs_and_non_negative_delay()
 {
-    let tmp = TempDir::new().unwrap();
-    let t0 = ts("2026-12-20T11:00:00Z");
-    let lead = actor("human:lead");
+    let project = TimelineProject::new("ac2", "PRD-ac2", "2026-12-20T11:00:00Z");
+    let store = &project.store;
+    let lead = &project.lead;
     let worker = actor("agent:worker-retry");
-    let project_id = ProjectId::new("prj-timeline-t003-ac2").unwrap();
-    let store = Store::init(
-        tmp.path(),
-        project_id.clone(),
-        "Timeline T003 AC2",
-        lead.clone(),
-        t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
-
-    let prd_id = PrdId::new("PRD-ac2").unwrap();
-    seed_approved_prd(&store, &prd_id, &lead, t0.checked_add_secs(1).unwrap());
 
     let task_id = TaskId::new("ac2:T001").unwrap();
-    store
-        .create_task(
-            CreateTaskInput {
-                task_id: task_id.clone(),
-                prd_id: prd_id.clone(),
-                title: "Retry and land task".to_owned(),
-                acceptance_criteria: vec!["Preserves both attempts and proofs".to_owned()],
-                verification_contract: VerificationContract {
-                    required_commands: vec!["cargo test".to_owned()],
-                    ..VerificationContract::default()
-                },
-                depends_on: Vec::new(),
-                conflict_files: vec!["crates/anvil-actions/src/timeline.rs".to_owned()],
-                conflict_groups: Vec::new(),
-            },
-            lead.clone(),
-            t0.checked_add_secs(5).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_task(
-            &task_id,
-            TaskStatus::Reviewed,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(6).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_task(
-            &task_id,
-            TaskStatus::Ready,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(7).unwrap(),
-        )
-        .unwrap();
+    project.ready_task(
+        &task_id,
+        "Preserves both attempts and proofs",
+        vec![],
+        vec!["crates/anvil-actions/src/timeline.rs".to_owned()],
+        5,
+    );
 
     // Attempt 1 (generation 1): submit proof -> refused by reviewer -> reopen back to ready.
-    let clm1 = ClaimId::new("CLM-attempt-1").unwrap();
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: task_id.clone(),
-            claim_id: clm1.clone(),
-            holder: worker.clone(),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 1800,
-            identity: ClaimIdentity::default(),
-            now: t0.checked_add_secs(10).unwrap(),
-        })
-        .unwrap();
-    let ev1_time = t0.checked_add_secs(20).unwrap();
+    let clm1 = project.claim(&task_id, "CLM-attempt-1", &worker, project.at(10));
+    let ev1_time = project.at(20);
     let bundle1 = EvidenceBundle {
         command_proofs: vec![CommandProof {
             id: ProofId::new("PRF-attempt-1").unwrap(),
@@ -511,13 +474,13 @@ fn refused_rechecked_and_completed_before_landing_shows_two_attempts_proofs_and_
     store
         .submit_evidence(&task_id, &clm1, bundle1, worker.clone(), ev1_time)
         .unwrap();
-    let rej_time = t0.checked_add_secs(25).unwrap();
+    let rej_time = project.at(25);
     store
         .apply_review(
             AcceptanceProof {
                 id: ProofId::new("PRF-reject-1").unwrap(),
-                project_id: project_id.clone(),
-                prd_id: prd_id.clone(),
+                project_id: project.project_id.clone(),
+                prd_id: project.prd_id.clone(),
                 task_id: task_id.clone(),
                 claim_id: clm1.clone(),
                 decision: AcceptanceDecision::Rejected,
@@ -536,126 +499,77 @@ fn refused_rechecked_and_completed_before_landing_shows_two_attempts_proofs_and_
             rej_time,
         )
         .unwrap();
-    store
-        .transition_task(
-            &task_id,
-            TaskStatus::Drafted,
-            Some("reopened for attempt 2".to_owned()),
-            lead.clone(),
-            t0.checked_add_secs(28).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_task(
-            &task_id,
-            TaskStatus::Reviewed,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(29).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_task(
-            &task_id,
-            TaskStatus::Ready,
-            Some("ready for attempt 2".to_owned()),
-            lead.clone(),
-            t0.checked_add_secs(30).unwrap(),
-        )
-        .unwrap();
+    for (offset, status, reason) in [
+        (28, TaskStatus::Drafted, Some("reopened for attempt 2")),
+        (29, TaskStatus::Reviewed, None),
+        (30, TaskStatus::Ready, Some("ready for attempt 2")),
+    ] {
+        store
+            .transition_task(
+                &task_id,
+                status,
+                reason.map(str::to_owned),
+                lead.clone(),
+                project.at(offset),
+            )
+            .unwrap();
+    }
 
     // Attempt 2 (generation 2): checked again, accepted, and completed BEFORE landing!
-    let clm2 = ClaimId::new("CLM-attempt-2").unwrap();
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: task_id.clone(),
-            claim_id: clm2.clone(),
-            holder: worker.clone(),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 1800,
-            identity: ClaimIdentity::default(),
-            now: t0.checked_add_secs(40).unwrap(),
-        })
-        .unwrap();
+    let clm2 = project.claim(&task_id, "CLM-attempt-2", &worker, project.at(40));
     let commit2 = sha40("b2");
-    complete_task_with_proof(
-        &store,
-        &project_id,
-        &prd_id,
+    project.complete(
         &task_id,
         &clm2,
-        "PRF-attempt-2",
-        "chkres-attempt-2",
+        "attempt-2",
         &commit2,
         &worker,
-        &lead,
-        t0.checked_add_secs(45).unwrap(), // completes at t0 + 65s
+        project.at(45),
     );
 
     // Land 120 seconds AFTER completion (`completed_at = t0 + 65s`, `landed_at = t0 + 185s`).
-    store
-        .record_task_landed(
-            TaskLandedRecordedData {
-                task_id: task_id.clone(),
-                commit_sha: Some(commit2.clone()),
-                manual: false,
-                unchecked_commits: false,
-                reason: Some("landed after completion".to_owned()),
-            },
-            lead,
-            t0.checked_add_secs(185).unwrap(),
-        )
-        .unwrap();
+    project.land(
+        &task_id,
+        &commit2.clone(),
+        "landed after completion",
+        project.at(185),
+    );
 
-    let explained = explain_task_timeline(
-        tmp.path(),
-        &TaskTimelineRequest::for_task(task_id.clone(), t0.checked_add_secs(200).unwrap()),
-    )
-    .unwrap();
+    let explained = project.explain(TaskTimelineRequest::for_task(
+        task_id.clone(),
+        project.at(200),
+    ));
 
     assert_eq!(explained.telemetry.unrelated_task_payloads_decoded, 0);
     assert!(!explained.telemetry.project_snapshot_constructed);
 
     // AC #2: Two distinct attempts with their distinct proof IDs.
-    assert_eq!(explained.attempts.len(), 2);
-    assert_eq!(explained.attempts[0].claim_id, clm1);
-    assert_eq!(explained.attempts[0].generation, 1);
-    assert_eq!(
-        explained.attempts[0].outcome,
-        AttemptTimelineOutcome::Refused
-    );
-    assert!(
-        explained.attempts[0]
-            .proof_ids
-            .contains(&"PRF-attempt-1".to_owned())
-    );
-    assert!(
-        explained.attempts[0]
-            .proof_ids
-            .contains(&"PRF-reject-1".to_owned())
-    );
-
-    assert_eq!(explained.attempts[1].claim_id, clm2);
-    assert_eq!(explained.attempts[1].generation, 2);
-    assert_eq!(
-        explained.attempts[1].outcome,
-        AttemptTimelineOutcome::Completed
-    );
-    assert!(
-        explained.attempts[1]
-            .proof_ids
-            .contains(&"chkres-attempt-2".to_owned())
-    );
-    assert!(
-        explained.attempts[1]
-            .proof_ids
-            .contains(&"PRF-attempt-2".to_owned())
-    );
-    assert!(
-        explained.attempts[1]
-            .proof_ids
-            .contains(&"PRF-attempt-2-acc".to_owned())
-    );
+    let attempts = [
+        (
+            &clm1,
+            1,
+            AttemptTimelineOutcome::Refused,
+            &["PRF-attempt-1", "PRF-reject-1"][..],
+        ),
+        (
+            &clm2,
+            2,
+            AttemptTimelineOutcome::Completed,
+            &["chkres-attempt-2", "PRF-attempt-2", "PRF-attempt-2-acc"][..],
+        ),
+    ];
+    assert_eq!(explained.attempts.len(), attempts.len());
+    for (attempt, (claim, generation, outcome, proofs)) in explained.attempts.iter().zip(attempts) {
+        assert_eq!(&attempt.claim_id, claim);
+        assert_eq!(attempt.generation, generation);
+        assert_eq!(attempt.outcome, outcome);
+        for proof in proofs {
+            assert!(
+                attempt.proof_ids.iter().any(|id| id == proof),
+                "{claim}: missing {proof}"
+            );
+        }
+    }
 
     // AC #2: Earlier completion produces zero (non-negative) reconciliation delay + explicit lag.
     assert_eq!(
@@ -672,148 +586,46 @@ fn refused_rechecked_and_completed_before_landing_shows_two_attempts_proofs_and_
         Some(commit2.as_str())
     );
 
-    // F003 regression: paginated (`limit = 1`) and filtered (`generation = 1`) slices that do NOT
-    // contain the generation-2 `Completed` item on the returned page must still resolve
-    // `completed_at` task-wide instead of misreporting `ReconciliationOrder::Pending`.
-    let paginated = explain_task_timeline(
-        tmp.path(),
-        &TaskTimelineRequest::for_task(task_id.clone(), t0.checked_add_secs(200).unwrap())
-            .with_limit(1),
-    )
-    .unwrap();
+    // F003: reconciliation stays task-wide when a page omits the generation-2 completion.
+    let paginated = project
+        .explain(TaskTimelineRequest::for_task(task_id.clone(), project.at(200)).with_limit(1));
     assert_eq!(paginated.page.items.len(), 1);
     assert!(paginated.page.has_more);
-    assert_eq!(
-        paginated.reconciliation.order,
-        ReconciliationOrder::CompletedBeforeLanding
-    );
-    assert_eq!(
-        paginated.reconciliation.completed_at,
-        explained.reconciliation.completed_at
-    );
-    assert_eq!(paginated.reconciliation.reconciliation_delay_secs, Some(0));
-    assert_eq!(
-        paginated.reconciliation.landing_lag_after_completion_secs,
-        Some(120)
-    );
+    assert_eq!(paginated.reconciliation, explained.reconciliation);
 
-    let filtered_gen1 = explain_task_timeline(
-        tmp.path(),
-        &TaskTimelineRequest::for_task(task_id, t0.checked_add_secs(200).unwrap())
-            .with_generation(1),
-    )
-    .unwrap();
+    let filtered_gen1 =
+        project.explain(TaskTimelineRequest::for_task(task_id, project.at(200)).with_generation(1));
     assert_eq!(filtered_gen1.attempts.len(), 1);
     assert_eq!(filtered_gen1.attempts[0].generation, 1);
-    assert_eq!(
-        filtered_gen1.reconciliation.order,
-        ReconciliationOrder::CompletedBeforeLanding
-    );
-    assert_eq!(
-        filtered_gen1.reconciliation.completed_at,
-        explained.reconciliation.completed_at
-    );
-    assert_eq!(
-        filtered_gen1.reconciliation.reconciliation_delay_secs,
-        Some(0)
-    );
-    assert_eq!(
-        filtered_gen1
-            .reconciliation
-            .landing_lag_after_completion_secs,
-        Some(120)
-    );
+    assert_eq!(filtered_gen1.reconciliation, explained.reconciliation);
 }
 
 #[test]
 fn closed_prd_with_linked_finding_returns_linked_task_id_and_both_outcomes_with_zero_writes() {
-    let tmp = TempDir::new().unwrap();
-    let t0 = ts("2026-12-20T12:00:00Z");
-    let lead = actor("human:lead");
+    let project = TimelineProject::new("ac3", "PRD-closed", "2026-12-20T12:00:00Z");
+    let store = &project.store;
+    let lead = project.lead.clone();
+    let prd_id = project.prd_id.clone();
+    let tmp = &project.tmp;
     let worker = actor("agent:worker-close");
     let reviewer = actor("agent:closing-reviewer");
-    let project_id = ProjectId::new("prj-timeline-t003-ac3").unwrap();
-    let store = Store::init(
-        tmp.path(),
-        project_id.clone(),
-        "Timeline T003 AC3",
-        lead.clone(),
-        t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
-
-    let prd_id = PrdId::new("PRD-closed").unwrap();
-    seed_approved_prd(&store, &prd_id, &lead, t0.checked_add_secs(1).unwrap());
 
     let orig_task = TaskId::new("closed:T001").unwrap();
     let linked_task = TaskId::new("closed:T002").unwrap();
     for tid in [&orig_task, &linked_task] {
-        store
-            .create_task(
-                CreateTaskInput {
-                    task_id: tid.clone(),
-                    prd_id: prd_id.clone(),
-                    title: format!("Task {tid}"),
-                    acceptance_criteria: vec!["Verified".to_owned()],
-                    verification_contract: VerificationContract {
-                        required_commands: vec!["cargo test".to_owned()],
-                        ..VerificationContract::default()
-                    },
-                    depends_on: Vec::new(),
-                    conflict_files: Vec::new(),
-                    conflict_groups: Vec::new(),
-                },
-                lead.clone(),
-                t0.checked_add_secs(5).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_task(
-                tid,
-                TaskStatus::Reviewed,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(6).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_task(
-                tid,
-                TaskStatus::Ready,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(7).unwrap(),
-            )
-            .unwrap();
+        project.ready_task(tid, "Verified", vec![], vec![], 5);
     }
 
     // Complete `closed:T001` so it contributes to the closing review.
-    let clm1 = ClaimId::new("CLM-closed-1").unwrap();
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: orig_task.clone(),
-            claim_id: clm1.clone(),
-            holder: worker.clone(),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 1800,
-            identity: ClaimIdentity::default(),
-            now: t0.checked_add_secs(10).unwrap(),
-        })
-        .unwrap();
+    let clm1 = project.claim(&orig_task, "CLM-closed-1", &worker, project.at(10));
     let commit1 = sha40("c1");
-    complete_task_with_proof(
-        &store,
-        &project_id,
-        &prd_id,
+    project.complete(
         &orig_task,
         &clm1,
-        "PRF-closed-1",
-        "chkres-closed-1",
+        "closed-1",
         &commit1,
         &worker,
-        &lead,
-        t0.checked_add_secs(15).unwrap(),
+        project.at(15),
     );
 
     // Record completed closing review with a linked finding pointing to `closed:T002` + owner decision.
@@ -840,7 +652,7 @@ fn closed_prd_with_linked_finding_returns_linked_task_id_and_both_outcomes_with_
                 requirement_results: Vec::new(),
             },
             reviewer.clone(),
-            t0.checked_add_secs(50).unwrap(),
+            project.at(50),
         )
         .unwrap();
     store
@@ -861,7 +673,7 @@ fn closed_prd_with_linked_finding_returns_linked_task_id_and_both_outcomes_with_
                 disputed_reason: None,
             },
             reviewer,
-            t0.checked_add_secs(55).unwrap(),
+            project.at(55),
         )
         .unwrap();
     store
@@ -875,7 +687,7 @@ fn closed_prd_with_linked_finding_returns_linked_task_id_and_both_outcomes_with_
                 created_task_id: Some(linked_task.clone()),
             },
             lead,
-            t0.checked_add_secs(60).unwrap(),
+            project.at(60),
         )
         .unwrap();
 
@@ -884,11 +696,7 @@ fn closed_prd_with_linked_finding_returns_linked_task_id_and_both_outcomes_with_
     let db_before = fs::read(tmp.path().join(STATE_DB_FILENAME)).unwrap();
     let review_count_before = store.list_closing_reviews(None).unwrap().len();
 
-    let explained = explain_task_timeline(
-        tmp.path(),
-        &TaskTimelineRequest::for_task(orig_task, t0.checked_add_secs(80).unwrap()),
-    )
-    .unwrap();
+    let explained = project.explain(TaskTimelineRequest::for_task(orig_task, project.at(80)));
 
     // AC #3: Returns linked task ID AND both outcomes (review/finding outcome + linked task outcome).
     assert_eq!(explained.closing_reviews.len(), 1);
@@ -922,230 +730,84 @@ fn closed_prd_with_linked_finding_returns_linked_task_id_and_both_outcomes_with_
 
 #[test]
 fn subsecond_reconciliation_classifies_ordering_without_truncating_to_simultaneous() {
-    let tmp = TempDir::new().unwrap();
-    let t0 = ts("2026-12-20T13:00:00Z");
-    let lead = actor("human:lead");
+    let project = TimelineProject::new("subsec", "PRD-subsec", "2026-12-20T13:00:00Z");
     let worker = actor("agent:worker-subsec");
-    let project_id = ProjectId::new("prj-timeline-t003-subsec").unwrap();
-    let store = Store::init(
-        tmp.path(),
-        project_id.clone(),
-        "Timeline T003 Subsecond",
-        lead.clone(),
-        t0,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
-
-    let prd_id = PrdId::new("PRD-subsec").unwrap();
-    seed_approved_prd(&store, &prd_id, &lead, t0.checked_add_secs(1).unwrap());
 
     let t_before = TaskId::new("subsec:T001").unwrap();
     let t_after = TaskId::new("subsec:T002").unwrap();
     let t_exact = TaskId::new("subsec:T003").unwrap();
     for tid in [&t_before, &t_after, &t_exact] {
-        store
-            .create_task(
-                CreateTaskInput {
-                    task_id: tid.clone(),
-                    prd_id: prd_id.clone(),
-                    title: format!("Task {tid}"),
-                    acceptance_criteria: vec!["Subsecond ordering preserved".to_owned()],
-                    verification_contract: VerificationContract {
-                        required_commands: vec!["cargo test".to_owned()],
-                        ..VerificationContract::default()
-                    },
-                    depends_on: Vec::new(),
-                    conflict_files: Vec::new(),
-                    conflict_groups: Vec::new(),
-                },
-                lead.clone(),
-                t0.checked_add_secs(2).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_task(
-                tid,
-                TaskStatus::Reviewed,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(3).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_task(
-                tid,
-                TaskStatus::Ready,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(4).unwrap(),
-            )
-            .unwrap();
+        project.ready_task(tid, "Subsecond ordering preserved", vec![], vec![], 2);
     }
 
-    // 1. Completed 500ms BEFORE landing -> CompletedBeforeLanding (not Simultaneous).
-    let clm_before = ClaimId::new("CLM-subsec-before").unwrap();
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: t_before.clone(),
-            claim_id: clm_before.clone(),
-            holder: worker.clone(),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 1800,
-            identity: ClaimIdentity::default(),
-            now: ts("2026-12-20T13:00:05Z"),
-        })
-        .unwrap();
-    complete_task_with_proof(
-        &store,
-        &project_id,
-        &prd_id,
-        &t_before,
-        &clm_before,
-        "PRF-subsec-1",
-        "chkres-subsec-1",
-        &sha40("d1"),
-        &worker,
-        &lead,
-        ts("2026-12-20T13:00:05.250Z"), // completes at 13:00:25.250Z
-    );
-    store
-        .record_task_landed(
-            TaskLandedRecordedData {
-                task_id: t_before.clone(),
-                commit_sha: Some(sha40("d1")),
-                manual: false,
-                unchecked_commits: false,
-                reason: Some("landed 500ms after completion".to_owned()),
-            },
-            lead.clone(),
-            ts("2026-12-20T13:00:25.750Z"),
-        )
-        .unwrap();
+    let cases = [
+        (
+            &t_before,
+            "before",
+            "d1",
+            250,
+            750,
+            ReconciliationOrder::CompletedBeforeLanding,
+        ),
+        (
+            &t_after,
+            "after",
+            "d2",
+            750,
+            250,
+            ReconciliationOrder::CompletedAfterLanding,
+        ),
+        (
+            &t_exact,
+            "exact",
+            "d3",
+            500,
+            500,
+            ReconciliationOrder::Simultaneous,
+        ),
+    ];
+    for (minute, (task, name, pair, start_ms, landing_ms, expected)) in
+        cases.into_iter().enumerate()
+    {
+        let instant = |second, millis| {
+            ts(&format!(
+                "2026-12-20T13:{minute:02}:{second:02}.{millis:03}Z"
+            ))
+        };
+        let claim = project.claim(task, &format!("CLM-subsec-{name}"), &worker, instant(5, 0));
+        let commit = sha40(pair);
+        let land = || project.land(task, &commit, name, instant(25, landing_ms));
+        if landing_ms < start_ms {
+            land();
+        }
+        project.complete(
+            task,
+            &claim,
+            &format!("subsec-{}", minute + 1),
+            &commit,
+            &worker,
+            instant(5, start_ms),
+        );
+        if landing_ms >= start_ms {
+            land();
+        }
 
-    // 2. Completed 500ms AFTER landing -> CompletedAfterLanding (not Simultaneous).
-    let clm_after = ClaimId::new("CLM-subsec-after").unwrap();
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: t_after.clone(),
-            claim_id: clm_after.clone(),
-            holder: worker.clone(),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 1800,
-            identity: ClaimIdentity::default(),
-            now: ts("2026-12-20T13:01:05Z"),
-        })
-        .unwrap();
-    store
-        .record_task_landed(
-            TaskLandedRecordedData {
-                task_id: t_after.clone(),
-                commit_sha: Some(sha40("d2")),
-                manual: false,
-                unchecked_commits: false,
-                reason: Some("landed 500ms before completion".to_owned()),
-            },
-            lead.clone(),
-            ts("2026-12-20T13:01:25.250Z"),
-        )
-        .unwrap();
-    complete_task_with_proof(
-        &store,
-        &project_id,
-        &prd_id,
-        &t_after,
-        &clm_after,
-        "PRF-subsec-2",
-        "chkres-subsec-2",
-        &sha40("d2"),
-        &worker,
-        &lead,
-        ts("2026-12-20T13:01:05.750Z"), // completes at 13:01:25.750Z
-    );
-
-    // 3. Exact same UTC instant -> Simultaneous.
-    let clm_exact = ClaimId::new("CLM-subsec-exact").unwrap();
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: t_exact.clone(),
-            claim_id: clm_exact.clone(),
-            holder: worker.clone(),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 1800,
-            identity: ClaimIdentity::default(),
-            now: ts("2026-12-20T13:02:05Z"),
-        })
-        .unwrap();
-    complete_task_with_proof(
-        &store,
-        &project_id,
-        &prd_id,
-        &t_exact,
-        &clm_exact,
-        "PRF-subsec-3",
-        "chkres-subsec-3",
-        &sha40("d3"),
-        &worker,
-        &lead,
-        ts("2026-12-20T13:02:05.500Z"), // completes at 13:02:25.500Z
-    );
-    store
-        .record_task_landed(
-            TaskLandedRecordedData {
-                task_id: t_exact.clone(),
-                commit_sha: Some(sha40("d3")),
-                manual: false,
-                unchecked_commits: false,
-                reason: Some("same exact instant".to_owned()),
-            },
-            lead,
-            ts("2026-12-20T13:02:25.500Z"),
-        )
-        .unwrap();
-
-    let eval_now = ts("2026-12-20T13:05:00Z");
-    let exp_before = explain_task_timeline(
-        tmp.path(),
-        &TaskTimelineRequest::for_task(t_before, eval_now),
-    )
-    .unwrap();
-    assert_eq!(
-        exp_before.reconciliation.order,
-        ReconciliationOrder::CompletedBeforeLanding
-    );
-    assert_eq!(exp_before.reconciliation.reconciliation_delay_secs, Some(0));
-    assert_eq!(
-        exp_before.reconciliation.landing_lag_after_completion_secs,
-        Some(0)
-    );
-
-    let exp_after = explain_task_timeline(
-        tmp.path(),
-        &TaskTimelineRequest::for_task(t_after, eval_now),
-    )
-    .unwrap();
-    assert_eq!(
-        exp_after.reconciliation.order,
-        ReconciliationOrder::CompletedAfterLanding
-    );
-    assert_eq!(exp_after.reconciliation.reconciliation_delay_secs, Some(0));
-    assert_eq!(
-        exp_after.reconciliation.landing_lag_after_completion_secs,
-        Some(0)
-    );
-
-    let exp_exact = explain_task_timeline(
-        tmp.path(),
-        &TaskTimelineRequest::for_task(t_exact, eval_now),
-    )
-    .unwrap();
-    assert_eq!(
-        exp_exact.reconciliation.order,
-        ReconciliationOrder::Simultaneous
-    );
-    assert_eq!(exp_exact.reconciliation.reconciliation_delay_secs, Some(0));
-    assert_eq!(
-        exp_exact.reconciliation.landing_lag_after_completion_secs,
-        Some(0)
-    );
+        let report = project.explain(TaskTimelineRequest::for_task(
+            task.clone(),
+            ts("2026-12-20T13:05:00Z"),
+        ));
+        let reconciliation = report.reconciliation;
+        assert_eq!(reconciliation.order, expected, "{name}");
+        assert_eq!(
+            reconciliation.completed_at,
+            Some(instant(25, start_ms)),
+            "{name}"
+        );
+        assert_eq!(reconciliation.reconciliation_delay_secs, Some(0), "{name}");
+        assert_eq!(
+            reconciliation.landing_lag_after_completion_secs,
+            Some(0),
+            "{name}"
+        );
+    }
 }

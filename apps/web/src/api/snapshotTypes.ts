@@ -127,14 +127,18 @@ export function statusToColumn(status: string): KanbanColumnId {
   }
 }
 
-function asRecord(val: unknown): Record<string, unknown> | null {
+export function asString(val: unknown, fallback = ""): string {
+  return typeof val === "string" ? val : fallback;
+}
+
+export function asRecord(val: unknown): Record<string, unknown> | null {
   return val !== null && typeof val === "object" && !Array.isArray(val)
     ? (val as Record<string, unknown>)
     : null;
 }
 
-function asString(val: unknown, fallback = ""): string {
-  return typeof val === "string" ? val : fallback;
+export function asStringList(val: unknown): string[] {
+  return Array.isArray(val) ? val.filter((item): item is string => typeof item === "string") : [];
 }
 
 export function parseSnapshotData(
@@ -155,9 +159,6 @@ export function parseSnapshotData(
     if (!prdId) {
       continue;
     }
-    const prerequisites = Array.isArray(rec.prerequisites)
-      ? rec.prerequisites.filter((p): p is string => typeof p === "string")
-      : [];
     const unmetPrerequisites: UnmetPrdPrerequisite[] = [];
     if (Array.isArray(rec.unmet_prerequisites)) {
       for (const unmetRaw of rec.unmet_prerequisites) {
@@ -185,7 +186,7 @@ export function parseSnapshotData(
       prd_id: prdId,
       title: asString(rec.title) || prdId,
       status: asString(rec.status, "draft"),
-      prerequisites,
+      prerequisites: asStringList(rec.prerequisites),
       unmet_prerequisites: unmetPrerequisites,
       eligible,
     });
@@ -245,10 +246,6 @@ export function parseSnapshotData(
       }
     }
     const closureRec = asRecord(rec.closure);
-    const criteria = Array.isArray(rec.acceptance_criteria)
-      ? rec.acceptance_criteria.filter((c): c is string => typeof c === "string")
-      : [];
-
     tasks.push({
       id: asString(rec.id) || taskId,
       unplanned: rec.unplanned === true,
@@ -260,7 +257,7 @@ export function parseSnapshotData(
       status: asString(rec.status, "proposed"),
       priority: asString(rec.priority, "medium"),
       dependencies: deps,
-      acceptance_criteria: criteria,
+      acceptance_criteria: asStringList(rec.acceptance_criteria),
       closure_resolution: asString(closureRec?.resolution) || null,
     });
   }

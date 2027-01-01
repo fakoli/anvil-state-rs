@@ -1,16 +1,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+#[path = "support/task.rs"]
+pub mod task;
 
 use anvil_actions::stats::{
-    StatsPeriod, compute_stats_from_events, compute_stats_from_state_dir, parse_period_bound,
+    StatsPeriod, StatsReport, compute_stats_from_events, compute_stats_from_state_dir,
+    parse_period_bound,
 };
 use anvil_core::{
-    ActorId, CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId, Event, EventPayload,
-    EvidenceBundle, EvidenceSubmittedData, PrdId, ProjectId, ProjectInitializedData, ProofId,
-    TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskId, TaskLabelRecordedData,
-    TaskLandedRecordedData, TaskOrigin, TaskQuestionAnsweredData, TaskQuestionAskedData,
-    TaskStatus, TaskStatusChangedData, Timestamp, VerificationContract,
+    ActorId, CheckCompletedData, CheckOutcomeKind, ClaimId, ClaimReapedData, ClaimReleasedData,
+    Event, EventPayload, EvidenceBundle, EvidenceSubmittedData, PrdId, ProjectId,
+    ProjectInitializedData, ProofId, TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskId,
+    TaskLabelRecordedData, TaskLandedRecordedData, TaskOrigin, TaskQuestionAnsweredData,
+    TaskQuestionAskedData, TaskStatus, TaskStatusChangedData, Timestamp, VerificationContract,
 };
 use anvil_store::{
     AnswerTaskQuestionInput, AskTaskQuestionInput, ClaimIdentity, ClaimTaskInput, Store,
@@ -24,37 +26,25 @@ fn actor(name: &str) -> ActorId {
     ActorId::new(name).unwrap()
 }
 
-fn make_event(seq: u64, prev: Option<&Event>, at: &str, payload: EventPayload) -> Event {
-    Event::new(
-        seq,
-        prev.map(|e| e.id.clone()),
-        ts(at),
-        actor("agent:test"),
-        payload,
-    )
-    .unwrap()
-}
+#[derive(Default)]
+struct History(Vec<Event>);
 
-fn push(events: &mut Vec<Event>, at: &str, payload: EventPayload) {
-    let seq = events.len() as u64 + 1;
-    let ev = make_event(seq, events.last(), at, payload);
-    events.push(ev);
-}
-
-fn dummy_reuse(cmd: &str) -> CheckReuseInputs {
-    CheckReuseInputs {
-        tree: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-        command: cmd.to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "unknown".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: BTreeMap::new(),
+impl History {
+    fn record(&mut self, at: &str, payload: EventPayload) {
+        let event = Event::new(
+            self.0.len() as u64 + 1,
+            self.0.last().map(|event| event.id.clone()),
+            ts(at),
+            actor("agent:test"),
+            payload,
+        )
+        .unwrap();
+        self.0.push(event);
     }
-}
 
-fn dummy_evidence() -> EvidenceBundle {
-    EvidenceBundle::default()
+    fn stats(&self, period: StatsPeriod) -> StatsReport {
+        compute_stats_from_events(&self.0, period)
+    }
 }
 
 fn task_created(id: &str, origin: Option<TaskOrigin>) -> EventPayload {
@@ -87,7 +77,7 @@ fn check_event(
     claim_id: &str,
     outcome: CheckOutcomeKind,
 ) -> EventPayload {
-    let reuse_inputs = dummy_reuse("cargo test");
+    let reuse_inputs = task::inputs("a".repeat(40), "cargo test", "unknown");
     let reuse_key = reuse_inputs.reuse_key().unwrap();
     EventPayload::CheckCompleted(CheckCompletedData {
         result_id: res_id.to_owned(),
@@ -111,11 +101,114 @@ fn check_event(
     })
 }
 
+fn claimed(
+    task: &TaskId,
+    claim: &ClaimId,
+    generation: u64,
+    lease: &str,
+    max: &str,
+) -> EventPayload {
+    EventPayload::TaskClaimed(TaskClaimedData {
+        task_id: task.clone(),
+        claim_id: claim.clone(),
+        prd_id: PrdId::new("PRD-stats").unwrap(),
+        holder: actor("agent:test"),
+        generation,
+        lease_expires_at: ts(lease),
+        max_expires_at: ts(max),
+        harness_name: None,
+        session_id: None,
+        session_tag: None,
+        branch: None,
+        conflict_files: Vec::new(),
+        conflict_groups: Vec::new(),
+        git_context: None,
+        worktree_kind: None,
+        host_id: None,
+        os: None,
+        arch: None,
+    })
+}
+
+fn submitted(task: &TaskId, claim: &ClaimId) -> EventPayload {
+    EventPayload::EvidenceSubmitted(EvidenceSubmittedData {
+        task_id: task.clone(),
+        claim_id: claim.clone(),
+        commit_sha: None,
+        evidence: EvidenceBundle::default(),
+        host_id: None,
+        os: None,
+        arch: None,
+    })
+}
+
+fn completed(task: &TaskId, claim: &ClaimId, proof: &str) -> EventPayload {
+    EventPayload::TaskCompleted(TaskCompletedData {
+        task_id: task.clone(),
+        claim_id: claim.clone(),
+        acceptance_proof_id: ProofId::new(proof).unwrap(),
+    })
+}
+
+fn landed(task: &TaskId) -> EventPayload {
+    EventPayload::TaskLandedRecorded(TaskLandedRecordedData {
+        task_id: task.clone(),
+        commit_sha: None,
+        manual: true,
+        unchecked_commits: false,
+        reason: None,
+    })
+}
+
+fn transition(
+    task: &TaskId,
+    from: TaskStatus,
+    to: TaskStatus,
+    reason: Option<&str>,
+) -> EventPayload {
+    EventPayload::TaskStatusChanged(TaskStatusChangedData {
+        task_id: task.clone(),
+        from,
+        to,
+        reason: reason.map(str::to_owned),
+        closure_resolution: None,
+    })
+}
+
+fn labelled(task: &TaskId, label: &str, detail: Option<&str>) -> EventPayload {
+    EventPayload::TaskLabelRecorded(TaskLabelRecordedData {
+        task_id: task.clone(),
+        label: label.to_owned(),
+        detail: detail.map(str::to_owned),
+        commit_sha: None,
+        replaced_check_old: None,
+        replaced_check_new: None,
+        review_command: None,
+    })
+}
+
+fn question(
+    task: &TaskId,
+    claim: Option<&ClaimId>,
+    id: &str,
+    text: &str,
+    assumption: Option<&str>,
+) -> EventPayload {
+    EventPayload::TaskQuestionAsked(TaskQuestionAskedData {
+        question_id: id.to_owned(),
+        task_id: task.clone(),
+        claim_id: claim.cloned(),
+        question: text.to_owned(),
+        assumption: assumption.map(str::to_owned),
+        blocked_task: claim.is_some() && assumption.is_none(),
+        branch: None,
+    })
+}
+
 #[test]
 fn stats_counts_period_metrics_and_medians_across_classic_and_auto_lifecycles() {
-    let mut events = Vec::new();
-    push(
-        &mut events,
+    let mut events = History::default();
+    events.record(
         "2026-11-20T00:00:00Z",
         EventPayload::ProjectInitialized(ProjectInitializedData {
             project_id: ProjectId::new("stats-demo").unwrap(),
@@ -125,235 +218,83 @@ fn stats_counts_period_metrics_and_medians_across_classic_and_auto_lifecycles() 
     );
 
     // Out-of-period BEFORE events (must not affect counts or period-filtered medians).
-    push(
-        &mut events,
+    events.record(
         "2026-11-25T10:00:00Z",
         task_created("T010", Some(TaskOrigin::Unplanned)),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-11-25T10:05:00Z",
-        EventPayload::TaskQuestionAsked(TaskQuestionAskedData {
-            question_id: "Q-old".to_owned(),
-            task_id: TaskId::new("T010").unwrap(),
-            claim_id: Some(ClaimId::new("CLM-old").unwrap()),
-            question: "Old question?".to_owned(),
-            assumption: Some("yes".to_owned()),
-            blocked_task: false,
-            branch: None,
-        }),
+        question(
+            &TaskId::new("T010").unwrap(),
+            Some(&ClaimId::new("CLM-old").unwrap()),
+            "Q-old",
+            "Old question?",
+            Some("yes"),
+        ),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-11-25T10:10:00Z",
         check_event("CHK-old", "T010", "CLM-old", CheckOutcomeKind::CheckFailed),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-11-25T10:15:00Z",
-        EventPayload::TaskLabelRecorded(TaskLabelRecordedData {
-            task_id: TaskId::new("T010").unwrap(),
-            label: "tests changed".to_owned(),
-            commit_sha: None,
-            detail: None,
-            replaced_check_old: None,
-            replaced_check_new: None,
-            review_command: None,
-        }),
+        labelled(&TaskId::new("T010").unwrap(), "tests changed", None),
     );
 
     // Task T001: claimed BEFORE period (Nov 30 23:55), submitted inside (Dec 1 00:05 -> 600s),
     // completed inside (Dec 1 00:15 -> 600s), landed inside (Dec 1 01:15 -> 3600s).
     let t1 = TaskId::new("T001").unwrap();
     let c1 = ClaimId::new("CLM-1").unwrap();
-    push(
-        &mut events,
+    events.record(
         "2026-11-30T23:50:00Z",
         task_created("T001", Some(TaskOrigin::Planned)),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-11-30T23:55:00Z",
-        EventPayload::TaskClaimed(TaskClaimedData {
-            task_id: t1.clone(),
-            prd_id: PrdId::new("PRD-stats").unwrap(),
-            claim_id: c1.clone(),
-            holder: actor("agent:test"),
-            generation: 1,
-            lease_expires_at: ts("2026-12-01T04:00:00Z"),
-            max_expires_at: ts("2026-12-01T12:00:00Z"),
-            harness_name: None,
-            session_id: None,
-            session_tag: None,
-            branch: None,
-            conflict_files: Vec::new(),
-            conflict_groups: Vec::new(),
-            git_context: None,
-            worktree_kind: None,
-            host_id: None,
-            os: None,
-            arch: None,
-        }),
+        claimed(&t1, &c1, 1, "2026-12-01T04:00:00Z", "2026-12-01T12:00:00Z"),
     );
-    push(
-        &mut events,
-        "2026-12-01T00:05:00Z",
-        EventPayload::EvidenceSubmitted(EvidenceSubmittedData {
-            task_id: t1.clone(),
-            claim_id: c1.clone(),
-            commit_sha: None,
-            host_id: None,
-            os: None,
-            arch: None,
-            evidence: dummy_evidence(),
-        }),
-    );
-    push(
-        &mut events,
-        "2026-12-01T00:15:00Z",
-        EventPayload::TaskCompleted(TaskCompletedData {
-            task_id: t1.clone(),
-            claim_id: c1.clone(),
-            acceptance_proof_id: ProofId::new("PRF-ACC-1").unwrap(),
-        }),
-    );
+    events.record("2026-12-01T00:05:00Z", submitted(&t1, &c1));
+    events.record("2026-12-01T00:15:00Z", completed(&t1, &c1, "PRF-ACC-1"));
     // Duplicate TaskStatusChanged(Done) at exact same timestamp must NOT double-count.
-    push(
-        &mut events,
+    events.record(
         "2026-12-01T00:15:00Z",
-        EventPayload::TaskStatusChanged(TaskStatusChangedData {
-            task_id: t1.clone(),
-            from: TaskStatus::Accepted,
-            to: TaskStatus::Done,
-            reason: None,
-            closure_resolution: None,
-        }),
+        transition(&t1, TaskStatus::Accepted, TaskStatus::Done, None),
     );
-    push(
-        &mut events,
-        "2026-12-01T01:15:00Z",
-        EventPayload::TaskLandedRecorded(TaskLandedRecordedData {
-            task_id: t1.clone(),
-            commit_sha: None,
-            manual: true,
-            unchecked_commits: false,
-            reason: None,
-        }),
-    );
+    events.record("2026-12-01T01:15:00Z", landed(&t1));
 
     // Task T002 (unplanned, classic lifecycle): claim->submit = 120s, submit->done = 180s, done->landed = 1800s.
     let t2 = TaskId::new("T002").unwrap();
     let c2 = ClaimId::new("CLM-2").unwrap();
-    push(
-        &mut events,
+    events.record(
         "2026-12-02T10:00:00Z",
         task_created("T002", Some(TaskOrigin::Unplanned)),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-12-02T10:00:00Z",
-        EventPayload::TaskClaimed(TaskClaimedData {
-            task_id: t2.clone(),
-            prd_id: PrdId::new("PRD-stats").unwrap(),
-            claim_id: c2.clone(),
-            holder: actor("agent:test"),
-            generation: 1,
-            lease_expires_at: ts("2026-12-02T14:00:00Z"),
-            max_expires_at: ts("2026-12-02T22:00:00Z"),
-            harness_name: None,
-            session_id: None,
-            session_tag: None,
-            branch: None,
-            conflict_files: Vec::new(),
-            conflict_groups: Vec::new(),
-            git_context: None,
-            worktree_kind: None,
-            host_id: None,
-            os: None,
-            arch: None,
-        }),
+        claimed(&t2, &c2, 1, "2026-12-02T14:00:00Z", "2026-12-02T22:00:00Z"),
     );
-    push(
-        &mut events,
-        "2026-12-02T10:02:00Z",
-        EventPayload::EvidenceSubmitted(EvidenceSubmittedData {
-            task_id: t2.clone(),
-            claim_id: c2.clone(),
-            commit_sha: None,
-            host_id: None,
-            os: None,
-            arch: None,
-            evidence: dummy_evidence(),
-        }),
-    );
-    push(
-        &mut events,
-        "2026-12-02T10:05:00Z",
-        EventPayload::TaskCompleted(TaskCompletedData {
-            task_id: t2.clone(),
-            claim_id: c2.clone(),
-            acceptance_proof_id: ProofId::new("PRF-ACC-2").unwrap(),
-        }),
-    );
-    push(
-        &mut events,
-        "2026-12-02T10:35:00Z",
-        EventPayload::TaskLandedRecorded(TaskLandedRecordedData {
-            task_id: t2.clone(),
-            commit_sha: None,
-            manual: true,
-            unchecked_commits: false,
-            reason: None,
-        }),
-    );
+    events.record("2026-12-02T10:02:00Z", submitted(&t2, &c2));
+    events.record("2026-12-02T10:05:00Z", completed(&t2, &c2, "PRF-ACC-2"));
+    events.record("2026-12-02T10:35:00Z", landed(&t2));
 
     // Task T003 (automatic proof lifecycle): claim->check/submit = 300s, submit->done = 0s.
     let t3 = TaskId::new("T003").unwrap();
     let c3 = ClaimId::new("CLM-3").unwrap();
-    push(
-        &mut events,
+    events.record(
         "2026-12-03T12:00:00Z",
         task_created("T003", Some(TaskOrigin::Unplanned)),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-12-03T12:00:00Z",
-        EventPayload::TaskClaimed(TaskClaimedData {
-            task_id: t3.clone(),
-            prd_id: PrdId::new("PRD-stats").unwrap(),
-            claim_id: c3.clone(),
-            holder: actor("agent:test"),
-            generation: 1,
-            lease_expires_at: ts("2026-12-03T16:00:00Z"),
-            max_expires_at: ts("2026-12-03T22:00:00Z"),
-            harness_name: None,
-            session_id: None,
-            session_tag: None,
-            branch: None,
-            conflict_files: Vec::new(),
-            conflict_groups: Vec::new(),
-            git_context: None,
-            worktree_kind: None,
-            host_id: None,
-            os: None,
-            arch: None,
-        }),
+        claimed(&t3, &c3, 1, "2026-12-03T16:00:00Z", "2026-12-03T22:00:00Z"),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-12-03T12:05:00Z",
         check_event("CHK-pass-3", "T003", "CLM-3", CheckOutcomeKind::Passed),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-12-03T12:05:00Z",
-        EventPayload::TaskStatusChanged(TaskStatusChangedData {
-            task_id: t3.clone(),
-            from: TaskStatus::Claimed,
-            to: TaskStatus::Done,
-            reason: None,
-            closure_resolution: None,
-        }),
+        transition(&t3, TaskStatus::Claimed, TaskStatus::Done, None),
     );
 
     // Refused submits: 4 real check refusals + 1 review rejected = 5; CouldNotRun excluded!
@@ -367,24 +308,14 @@ fn stats_counts_period_metrics_and_medians_across_classic_and_auto_lifecycles() 
     .into_iter()
     .enumerate()
     {
-        push(
-            &mut events,
+        events.record(
             "2026-12-04T09:00:00Z",
             check_event(&format!("CHK-ref-{idx}"), "T003", "CLM-3", outcome),
         );
     }
-    push(
-        &mut events,
+    events.record(
         "2026-12-04T09:10:00Z",
-        EventPayload::TaskLabelRecorded(TaskLabelRecordedData {
-            task_id: t3.clone(),
-            label: "review rejected".to_owned(),
-            commit_sha: None,
-            detail: None,
-            replaced_check_old: None,
-            replaced_check_new: None,
-            review_command: None,
-        }),
+        labelled(&t3, "review rejected", None),
     );
 
     // Labels: both tests-changed variants counted; unrelated labels excluded.
@@ -394,37 +325,15 @@ fn stats_counts_period_metrics_and_medians_across_classic_and_auto_lifecycles() 
         "check replaced",
         "reviewed",
     ] {
-        push(
-            &mut events,
-            "2026-12-04T09:20:00Z",
-            EventPayload::TaskLabelRecorded(TaskLabelRecordedData {
-                task_id: t3.clone(),
-                label: label.to_owned(),
-                commit_sha: None,
-                detail: None,
-                replaced_check_old: None,
-                replaced_check_new: None,
-                review_command: None,
-            }),
-        );
+        events.record("2026-12-04T09:20:00Z", labelled(&t3, label, None));
     }
 
     // T103 questions: Q-1 asked once, Q-2 asked twice (same ID -> counted once), answers excluded!
-    push(
-        &mut events,
+    events.record(
         "2026-12-04T10:00:00Z",
-        EventPayload::TaskQuestionAsked(TaskQuestionAskedData {
-            question_id: "Q-1".to_owned(),
-            task_id: t2.clone(),
-            claim_id: Some(c2.clone()),
-            question: "First question?".to_owned(),
-            assumption: Some("yes".to_owned()),
-            blocked_task: false,
-            branch: None,
-        }),
+        question(&t2, Some(&c2), "Q-1", "First question?", Some("yes")),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-12-04T10:05:00Z",
         EventPayload::TaskQuestionAnswered(TaskQuestionAnsweredData {
             question_id: "Q-1".to_owned(),
@@ -434,51 +343,29 @@ fn stats_counts_period_metrics_and_medians_across_classic_and_auto_lifecycles() 
             follow_up_task_id: None,
         }),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-12-04T10:10:00Z",
-        EventPayload::TaskQuestionAsked(TaskQuestionAskedData {
-            question_id: "Q-2".to_owned(),
-            task_id: t3.clone(),
-            claim_id: Some(c3.clone()),
-            question: "Second question?".to_owned(),
-            assumption: None,
-            blocked_task: true,
-            branch: None,
-        }),
+        question(&t3, Some(&c3), "Q-2", "Second question?", None),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-12-04T10:11:00Z",
-        EventPayload::TaskQuestionAsked(TaskQuestionAskedData {
-            question_id: "Q-2".to_owned(),
-            task_id: t3.clone(),
-            claim_id: Some(c3.clone()),
-            question: "Second question duplicate?".to_owned(),
-            assumption: None,
-            blocked_task: true,
-            branch: None,
-        }),
+        question(&t3, Some(&c3), "Q-2", "Second question duplicate?", None),
     );
 
     // Out-of-period AFTER events (must be excluded).
-    push(
-        &mut events,
+    events.record(
         "2027-01-05T00:00:00Z",
         task_created("T999", Some(TaskOrigin::Unplanned)),
     );
-    push(
-        &mut events,
+    events.record(
         "2027-01-05T00:05:00Z",
-        EventPayload::TaskQuestionAsked(TaskQuestionAskedData {
-            question_id: "Q-future".to_owned(),
-            task_id: TaskId::new("T999").unwrap(),
-            claim_id: None,
-            question: "Future?".to_owned(),
-            assumption: None,
-            blocked_task: false,
-            branch: None,
-        }),
+        question(
+            &TaskId::new("T999").unwrap(),
+            None,
+            "Q-future",
+            "Future?",
+            None,
+        ),
     );
 
     let period = StatsPeriod {
@@ -486,7 +373,7 @@ fn stats_counts_period_metrics_and_medians_across_classic_and_auto_lifecycles() 
         until: Some(parse_period_bound("2026-12-31", true).unwrap()),
         days: None,
     };
-    let report = compute_stats_from_events(&events, period);
+    let report = events.stats(period);
 
     assert!(!report.empty_period);
     assert_eq!(report.completed_tasks, 3);
@@ -508,35 +395,28 @@ fn stats_counts_period_metrics_and_medians_across_classic_and_auto_lifecycles() 
 
 #[test]
 fn stats_reports_empty_and_no_completed_periods_without_medians() {
-    let mut events = Vec::new();
-    push(
-        &mut events,
+    let mut events = History::default();
+    events.record(
         "2026-12-10T10:00:00Z",
         task_created("T050", Some(TaskOrigin::Unplanned)),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-12-10T10:05:00Z",
-        EventPayload::TaskQuestionAsked(TaskQuestionAskedData {
-            question_id: "Q-open".to_owned(),
-            task_id: TaskId::new("T050").unwrap(),
-            claim_id: Some(ClaimId::new("CLM-open").unwrap()),
-            question: "Still open?".to_owned(),
-            assumption: Some("yes".to_owned()),
-            blocked_task: false,
-            branch: None,
-        }),
+        question(
+            &TaskId::new("T050").unwrap(),
+            Some(&ClaimId::new("CLM-open").unwrap()),
+            "Q-open",
+            "Still open?",
+            Some("yes"),
+        ),
     );
 
     // Completely empty period
-    let empty = compute_stats_from_events(
-        &events,
-        StatsPeriod {
-            since: Some(parse_period_bound("2025-01-01", false).unwrap()),
-            until: Some(parse_period_bound("2025-01-31", true).unwrap()),
-            days: None,
-        },
-    );
+    let empty = events.stats(StatsPeriod {
+        since: Some(parse_period_bound("2025-01-01", false).unwrap()),
+        until: Some(parse_period_bound("2025-01-31", true).unwrap()),
+        days: None,
+    });
     assert!(empty.empty_period);
     assert_eq!(empty.events_in_period, 0);
     assert_eq!(empty.completed_tasks, 0);
@@ -547,14 +427,11 @@ fn stats_reports_empty_and_no_completed_periods_without_medians() {
     assert_eq!(empty.unplanned_tasks, 0);
 
     // Non-empty period with zero completed tasks -> NO medians!
-    let incomplete = compute_stats_from_events(
-        &events,
-        StatsPeriod {
-            since: Some(parse_period_bound("2026-12-01", false).unwrap()),
-            until: Some(parse_period_bound("2026-12-31", true).unwrap()),
-            days: None,
-        },
-    );
+    let incomplete = events.stats(StatsPeriod {
+        since: Some(parse_period_bound("2026-12-01", false).unwrap()),
+        until: Some(parse_period_bound("2026-12-31", true).unwrap()),
+        days: None,
+    });
     assert!(!incomplete.empty_period);
     assert_eq!(incomplete.events_in_period, 2);
     assert_eq!(incomplete.completed_tasks, 0);
@@ -652,41 +529,25 @@ fn stats_period_validation_rejects_invalid_inputs() {
 
 #[test]
 fn stats_owner_accepted_done_without_submission_omits_timing_samples() {
-    let mut events = Vec::new();
+    let mut events = History::default();
     let tid = TaskId::new("T077").unwrap();
     let cid = ClaimId::new("CLM-accept-failed").unwrap();
-    push(
-        &mut events,
+    events.record(
         "2026-12-05T10:00:00Z",
         task_created("T077", Some(TaskOrigin::Planned)),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-12-05T10:00:00Z",
-        EventPayload::TaskClaimed(TaskClaimedData {
-            task_id: tid.clone(),
-            prd_id: PrdId::new("PRD-stats").unwrap(),
-            claim_id: cid.clone(),
-            holder: actor("agent:test"),
-            generation: 1,
-            lease_expires_at: ts("2026-12-05T14:00:00Z"),
-            max_expires_at: ts("2026-12-05T22:00:00Z"),
-            harness_name: None,
-            session_id: None,
-            session_tag: None,
-            branch: None,
-            conflict_files: Vec::new(),
-            conflict_groups: Vec::new(),
-            git_context: None,
-            worktree_kind: None,
-            host_id: None,
-            os: None,
-            arch: None,
-        }),
+        claimed(
+            &tid,
+            &cid,
+            1,
+            "2026-12-05T14:00:00Z",
+            "2026-12-05T22:00:00Z",
+        ),
     );
     // Check failed (no submission, no passing check).
-    push(
-        &mut events,
+    events.record(
         "2026-12-05T10:05:00Z",
         check_event(
             "CHK-fail-77",
@@ -696,26 +557,21 @@ fn stats_owner_accepted_done_without_submission_omits_timing_samples() {
         ),
     );
     // Owner accepts task directly into Done without a submission or passing check.
-    push(
-        &mut events,
+    events.record(
         "2026-12-05T10:15:00Z",
-        EventPayload::TaskStatusChanged(TaskStatusChangedData {
-            task_id: tid,
-            from: TaskStatus::Claimed,
-            to: TaskStatus::Done,
-            reason: Some("accepted by owner".to_owned()),
-            closure_resolution: None,
-        }),
+        transition(
+            &tid,
+            TaskStatus::Claimed,
+            TaskStatus::Done,
+            Some("accepted by owner"),
+        ),
     );
 
-    let report = compute_stats_from_events(
-        &events,
-        StatsPeriod {
-            since: Some(parse_period_bound("2026-12-05", false).unwrap()),
-            until: Some(parse_period_bound("2026-12-05", true).unwrap()),
-            days: None,
-        },
-    );
+    let report = events.stats(StatsPeriod {
+        since: Some(parse_period_bound("2026-12-05", false).unwrap()),
+        until: Some(parse_period_bound("2026-12-05", true).unwrap()),
+        days: None,
+    });
     assert_eq!(report.completed_tasks, 1);
     assert_eq!(report.refused_submits, 1);
     assert_eq!(report.claim_to_submit_samples, 0);
@@ -726,125 +582,46 @@ fn stats_owner_accepted_done_without_submission_omits_timing_samples() {
 
 #[test]
 fn stats_deduplicates_completed_tasks_across_reopen_cycles_while_keeping_samples() {
-    let mut events = Vec::new();
+    let mut events = History::default();
     let tid = TaskId::new("T088").unwrap();
     let c1 = ClaimId::new("CLM-r1").unwrap();
     let c2 = ClaimId::new("CLM-r2").unwrap();
-    push(
-        &mut events,
+    events.record(
         "2026-12-06T09:00:00Z",
         task_created("T088", Some(TaskOrigin::Planned)),
     );
 
     // Cycle 1: claim -> submit (100s) -> done via TaskCompleted (200s)
-    push(
-        &mut events,
+    events.record(
         "2026-12-06T09:00:00Z",
-        EventPayload::TaskClaimed(TaskClaimedData {
-            task_id: tid.clone(),
-            prd_id: PrdId::new("PRD-stats").unwrap(),
-            claim_id: c1.clone(),
-            holder: actor("agent:test"),
-            generation: 1,
-            lease_expires_at: ts("2026-12-06T13:00:00Z"),
-            max_expires_at: ts("2026-12-06T21:00:00Z"),
-            harness_name: None,
-            session_id: None,
-            session_tag: None,
-            branch: None,
-            conflict_files: Vec::new(),
-            conflict_groups: Vec::new(),
-            git_context: None,
-            worktree_kind: None,
-            host_id: None,
-            os: None,
-            arch: None,
-        }),
+        claimed(&tid, &c1, 1, "2026-12-06T13:00:00Z", "2026-12-06T21:00:00Z"),
     );
-    push(
-        &mut events,
-        "2026-12-06T09:01:40Z",
-        EventPayload::EvidenceSubmitted(EvidenceSubmittedData {
-            task_id: tid.clone(),
-            claim_id: c1.clone(),
-            commit_sha: None,
-            host_id: None,
-            os: None,
-            arch: None,
-            evidence: dummy_evidence(),
-        }),
-    );
-    push(
-        &mut events,
-        "2026-12-06T09:05:00Z",
-        EventPayload::TaskCompleted(TaskCompletedData {
-            task_id: tid.clone(),
-            claim_id: c1,
-            acceptance_proof_id: ProofId::new("PRF-ACC-88").unwrap(),
-        }),
-    );
+    events.record("2026-12-06T09:01:40Z", submitted(&tid, &c1));
+    events.record("2026-12-06T09:05:00Z", completed(&tid, &c1, "PRF-ACC-88"));
 
     // Reopen and Cycle 2: claim -> passing check (300s) -> done via TaskStatusChanged(Done) (0s)
-    push(
-        &mut events,
+    events.record(
         "2026-12-06T10:00:00Z",
-        EventPayload::TaskStatusChanged(TaskStatusChangedData {
-            task_id: tid.clone(),
-            from: TaskStatus::Done,
-            to: TaskStatus::Ready,
-            reason: Some("reopened".to_owned()),
-            closure_resolution: None,
-        }),
+        transition(&tid, TaskStatus::Done, TaskStatus::Ready, Some("reopened")),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-12-06T10:00:00Z",
-        EventPayload::TaskClaimed(TaskClaimedData {
-            task_id: tid.clone(),
-            prd_id: PrdId::new("PRD-stats").unwrap(),
-            claim_id: c2,
-            holder: actor("agent:test"),
-            generation: 2,
-            lease_expires_at: ts("2026-12-06T14:00:00Z"),
-            max_expires_at: ts("2026-12-06T22:00:00Z"),
-            harness_name: None,
-            session_id: None,
-            session_tag: None,
-            branch: None,
-            conflict_files: Vec::new(),
-            conflict_groups: Vec::new(),
-            git_context: None,
-            worktree_kind: None,
-            host_id: None,
-            os: None,
-            arch: None,
-        }),
+        claimed(&tid, &c2, 2, "2026-12-06T14:00:00Z", "2026-12-06T22:00:00Z"),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-12-06T10:05:00Z",
         check_event("CHK-pass-88", "T088", "CLM-r2", CheckOutcomeKind::Passed),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-12-06T10:05:00Z",
-        EventPayload::TaskStatusChanged(TaskStatusChangedData {
-            task_id: tid,
-            from: TaskStatus::Claimed,
-            to: TaskStatus::Done,
-            reason: None,
-            closure_resolution: None,
-        }),
+        transition(&tid, TaskStatus::Claimed, TaskStatus::Done, None),
     );
 
-    let report = compute_stats_from_events(
-        &events,
-        StatsPeriod {
-            since: Some(parse_period_bound("2026-12-06", false).unwrap()),
-            until: Some(parse_period_bound("2026-12-06", true).unwrap()),
-            days: None,
-        },
-    );
+    let report = events.stats(StatsPeriod {
+        since: Some(parse_period_bound("2026-12-06", false).unwrap()),
+        until: Some(parse_period_bound("2026-12-06", true).unwrap()),
+        days: None,
+    });
     // Counted once as a distinct completed task in the period.
     assert_eq!(report.completed_tasks, 1);
     // Both real lifecycle timing samples are preserved:
@@ -858,41 +635,25 @@ fn stats_deduplicates_completed_tasks_across_reopen_cycles_while_keeping_samples
 
 #[test]
 fn stats_partial_pass_then_failure_and_owner_accept_failure_emits_no_timing_samples() {
-    let mut events = Vec::new();
+    let mut events = History::default();
     let tid = TaskId::new("T091").unwrap();
     let cid = ClaimId::new("CLM-partial").unwrap();
-    push(
-        &mut events,
+    events.record(
         "2026-12-07T08:00:00Z",
         task_created("T091", Some(TaskOrigin::Planned)),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-12-07T08:00:00Z",
-        EventPayload::TaskClaimed(TaskClaimedData {
-            task_id: tid.clone(),
-            prd_id: PrdId::new("PRD-stats").unwrap(),
-            claim_id: cid,
-            holder: actor("agent:test"),
-            generation: 1,
-            lease_expires_at: ts("2026-12-07T12:00:00Z"),
-            max_expires_at: ts("2026-12-07T20:00:00Z"),
-            harness_name: None,
-            session_id: None,
-            session_tag: None,
-            branch: None,
-            conflict_files: Vec::new(),
-            conflict_groups: Vec::new(),
-            git_context: None,
-            worktree_kind: None,
-            host_id: None,
-            os: None,
-            arch: None,
-        }),
+        claimed(
+            &tid,
+            &cid,
+            1,
+            "2026-12-07T12:00:00Z",
+            "2026-12-07T20:00:00Z",
+        ),
     );
     // Partial pass followed by a failing check and owner:accept_failure -> Done.
-    push(
-        &mut events,
+    events.record(
         "2026-12-07T08:03:00Z",
         check_event(
             "CHK-pass-91",
@@ -901,8 +662,7 @@ fn stats_partial_pass_then_failure_and_owner_accept_failure_emits_no_timing_samp
             CheckOutcomeKind::Passed,
         ),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-12-07T08:06:00Z",
         check_event(
             "CHK-fail-91",
@@ -911,43 +671,85 @@ fn stats_partial_pass_then_failure_and_owner_accept_failure_emits_no_timing_samp
             CheckOutcomeKind::CheckFailed,
         ),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-12-07T08:10:00Z",
-        EventPayload::TaskLabelRecorded(TaskLabelRecordedData {
-            task_id: tid.clone(),
-            label: "owner:accept_failure".to_owned(),
-            commit_sha: None,
-            detail: Some("accepted despite failure".to_owned()),
-            replaced_check_old: None,
-            replaced_check_new: None,
-            review_command: None,
-        }),
+        labelled(
+            &tid,
+            "owner:accept_failure",
+            Some("accepted despite failure"),
+        ),
     );
-    push(
-        &mut events,
+    events.record(
         "2026-12-07T08:10:00Z",
-        EventPayload::TaskStatusChanged(TaskStatusChangedData {
-            task_id: tid,
-            from: TaskStatus::Claimed,
-            to: TaskStatus::Done,
-            reason: Some("accepted despite failure".to_owned()),
-            closure_resolution: None,
-        }),
+        transition(
+            &tid,
+            TaskStatus::Claimed,
+            TaskStatus::Done,
+            Some("accepted despite failure"),
+        ),
     );
 
-    let report = compute_stats_from_events(
-        &events,
-        StatsPeriod {
-            since: Some(parse_period_bound("2026-12-07", false).unwrap()),
-            until: Some(parse_period_bound("2026-12-07", true).unwrap()),
-            days: None,
-        },
-    );
+    let report = events.stats(StatsPeriod {
+        since: Some(parse_period_bound("2026-12-07", false).unwrap()),
+        until: Some(parse_period_bound("2026-12-07", true).unwrap()),
+        days: None,
+    });
     assert_eq!(report.completed_tasks, 1);
     assert_eq!(report.refused_submits, 1);
     assert_eq!(report.claim_to_submit_samples, 0);
     assert_eq!(report.claim_to_submit_median_secs, None);
     assert_eq!(report.submit_to_done_samples, 0);
     assert_eq!(report.submit_to_done_median_secs, None);
+}
+
+#[test]
+fn releasing_or_reaping_only_resets_the_matching_active_attempt() {
+    let task = TaskId::new("T001").unwrap();
+    let active = ClaimId::new("CLM-current").unwrap();
+    for (id, expected_samples) in [("CLM-current", 0), ("CLM-old", 1)] {
+        let claim = ClaimId::new(id).unwrap();
+        for ending in [
+            EventPayload::ClaimReleased(ClaimReleasedData {
+                claim_id: claim.clone(),
+                task_id: task.clone(),
+                reason: "released".to_owned(),
+                forced: false,
+            }),
+            EventPayload::ClaimReaped(ClaimReapedData {
+                claim_id: claim,
+                task_id: task.clone(),
+                reason: "expired".to_owned(),
+            }),
+        ] {
+            let mut history = History::default();
+            history.record(
+                "2026-12-01T00:00:00Z",
+                claimed(
+                    &task,
+                    &active,
+                    2,
+                    "2026-12-01T00:02:00Z",
+                    "2026-12-01T00:10:00Z",
+                ),
+            );
+            history.record(
+                "2026-12-01T00:01:00Z",
+                check_event(
+                    "CHK-1",
+                    task.as_str(),
+                    active.as_str(),
+                    CheckOutcomeKind::PassedFlaky,
+                ),
+            );
+            history.record("2026-12-01T00:02:00Z", ending);
+            history.record(
+                "2026-12-01T00:03:00Z",
+                transition(&task, TaskStatus::Claimed, TaskStatus::Done, None),
+            );
+            let report = history.stats(StatsPeriod::default());
+            assert_eq!(report.completed_tasks, 1);
+            assert_eq!(report.claim_to_submit_samples, expected_samples, "{id}");
+            assert_eq!(report.submit_to_done_samples, expected_samples, "{id}");
+        }
+    }
 }

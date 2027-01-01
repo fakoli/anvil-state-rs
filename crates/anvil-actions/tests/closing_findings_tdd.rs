@@ -105,6 +105,7 @@ impl Review {
             "exit0_fail.test.mjs",
             "nonzero_zero.test.mjs",
             "flaky_once.test.mjs",
+            "shared.test.mjs",
             "fail_twice.test.mjs",
         ] {
             fs::write(
@@ -936,7 +937,7 @@ fn node_accepts_only_explicit_relative_files() {
 #[cfg(unix)]
 #[test]
 fn node_footers_count_executions_without_proving_identity() {
-    let case = Review::new(5);
+    let case = Review::new(7);
 
     let stub_bin = case.dir.path().join("bin");
     fs::create_dir_all(&stub_bin).unwrap();
@@ -953,6 +954,9 @@ case "$*" in
   "--test tests/case.test.mjs ./tests/fail_twice.test.mjs"|*tests/link.test.mjs*) PASS; exit 0 ;;
   *tests/exit0_fail.test.mjs*) FAIL; exit 0 ;;
   *tests/nonzero_zero.test.mjs*) PASS; exit 1 ;;
+  *tests/shared.test.mjs*)
+    if [ -f '{marker}.shared' ]; then PASS; exit 0; fi
+    : > '{marker}.shared'; FAIL; exit 1 ;;
   *tests/flaky_once.test.mjs*)
     if [ -f '{marker}' ]; then PASS; exit 0; fi
     : > '{marker}'; FAIL; exit 1 ;;
@@ -970,7 +974,9 @@ esac
     { "req_id": "R002", "status": "met", "test_command": "node --test tests/exit0_fail.test.mjs" },
     { "req_id": "R003", "status": "met", "test_command": "node --test tests/nonzero_zero.test.mjs" },
     { "req_id": "R004", "status": "met", "test_command": "node --test tests/link.test.mjs" },
-    { "req_id": "R005", "status": "met", "test_command": "node --test tests/flaky_once.test.mjs" }
+    { "req_id": "R005", "status": "met", "test_command": "node  --test tests/flaky_once.test.mjs" },
+    { "req_id": "R006", "status": "met", "test_command": "node --test tests/shared.test.mjs" },
+    { "req_id": "R007", "status": "met", "test_command": "node --test   tests/shared.test.mjs" }
   ],
   "findings": [
     { "title": "Exit zero with failures", "user_impact": "x", "test_command": "node --test tests/exit0_fail.test.mjs" },
@@ -985,8 +991,9 @@ esac
     assert!(v.accepted);
     assert_eq!(v.review_status, ClosingReviewStatus::Completed);
     // A third pass cannot turn contradictory results into proof.
-    assert_eq!(v.shown_requirements_count, 1);
-    assert_eq!(v.not_shown_requirements_count, 4);
+    assert!(stub_bin.join("flaky_once.marker.shared").exists());
+    assert_eq!(v.shown_requirements_count, 1, "{:?}", v.requirement_results);
+    assert_eq!(v.not_shown_requirements_count, 6);
     assert_eq!((v.confirmed_count, v.unconfirmed_count), (0, 4));
     assert!(
         v.findings

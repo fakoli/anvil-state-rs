@@ -1,22 +1,21 @@
 """Rebuild and verify summary.json offline. See docs/build-verification.md."""
 import json
 from pathlib import Path
-import runpy
 import sys
 
 sys.dont_write_bytecode = True
+import ci_cache
 import compiler_cache
 import container
 import run
+from run import parse_json as parse
 import test_runner
 import windows
 import worktrees
 
 BASE = Path(__file__).resolve().parent
-# T005 keeps its offline verifier and exact original workflow parser with its tests.
-cache = runpy.run_path(str(BASE.parents[1] / "tests/build_ci_cache_test.py"))
 VERIFIERS = dict(baseline=run.verify, worktrees=worktrees.verify, compiler_cache=compiler_cache.verify,
-                 test_runner=test_runner.verify, ci_cache=cache["verify"], windows=windows.verify,
+                 test_runner=test_runner.verify, ci_cache=ci_cache.verify, windows=windows.verify,
                  container=container.verify)
 TREE = "c3b2ecd83c55ac101836020897db9425406832f4"
 RUNS = {
@@ -26,13 +25,6 @@ RUNS = {
              "5dd37c6b828330fb7468df1065e10e6b34b1cb78"),
 }
 ROLLBACK_ID = "7d464a8daf233a5a30249e47fd302d480843b11c683ecce1e88c72b52cbc3975"
-
-
-def parse(text):
-    def invalid(value):
-        raise ValueError(f"Nonfinite number {value}")
-
-    return json.loads(text, object_pairs_hook=run.unique_fields, parse_constant=invalid)
 
 
 def read(name):
@@ -94,7 +86,7 @@ def check_result(name, job, steps, baseline_jobs):
 
 def control_metrics(control, baseline_jobs, role):
     """Only a single complete attempt supplies elapsed time through all jobs."""
-    required = cache["required_jobs"]()
+    required = ci_cache.required_jobs()
     run_id, event, head, checkout = RUNS[role]
     attempts = [control["jobs"], *control.get("retries", [])]
     if (control["head_sha"] != head or control["event"] != event or control["tree"] != TREE

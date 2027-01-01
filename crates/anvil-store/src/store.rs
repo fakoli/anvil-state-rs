@@ -10,7 +10,7 @@
 //! - Rejections, idempotent no-ops, and post-log projection failures are routed to sibling
 //!   `audit.jsonl` (never entering `events.jsonl` and never replayed into `state.db`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -1396,43 +1396,32 @@ impl Store {
                 });
             }
 
+            let revision_conflict = |reason| StoreError::TaskRevisionConflict {
+                task_id: task.task_id.to_string(),
+                expected_revision: input.expected_revision,
+                actual_revision: task.revision,
+                reason,
+            };
             if task.revision != input.expected_revision {
-                return Err(StoreError::TaskRevisionConflict {
-                    task_id: task.task_id.to_string(),
-                    expected_revision: input.expected_revision,
-                    actual_revision: task.revision,
-                    reason: format!(
-                        "expected revision {}, found {}",
-                        input.expected_revision, task.revision
-                    ),
-                });
+                return Err(revision_conflict(format!(
+                    "expected revision {}, found {}",
+                    input.expected_revision, task.revision
+                )));
             }
             if let Some(expected_status) = input.expected_status
                 && expected_status != task.status
             {
-                return Err(StoreError::TaskRevisionConflict {
-                    task_id: task.task_id.to_string(),
-                    expected_revision: input.expected_revision,
-                    actual_revision: task.revision,
-                    reason: format!(
-                        "expected status {expected_status}, found {}",
-                        task.status
-                    ),
-                });
+                return Err(revision_conflict(format!(
+                    "expected status {expected_status}, found {}", task.status
+                )));
             }
             if let Some(expected_updated_at) = input.expected_updated_at
                 && expected_updated_at != task.updated_at
             {
-                return Err(StoreError::TaskRevisionConflict {
-                    task_id: task.task_id.to_string(),
-                    expected_revision: input.expected_revision,
-                    actual_revision: task.revision,
-                    reason: format!(
-                        "expected updated_at {}, found {}",
-                        expected_updated_at.to_rfc3339_z(),
-                        task.updated_at.to_rfc3339_z()
-                    ),
-                });
+                return Err(revision_conflict(format!(
+                    "expected updated_at {}, found {}",
+                    expected_updated_at.to_rfc3339_z(), task.updated_at.to_rfc3339_z()
+                )));
             }
 
             if input.title.is_none()
@@ -1448,190 +1437,54 @@ impl Store {
                 });
             }
 
-            let title = match input.title {
-                Some(raw) => Some(validate_single_line_task_text(
-                    &task.task_id,
-                    "title",
-                    &raw,
-                    MAX_TITLE_BYTES,
-                )?),
-                None => None,
-            };
-
-            let description = match input.description {
-                Some(raw) => {
-                    validate_multiline_task_text(
-                        &task.task_id,
-                        "description",
-                        &raw,
-                        MAX_TASK_DESCRIPTION_BYTES,
-                    )?;
-                    Some(raw)
-                }
-                None => None,
-            };
-
-            let acceptance_criteria = match input.acceptance_criteria {
-                Some(items) => {
-                    if items.len() > MAX_TASK_ACCEPTANCE_CRITERIA {
-                        return Err(StoreError::InvalidTaskRevision {
-                            task_id: task.task_id.to_string(),
-                            reason: format!(
-                                "acceptance_criteria count {} exceeds maximum {}",
-                                items.len(),
-                                MAX_TASK_ACCEPTANCE_CRITERIA
-                            ),
-                        });
-                    }
-                    let mut clean = Vec::with_capacity(items.len());
-                    for item in items {
-                        clean.push(validate_single_line_task_text(
-                            &task.task_id,
-                            "acceptance_criteria item",
-                            &item,
-                            MAX_TASK_CRITERION_BYTES,
-                        )?);
-                    }
-                    Some(clean)
-                }
-                None => None,
-            };
-
-            let verification_commands = match input.verification_commands {
-                Some(cmds) => {
-                    if cmds.len() > MAX_VERIFICATION_COMMANDS {
-                        return Err(StoreError::InvalidTaskRevision {
-                            task_id: task.task_id.to_string(),
-                            reason: format!(
-                                "verification_commands count {} exceeds maximum {}",
-                                cmds.len(),
-                                MAX_VERIFICATION_COMMANDS
-                            ),
-                        });
-                    }
-                    let mut clean = Vec::with_capacity(cmds.len());
-                    for cmd in cmds {
-                        clean.push(validate_single_line_task_text(
-                            &task.task_id,
-                            "verification_commands item",
-                            &cmd,
-                            MAX_COMMAND_BYTES,
-                        )?);
-                    }
-                    if task.unplanned
-                        && (clean.is_empty()
-                            || clean.iter().any(|cmd| !anvil_core::gates::is_effective_small_check(cmd)))
-                    {
-                        return Err(StoreError::InvalidTaskRevision {
-                            task_id: task.task_id.to_string(),
-                            reason: SMALL_CHECK_HINT.into(),
-                        });
-                    }
-                    Some(clean)
-                }
-                None => None,
-            };
-
-            let conflict_files = match input.likely_files {
-                Some(files) => {
-                    if files.len() > MAX_TASK_CONFLICT_FILES {
-                        return Err(StoreError::InvalidTaskRevision {
-                            task_id: task.task_id.to_string(),
-                            reason: format!(
-                                "likely_files count {} exceeds maximum {}",
-                                files.len(),
-                                MAX_TASK_CONFLICT_FILES
-                            ),
-                        });
-                    }
-                    let normalized = projection::normalize_unique_paths(&files)?;
-                    for path in &normalized {
-                        if contains_disallowed_secret_input(path) {
-                            return Err(StoreError::InvalidTaskRevision {
-                                task_id: task.task_id.to_string(),
-                                reason: "likely_files cannot contain secret literals".to_owned(),
-                            });
-                        }
-                    }
-                    Some(normalized)
-                }
-                None => None,
-            };
-
-            let note = match input.note {
-                Some(raw) => {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        validate_multiline_task_text(
-                            &task.task_id,
-                            "note",
-                            trimmed,
-                            MAX_TASK_REVISION_NOTE_BYTES,
-                        )?;
-                        Some(trimmed.to_owned())
-                    }
-                }
-                None => None,
-            };
-
-            if matches!(task.status, TaskStatus::Reviewed | TaskStatus::Ready) {
-                let effective_criteria = acceptance_criteria
-                    .as_deref()
-                    .unwrap_or(&task.acceptance_criteria);
-                let effective_commands = verification_commands
-                    .as_deref()
-                    .unwrap_or(&task.verification_contract.required_commands);
-                if effective_criteria.is_empty()
-                    || effective_criteria.iter().any(|c| c.trim().is_empty())
-                {
-                    return Err(StoreError::InvalidTaskRevision {
-                        task_id: task.task_id.to_string(),
-                        reason: format!(
-                            "cannot clear acceptance_criteria while task is in {} status",
-                            task.status
-                        ),
-                    });
-                }
-                if effective_commands.is_empty()
-                    || effective_commands.iter().any(|c| c.trim().is_empty())
-                {
-                    return Err(StoreError::InvalidTaskRevision {
-                        task_id: task.task_id.to_string(),
-                        reason: format!(
-                            "cannot clear verification_commands while task is in {} status",
-                            task.status
-                        ),
-                    });
-                }
-            }
-
-            let next_revision = task
-                .revision
-                .checked_add(1)
-                .filter(|&rev| i64::try_from(rev).is_ok())
-                .ok_or_else(|| StoreError::InvalidTaskRevision {
-                    task_id: task.task_id.to_string(),
-                    reason: "task revision counter overflow".to_owned(),
-                })?;
-
-            let payload = EventPayload::TaskRevised(TaskRevisedData {
+            let mut data = TaskRevisedData {
                 task_id: task.task_id,
-                revision: next_revision,
-                title,
-                description,
+                revision: task.revision,
+                title: input.title,
+                description: input.description,
                 priority: input.priority,
                 task_type: None,
-                acceptance_criteria,
-                verification_commands,
-                conflict_files,
+                acceptance_criteria: input.acceptance_criteria,
+                verification_commands: input.verification_commands,
+                conflict_files: input.likely_files,
                 depends_on: None,
                 approved_prd_revision: None,
                 resubmission_required_revision: None,
-                note,
-            });
-            self.append_and_project_locked(lock, conn, actor, now, payload)
+                note: input.note,
+            };
+            normalize_revision_text(&mut data, task.unplanned)?;
+            normalize_revision_files(&mut data)?;
+            normalize_revision_note(&mut data)?;
+
+            if matches!(task.status, TaskStatus::Reviewed | TaskStatus::Ready) {
+                for (field, items) in [
+                    (
+                        "acceptance_criteria",
+                        data.acceptance_criteria.as_ref().unwrap_or(&task.acceptance_criteria),
+                    ),
+                    (
+                        "verification_commands",
+                        data.verification_commands.as_ref()
+                            .unwrap_or(&task.verification_contract.required_commands),
+                    ),
+                ] {
+                    if items.is_empty() || items.iter().any(|value| value.trim().is_empty()) {
+                        return Err(StoreError::InvalidTaskRevision {
+                            task_id: data.task_id.to_string(),
+                            reason: format!("cannot clear {field} while task is in {} status", task.status),
+                        });
+                    }
+                }
+            }
+
+            data.revision = task.revision
+                .checked_add(1)
+                .filter(|&rev| i64::try_from(rev).is_ok())
+                .ok_or_else(|| StoreError::InvalidTaskRevision {
+                    task_id: data.task_id.to_string(),
+                    reason: "task revision counter overflow".to_owned(),
+                })?;
+            self.append_and_project_locked(lock, conn, actor, now, EventPayload::TaskRevised(data))
         })
     }
 
@@ -2186,114 +2039,10 @@ impl Store {
                             }
                             .into());
                         }
-                        if let Some(ref raw) = data.title {
-                            data.title = Some(validate_single_line_task_text(
-                                &task.task_id,
-                                "title",
-                                raw,
-                                MAX_TITLE_BYTES,
-                            )?);
-                        }
-                        if let Some(ref raw) = data.description {
-                            validate_multiline_task_text(
-                                &task.task_id,
-                                "description",
-                                raw,
-                                MAX_TASK_DESCRIPTION_BYTES,
-                            )?;
-                        }
-                        if let Some(ref items) = data.acceptance_criteria {
-                            if items.len() > MAX_TASK_ACCEPTANCE_CRITERIA {
-                                return Err(StoreError::InvalidTaskRevision {
-                                    task_id: task.task_id.to_string(),
-                                    reason: format!(
-                                        "acceptance_criteria count {} exceeds maximum {}",
-                                        items.len(),
-                                        MAX_TASK_ACCEPTANCE_CRITERIA
-                                    ),
-                                });
-                            }
-                            let mut clean = Vec::with_capacity(items.len());
-                            for item in items {
-                                clean.push(validate_single_line_task_text(
-                                    &task.task_id,
-                                    "acceptance_criteria item",
-                                    item,
-                                    MAX_TASK_CRITERION_BYTES,
-                                )?);
-                            }
-                            data.acceptance_criteria = Some(clean);
-                        }
-                        if let Some(ref cmds) = data.verification_commands {
-                            if cmds.len() > MAX_VERIFICATION_COMMANDS {
-                                return Err(StoreError::InvalidTaskRevision {
-                                    task_id: task.task_id.to_string(),
-                                    reason: format!(
-                                        "verification_commands count {} exceeds maximum {}",
-                                        cmds.len(),
-                                        MAX_VERIFICATION_COMMANDS
-                                    ),
-                                });
-                            }
-                            let mut clean = Vec::with_capacity(cmds.len());
-                            for cmd in cmds {
-                                clean.push(validate_single_line_task_text(
-                                    &task.task_id,
-                                    "verification_commands item",
-                                    cmd,
-                                    MAX_COMMAND_BYTES,
-                                )?);
-                            }
-                            if task.unplanned
-                                && (clean.is_empty()
-                                    || clean
-                                        .iter()
-                                        .any(|cmd| !anvil_core::gates::is_effective_small_check(cmd)))
-                            {
-                                return Err(StoreError::InvalidTaskRevision {
-                                    task_id: task.task_id.to_string(),
-                                    reason: SMALL_CHECK_HINT.into(),
-                                });
-                            }
-                            data.verification_commands = Some(clean);
-                        }
-                        if let Some(ref raw_note) = data.note {
-                            let trimmed = raw_note.trim();
-                            if trimmed.is_empty() {
-                                data.note = None;
-                            } else {
-                                validate_multiline_task_text(
-                                    &task.task_id,
-                                    "note",
-                                    trimmed,
-                                    MAX_TASK_REVISION_NOTE_BYTES,
-                                )?;
-                                data.note = Some(trimmed.to_owned());
-                            }
-                        }
-                        if let Some(ref files) = data.conflict_files {
-                            if files.len() > MAX_TASK_CONFLICT_FILES {
-                                return Err(StoreError::InvalidTaskRevision {
-                                    task_id: task.task_id.to_string(),
-                                    reason: format!(
-                                        "likely_files count {} exceeds maximum {}",
-                                        files.len(),
-                                        MAX_TASK_CONFLICT_FILES
-                                    ),
-                                });
-                            }
-                            let normalized = projection::normalize_unique_paths(files)?;
-                            for path in &normalized {
-                                if contains_disallowed_secret_input(path) {
-                                    return Err(StoreError::InvalidTaskRevision {
-                                        task_id: task.task_id.to_string(),
-                                        reason: "likely_files cannot contain secret literals"
-                                            .to_owned(),
-                                    });
-                                }
-                            }
-                            data.conflict_files = Some(normalized);
-                        }
+                        normalize_revision_text(&mut data, task.unplanned)?;
+                        // Batch edits report invalid notes before invalid paths.
+                        normalize_revision_note(&mut data)?;
+                        normalize_revision_files(&mut data)?;
                         let effective_criteria = data
                             .acceptance_criteria
                             .as_ref()
@@ -2412,25 +2161,7 @@ impl Store {
                             },
                         );
                         if is_active_resubmit {
-                            for row in projection::list_pending_checks(conn, Some(&data.task_id))? {
-                                if matches!(
-                                    row.status,
-                                    PendingCheckStatus::Queued | PendingCheckStatus::Running
-                                ) {
-                                    payloads.push(EventPayload::CheckQueued(CheckQueuedData {
-                                        check_id: row.check_id,
-                                        task_id: row.task_id,
-                                        claim_id: row.claim_id,
-                                        commit_sha: row.commit_sha,
-                                        tree_sha: row.tree_sha,
-                                        commands: row.commands,
-                                        status: PendingCheckStatus::Cancelled,
-                                        worker_attempts: row.worker_attempts,
-                                        worker_pid: row.worker_pid,
-                                        fresh: row.fresh,
-                                    }));
-                                }
-                            }
+                            payloads.extend(cancellation_events(conn, &data.task_id, &BTreeSet::new())?);
                         }
                         payloads.push(EventPayload::TaskRevised(data));
                     }
@@ -4221,17 +3952,11 @@ impl Store {
                     reason: "task revision changed before pending check transition".to_owned(),
                 });
             }
-            let existing_status: Option<String> = conn
-                .query_row(
-                    "SELECT status FROM pending_checks WHERE check_id = ?1",
-                    params![&data.check_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(ref current_status) = existing_status {
+            if let Some(status) = pending_check_status(conn, &data.task_id, &data.check_id)? {
+                let current_status = status.as_str();
                 if matches!(
-                    current_status.as_str(),
-                    "cancelled" | "superseded" | "completed"
+                    status,
+                    PendingCheckStatus::Cancelled | PendingCheckStatus::Superseded | PendingCheckStatus::Completed
                 ) {
                     return Err(StoreError::Transition(
                         TransitionError::EvidenceGateFailed {
@@ -4243,7 +3968,7 @@ impl Store {
                         },
                     ));
                 }
-                if current_status == "running" && data.status == PendingCheckStatus::Queued {
+                if status == PendingCheckStatus::Running && data.status == PendingCheckStatus::Queued {
                     return Err(StoreError::Transition(
                         TransitionError::EvidenceGateFailed {
                             reason: format!(
@@ -4268,6 +3993,7 @@ impl Store {
     ///
     /// Fails closed without appending an event or publishing a reusable pass if the checked
     /// Git tree or any required `R004` reuse input is missing or inconsistent with `reuse_key`.
+    /// Superseded checks cannot be revived, and cancelled checks cannot publish a pass.
     pub fn record_check_completed(
         &self,
         data: CheckCompletedData,
@@ -4292,7 +4018,10 @@ impl Store {
         }
         let target_id = data.task_id.to_string();
         self.run_locked_mutation(&actor, "check_completed", &target_id, now, |lock, conn| {
-            let _ = projection::load_task(conn, &data.task_id)?;
+            projection::load_task(conn, &data.task_id)?;
+            if let Some(check_id) = &data.check_id {
+                require_current_check(conn, &data.task_id, check_id, Some(data.outcome))?;
+            }
             self.append_and_project_locked(
                 lock,
                 conn,
@@ -4338,22 +4067,7 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        validate_safe_text_field("task label", &data.label, 1, 128)?;
-        if let Some(ref commit) = data.commit_sha {
-            validate_safe_oid("commit_sha", commit)?;
-        }
-        if let Some(ref detail) = data.detail {
-            validate_safe_text_field("task label detail", detail, 0, 2048)?;
-        }
-        if let Some(ref old_cmd) = data.replaced_check_old {
-            validate_safe_text_field("replaced_check_old", old_cmd, 0, MAX_COMMAND_BYTES)?;
-        }
-        if let Some(ref new_cmd) = data.replaced_check_new {
-            validate_safe_text_field("replaced_check_new", new_cmd, 1, MAX_COMMAND_BYTES)?;
-        }
-        if let Some(ref rev_cmd) = data.review_command {
-            validate_safe_text_field("review_command", rev_cmd, 0, 1024)?;
-        }
+        validate_task_label_data(&data)?;
         let target_id = data.task_id.to_string();
         self.run_locked_mutation(
             &actor,
@@ -4568,25 +4282,7 @@ impl Store {
                 let question_id = next_question_id_on_conn(conn)?;
                 let mut payloads = Vec::new();
                 let released_claim_id = if blocked_task {
-                    for row in projection::list_pending_checks(conn, Some(input.task_id))? {
-                        if matches!(
-                            row.status,
-                            PendingCheckStatus::Queued | PendingCheckStatus::Running
-                        ) {
-                            payloads.push(EventPayload::CheckQueued(CheckQueuedData {
-                                check_id: row.check_id,
-                                task_id: row.task_id,
-                                claim_id: row.claim_id,
-                                commit_sha: row.commit_sha,
-                                tree_sha: row.tree_sha,
-                                commands: row.commands,
-                                status: PendingCheckStatus::Cancelled,
-                                worker_attempts: row.worker_attempts,
-                                worker_pid: row.worker_pid,
-                                fresh: row.fresh,
-                            }));
-                        }
-                    }
+                    payloads.extend(cancellation_events(conn, input.task_id, &BTreeSet::new())?);
                     let block_reason = truncate_utf8_bytes(
                         &format!("Waiting on question {question_id}: {question}"),
                         2048,
@@ -5644,25 +5340,7 @@ impl Store {
                     )?;
                 }
                 let mut payloads = Vec::new();
-                for row in projection::list_pending_checks(conn, Some(task_id))? {
-                    if matches!(
-                        row.status,
-                        PendingCheckStatus::Queued | PendingCheckStatus::Running
-                    ) {
-                        payloads.push(EventPayload::CheckQueued(CheckQueuedData {
-                            check_id: row.check_id,
-                            task_id: row.task_id,
-                            claim_id: row.claim_id,
-                            commit_sha: row.commit_sha,
-                            tree_sha: row.tree_sha,
-                            commands: row.commands,
-                            status: PendingCheckStatus::Cancelled,
-                            worker_attempts: row.worker_attempts,
-                            worker_pid: row.worker_pid,
-                            fresh: row.fresh,
-                        }));
-                    }
-                }
+                payloads.extend(cancellation_events(conn, task_id, &BTreeSet::new())?);
                 payloads.push(EventPayload::ClaimReleased(ClaimReleasedData {
                     claim_id: claim_id.clone(),
                     task_id: task_id.clone(),
@@ -5865,25 +5543,7 @@ impl Store {
                 validate_safe_text_field("failed_checks", &failed_summary, 1, MAX_COMMAND_BYTES)?;
 
                 let mut payloads = Vec::new();
-                for row in projection::list_pending_checks(conn, Some(task_id))? {
-                    if matches!(
-                        row.status,
-                        PendingCheckStatus::Queued | PendingCheckStatus::Running
-                    ) {
-                        payloads.push(EventPayload::CheckQueued(CheckQueuedData {
-                            check_id: row.check_id,
-                            task_id: row.task_id,
-                            claim_id: row.claim_id,
-                            commit_sha: row.commit_sha,
-                            tree_sha: row.tree_sha,
-                            commands: row.commands,
-                            status: PendingCheckStatus::Cancelled,
-                            worker_attempts: row.worker_attempts,
-                            worker_pid: row.worker_pid,
-                            fresh: row.fresh,
-                        }));
-                    }
-                }
+                payloads.extend(cancellation_events(conn, task_id, &BTreeSet::new())?);
                 payloads.push(EventPayload::TaskLabelRecorded(TaskLabelRecordedData {
                     task_id: task_id.clone(),
                     label: "owner:accept_failure".to_owned(),
@@ -6147,28 +5807,11 @@ impl Store {
                 reason: "cannot complete task without at least one passing check result".to_owned(),
             });
         }
-        for label in &extra_labels {
-            validate_task_label_data(label)?;
-            if label.task_id != *task_id {
-                return Err(StoreError::InvalidCheckResult {
-                    reason: format!(
-                        "task label task_id `{}` does not match target task `{task_id}`",
-                        label.task_id
-                    ),
-                });
-            }
-        }
+        validate_submit_labels(task_id, &extra_labels)?;
         let expected_tree = results[0].reuse_inputs.tree.as_str();
         for data in &results {
             validate_check_completed_data(data)?;
-            if data.task_id != *task_id {
-                return Err(StoreError::InvalidCheckResult {
-                    reason: format!(
-                        "check result task_id `{}` does not match target task `{task_id}`",
-                        data.task_id
-                    ),
-                });
-            }
+            require_submit_target(task_id, &data.task_id, "check result")?;
             if data.reuse_inputs.tree != expected_tree {
                 return Err(StoreError::InvalidCheckResult {
                     reason: "all passing check results in one completion batch must share the same Git tree".to_owned(),
@@ -6190,23 +5833,8 @@ impl Store {
             &target_id,
             now,
             |lock, conn| {
-                let task = projection::load_task(conn, task_id)?;
-                if let Some(expected_rev) = expected_task_revision
-                    && task.revision != expected_rev
-                {
-                    return Err(StoreError::TaskRevisionConflict {
-                        task_id: task_id.to_string(),
-                        expected_revision: expected_rev,
-                        actual_revision: task.revision,
-                        reason: "task revision changed while automatic checks were running"
-                            .to_owned(),
-                    });
-                }
-                let referenced_check_ids: std::collections::BTreeSet<&str> = results
-                    .iter()
-                    .filter_map(|r| r.check_id.as_deref())
-                    .collect();
-                verify_pending_checks_not_cancelled(conn, task_id, &referenced_check_ids)?;
+                let check_ids = submit_check_ids(&results, None);
+                let task = load_submit_task(conn, task_id, expected_task_revision, &check_ids)?;
                 if let Some(required_rev) = task.resubmission_required_revision
                     && results.iter().any(|r| r.reused_from_result_id.is_some())
                 {
@@ -6231,57 +5859,14 @@ impl Store {
                         });
                     }
                 }
-                let mut payloads = Vec::with_capacity(results.len() + extra_labels.len() + 1);
                 match task.status {
                     TaskStatus::Claimed | TaskStatus::InProgress => {
-                        // Require explicit matching active claim custody (`F02`).
-                        let Some(expected_cid) = claim_id else {
-                            return Err(StoreError::ClaimPreparationChanged);
-                        };
-                        if task.active_claim_id.as_ref() != Some(expected_cid) {
-                            return Err(StoreError::ClaimPreparationChanged);
-                        }
-                        if let Ok(active_claim) = projection::load_claim(conn, expected_cid)
-                            && let Some(claim_host) = active_claim.host_id.as_ref()
-                            && let Some(submit_host) = results
-                                .iter()
-                                .filter_map(|r| r.host_id.as_ref())
-                                .find(|submit_host| *submit_host != claim_host)
-                        {
-                            return Err(StoreError::Transition(
-                                TransitionError::ClaimInvariantFailed {
-                                    reason: format!(
-                                        "host {submit_host} cannot submit checks for claim {expected_cid} bound to host {claim_host}"
-                                    ),
-                                },
-                            ));
-                        }
-                        for data in results {
-                            payloads.push(EventPayload::CheckCompleted(data));
-                        }
-                        for label in extra_labels {
-                            payloads.push(EventPayload::TaskLabelRecorded(label));
-                        }
-                        payloads.push(EventPayload::TaskStatusChanged(TaskStatusChangedData {
-                            task_id: task_id.clone(),
-                            from: task.status,
-                            to: TaskStatus::Done,
-                            reason: None,
-                            closure_resolution: None,
-                        }));
+                        let expected = claim_id.ok_or(StoreError::ClaimPreparationChanged)?;
+                        verify_submit_claim(conn, &task, expected, &results)?;
                     }
-                    TaskStatus::Done => {
-                        // Reject a stale worker carrying an old claim_id after another claim already finished (`R2-F02`).
-                        if claim_id.is_some() {
-                            return Err(StoreError::ClaimPreparationChanged);
-                        }
-                        for data in results {
-                            payloads.push(EventPayload::CheckCompleted(data));
-                        }
-                        for label in extra_labels {
-                            payloads.push(EventPayload::TaskLabelRecorded(label));
-                        }
-                    }
+                    // A stale worker cannot append proofs to another claim's completion.
+                    TaskStatus::Done if claim_id.is_some() => return Err(StoreError::ClaimPreparationChanged),
+                    TaskStatus::Done => {}
                     other => {
                         return Err(StoreError::Transition(
                             TransitionError::InvalidTaskTransition {
@@ -6290,6 +5875,16 @@ impl Store {
                             },
                         ));
                     }
+                }
+                let mut payloads = submit_payloads(results, extra_labels);
+                if task.status != TaskStatus::Done {
+                    payloads.push(EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                        task_id: task_id.clone(),
+                        from: task.status,
+                        to: TaskStatus::Done,
+                        reason: None,
+                        closure_resolution: None,
+                    }));
                 }
                 self.append_and_project_batch_locked(lock, conn, actor.clone(), now, payloads)
             },
@@ -6338,20 +5933,7 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Vec<Event>, StoreError> {
-        for data in &results {
-            validate_check_completed_data(data)?;
-        }
-        for label in &labels {
-            validate_task_label_data(label)?;
-            if label.task_id != *task_id {
-                return Err(StoreError::InvalidCheckResult {
-                    reason: format!(
-                        "task label task_id `{}` does not match target task `{task_id}`",
-                        label.task_id
-                    ),
-                });
-            }
-        }
+        validate_failed_submission(task_id, &results, &labels, pending_update.as_ref())?;
         let target_id = task_id.to_string();
         self.run_locked_mutation(
             &actor,
@@ -6359,47 +5941,10 @@ impl Store {
             &target_id,
             now,
             |lock, conn| {
-                let task = projection::load_task(conn, task_id)?;
-                if let Some(expected_rev) = expected_task_revision
-                    && task.revision != expected_rev
-                {
-                    return Err(StoreError::TaskRevisionConflict {
-                        task_id: task_id.to_string(),
-                        expected_revision: expected_rev,
-                        actual_revision: task.revision,
-                        reason: "task revision changed while automatic checks were running"
-                            .to_owned(),
-                    });
-                }
-                let mut referenced_check_ids: std::collections::BTreeSet<&str> = results
-                    .iter()
-                    .filter_map(|r| r.check_id.as_deref())
-                    .collect();
-                if let Some(ref pending) = pending_update {
-                    referenced_check_ids.insert(pending.check_id.as_str());
-                }
-                verify_pending_checks_not_cancelled(conn, task_id, &referenced_check_ids)?;
-                if let Some(expected_cid) = claim_id {
-                    if !matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress)
-                        || task.active_claim_id.as_ref() != Some(expected_cid)
-                    {
-                        return Err(StoreError::ClaimPreparationChanged);
-                    }
-                    if let Ok(active_claim) = projection::load_claim(conn, expected_cid)
-                        && let Some(claim_host) = active_claim.host_id.as_ref()
-                        && let Some(submit_host) = results
-                            .iter()
-                            .filter_map(|r| r.host_id.as_ref())
-                            .find(|submit_host| *submit_host != claim_host)
-                    {
-                        return Err(StoreError::Transition(
-                            TransitionError::ClaimInvariantFailed {
-                                reason: format!(
-                                    "host {submit_host} cannot submit checks for claim {expected_cid} bound to host {claim_host}"
-                                ),
-                            },
-                        ));
-                    }
+                let check_ids = submit_check_ids(&results, pending_update.as_ref());
+                let task = load_submit_task(conn, task_id, expected_task_revision, &check_ids)?;
+                if let Some(expected) = claim_id {
+                    verify_submit_claim(conn, &task, expected, &results)?;
                 }
 
                 // Atomically evaluate the R009 3-consecutive-refusal rule strictly scoped to the
@@ -6444,43 +5989,14 @@ impl Store {
                     }
                 }
 
-                let mut completed_check_ids: std::collections::BTreeSet<String> = results
-                    .iter()
-                    .filter_map(|r| r.check_id.clone())
-                    .collect();
-                if let Some(ref pending) = pending_update {
-                    completed_check_ids.insert(pending.check_id.clone());
-                }
-                let mut payloads = Vec::with_capacity(results.len() + labels.len() + 4);
-                for data in results {
-                    payloads.push(EventPayload::CheckCompleted(data));
-                }
-                for label in labels {
-                    payloads.push(EventPayload::TaskLabelRecorded(label));
-                }
+                let cancellations = if auto_block_reason.is_some() {
+                    cancellation_events(conn, task_id, &check_ids)?
+                } else {
+                    Vec::new()
+                };
+                let mut payloads = submit_payloads(results, labels);
                 if let (Some(expected_cid), Some(reason)) = (claim_id, auto_block_reason) {
-                    for row in projection::list_pending_checks(conn, Some(task_id))? {
-                        if completed_check_ids.contains(row.check_id.as_str()) {
-                            continue;
-                        }
-                        if matches!(
-                            row.status,
-                            PendingCheckStatus::Queued | PendingCheckStatus::Running
-                        ) {
-                            payloads.push(EventPayload::CheckQueued(CheckQueuedData {
-                                check_id: row.check_id,
-                                task_id: row.task_id,
-                                claim_id: row.claim_id,
-                                commit_sha: row.commit_sha,
-                                tree_sha: row.tree_sha,
-                                commands: row.commands,
-                                status: PendingCheckStatus::Cancelled,
-                                worker_attempts: row.worker_attempts,
-                                worker_pid: row.worker_pid,
-                                fresh: row.fresh,
-                            }));
-                        }
-                    }
+                    payloads.extend(cancellations);
                     payloads.push(EventPayload::ClaimReleased(ClaimReleasedData {
                         claim_id: expected_cid.clone(),
                         task_id: task_id.clone(),
@@ -6547,20 +6063,7 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<(Option<ClaimId>, Vec<Event>), StoreError> {
-        for data in &results {
-            validate_check_completed_data(data)?;
-        }
-        for label in &labels {
-            validate_task_label_data(label)?;
-            if label.task_id != *task_id {
-                return Err(StoreError::InvalidCheckResult {
-                    reason: format!(
-                        "task label task_id `{}` does not match target task `{task_id}`",
-                        label.task_id
-                    ),
-                });
-            }
-        }
+        validate_failed_submission(task_id, &results, &labels, pending_update.as_ref())?;
         if let Some(ref host) = reopen.host {
             host.validate()?;
         }
@@ -6573,26 +6076,8 @@ impl Store {
             |lock, conn| {
                 // Reap expired leases first so stale locks do not block valid reopening (`F05`).
                 let _ = self.reap_stale_claims_locked(lock, conn, &actor, now, false)?;
-                let task = projection::load_task(conn, task_id)?;
-                if let Some(expected_rev) = expected_task_revision
-                    && task.revision != expected_rev
-                {
-                    return Err(StoreError::TaskRevisionConflict {
-                        task_id: task_id.to_string(),
-                        expected_revision: expected_rev,
-                        actual_revision: task.revision,
-                        reason: "task revision changed while automatic checks were running"
-                            .to_owned(),
-                    });
-                }
-                let mut referenced_check_ids: std::collections::BTreeSet<&str> = results
-                    .iter()
-                    .filter_map(|r| r.check_id.as_deref())
-                    .collect();
-                if let Some(ref pending) = pending_update {
-                    referenced_check_ids.insert(pending.check_id.as_str());
-                }
-                verify_pending_checks_not_cancelled(conn, task_id, &referenced_check_ids)?;
+                let check_ids = submit_check_ids(&results, pending_update.as_ref());
+                let task = load_submit_task(conn, task_id, expected_task_revision, &check_ids)?;
                 if task.status != TaskStatus::Done {
                     return Err(StoreError::Transition(
                         TransitionError::InvalidTaskTransition {
@@ -6653,13 +6138,7 @@ impl Store {
                         projection::check_checkout_available(conn, git, branch.as_deref()).is_ok()
                     });
 
-                let mut payloads = Vec::with_capacity(results.len() + labels.len() + 3);
-                for data in results {
-                    payloads.push(EventPayload::CheckCompleted(data));
-                }
-                for label in labels {
-                    payloads.push(EventPayload::TaskLabelRecorded(label));
-                }
+                let mut payloads = submit_payloads(results, labels);
                 if let Some(pending) = pending_update {
                     payloads.push(EventPayload::CheckQueued(pending));
                 }
@@ -7796,9 +7275,104 @@ fn sanitize_audit_text(raw: &str, max_bytes: usize) -> String {
 
 use anvil_core::is_bidi_control;
 
+// Direct edits and batch planning use different concurrency and status rules,
+// but they must store the same normalized text and paths in TaskRevised.
+fn normalize_revision_text(data: &mut TaskRevisedData, unplanned: bool) -> Result<(), StoreError> {
+    let task_id = &data.task_id;
+    if let Some(title) = &mut data.title {
+        *title = validate_single_line_task_text(task_id, "title", title, MAX_TITLE_BYTES)?;
+    }
+    if let Some(description) = &data.description {
+        validate_multiline_task_text(
+            task_id,
+            "description",
+            description,
+            MAX_TASK_DESCRIPTION_BYTES,
+        )?;
+    }
+    for (field, patch, max_items, max_bytes) in [
+        (
+            "acceptance_criteria",
+            &mut data.acceptance_criteria,
+            MAX_TASK_ACCEPTANCE_CRITERIA,
+            MAX_TASK_CRITERION_BYTES,
+        ),
+        (
+            "verification_commands",
+            &mut data.verification_commands,
+            MAX_VERIFICATION_COMMANDS,
+            MAX_COMMAND_BYTES,
+        ),
+    ] {
+        let Some(items) = patch else { continue };
+        if items.len() > max_items {
+            return Err(StoreError::InvalidTaskRevision {
+                task_id: task_id.to_string(),
+                reason: format!("{field} count {} exceeds maximum {max_items}", items.len()),
+            });
+        }
+        let item_field = format!("{field} item");
+        for item in items {
+            *item = validate_single_line_task_text(task_id, &item_field, item, max_bytes)?;
+        }
+    }
+    if unplanned
+        && let Some(commands) = &data.verification_commands
+        && (commands.is_empty()
+            || commands
+                .iter()
+                .any(|cmd| !anvil_core::gates::is_effective_small_check(cmd)))
+    {
+        return Err(StoreError::InvalidTaskRevision {
+            task_id: task_id.to_string(),
+            reason: SMALL_CHECK_HINT.into(),
+        });
+    }
+    Ok(())
+}
+
+fn normalize_revision_files(data: &mut TaskRevisedData) -> Result<(), StoreError> {
+    let Some(files) = &mut data.conflict_files else {
+        return Ok(());
+    };
+    if files.len() > MAX_TASK_CONFLICT_FILES {
+        return Err(StoreError::InvalidTaskRevision {
+            task_id: data.task_id.to_string(),
+            reason: format!(
+                "likely_files count {} exceeds maximum {MAX_TASK_CONFLICT_FILES}",
+                files.len()
+            ),
+        });
+    }
+    *files = projection::normalize_unique_paths(files)?;
+    if files
+        .iter()
+        .any(|path| contains_disallowed_secret_input(path))
+    {
+        return Err(StoreError::InvalidTaskRevision {
+            task_id: data.task_id.to_string(),
+            reason: "likely_files cannot contain secret literals".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn normalize_revision_note(data: &mut TaskRevisedData) -> Result<(), StoreError> {
+    let note = data
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(value) = note {
+        validate_multiline_task_text(&data.task_id, "note", value, MAX_TASK_REVISION_NOTE_BYTES)?;
+    }
+    data.note = note.map(str::to_owned);
+    Ok(())
+}
+
 fn validate_single_line_task_text(
     task_id: &TaskId,
-    field: &'static str,
+    field: &str,
     raw: &str,
     max_bytes: usize,
 ) -> Result<String, StoreError> {
@@ -9852,32 +9426,185 @@ fn validate_safe_oid(field: &str, raw: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn verify_pending_checks_not_cancelled(
-    conn: &Connection,
-    task_id: &TaskId,
-    check_ids: &std::collections::BTreeSet<&str>,
-) -> Result<(), StoreError> {
-    if check_ids.is_empty() {
-        return Ok(());
-    }
-    for row in projection::list_pending_checks(conn, Some(task_id))? {
-        if check_ids.contains(row.check_id.as_str())
-            && matches!(
-                row.status,
-                PendingCheckStatus::Cancelled | PendingCheckStatus::Superseded
-            )
-        {
-            return Err(StoreError::Transition(
-                TransitionError::EvidenceGateFailed {
-                    reason: format!(
-                        "pending check `{}` for task {task_id} is no longer active (status={:?})",
-                        row.check_id, row.status
-                    ),
-                },
-            ));
-        }
+fn require_submit_target(task: &TaskId, actual: &TaskId, kind: &str) -> Result<(), StoreError> {
+    if actual != task {
+        return Err(StoreError::InvalidCheckResult {
+            reason: format!("{kind} task_id `{actual}` does not match target task `{task}`"),
+        });
     }
     Ok(())
+}
+
+fn validate_submit_labels(
+    task_id: &TaskId,
+    labels: &[TaskLabelRecordedData],
+) -> Result<(), StoreError> {
+    for label in labels {
+        validate_task_label_data(label)?;
+        require_submit_target(task_id, &label.task_id, "task label")?;
+    }
+    Ok(())
+}
+
+fn validate_failed_submission(
+    task_id: &TaskId,
+    results: &[CheckCompletedData],
+    labels: &[TaskLabelRecordedData],
+    pending: Option<&CheckQueuedData>,
+) -> Result<(), StoreError> {
+    for result in results {
+        validate_check_completed_data(result)?;
+        require_submit_target(task_id, &result.task_id, "check result")?;
+    }
+    validate_submit_labels(task_id, labels)?;
+    if let Some(check) = pending {
+        require_submit_target(task_id, &check.task_id, "pending check")?;
+    }
+    Ok(())
+}
+
+fn submit_check_ids<'a>(
+    results: &'a [CheckCompletedData],
+    pending: Option<&'a CheckQueuedData>,
+) -> BTreeSet<&'a str> {
+    results
+        .iter()
+        .filter_map(|result| result.check_id.as_deref())
+        .chain(pending.map(|check| check.check_id.as_str()))
+        .collect()
+}
+
+// Check IDs are global. Filtering by task first would hide a row owned by a
+// different task, then let a write update it by check ID alone.
+fn pending_check_status(
+    conn: &Connection,
+    task_id: &TaskId,
+    check_id: &str,
+) -> Result<Option<PendingCheckStatus>, StoreError> {
+    let Some(row) = projection::pending_check(conn, check_id)? else {
+        return Ok(None);
+    };
+    require_submit_target(task_id, &row.task_id, "pending check")?;
+    Ok(Some(row.status))
+}
+
+// Check new writes under state.lock, leaving historical replay unchanged.
+// A completed check may still receive results for its other commands.
+fn require_current_check(
+    conn: &Connection,
+    task_id: &TaskId,
+    check_id: &str,
+    standalone_outcome: Option<anvil_core::CheckOutcomeKind>,
+) -> Result<(), StoreError> {
+    match pending_check_status(conn, task_id, check_id)? {
+        // Worker recovery records CouldNotRun after marking the check cancelled.
+        Some(PendingCheckStatus::Cancelled)
+            if standalone_outcome.is_some_and(|outcome| !outcome.is_reusable_pass()) =>
+        {
+            Ok(())
+        }
+        Some(status @ (PendingCheckStatus::Cancelled | PendingCheckStatus::Superseded)) => Err(
+            StoreError::Transition(TransitionError::EvidenceGateFailed {
+                reason: format!(
+                    "pending check `{check_id}` for task {task_id} is no longer active (status={status:?})"
+                ),
+            }),
+        ),
+        _ => Ok(()),
+    }
+}
+
+// Recheck the task revision and every referenced queue entry under state.lock.
+fn load_submit_task(
+    conn: &Connection,
+    task_id: &TaskId,
+    expected_revision: Option<u64>,
+    check_ids: &BTreeSet<&str>,
+) -> Result<TaskView, StoreError> {
+    let task = projection::load_task(conn, task_id)?;
+    if let Some(expected) = expected_revision
+        && task.revision != expected
+    {
+        return Err(StoreError::TaskRevisionConflict {
+            task_id: task_id.to_string(),
+            expected_revision: expected,
+            actual_revision: task.revision,
+            reason: "task revision changed while automatic checks were running".to_owned(),
+        });
+    }
+    for check_id in check_ids {
+        require_current_check(conn, task_id, check_id, None)?;
+    }
+    Ok(task)
+}
+
+fn verify_submit_claim(
+    conn: &Connection,
+    task: &TaskView,
+    expected: &ClaimId,
+    results: &[CheckCompletedData],
+) -> Result<(), StoreError> {
+    if !matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress)
+        || task.active_claim_id.as_ref() != Some(expected)
+    {
+        return Err(StoreError::ClaimPreparationChanged);
+    }
+    if let Ok(claim) = projection::load_claim(conn, expected)
+        && let Some(claim_host) = claim.host_id.as_ref()
+        && let Some(submit_host) = results
+            .iter()
+            .filter_map(|r| r.host_id.as_ref())
+            .find(|host| *host != claim_host)
+    {
+        return Err(StoreError::Transition(
+            TransitionError::ClaimInvariantFailed {
+                reason: format!(
+                    "host {submit_host} cannot submit checks for claim {expected} bound to host {claim_host}"
+                ),
+            },
+        ));
+    }
+    Ok(())
+}
+
+fn submit_payloads(
+    results: Vec<CheckCompletedData>,
+    labels: Vec<TaskLabelRecordedData>,
+) -> Vec<EventPayload> {
+    let mut payloads = Vec::with_capacity(results.len() + labels.len() + 4);
+    payloads.extend(results.into_iter().map(EventPayload::CheckCompleted));
+    payloads.extend(labels.into_iter().map(EventPayload::TaskLabelRecorded));
+    payloads
+}
+
+fn cancellation_events(
+    conn: &Connection,
+    task_id: &TaskId,
+    completed: &BTreeSet<&str>,
+) -> Result<Vec<EventPayload>, StoreError> {
+    let mut cancellations = Vec::new();
+    for row in projection::list_pending_checks(conn, Some(task_id))? {
+        if !completed.contains(row.check_id.as_str())
+            && matches!(
+                row.status,
+                PendingCheckStatus::Queued | PendingCheckStatus::Running
+            )
+        {
+            cancellations.push(EventPayload::CheckQueued(CheckQueuedData {
+                check_id: row.check_id,
+                task_id: row.task_id,
+                claim_id: row.claim_id,
+                commit_sha: row.commit_sha,
+                tree_sha: row.tree_sha,
+                commands: row.commands,
+                status: PendingCheckStatus::Cancelled,
+                worker_attempts: row.worker_attempts,
+                worker_pid: row.worker_pid,
+                fresh: row.fresh,
+            }));
+        }
+    }
+    Ok(cancellations)
 }
 
 fn validate_task_label_data(data: &TaskLabelRecordedData) -> Result<(), StoreError> {

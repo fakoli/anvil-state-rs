@@ -4,26 +4,29 @@ import type { PrdDocumentResponseV2, TaskInspectionResponseV2 } from "../api/sch
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
-import { AnvilApiClient } from "../api/client";
-import type { FrontierEventSourceLike } from "../api/useFrontierEvents";
+import { renderWorkbench } from "./renderWorkbench";
+import {
+  REPO_ID,
+  jsonResponse,
+  makeCatalog,
+  makeInbox,
+  makeInspection,
+  makePrd,
+  makeRepository,
+  makeSnapshot,
+  makeTask,
+  passiveSource,
+  pendingRequest,
+} from "./fixtures";
 
-const REPO_ID = "0123456789abcdef01234567";
-
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
-
-function passiveSource(): FrontierEventSourceLike {
+function prdEditorProps() {
   return {
-    onopen: null,
-    onmessage: null,
-    onerror: null,
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-    close: vi.fn(),
+    repositoryId: REPO_ID,
+    workflowEnabled: true,
+    saving: false,
+    onSavePrd: vi.fn(),
+    onRequestPrdAction: vi.fn(),
+    onRegisterCasHandlers: vi.fn(),
   };
 }
 
@@ -58,21 +61,14 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
 
   it("preserves unchanged mixed line endings in both Save and CAS retry bodies", () => {
     const fragment = "## Architecture & Technical Constraints\r\n### Tree\r\n```text\rapp/\r\n    api/\n```\r\n";
-    const prd: PrdDocumentResponseV2 = {
-      repository_id: REPO_ID, prd_id: "default", title: "Spec", status: "draft", revision: 1,
-      content_available: true, is_default: true, counts_by_kind: {}, decisions: [],
-      markdown: "# Old\r\n" + fragment, source_digest: "a".repeat(64),
-    };
+    const prd = makePrd({ markdown: "# Old\r\n" + fragment, source_digest: "a".repeat(64) });
     const onSavePrd = vi.fn();
     const onRegisterCasHandlers = vi.fn();
     render(
       <PrdEditor
-        repositoryId={REPO_ID}
+        {...prdEditorProps()}
         prd={prd}
-        workflowEnabled
-        saving={false}
         onSavePrd={onSavePrd}
-        onRequestPrdAction={vi.fn()}
         onRegisterCasHandlers={onRegisterCasHandlers}
       />,
     );
@@ -103,10 +99,11 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
   it("inspects the saved PRD, keeps fragments literal and hides old context during edits", () => {
     const fragment = "### Schema\n```html\n<script>example()</script>\n```\n";
     const markdown = "# Spec\n## Architecture & Technical Constraints\n" + fragment;
-    const prd: PrdDocumentResponseV2 = {
-      repository_id: REPO_ID, prd_id: "default", title: "Spec", status: "draft", revision: 3,
-      content_available: true, is_default: true, counts_by_kind: {}, decisions: [],
-      markdown, source_digest: "a".repeat(64), content_digest: "a".repeat(64),
+    const prd = makePrd({
+      revision: 3,
+      markdown,
+      source_digest: "a".repeat(64),
+      content_digest: "a".repeat(64),
       rich_context: {
         sections: [{
           kind: "architecture",
@@ -128,12 +125,9 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
           message: "Describe rollback.",
         }],
       },
-    };
+    });
     const onSavePrd = vi.fn();
-    const props = {
-      repositoryId: REPO_ID, workflowEnabled: true, saving: false, onSavePrd,
-      onRequestPrdAction: vi.fn(), onRegisterCasHandlers: vi.fn(),
-    };
+    const props = { ...prdEditorProps(), onSavePrd };
     const { container, rerender } = render(<PrdEditor {...props} prd={prd} />);
     const summary = screen.getByText("Architecture & Technical Constraints");
     fireEvent.click(summary);
@@ -183,165 +177,69 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     let updatedAt = "2026-12-07T15:00:00Z";
     const savedBodies: Array<Record<string, unknown>> = [];
 
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
-      const url = String(input);
-      if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repositories: [
-            {
-              id: REPO_ID,
-              label: "anvil",
-              project_id: "anvil-ui-v2",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
-            },
-          ],
-          workflow: { enabled: true, actor: "operator", reason: null },
-          csrf_token: "csrf-editor",
-        });
-      }
-      if (url.endsWith("/api/v2/filesystem/browse")) {
-        return jsonResponse({ current_path: "/workspaces", entries: [], roots: [] });
-      }
-      if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: updatedAt,
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            decision_count: 0,
-          },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
-      }
-      if (url.includes(`/repositories/${REPO_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: updatedAt,
-          machine: { id: "local", kind: "local", label: "dev" },
-          repository: {
-            id: REPO_ID,
-            label: "anvil",
-            project_id: "anvil-ui-v2",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Main PRD", status: "approved" }],
-              features: [],
-              tasks: [
-                {
-                  ref: { prd_id: "default", task_id: "T001" },
-                  unplanned: false,
-                  local_id: "T001",
-                  prd_ref: { prd_id: "default" },
-                  title: taskTitle,
-                  status: "ready",
-                  priority: "high",
-                  dependency_refs: [],
-                  acceptance_criteria: ["One"],
-                },
-              ],
-            },
-          },
-          task_revisions: { "default:T001": taskRevision },
-          task_editability: { "default:T001": { editable: true, reason: null } },
-          workflow: { enabled: true, versions: { "default:T001": "a".repeat(64) }, actions: {} },
-        });
-      }
-      if (url.endsWith(`/tasks/default/T001/inspection`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          prd_id: "default",
-          task_id: "T001",
-          stored_task_id: "T001",
-          revision: taskRevision,
-          editable: true,
-          task: {
-            unplanned: false,
-            id: "T001",
-            title: taskTitle,
-            status: "ready",
-            priority: "high",
-            description: taskDesc,
-            acceptance_criteria: ["One"],
-            verification: { commands: ["npm test"] },
-            likely_files: ["src/App.tsx"],
-            updated_at: updatedAt,
-          },
-          actions: [],
-          execution: { run: false },
-          evidence: null,
-          attempt_view: {},
-          evidence_preflight: {},
-          reviews: [],
-          git_diff: { available: false, files_changed_count: 0 },
-        });
-      }
-      if (url.endsWith(`/tasks/default/T001/revise`)) {
-        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        savedBodies.push(body);
-        if (body.expected_revision !== taskRevision || body.expected_updated_at !== updatedAt) {
-          return jsonResponse(
-            {
-              ok: false,
-              error: {
-                code: "revision_conflict",
-                message: "Task changed since your last read.",
-              },
-            },
-            409,
-          );
-        }
-        taskRevision += 1;
-        taskTitle = String(body.title ?? taskTitle);
-        taskDesc = String(body.description ?? taskDesc);
-        updatedAt = "2026-12-07T15:01:00Z";
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          prd_id: "default",
-          task_id: "T001",
-          stored_task_id: "T001",
-          revision: taskRevision,
-          editable: true,
-          task: {
-            unplanned: false,
-            id: "T001",
-            title: taskTitle,
-            status: "ready",
-            priority: "high",
-            description: taskDesc,
-            acceptance_criteria: body.acceptance_criteria ?? ["One"],
-            verification: { commands: body.verification_commands ?? ["npm test"] },
-            likely_files: body.likely_files ?? ["src/App.tsx"],
-            updated_at: updatedAt,
-          },
-          actions: [],
-          execution: { run: false },
-          evidence: null,
-          attempt_view: {},
-          evidence_preflight: {},
-          reviews: [],
-          git_diff: { available: false, files_changed_count: 0 },
-        });
-      }
-      return jsonResponse({});
-    });
+    function currentInspection(body: Record<string, unknown> = {}) {
+      return jsonResponse(makeInspection({
+        revision: taskRevision,
+        task: {
+          unplanned: false,
+          id: "T001",
+          title: taskTitle,
+          status: "ready",
+          priority: "high",
+          description: taskDesc,
+          acceptance_criteria: body.acceptance_criteria ?? ["One"],
+          verification: { commands: body.verification_commands ?? ["npm test"] },
+          likely_files: body.likely_files ?? ["src/App.tsx"],
+          updated_at: updatedAt,
+        },
+        execution: { run: false },
+      }));
+    }
 
-    const client = new AnvilApiClient({ fetchImpl: fetchMock });
-    const firstRender = render(<App client={client} createEventSource={passiveSource} />);
+    const { client, firstRender } = renderWorkbench({
+      catalog: () => makeCatalog({ csrf_token: "csrf-editor" }),
+      inbox: () => makeInbox({ observed_at: updatedAt }),
+      snapshot: () => makeSnapshot({
+        prds: [{ ref: { prd_id: "default" }, title: "Main PRD", status: "approved" }],
+        tasks: [
+          makeTask("T001", taskTitle, { acceptance_criteria: ["One"] }),
+        ],
+      }, {
+        observed_at: updatedAt,
+        task_revisions: { "default:T001": taskRevision },
+        task_editability: { "default:T001": { editable: true, reason: null } },
+        workflow: { enabled: true, versions: { "default:T001": "a".repeat(64) }, actions: {} },
+      }),
+      request(url, init) {
+        if (url.endsWith("/api/v2/filesystem/browse")) {
+          return jsonResponse({ current_path: "/workspaces", entries: [], roots: [] });
+        }
+        if (url.endsWith(`/tasks/default/T001/inspection`)) {
+          return currentInspection();
+        }
+        if (url.endsWith(`/tasks/default/T001/revise`)) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          savedBodies.push(body);
+          if (body.expected_revision !== taskRevision || body.expected_updated_at !== updatedAt) {
+            return jsonResponse(
+              {
+                ok: false,
+                error: {
+                  code: "revision_conflict",
+                  message: "Task changed since your last read.",
+                },
+              },
+              409,
+            );
+          }
+          taskRevision += 1;
+          taskTitle = String(body.title ?? taskTitle);
+          taskDesc = String(body.description ?? taskDesc);
+          updatedAt = "2026-12-07T15:01:00Z";
+          return currentInspection(body);
+        }
+      },
+    });
 
     fireEvent.click(await screen.findByRole("button", { name: /T001/ }));
     const titleInput = (await screen.findByLabelText("Title")) as HTMLInputElement;
@@ -465,9 +363,7 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     });
     fireEvent.keyDown(window, { key: "s", metaKey: true });
 
-    await waitFor(() => {
-      expect(screen.getByRole("dialog", { name: /Version Conflict/i })).toBeTruthy();
-    });
+    expect(await screen.findByRole("dialog", { name: /Version Conflict/i })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Reload Latest Server Version" }));
     await waitFor(() => {
       expect(screen.getByText("Latest Server Version (v4)")).toBeTruthy();
@@ -494,117 +390,47 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
       },
     ];
 
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repositories: [
-            {
-              id: REPO_ID,
-              label: "anvil",
-              project_id: "anvil-ui-v2",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
-            },
-          ],
-          workflow: { enabled: true, actor: "operator", reason: null },
-          csrf_token: "csrf-prd",
-        });
-      }
-      if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            decision_count: decisionsRemaining.length,
-          },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
-      }
-      if (url.includes(`/repositories/${REPO_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repository: {
-            id: REPO_ID,
-            label: "anvil",
-            project_id: "anvil-ui-v2",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Main Spec", status: "draft" }],
-              features: [],
-              tasks: [],
-            },
-          },
-          task_revisions: {},
-          task_editability: {},
-          workflow: { enabled: true, versions: {}, actions: {} },
-        });
-      }
-      if (url.endsWith(`/prds/default`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          prd_id: "default",
-          title: "Main Spec",
-          status: "draft",
-          revision: prdRevision,
-          is_default: true,
-          content_available: true,
-          source_digest: "d".repeat(64),
-          decisions: decisionsRemaining,
-          counts_by_kind: {},
-          markdown: prdMarkdown,
-        });
-      }
-      if (url.endsWith(`/prds/default/actions/preview`)) {
-        return jsonResponse({
-          preview_id: "p".repeat(43),
-          title: "Resolve decision D001",
-          details: ["Decision: D001", "Resolution: Yes, use SQLite WAL"],
-          requires_confirmation: true,
-          requires_reason: false,
-          resolutions: [],
-        });
-      }
-      if (url.endsWith(`/prds/default/actions/confirm`)) {
-        prdRevision += 1;
-        prdMarkdown = "# Spec\nResolved.";
-        decisionsRemaining = [];
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          prd_id: "default",
-          title: "Main Spec",
-          status: "draft",
-          revision: prdRevision,
-          is_default: true,
-          content_available: true,
-          source_digest: "e".repeat(64),
-          decisions: [],
-          counts_by_kind: {},
-          markdown: prdMarkdown,
-        });
-      }
-      return jsonResponse({});
+    renderWorkbench({
+      catalog: () => makeCatalog({ csrf_token: "csrf-prd" }),
+      inbox: () => makeInbox({ summary: { decision_count: decisionsRemaining.length } }),
+      snapshot: () => makeSnapshot({
+        prds: [{ ref: { prd_id: "default" }, title: "Main Spec", status: "draft" }],
+      }),
+      request(url) {
+        if (url.endsWith(`/prds/default`)) {
+          return jsonResponse(makePrd({
+            api_version: "2.0",
+            title: "Main Spec",
+            revision: prdRevision,
+            source_digest: "d".repeat(64),
+            decisions: decisionsRemaining,
+            markdown: prdMarkdown,
+          }));
+        }
+        if (url.endsWith(`/prds/default/actions/preview`)) {
+          return jsonResponse({
+            preview_id: "p".repeat(43),
+            title: "Resolve decision D001",
+            details: ["Decision: D001", "Resolution: Yes, use SQLite WAL"],
+            requires_confirmation: true,
+            requires_reason: false,
+            resolutions: [],
+          });
+        }
+        if (url.endsWith(`/prds/default/actions/confirm`)) {
+          prdRevision += 1;
+          prdMarkdown = "# Spec\nResolved.";
+          decisionsRemaining = [];
+          return jsonResponse(makePrd({
+            api_version: "2.0",
+            title: "Main Spec",
+            revision: prdRevision,
+            source_digest: "e".repeat(64),
+            markdown: prdMarkdown,
+          }));
+        }
+      },
     });
-
-    const client = new AnvilApiClient({ fetchImpl: fetchMock });
-    render(<App client={client} createEventSource={passiveSource} />);
 
     fireEvent.click(await screen.findByRole("button", { name: "Edit PRD" }));
     await screen.findByLabelText("PRD markdown document");
@@ -638,125 +464,54 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     let prdRevision = 1;
     let prdMarkdown = "# Spec\nInitial body.\n";
     const reviseBodies: Array<Record<string, unknown>> = [];
-
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
-      const url = typeof input === "string" ? input : input.toString();
-      const method = (init?.method ?? "GET").toUpperCase();
-      if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-09T07:00:00Z",
-          machine: { id: "m1", label: "M1" },
-          csrf_token: "csrf-prd-canonical",
-          workflow: { enabled: true, actor: "e2e-operator" },
-          repositories: [
-            {
-              id: REPO_ID,
-              label: "Alpha",
-              project_id: "alpha",
-              expected_schema_version: 2,
-              writable: true,
-              native_writer: true,
-            },
-          ],
-        });
-      }
-      if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-09T07:00:00Z",
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            decision_count: 0,
-          },
-        });
-      }
-      if (url.endsWith(`/api/v2/repositories/${REPO_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-09T07:00:00Z",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repository: {
-            id: REPO_ID,
-            label: "Alpha",
-            project_id: "alpha",
-            expected_schema_version: 2,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Alpha Spec", status: "approved" }],
-              features: [],
-              tasks: [],
-            },
-          },
-          task_revisions: {},
-          task_editability: {},
-          workflow: { enabled: true, versions: {}, actions: {} },
-        });
-      }
-      if (
-        (url.endsWith(`/api/v2/repositories/${REPO_ID}/prds/default`) ||
-          url.endsWith(`/api/v2/repositories/${REPO_ID}/prds/PRD-default`)) &&
-        method === "GET"
-      ) {
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          prd_id: "PRD-default",
-          is_default: true,
-          counts_by_kind: {},
-          title: "Alpha Spec",
-          status: "approved",
-          revision: prdRevision,
-          source_digest: `sha256:rev-${prdRevision}`,
-          content_available: true,
-          markdown: prdMarkdown,
-          decisions: [],
-        });
-      }
-      if (
-        (url.endsWith(`/api/v2/repositories/${REPO_ID}/prds/PRD-default/revise`) ||
-          url.endsWith(`/api/v2/repositories/${REPO_ID}/prds/default/revise`)) &&
-        method === "POST"
-      ) {
-        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        reviseBodies.push(body);
-        if (body.expected_revision !== prdRevision) {
-          return jsonResponse(
-            { ok: false, error: { code: "revision_conflict", message: "PRD has changed." } },
-            409,
-          );
-        }
-        prdRevision += 1;
-        prdMarkdown = String(body.markdown ?? prdMarkdown);
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          prd_id: "PRD-default",
-          is_default: true,
-          counts_by_kind: {},
-          title: "Alpha Spec",
-          status: "draft",
-          revision: prdRevision,
-          source_digest: `sha256:rev-${prdRevision}`,
-          content_available: true,
-          markdown: prdMarkdown,
-          decisions: [],
-        });
-      }
-      return jsonResponse({});
+    const repository = makeRepository({ label: "Alpha", project_id: "alpha", expected_schema_version: 2 });
+    const prdRoute = `/api/v2/repositories/${REPO_ID}/prds/`;
+    const currentDocument = (status: "draft" | "approved") => makePrd({
+      api_version: "2.0",
+      prd_id: "PRD-default",
+      title: "Alpha Spec",
+      status,
+      revision: prdRevision,
+      source_digest: `sha256:rev-${prdRevision}`,
+      markdown: prdMarkdown,
     });
 
-    const client = new AnvilApiClient({ fetchImpl: fetchMock });
-    const firstRender = render(<App client={client} createEventSource={passiveSource} />);
+    const { client, firstRender } = renderWorkbench({
+      catalog: () => ({
+        api_version: "2.0",
+        observed_at: "2026-12-09T07:00:00Z",
+        machine: { id: "m1", label: "M1" },
+        csrf_token: "csrf-prd-canonical",
+        workflow: { enabled: true, actor: "e2e-operator" },
+        repositories: [repository],
+      }),
+      inbox: () => makeInbox({ observed_at: "2026-12-09T07:00:00Z" }),
+      snapshot: () => makeSnapshot({
+        prds: [{ ref: { prd_id: "default" }, title: "Alpha Spec", status: "approved" }],
+      }, {
+        observed_at: "2026-12-09T07:00:00Z",
+        repository,
+      }),
+      request(url, init) {
+        const method = (init?.method ?? "GET").toUpperCase();
+        const matchesPrd = (suffix: string) =>
+          ["default", "PRD-default"].some((id) => url.endsWith(prdRoute + id + suffix));
+        if (method === "GET" && matchesPrd("")) return jsonResponse(currentDocument("approved"));
+        if (method === "POST" && matchesPrd("/revise")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          reviseBodies.push(body);
+          if (body.expected_revision !== prdRevision) {
+            return jsonResponse(
+              { ok: false, error: { code: "revision_conflict", message: "PRD has changed." } },
+              409,
+            );
+          }
+          prdRevision += 1;
+          prdMarkdown = String(body.markdown ?? prdMarkdown);
+          return jsonResponse(currentDocument("draft"));
+        }
+      },
+    });
 
     fireEvent.click(await screen.findByRole("button", { name: "Edit PRD" }));
     const textarea = await screen.findByLabelText<HTMLTextAreaElement>("PRD markdown document");
@@ -768,6 +523,52 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
       },
     };
   }
+
+  it.each(["task", "PRD", "PRD via palette"])("keeps the pending save when reselecting the same %s", async (target) => {
+    const task = target === "task";
+    const { client } = task ? await openTaskEditor() : await openPrdEditor();
+    const pending = pendingRequest<void>();
+    const saveTask = client.reviseTask.bind(client);
+    const savePrd = client.revisePrd.bind(client);
+    const revise = task
+      ? vi.spyOn(client, "reviseTask").mockImplementation((...args) => pending.promise.then(() => saveTask(...args)))
+      : vi.spyOn(client, "revisePrd").mockImplementation((...args) => pending.promise.then(() => savePrd(...args)));
+    const label = task ? "Title" : "PRD markdown document";
+    fireEvent.change(screen.getByLabelText(label), { target: { value: "Updated text" } });
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    expect(revise).toHaveBeenCalledTimes(1);
+    const viaPalette = target === "PRD via palette";
+    if (viaPalette) fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const reselect = viaPalette
+      ? screen.getByRole("option", { name: /Edit PRD: Alpha Spec/ })
+      : screen.getByRole("button", { name: task ? /T001/ : "Edit PRD" });
+    await act(async () => { fireEvent.click(reselect); });
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    expect(revise).toHaveBeenCalledTimes(1);
+    await act(async () => pending.resolve());
+    expect(await screen.findByText("v2", { selector: ".right-editor-header .rev-pill" })).toBeTruthy();
+    expect(screen.getByLabelText<HTMLInputElement | HTMLTextAreaElement>(label).value).toBe("Updated text");
+    expect(screen.queryByText("Unsaved draft")).toBeNull();
+  });
+
+  it("keeps the newly selected PRD editable when a previous task save finishes", async () => {
+    const { client, titleInput } = await openTaskEditor();
+    const pending = pendingRequest<TaskInspectionResponseV2>();
+    vi.spyOn(client, "reviseTask").mockReturnValue(pending.promise);
+    vi.spyOn(client, "getPrdDocument").mockResolvedValue(makePrd({ markdown: "# Spec" }));
+    fireEvent.change(titleInput, { target: { value: "New task title" } });
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    expect(client.reviseTask).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Edit PRD" }));
+    const field = await screen.findByLabelText<HTMLTextAreaElement>("PRD markdown document");
+    expect(field.disabled).toBe(false);
+    fireEvent.change(field, { target: { value: "# Edited" } });
+    await act(async () => pending.resolve(makeInspection({
+      revision: 2, task: { unplanned: false, title: "New task title" },
+    })));
+    expect(screen.getByLabelText<HTMLTextAreaElement>("PRD markdown document").value).toBe("# Edited");
+    expect(screen.getByText("Unsaved draft")).toBeTruthy();
+  });
 
   it("does not submit old PRD content when a clean editor refreshes", async () => {
     const { updateServer, reviseBodies } = await openPrdEditor();
@@ -832,20 +633,12 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     const onSavePrd = vi.fn();
     const shaV1 = "1".repeat(64);
     const shaV2 = "2".repeat(64);
-    const prdV1: PrdDocumentResponseV2 = {
-      repository_id: REPO_ID,
+    const prdV1 = makePrd({
       prd_id: "PRD-default",
-      title: "Spec",
-      status: "draft",
-      revision: 1,
-      content_available: true,
-      is_default: true,
-      counts_by_kind: {},
-      decisions: [],
       markdown: "# Spec\nBase v1.\n",
       source_digest: shaV1,
       content_digest: shaV1,
-    };
+    });
     const prdV2: PrdDocumentResponseV2 = {
       ...prdV1,
       revision: 2,
@@ -861,17 +654,7 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
       JSON.stringify({ baseRevision: 1, baseDigest: shaV1, updatedAt: "", value: "# Other\n" }),
     );
 
-    const { unmount } = render(
-      <PrdEditor
-        repositoryId={REPO_ID}
-        prd={prdV1}
-        workflowEnabled
-        saving={false}
-        onSavePrd={onSavePrd}
-        onRequestPrdAction={vi.fn()}
-        onRegisterCasHandlers={vi.fn()}
-      />,
-    );
+    const { unmount } = render(<PrdEditor {...prdEditorProps()} prd={prdV1} onSavePrd={onSavePrd} />);
     const localDraft = "# Spec\nMy unsaved draft.\n";
     fireEvent.change(screen.getByLabelText("PRD markdown document"), {
       target: { value: localDraft },
@@ -879,17 +662,7 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     unmount();
 
     // Restart editor against competing server v2: original draft + base v1 are retained, zero auto-submits.
-    const restarted = render(
-      <PrdEditor
-        repositoryId={REPO_ID}
-        prd={prdV2}
-        workflowEnabled
-        saving={false}
-        onSavePrd={onSavePrd}
-        onRequestPrdAction={vi.fn()}
-        onRegisterCasHandlers={vi.fn()}
-      />,
-    );
+    const restarted = render(<PrdEditor {...prdEditorProps()} prd={prdV2} onSavePrd={onSavePrd} />);
     expect((screen.getByLabelText("PRD markdown document") as HTMLTextAreaElement).value).toBe(
       localDraft,
     );
@@ -907,17 +680,7 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
       `anvil:draft:prd:${REPO_ID}:PRD-default`,
       JSON.stringify({ updatedAt: "", value: "# Legacy\nUnbound draft.\n" }),
     );
-    render(
-      <PrdEditor
-        repositoryId={REPO_ID}
-        prd={prdV2}
-        workflowEnabled
-        saving={false}
-        onSavePrd={onSavePrd}
-        onRequestPrdAction={vi.fn()}
-        onRegisterCasHandlers={vi.fn()}
-      />,
-    );
+    render(<PrdEditor {...prdEditorProps()} prd={prdV2} onSavePrd={onSavePrd} />);
     expect((screen.getByLabelText("PRD markdown document") as HTMLTextAreaElement).value).toBe(
       "# Legacy\nUnbound draft.\n",
     );
@@ -1001,35 +764,19 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
       }),
     );
 
-    const unavailablePrd: PrdDocumentResponseV2 = {
-      repository_id: REPO_ID,
+    const unavailablePrd = makePrd({
       prd_id: "PRD-default",
-      title: "Spec",
-      status: "draft",
       revision: 2,
       content_available: false,
-      is_default: true,
-      counts_by_kind: {},
-      decisions: [],
       markdown: null,
       source_digest: shaV1,
       content_digest: shaV2,
       parse_warnings: [
         "Verified PRD source is unavailable and the local editable file differs from the stored revision.",
       ],
-    };
+    });
 
-    render(
-      <PrdEditor
-        repositoryId={REPO_ID}
-        prd={unavailablePrd}
-        workflowEnabled
-        saving={false}
-        onSavePrd={onSavePrd}
-        onRequestPrdAction={vi.fn()}
-        onRegisterCasHandlers={vi.fn()}
-      />,
-    );
+    render(<PrdEditor {...prdEditorProps()} prd={unavailablePrd} onSavePrd={onSavePrd} />);
 
     expect(
       screen.getByText(/Verified submitted Markdown is unavailable for v2/),
@@ -1110,19 +857,14 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
 
   it("t006: displays revision effects, unused text, and uncovered criteria before Approve PRD without adding a coverage gate", () => {
     const digest = "c".repeat(64);
-    const prd: PrdDocumentResponseV2 = {
-      repository_id: REPO_ID,
+    const prd = makePrd({
       prd_id: "PRD-plan",
       title: "Plan Fidelity",
-      status: "draft",
       revision: 2,
       is_default: false,
-      content_available: true,
       source_digest: digest,
       content_digest: digest,
       markdown: "# Project: Plan Fidelity\n",
-      decisions: [],
-      counts_by_kind: {},
       revision_preview: {
         status: "available",
         approved_revision: 1,
@@ -1193,20 +935,10 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
           cause: "test file `tests/missing_test.py` does not exist and is not listed in any task's likely files",
         },
       ],
-    };
+    });
 
     const onRequestPrdAction = vi.fn();
-    render(
-      <PrdEditor
-        repositoryId={REPO_ID}
-        prd={prd}
-        workflowEnabled
-        saving={false}
-        onSavePrd={vi.fn()}
-        onRequestPrdAction={onRequestPrdAction}
-        onRegisterCasHandlers={vi.fn()}
-      />,
-    );
+    render(<PrdEditor {...prdEditorProps()} prd={prd} onRequestPrdAction={onRequestPrdAction} />);
 
     const addedTask = screen.getByText(/\+ T004/);
     const changedTask = screen.getByText(/~ T002/);
@@ -1238,29 +970,17 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
 
   it("t006: never displays a missing or unavailable revision preview as an unchanged plan, and distinguishes verified empty diff", () => {
     const digest = "d".repeat(64);
-    const basePrd: PrdDocumentResponseV2 = {
-      repository_id: REPO_ID,
+    const basePrd = makePrd({
       prd_id: "PRD-plan",
       title: "Plan Fidelity",
-      status: "draft",
       revision: 2,
       is_default: false,
-      content_available: true,
       source_digest: digest,
       content_digest: digest,
       markdown: "# Project: Plan Fidelity\n",
-      decisions: [],
-      counts_by_kind: {},
-    };
+    });
 
-    const props = {
-      repositoryId: REPO_ID,
-      workflowEnabled: true,
-      saving: false,
-      onSavePrd: vi.fn(),
-      onRequestPrdAction: vi.fn(),
-      onRegisterCasHandlers: vi.fn(),
-    };
+    const props = prdEditorProps();
 
     // 1. Missing revision_preview field -> explicit unavailable warning, never "no task changes".
     const { rerender } = render(<PrdEditor {...props} prd={basePrd} />);
@@ -1337,26 +1057,16 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
   it("t006_prd_editor_renders_delivery_state_requirement_checks_and_closing_findings", () => {
     render(
       <PrdEditor
-        repositoryId={REPO_ID}
-        workflowEnabled={true}
-        saving={false}
-        onSavePrd={vi.fn()}
-        onRequestPrdAction={vi.fn()}
-        onRegisterCasHandlers={vi.fn()}
-        prd={{
+        {...prdEditorProps()}
+        prd={makePrd({
           api_version: "2.0",
-          repository_id: REPO_ID,
           prd_id: "PRD-default",
           title: "Delivery Status PRD",
           status: "approved",
           revision: 2,
-          is_default: true,
-          content_available: true,
           source_digest: "b".repeat(64),
           content_digest: "b".repeat(64),
           markdown: "# Delivery Status PRD\n",
-          decisions: [],
-          counts_by_kind: {},
           delivery: {
             state: "open_findings",
             summary_label: "open findings, 1 requirement not shown, 1 unconfirmed finding",
@@ -1437,7 +1147,7 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
               },
             ],
           },
-        }}
+        })}
       />,
     );
 

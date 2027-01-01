@@ -10,14 +10,16 @@ use std::path::{Path, PathBuf};
 
 use anvil_actions::timeline::{TaskTimelineRequest, explain_task_timeline};
 use anvil_core::{
-    ActorId, ApprovalAuthority, EvidenceGatePolicy, NoticeInput, NoticeKind, ProjectId,
-    StateLayout, TaskId, Timestamp, inspect_open_notices, record_notice,
+    ApprovalAuthority, EvidenceGatePolicy, NoticeInput, NoticeKind, ProjectId, StateLayout, TaskId,
+    Timestamp, inspect_open_notices, record_notice,
 };
 use anvil_mcp::{AnvilMcpServer, McpServerConfig, TOTAL_TOOL_COUNT};
 use anvil_store::Store;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+pub mod support;
+use support::{LiveMcpClient, fixture_actor, git};
 
 const SAMPLE_PRD: &str = "\
 # Timeline MCP PRD
@@ -59,21 +61,6 @@ Verify MCP get_task timeline parity with anvil-actions.
 - `cargo test`
 ";
 
-fn fixture_actor() -> ActorId {
-    ActorId::new("human:lead").unwrap()
-}
-
-fn git(repo: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
-        .current_dir(repo)
-        .args(["-c", "commit.gpgsign=false"])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
-}
-
 fn init_git_repo(repo: &Path) {
     fs::create_dir_all(repo).unwrap();
     git(repo, &["init", "-b", "main"]);
@@ -105,110 +92,33 @@ fn init_fixture(repo: &Path, home: &Path) -> PathBuf {
     paths.state_dir
 }
 
-struct McpHarness {
-    client: BufReader<DuplexStream>,
-    next_id: u64,
-    server_task: tokio::task::JoinHandle<()>,
+async fn timeline_client(repo: &Path, home: &Path, read_only: bool) -> LiveMcpClient {
+    let rust_home = home.join(".anvil-rs").to_string_lossy().into_owned();
+    let home_str = home.to_string_lossy().into_owned();
+    let config = McpServerConfig {
+        project_root: Some(repo.to_path_buf()),
+        actor: Some("agent:mcp-timeline".to_owned()),
+        read_only,
+        ..McpServerConfig::default()
+    };
+    let server = AnvilMcpServer::new_with_env(config, move |key| match key {
+        "HOME" | "USERPROFILE" => Some(home_str.clone()),
+        "ANVIL_RS_HOME" => Some(rust_home.clone()),
+        _ => None,
+    });
+    LiveMcpClient::start(server, "timeline-mcp-tdd", "0.1.0", 512 * 1024).await
 }
 
-impl McpHarness {
-    async fn start(repo: &Path, home: &Path, read_only: bool) -> Self {
-        let rust_home = home.join(".anvil-rs").to_string_lossy().into_owned();
-        let home_str = home.to_string_lossy().into_owned();
-        let config = McpServerConfig {
-            project_root: Some(repo.to_path_buf()),
-            actor: Some("agent:mcp-timeline".to_owned()),
-            read_only,
-            ..McpServerConfig::default()
-        };
-        let server = AnvilMcpServer::new_with_env(config, move |key| match key {
-            "HOME" | "USERPROFILE" => Some(home_str.clone()),
-            "ANVIL_RS_HOME" => Some(rust_home.clone()),
-            _ => None,
-        });
-        let (client_stream, server_stream) = tokio::io::duplex(512 * 1024);
-        let server_task = tokio::spawn(async move {
-            drop(server.serve_transport(server_stream).await);
-        });
-        let mut harness = Self {
-            client: BufReader::new(client_stream),
-            next_id: 1,
-            server_task,
-        };
-        let init_resp = harness
-            .rpc(
-                "initialize",
-                json!({
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {},
-                    "clientInfo": { "name": "timeline-mcp-tdd", "version": "0.1.0" }
-                }),
-            )
-            .await;
-        assert!(
-            init_resp.get("result").is_some(),
-            "init failed: {init_resp}"
-        );
-        harness.notify("notifications/initialized", json!({})).await;
-        harness
-    }
-
-    async fn notify(&mut self, method: &str, params: Value) {
-        let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        let mut line = serde_json::to_string(&msg).unwrap();
-        line.push('\n');
-        self.client
-            .get_mut()
-            .write_all(line.as_bytes())
-            .await
-            .unwrap();
-        self.client.get_mut().flush().await.unwrap();
-    }
-
-    async fn rpc(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        let mut line = serde_json::to_string(&msg).unwrap();
-        line.push('\n');
-        self.client
-            .get_mut()
-            .write_all(line.as_bytes())
-            .await
-            .unwrap();
-        self.client.get_mut().flush().await.unwrap();
-
-        loop {
-            let mut resp_line = String::new();
-            let n = self.client.read_line(&mut resp_line).await.unwrap();
-            assert!(n > 0, "MCP server closed stream before replying to id={id}");
-            let parsed: Value = serde_json::from_str(&resp_line).unwrap();
-            if parsed.get("id").and_then(Value::as_u64) == Some(id) {
-                return parsed;
-            }
-        }
-    }
-
-    async fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
-        let resp = self
-            .rpc(
-                "tools/call",
-                json!({ "name": name, "arguments": arguments }),
-            )
-            .await;
-        if let Some(err) = resp.get("error") {
-            return json!({ "rpc_error": err });
-        }
-        let result = resp.get("result").expect("tools/call must return result");
-        if let Some(sc) = result.get("structuredContent") {
-            return sc.clone();
-        }
-        json!({ "tool_error": result })
-    }
-
-    async fn shutdown(self) {
-        drop(self.client);
-        self.server_task.await.unwrap();
+fn approve_and_plan(state_dir: &Path, qualify: bool) {
+    use anvil_actions::plan::{approve, plan};
+    let store = Store::open(state_dir).unwrap();
+    let authority = ApprovalAuthority::human_confirmed(fixture_actor());
+    let now = Timestamp::now();
+    for prd in store.list_prds().unwrap() {
+        approve(&store, &prd, None, Some(&authority), fixture_actor(), now).unwrap();
+        let approved = store.get_prd(&prd.prd_id).unwrap();
+        let source = fs::read_to_string(store.managed_prd_path(&prd.prd_id)).unwrap();
+        plan(&store, &approved, &source, qualify, fixture_actor(), now).unwrap();
     }
 }
 
@@ -223,47 +133,24 @@ async fn setup_multi_attempt_fixture() -> (TempDir, PathBuf, PathBuf, PathBuf, S
     let prd_file = repo.join("prd.md");
     fs::write(&prd_file, SAMPLE_PRD).unwrap();
 
-    let mut mcp = McpHarness::start(&repo, &home, false).await;
-    let parsed = mcp
-        .call_tool("parse_prd", json!({ "file": prd_file.to_string_lossy() }))
+    let mut mcp = timeline_client(&repo, &home, false).await;
+    mcp.call_ok("parse_prd", json!({ "file": prd_file.to_string_lossy() }))
         .await;
-    assert_eq!(parsed["ok"], true, "parse_prd failed: {parsed}");
 
-    // Approve and plan via shared actions.
-    {
-        use anvil_actions::plan::{approve, plan};
-        let store = Store::open(&state_dir).unwrap();
-        let prd = store.list_prds().unwrap().into_iter().next().unwrap();
-        let authority = ApprovalAuthority::human_confirmed(fixture_actor());
-        let now = Timestamp::now();
-        approve(&store, &prd, None, Some(&authority), fixture_actor(), now).unwrap();
-        let approved = store.get_prd(&prd.prd_id).unwrap();
-        let source = fs::read_to_string(store.managed_prd_path(&prd.prd_id)).unwrap();
-        plan(&store, &approved, &source, false, fixture_actor(), now).unwrap();
-    }
+    approve_and_plan(&state_dir, false);
 
     // Attempt 1: claim T001 then release.
-    let claim1 = mcp.call_tool("claim", json!({ "task_id": "T001" })).await;
-    assert_eq!(claim1["ok"], true, "claim1 failed: {claim1}");
-    let claim1_id = claim1["data"]["claim"]["claim_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let rel1 = mcp
-        .call_tool(
-            "release",
-            json!({ "claim_id": claim1_id, "reason": "handoff" }),
-        )
-        .await;
-    assert_eq!(rel1["ok"], true, "release1 failed: {rel1}");
+    let claim1 = mcp.call_ok("claim", json!({ "task_id": "T001" })).await;
+    let claim1_id = claim1["claim"]["claim_id"].as_str().unwrap().to_owned();
+    mcp.call_ok(
+        "release",
+        json!({ "claim_id": claim1_id, "reason": "handoff" }),
+    )
+    .await;
 
     // Attempt 2: claim T001 again.
-    let claim2 = mcp.call_tool("claim", json!({ "task_id": "T001" })).await;
-    assert_eq!(claim2["ok"], true, "claim2 failed: {claim2}");
-    let claim2_id = claim2["data"]["claim"]["claim_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let claim2 = mcp.call_ok("claim", json!({ "task_id": "T001" })).await;
+    let claim2_id = claim2["claim"]["claim_id"].as_str().unwrap().to_owned();
 
     mcp.shutdown().await;
     (tmp, repo, home, state_dir, claim1_id, claim2_id)
@@ -272,19 +159,15 @@ async fn setup_multi_attempt_fixture() -> (TempDir, PathBuf, PathBuf, PathBuf, S
 #[tokio::test]
 async fn mcp_get_task_omitting_timeline_preserves_existing_response_and_tool_count() {
     let (_tmp, repo, home, _state_dir, _c1, _c2) = setup_multi_attempt_fixture().await;
-    let mut mcp = McpHarness::start(&repo, &home, false).await;
+    let mut mcp = timeline_client(&repo, &home, false).await;
 
     // Tool count remains unchanged (no new MCP tool).
-    let list_resp = mcp.rpc("tools/list", json!({})).await;
-    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    let tools = mcp.list_tools().await;
     assert_eq!(tools.len(), TOTAL_TOOL_COUNT);
 
     // Omitting `timeline` returns the exact existing get_task payload shape.
-    let resp = mcp
-        .call_tool("get_task", json!({ "task_id": "T001" }))
-        .await;
-    assert_eq!(resp["ok"], true, "get_task failed: {resp}");
-    let data = resp["data"].as_object().unwrap();
+    let resp = mcp.call_ok("get_task", json!({ "task_id": "T001" })).await;
+    let data = resp.as_object().unwrap();
     assert!(data.contains_key("task"));
     assert!(data.contains_key("active_claim"));
     assert!(data.contains_key("evidence_attempt_count"));
@@ -294,21 +177,22 @@ async fn mcp_get_task_omitting_timeline_preserves_existing_response_and_tool_cou
 
     // Passing timeline options without `timeline: true` fails closed.
     let bad_opts = mcp
-        .call_tool("get_task", json!({ "task_id": "T001", "limit": 10 }))
+        .call_tool_err("get_task", json!({ "task_id": "T001", "limit": 10 }))
         .await;
-    assert_eq!(bad_opts["ok"], false);
-    assert_eq!(bad_opts["error"]["code"], "invalid_input");
+    assert_eq!(bad_opts["code"], "invalid_input");
 
     // External file arguments are rejected fail-closed (`deny_unknown_fields`).
     for external_key in ["observations", "observations_file", "file", "path"] {
-        let mut args = serde_json::Map::new();
-        args.insert("task_id".to_owned(), json!("T001"));
-        args.insert("timeline".to_owned(), json!(true));
-        args.insert(external_key.to_owned(), json!("/tmp/external.jsonl"));
-        let rej = mcp.call_tool("get_task", Value::Object(args)).await;
+        let args =
+            json!({"task_id": "T001", "timeline": true, (external_key): "/tmp/external.jsonl"});
+        let rejected = mcp.call_raw("get_task", args).await;
+        assert_eq!(
+            rejected["result"]["isError"], true,
+            "{external_key}: {rejected}"
+        );
         assert!(
-            rej.get("rpc_error").is_some() || rej.get("tool_error").is_some(),
-            "external file argument `{external_key}` must be rejected: {rej}"
+            rejected.to_string().contains("unknown field"),
+            "{external_key}: {rejected}"
         );
     }
 
@@ -318,17 +202,16 @@ async fn mcp_get_task_omitting_timeline_preserves_existing_response_and_tool_cou
 #[tokio::test]
 async fn mcp_get_task_timeline_matches_shared_action_items_ordering_snapshot_bounds_and_errors() {
     let (_tmp, repo, home, state_dir, claim1_id, claim2_id) = setup_multi_attempt_fixture().await;
-    let mut mcp = McpHarness::start(&repo, &home, true).await;
+    let mut mcp = timeline_client(&repo, &home, true).await;
 
     // 1. Full timeline parity with `explain_task_timeline`.
     let action_req = TaskTimelineRequest::for_task(TaskId::new("T001").unwrap(), Timestamp::now());
     let expected = explain_task_timeline(&state_dir, &action_req).unwrap();
 
     let mcp_resp = mcp
-        .call_tool("get_task", json!({ "task_id": "T001", "timeline": true }))
+        .call_ok("get_task", json!({ "task_id": "T001", "timeline": true }))
         .await;
-    assert_eq!(mcp_resp["ok"], true, "mcp timeline failed: {mcp_resp}");
-    let data = &mcp_resp["data"];
+    let data = &mcp_resp;
 
     assert_eq!(data["task_id"], json!(expected.task_id));
     assert_eq!(data["prd_id"], json!(expected.prd_id));
@@ -361,22 +244,20 @@ async fn mcp_get_task_timeline_matches_shared_action_items_ordering_snapshot_bou
         .with_generation(1);
     let expected_gen1 = explain_task_timeline(&state_dir, &gen1_req).unwrap();
     let mcp_gen1 = mcp
-        .call_tool(
+        .call_ok(
             "get_task",
             json!({ "task_id": "T001", "timeline": true, "generation": 1 }),
         )
         .await;
-    assert_eq!(mcp_gen1["ok"], true);
-    assert_eq!(mcp_gen1["data"]["timeline"], json!(expected_gen1.page));
+    assert_eq!(mcp_gen1["timeline"], json!(expected_gen1.page));
 
     let mcp_claim2 = mcp
-        .call_tool(
+        .call_ok(
             "get_task",
             json!({ "task_id": "T001", "timeline": true, "claim_id": claim2_id }),
         )
         .await;
-    assert_eq!(mcp_claim2["ok"], true);
-    let c2_attempts = mcp_claim2["data"]["attempts"].as_array().unwrap();
+    let c2_attempts = mcp_claim2["attempts"].as_array().unwrap();
     assert_eq!(c2_attempts.len(), 1);
     assert_eq!(c2_attempts[0]["claim_id"], json!(claim2_id));
     assert_ne!(c2_attempts[0]["claim_id"], json!(claim1_id));
@@ -390,9 +271,8 @@ async fn mcp_get_task_timeline_matches_shared_action_items_ordering_snapshot_bou
         if let Some(ref cur) = cursor {
             args["cursor"] = json!(cur);
         }
-        let page_resp = mcp.call_tool("get_task", args).await;
-        assert_eq!(page_resp["ok"], true, "paged timeline failed: {page_resp}");
-        let page = &page_resp["data"]["timeline"];
+        let page_resp = mcp.call_ok("get_task", args).await;
+        let page = &page_resp["timeline"];
         if let Some(ref snap) = first_snapshot {
             assert_eq!(&page["snapshot"], snap);
         } else {
@@ -424,23 +304,21 @@ async fn mcp_get_task_timeline_matches_shared_action_items_ordering_snapshot_bou
         .unwrap_err()
         .into_refusal();
     let mcp_bad_cursor = mcp
-        .call_tool(
+        .call_tool_err(
             "get_task",
             json!({ "task_id": "T001", "timeline": true, "cursor": "not-a-valid-cursor" }),
         )
         .await;
-    assert_eq!(mcp_bad_cursor["ok"], false);
-    assert_eq!(mcp_bad_cursor["error"]["code"], json!(expected_err.code()));
-    assert!(mcp_bad_cursor["error"]["next_command"].is_string());
+    assert_eq!(mcp_bad_cursor["code"], json!(expected_err.code()));
+    assert!(mcp_bad_cursor["next_command"].is_string());
 
     let mcp_bad_limit = mcp
-        .call_tool(
+        .call_tool_err(
             "get_task",
             json!({ "task_id": "T001", "timeline": true, "limit": 201 }),
         )
         .await;
-    assert_eq!(mcp_bad_limit["ok"], false);
-    assert_eq!(mcp_bad_limit["error"]["code"], "invalid_input");
+    assert_eq!(mcp_bad_limit["code"], "invalid_input");
 
     mcp.shutdown().await;
 }
@@ -469,13 +347,12 @@ async fn mcp_get_task_timeline_is_side_effect_free_on_notices_and_stale_or_missi
 
     let events_before = fs::read(state_dir.join("events.jsonl")).unwrap();
 
-    let mut mcp = McpHarness::start(&repo, &home, false).await;
+    let mut mcp = timeline_client(&repo, &home, false).await;
     let resp = mcp
-        .call_tool("get_task", json!({ "task_id": "T001", "timeline": true }))
+        .call_ok("get_task", json!({ "task_id": "T001", "timeline": true }))
         .await;
-    assert_eq!(resp["ok"], true, "timeline read failed: {resp}");
     assert!(
-        resp["data"].get("notices").is_none(),
+        resp.get("notices").is_none(),
         "timeline read must not deliver or attach notices: {resp}"
     );
     let notices_after =
@@ -501,10 +378,9 @@ async fn mcp_get_task_timeline_is_side_effect_free_on_notices_and_stale_or_missi
     }
     let stale_bytes = fs::read(state_dir.join("events.jsonl")).unwrap();
     let stale_resp = mcp
-        .call_tool("get_task", json!({ "task_id": "T001", "timeline": true }))
+        .call_tool_err("get_task", json!({ "task_id": "T001", "timeline": true }))
         .await;
-    assert_eq!(stale_resp["ok"], false);
-    assert_eq!(stale_resp["error"]["code"], "store_error");
+    assert_eq!(stale_resp["code"], "store_error");
     assert_eq!(
         fs::read(state_dir.join("events.jsonl")).unwrap(),
         stale_bytes
@@ -513,7 +389,7 @@ async fn mcp_get_task_timeline_is_side_effect_free_on_notices_and_stale_or_missi
     // Missing/uninitialized state dir fails closed without creating `.anvil-rs`.
     let empty_dir = _tmp.path().join("uninitialized-state");
     let missing_resp = mcp
-        .call_tool(
+        .call_tool_err(
             "get_task",
             json!({
                 "task_id": "T001",
@@ -522,8 +398,7 @@ async fn mcp_get_task_timeline_is_side_effect_free_on_notices_and_stale_or_missi
             }),
         )
         .await;
-    assert_eq!(missing_resp["ok"], false);
-    assert_eq!(missing_resp["error"]["code"], "not_initialized");
+    assert_eq!(missing_resp["code"], "not_initialized");
     assert!(
         !empty_dir.exists(),
         "timeline read must not create missing state_dir"
@@ -550,68 +425,39 @@ async fn mcp_get_task_timeline_rejects_ambiguous_bare_task_and_resolves_with_prd
     )
     .unwrap();
 
-    let mut mcp = McpHarness::start(&repo, &home, false).await;
-    assert_eq!(
-        mcp.call_tool(
-            "parse_prd",
-            json!({ "id": "alpha", "file": prd_a.to_string_lossy() })
-        )
-        .await["ok"],
-        true
-    );
-    assert_eq!(
-        mcp.call_tool(
-            "parse_prd",
-            json!({ "id": "beta", "file": prd_b.to_string_lossy() })
-        )
-        .await["ok"],
-        true
-    );
-
-    {
-        use anvil_actions::plan::{approve, plan};
-        let store = Store::open(&state_dir).unwrap();
-        let authority = ApprovalAuthority::human_confirmed(fixture_actor());
-        let now = Timestamp::now();
-        for prd in store.list_prds().unwrap() {
-            approve(&store, &prd, None, Some(&authority), fixture_actor(), now).unwrap();
-            let approved = store.get_prd(&prd.prd_id).unwrap();
-            let source = fs::read_to_string(store.managed_prd_path(&prd.prd_id)).unwrap();
-            plan(&store, &approved, &source, true, fixture_actor(), now).unwrap();
-        }
+    let mut mcp = timeline_client(&repo, &home, false).await;
+    for (id, path) in [("alpha", prd_a), ("beta", prd_b)] {
+        mcp.call_ok("parse_prd", json!({"id": id, "file": path}))
+            .await;
     }
+
+    approve_and_plan(&state_dir, true);
 
     // Bare T001 across two PRDs must fail closed with ambiguous_task_id.
     let amb = mcp
-        .call_tool("get_task", json!({ "task_id": "T001", "timeline": true }))
+        .call_tool_err("get_task", json!({ "task_id": "T001", "timeline": true }))
         .await;
-    assert_eq!(amb["ok"], false);
-    assert_eq!(amb["error"]["code"], "ambiguous_task_id");
+    assert_eq!(amb["code"], "ambiguous_task_id");
 
     // Passing `prd: "alpha"` resolves cleanly to PRD-alpha.
     let scoped = mcp
-        .call_tool(
+        .call_ok(
             "get_task",
             json!({ "task_id": "T001", "prd": "alpha", "timeline": true }),
         )
         .await;
-    assert_eq!(scoped["ok"], true, "scoped timeline failed: {scoped}");
-    assert_eq!(scoped["data"]["prd_id"], "PRD-alpha");
-    assert_eq!(scoped["data"]["task_id"], "alpha:T001");
+    assert_eq!(scoped["prd_id"], "PRD-alpha");
+    assert_eq!(scoped["task_id"], "alpha:T001");
 
     // Qualified task ID resolves cleanly without explicit `prd`.
     let qualified = mcp
-        .call_tool(
+        .call_ok(
             "get_task",
             json!({ "task_id": "beta:T001", "timeline": true }),
         )
         .await;
-    assert_eq!(
-        qualified["ok"], true,
-        "qualified timeline failed: {qualified}"
-    );
-    assert_eq!(qualified["data"]["prd_id"], "PRD-beta");
-    assert_eq!(qualified["data"]["task_id"], "beta:T001");
+    assert_eq!(qualified["prd_id"], "PRD-beta");
+    assert_eq!(qualified["task_id"], "beta:T001");
 
     mcp.shutdown().await;
 }

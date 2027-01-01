@@ -4,24 +4,22 @@
 //! legacy event replay compatibility, and `user_version = 2` SQLite additive column upgrades
 //! (`v0.7-central-hub:T003`, `R002`, `R004`).
 
+mod support;
+
 use std::sync::Arc;
+use support::{actor, approved_prd, claim_input, test_store};
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId,
-    CommandProof, ConfigLayer, EvidenceBundle, EvidenceGatePolicy, HostAttribution, HostId, PrdId,
-    PrdStatus, ProjectId, ProofId, TaskId, TaskStatus, Timestamp, VerificationContract,
-    merge_config_layers, sha256_hex,
+    CheckCompletedData, CheckOutcomeKind, CheckQueuedData, CheckReuseInputs, ClaimId, CommandProof,
+    ConfigLayer, EvidenceBundle, HostAttribution, HostId, PendingCheckStatus, PrdId, ProjectId,
+    ProofId, TaskId, TaskStatus, Timestamp, VerificationContract, merge_config_layers, sha256_hex,
 };
 use anvil_store::{
-    BatchMutation, ClaimIdentity, ClaimTaskInput, ClaimTx, CreateTaskInput, ProjectionQuery,
-    ProjectionResult, RecordEvidenceAttemptInput, SqliteStoreBackend, Store, StoreBackend,
+    BatchMutation, ClaimTx, CreateTaskInput, ProjectionQuery, ProjectionResult,
+    RecordEvidenceAttemptInput, ReopenClaimInput, SqliteStoreBackend, Store, StoreBackend,
     StoreError, TransitionTaskInput, open_connection,
 };
 use tempfile::TempDir;
-
-fn actor(name: &str) -> ActorId {
-    ActorId::new(name).unwrap()
-}
 
 fn ts(offset_secs: i64) -> Timestamp {
     Timestamp::parse_rfc3339_z("2026-12-21T09:00:00Z")
@@ -97,50 +95,24 @@ fn host_id_validation_rejects_paths_localhost_uppercase_and_secrets() {
 #[test]
 fn host_attribution_persists_projects_enforces_custody_and_replays_identically() {
     let tmp = TempDir::new().unwrap();
-    let store = Store::init(
+    let store = test_store(
         tmp.path(),
-        ProjectId::new("hub-host-t003").unwrap(),
+        "hub-host-t003",
         "Host Attribution Test",
         actor("human:lead"),
         ts(0),
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
+    );
     let backend: Arc<dyn StoreBackend> = SqliteStoreBackend::new(store.clone()).into_arc();
 
     let prd_id = PrdId::new("PRD-host-t003").unwrap();
-    backend
-        .prd_store()
-        .create_prd(
-            prd_id.clone(),
-            "Host Attribution PRD".to_owned(),
-            sha256_hex(b"# Host PRD\n"),
-            actor("human:lead"),
-            ts(1),
-        )
-        .unwrap();
-    backend
-        .prd_store()
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            actor("human:lead"),
-            ts(2),
-        )
-        .unwrap();
-    backend
-        .prd_store()
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&ApprovalAuthority::human_confirmed(actor("human:lead"))),
-            actor("human:lead"),
-            ts(3),
-        )
-        .unwrap();
+    approved_prd(
+        backend.prd_store(),
+        &prd_id,
+        "Host Attribution PRD",
+        sha256_hex(b"# Host PRD\n"),
+        actor("human:lead"),
+        [ts(1), ts(2), ts(3)],
+    );
 
     let t1 = TaskId::new("T001").unwrap();
     let t2 = TaskId::new("T002").unwrap();
@@ -210,15 +182,13 @@ fn host_attribution_persists_projects_enforces_custody_and_replays_identically()
     // 1. Legacy hostless claim omits host_id/os/arch from canonical event JSON.
     let c_legacy = ClaimId::new("CLM-legacy").unwrap();
     let legacy_ev = store
-        .claim_task(ClaimTaskInput {
-            task_id: t2.clone(),
-            holder: actor("agent:local"),
-            claim_id: c_legacy.clone(),
-            now: ts(15),
-            lease_ttl_secs: 600,
-            max_claim_age_secs: 2400,
-            identity: ClaimIdentity::default(),
-        })
+        .claim_task(claim_input(
+            &t2,
+            &c_legacy,
+            &actor("agent:local"),
+            (600, 2400),
+            ts(15),
+        ))
         .unwrap();
     let legacy_json = serde_json::to_string(&legacy_ev).unwrap();
     assert!(!legacy_json.contains("host_id"));
@@ -246,15 +216,7 @@ fn host_attribution_persists_projects_enforces_custody_and_replays_identically()
     let c1 = ClaimId::new("CLM-host-1").unwrap();
     backend
         .apply_claim_tx(ClaimTx::ClaimWithHost {
-            input: ClaimTaskInput {
-                task_id: t1.clone(),
-                holder: actor("agent:sat"),
-                claim_id: c1.clone(),
-                now: ts(20),
-                lease_ttl_secs: 600,
-                max_claim_age_secs: 2400,
-                identity: ClaimIdentity::default(),
-            },
+            input: claim_input(&t1, &c1, &actor("agent:sat"), (600, 2400), ts(20)),
             branch: Some("feat/host-t003".to_owned()),
             host: host_a.clone(),
         })
@@ -393,129 +355,130 @@ fn host_attribution_persists_projects_enforces_custody_and_replays_identically()
     assert!(cols_checks.iter().any(|c| c == "arch"));
 }
 
-#[test]
-fn f005_mixed_host_check_batch_rejected_on_pass_and_failure_paths() {
-    let tmp = TempDir::new().unwrap();
-    let state_dir = tmp.path().join(".anvil-rs");
-    let store = Store::init(
-        &state_dir,
-        ProjectId::new("hub-batch-custody").unwrap(),
-        "Batch Custody",
-        actor("human:owner"),
-        ts(0),
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
-    let backend = SqliteStoreBackend::new(Store::open(&state_dir).unwrap());
-    let prd_id = PrdId::new("PRD-batch").unwrap();
-    backend
-        .prd_store()
-        .create_prd(
-            prd_id.clone(),
-            "Batch PRD".to_owned(),
+struct CheckBatch {
+    _tmp: TempDir,
+    store: Store,
+    task_id: TaskId,
+    claim_id: ClaimId,
+    host: HostAttribution,
+}
+
+impl CheckBatch {
+    fn claimed() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join(".anvil-rs");
+        let store = test_store(
+            &state_dir,
+            "hub-batch-custody",
+            "Batch Custody",
+            actor("human:owner"),
+            ts(0),
+        );
+        let backend = SqliteStoreBackend::new(Store::open(&state_dir).unwrap());
+        let prd_id = PrdId::new("PRD-batch").unwrap();
+        approved_prd(
+            backend.prd_store(),
+            &prd_id,
+            "Batch PRD",
             sha256_hex(b"prd"),
             actor("human:owner"),
-            ts(1),
+            [ts(1), ts(2), ts(3)],
+        );
+        let t1 = TaskId::new("batch:T001").unwrap();
+        let head = match backend
+            .query_projection(ProjectionQuery::HeadParity)
+            .unwrap()
+        {
+            ProjectionResult::HeadParity { seq, .. } => seq,
+            other => panic!("expected HeadParity, got {other:?}"),
+        };
+        backend
+            .append_events_cas(
+                head,
+                vec![
+                    BatchMutation::CreateTask(CreateTaskInput {
+                        task_id: t1.clone(),
+                        prd_id,
+                        title: "Multi-check task".to_owned(),
+                        acceptance_criteria: vec!["ok".to_owned()],
+                        verification_contract: VerificationContract {
+                            required_commands: vec!["cmd-one".to_owned(), "cmd-two".to_owned()],
+                            ..VerificationContract::default()
+                        },
+                        depends_on: Vec::new(),
+                        conflict_files: Vec::new(),
+                        conflict_groups: Vec::new(),
+                    }),
+                    BatchMutation::TransitionTask(TransitionTaskInput {
+                        task_id: t1.clone(),
+                        to: TaskStatus::Reviewed,
+                        reason: None,
+                    }),
+                    BatchMutation::TransitionTask(TransitionTaskInput {
+                        task_id: t1.clone(),
+                        to: TaskStatus::Ready,
+                        reason: Some("ready".to_owned()),
+                    }),
+                ],
+                actor("human:owner"),
+                ts(4),
+            )
+            .unwrap();
+
+        let host_a = HostAttribution::new(
+            Some(HostId::new("workstation-a").unwrap()),
+            Some("linux".to_owned()),
+            Some("x86_64".to_owned()),
         )
         .unwrap();
-    backend
-        .prd_store()
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            actor("human:owner"),
-            ts(2),
-        )
-        .unwrap();
-    backend
-        .prd_store()
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&ApprovalAuthority::human_confirmed(actor("human:owner"))),
-            actor("human:owner"),
-            ts(3),
-        )
-        .unwrap();
-    let t1 = TaskId::new("batch:T001").unwrap();
-    let head = match backend
-        .query_projection(ProjectionQuery::HeadParity)
-        .unwrap()
-    {
-        ProjectionResult::HeadParity { seq, .. } => seq,
-        other => panic!("expected HeadParity, got {other:?}"),
-    };
-    backend
-        .append_events_cas(
-            head,
-            vec![
-                BatchMutation::CreateTask(CreateTaskInput {
-                    task_id: t1.clone(),
-                    prd_id,
-                    title: "Multi-check task".to_owned(),
-                    acceptance_criteria: vec!["ok".to_owned()],
-                    verification_contract: VerificationContract {
-                        required_commands: vec!["cmd-one".to_owned(), "cmd-two".to_owned()],
-                        ..VerificationContract::default()
-                    },
+        let c1 = ClaimId::new("CLM-batch-host-a").unwrap();
+        store
+            .claim_task_with_host(
+                claim_input(&t1, &c1, &actor("agent:sat"), (600, 2400), ts(10)),
+                None,
+                host_a.clone(),
+            )
+            .unwrap();
+
+        Self {
+            _tmp: tmp,
+            store,
+            task_id: t1,
+            claim_id: c1,
+            host: host_a,
+        }
+    }
+
+    fn create_other_task(&self) -> TaskId {
+        let task = self.store.get_task(&self.task_id).unwrap();
+        let other = TaskId::new("batch:T002").unwrap();
+        self.store
+            .create_task(
+                CreateTaskInput {
+                    verification_contract: task.verification_contract,
+                    task_id: other.clone(),
+                    prd_id: task.prd_id,
+                    title: "Other task".to_owned(),
+                    acceptance_criteria: task.acceptance_criteria,
+
                     depends_on: Vec::new(),
                     conflict_files: Vec::new(),
                     conflict_groups: Vec::new(),
-                }),
-                BatchMutation::TransitionTask(TransitionTaskInput {
-                    task_id: t1.clone(),
-                    to: TaskStatus::Reviewed,
-                    reason: None,
-                }),
-                BatchMutation::TransitionTask(TransitionTaskInput {
-                    task_id: t1.clone(),
-                    to: TaskStatus::Ready,
-                    reason: Some("ready".to_owned()),
-                }),
-            ],
-            actor("human:owner"),
-            ts(4),
-        )
-        .unwrap();
+                },
+                actor("human:owner"),
+                ts(11),
+            )
+            .unwrap();
+        other
+    }
 
-    let host_a = HostAttribution::new(
-        Some(HostId::new("workstation-a").unwrap()),
-        Some("linux".to_owned()),
-        Some("x86_64".to_owned()),
-    )
-    .unwrap();
-    let host_b = HostAttribution::new(
-        Some(HostId::new("workstation-b").unwrap()),
-        Some("macos".to_owned()),
-        Some("aarch64".to_owned()),
-    )
-    .unwrap();
-
-    let c1 = ClaimId::new("CLM-batch-host-a").unwrap();
-    store
-        .claim_task_with_host(
-            ClaimTaskInput {
-                task_id: t1.clone(),
-                claim_id: c1.clone(),
-                holder: actor("agent:sat"),
-                lease_ttl_secs: 600,
-                max_claim_age_secs: 2400,
-                identity: ClaimIdentity::default(),
-                now: ts(10),
-            },
-            None,
-            host_a.clone(),
-        )
-        .unwrap();
-
-    let make_check = |result_id: &str,
-                      cmd: &str,
-                      outcome: CheckOutcomeKind,
-                      host: &HostAttribution|
-     -> CheckCompletedData {
+    fn result(
+        &self,
+        result_id: &str,
+        cmd: &str,
+        outcome: CheckOutcomeKind,
+        host: &HostAttribution,
+    ) -> CheckCompletedData {
         let reuse_inputs = CheckReuseInputs {
             tree: "a".repeat(40),
             command: cmd.to_owned(),
@@ -529,8 +492,8 @@ fn f005_mixed_host_check_batch_rejected_on_pass_and_failure_paths() {
         CheckCompletedData {
             result_id: result_id.to_owned(),
             check_id: None,
-            task_id: t1.clone(),
-            claim_id: Some(c1.clone()),
+            task_id: self.task_id.clone(),
+            claim_id: Some(self.claim_id.clone()),
             commit_sha: Some("b".repeat(40)),
             reuse_inputs,
             reuse_key,
@@ -550,22 +513,34 @@ fn f005_mixed_host_check_batch_rejected_on_pass_and_failure_paths() {
             os: host.os.clone(),
             arch: host.arch.clone(),
         }
-    };
+    }
+}
+
+#[test]
+fn f005_mixed_host_check_batch_rejected_on_pass_and_failure_paths() {
+    let batch = CheckBatch::claimed();
+    let host_b = HostAttribution::new(
+        Some(HostId::new("workstation-b").unwrap()),
+        Some("macos".to_owned()),
+        Some("aarch64".to_owned()),
+    )
+    .unwrap();
 
     // Pass batch: item 1 matches host A, item 2 carries host B -> must fail closed!
-    let pass_err = store
+    let pass_err = batch
+        .store
         .commit_automatic_submit_pass_with_labels(
-            &t1,
-            Some(&c1),
+            &batch.task_id,
+            Some(&batch.claim_id),
             None,
             vec![
-                make_check(
+                batch.result(
                     "chkres-pass-1",
                     "cmd-one",
                     CheckOutcomeKind::Passed,
-                    &host_a,
+                    &batch.host,
                 ),
-                make_check(
+                batch.result(
                     "chkres-pass-2",
                     "cmd-two",
                     CheckOutcomeKind::Passed,
@@ -581,23 +556,33 @@ fn f005_mixed_host_check_batch_rejected_on_pass_and_failure_paths() {
         matches!(pass_err, StoreError::Transition(_)),
         "expected Transition error for mixed-host pass batch, got {pass_err:?}"
     );
-    assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::Claimed);
-    assert!(store.list_check_results(Some(&t1)).unwrap().is_empty());
+    assert_eq!(
+        batch.store.get_task(&batch.task_id).unwrap().status,
+        TaskStatus::Claimed
+    );
+    assert!(
+        batch
+            .store
+            .list_check_results(Some(&batch.task_id))
+            .unwrap()
+            .is_empty()
+    );
 
     // Failure batch: item 1 matches host A, item 2 carries host B -> must fail closed!
-    let fail_err = store
+    let fail_err = batch
+        .store
         .commit_automatic_submit_failure_with_labels(
-            &t1,
-            Some(&c1),
+            &batch.task_id,
+            Some(&batch.claim_id),
             None,
             vec![
-                make_check(
+                batch.result(
                     "chkres-fail-1",
                     "cmd-one",
                     CheckOutcomeKind::Passed,
-                    &host_a,
+                    &batch.host,
                 ),
-                make_check(
+                batch.result(
                     "chkres-fail-2",
                     "cmd-two",
                     CheckOutcomeKind::CheckFailed,
@@ -614,18 +599,30 @@ fn f005_mixed_host_check_batch_rejected_on_pass_and_failure_paths() {
         matches!(fail_err, StoreError::Transition(_)),
         "expected Transition error for mixed-host failure batch, got {fail_err:?}"
     );
-    assert!(store.list_check_results(Some(&t1)).unwrap().is_empty());
+    assert!(
+        batch
+            .store
+            .list_check_results(Some(&batch.task_id))
+            .unwrap()
+            .is_empty()
+    );
 
     // Absence of attribution on an item remains backward-compatible alongside host A items.
     let unattributed = HostAttribution::default();
-    store
+    batch
+        .store
         .commit_automatic_submit_pass_with_labels(
-            &t1,
-            Some(&c1),
+            &batch.task_id,
+            Some(&batch.claim_id),
             None,
             vec![
-                make_check("chkres-ok-1", "cmd-one", CheckOutcomeKind::Passed, &host_a),
-                make_check(
+                batch.result(
+                    "chkres-ok-1",
+                    "cmd-one",
+                    CheckOutcomeKind::Passed,
+                    &batch.host,
+                ),
+                batch.result(
                     "chkres-ok-2",
                     "cmd-two",
                     CheckOutcomeKind::Passed,
@@ -637,5 +634,149 @@ fn f005_mixed_host_check_batch_rejected_on_pass_and_failure_paths() {
             ts(13),
         )
         .unwrap();
-    assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::Done);
+    assert_eq!(
+        batch.store.get_task(&batch.task_id).unwrap().status,
+        TaskStatus::Done
+    );
+}
+
+fn pending_check(task_id: TaskId, status: PendingCheckStatus) -> CheckQueuedData {
+    CheckQueuedData {
+        check_id: "pending".to_owned(),
+        task_id,
+        claim_id: None,
+        commit_sha: "b".repeat(40),
+        tree_sha: "a".repeat(40),
+        commands: vec!["cmd-one".to_owned()],
+        status,
+        worker_attempts: 1,
+        worker_pid: None,
+        fresh: false,
+    }
+}
+
+#[test]
+fn failed_submission_cannot_record_results_or_pending_updates_for_a_different_task() {
+    for reopen in [false, true] {
+        for wrong_pending in [false, true] {
+            let batch = CheckBatch::claimed();
+            let other = batch.create_other_task();
+            let submitter = actor("agent:sat");
+            if reopen {
+                let passed = ["cmd-one", "cmd-two"]
+                    .map(|cmd| batch.result(cmd, cmd, CheckOutcomeKind::Passed, &batch.host));
+                batch
+                    .store
+                    .commit_automatic_submit_pass(
+                        &batch.task_id,
+                        Some(&batch.claim_id),
+                        Vec::from(passed),
+                        submitter.clone(),
+                        ts(12),
+                    )
+                    .unwrap();
+            }
+            let head = batch.store.verify_head_parity().unwrap();
+            let mut failed = batch.result(
+                "failed",
+                "cmd-one",
+                CheckOutcomeKind::CheckFailed,
+                &batch.host,
+            );
+            let pending = if wrong_pending {
+                Some(pending_check(other, PendingCheckStatus::Completed))
+            } else {
+                failed.task_id = other;
+                None
+            };
+            let result = if reopen {
+                batch
+                    .store
+                    .commit_automatic_submit_reopen_on_failure(
+                        &batch.task_id,
+                        vec![failed],
+                        pending,
+                        ReopenClaimInput {
+                            lease_ttl_secs: 600,
+                            max_age_secs: 2400,
+                            session_id: None,
+                            branch: None,
+                            git_context: None,
+                            host: Some(batch.host.clone()),
+                        },
+                        "failed checks".to_owned(),
+                        submitter,
+                        ts(13),
+                    )
+                    .map(|(_, events)| events)
+            } else {
+                batch.store.commit_automatic_submit_failure(
+                    &batch.task_id,
+                    Some(&batch.claim_id),
+                    vec![failed],
+                    pending,
+                    submitter,
+                    ts(13),
+                )
+            };
+            assert!(
+                matches!(result, Err(StoreError::InvalidCheckResult { .. })),
+                "reopen={reopen}, wrong_pending={wrong_pending}, got {result:?}"
+            );
+            assert_eq!(batch.store.verify_head_parity().unwrap(), head);
+        }
+    }
+}
+
+#[test]
+fn pending_check_id_cannot_cross_tasks_on_queue_updates_or_results() {
+    for action in ["queue", "complete", "submit"] {
+        let batch = CheckBatch::claimed();
+        let other = batch.create_other_task();
+        let submitter = actor("agent:sat");
+        let pending = pending_check(other, PendingCheckStatus::Queued);
+        batch
+            .store
+            .record_check_queued(pending.clone(), submitter.clone(), ts(12))
+            .unwrap();
+        let head = batch.store.verify_head_parity().unwrap();
+        let mut passed = batch.result("first", "cmd-one", CheckOutcomeKind::Passed, &batch.host);
+        passed.check_id = Some(pending.check_id.clone());
+        let result = match action {
+            "queue" => batch
+                .store
+                .record_check_queued(
+                    pending_check(batch.task_id.clone(), PendingCheckStatus::Running),
+                    submitter,
+                    ts(13),
+                )
+                .map(|_| ()),
+            "complete" => batch
+                .store
+                .record_check_completed(passed, submitter, ts(13))
+                .map(|_| ()),
+            _ => batch
+                .store
+                .commit_automatic_submit_pass(
+                    &batch.task_id,
+                    Some(&batch.claim_id),
+                    vec![
+                        passed,
+                        batch.result("second", "cmd-two", CheckOutcomeKind::Passed, &batch.host),
+                    ],
+                    submitter,
+                    ts(13),
+                )
+                .map(|_| ()),
+        };
+        assert!(
+            matches!(result, Err(StoreError::InvalidCheckResult { .. })),
+            "{action}: {result:?}"
+        );
+        assert_eq!(batch.store.verify_head_parity().unwrap(), head);
+        let checks = batch.store.list_pending_checks(None).unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].task_id, pending.task_id);
+        assert_eq!(checks[0].status, PendingCheckStatus::Queued);
+    }
 }

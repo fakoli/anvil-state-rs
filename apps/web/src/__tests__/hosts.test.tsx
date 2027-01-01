@@ -2,7 +2,6 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { AnvilApiClient } from "../api/client";
-import type { FrontierEventSourceLike } from "../api/useFrontierEvents";
 import {
   DEFAULT_HOST_BASE_URL,
   DEFAULT_HOST_LABEL,
@@ -18,47 +17,19 @@ import {
   validateHostLabel,
   validateHostUrl,
 } from "../state/hosts";
+import {
+  ControlledEventSource,
+  jsonResponse,
+  makeCatalog,
+  makeInbox,
+  makeInspection,
+  makeRepository,
+  makeSnapshot,
+  makeTask,
+} from "./fixtures";
 
 const REPO_A_ID = "aaaaaaaaaaaaaaaaaaaaaaaa";
 const REPO_B_ID = "bbbbbbbbbbbbbbbbbbbbbbbb";
-
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
-
-class ControlledEventSource implements FrontierEventSourceLike {
-  onopen: ((event: Event) => void) | null = null;
-  onmessage: ((event: MessageEvent<string>) => void) | null = null;
-  onerror: ((event: Event) => void) | null = null;
-  private listeners = new Map<string, Set<EventListener>>();
-  readonly close = vi.fn();
-
-  constructor(readonly url: string) {}
-
-  addEventListener(type: string, listener: EventListener): void {
-    const bucket = this.listeners.get(type) ?? new Set<EventListener>();
-    bucket.add(listener);
-    this.listeners.set(type, bucket);
-  }
-
-  removeEventListener(type: string, listener: EventListener): void {
-    this.listeners.get(type)?.delete(listener);
-  }
-
-  emitOpen(): void {
-    this.onopen?.(new Event("open"));
-  }
-
-  emitFrontier(payload: unknown): void {
-    const event = new MessageEvent("frontier", { data: JSON.stringify(payload) });
-    for (const listener of this.listeners.get("frontier") ?? []) {
-      listener(event);
-    }
-  }
-}
 
 describe("hosts state and URL validation", () => {
   it("accepts 127.0.0.1 HTTP loopback and explicit HTTPS origins while refusing unsafe URLs", () => {
@@ -294,64 +265,30 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
             api_version: "2.0",
             machine: { id: "host-b", kind: "remote", label: "companion-node" },
             repositories: [
-              {
-                id: REPO_B_ID,
-                label: "repo-companion",
-                project_id: "proj-companion",
-                expected_schema_version: 28,
-                native_writer: true,
-                writable: true,
-              },
+              makeRepository({ id: REPO_B_ID, label: "repo-companion", project_id: "proj-companion" }),
             ],
             workflow: { enabled: true, actor: "companion-op", reason: null },
             csrf_token: "csrf-host-b",
           });
         }
         if (url.endsWith("/api/v2/inbox")) {
-          return jsonResponse({
-            api_version: "2.0",
+          return jsonResponse(makeInbox({
             observed_at: "2026-12-07T16:00:00Z",
-            summary: {
-              repositories_total: 1,
-              repositories_ok: 1,
-              repositories_failed: 0,
-              needs_review_count: 5,
-              decision_count: 0,
-            },
-            tasks: [],
-            decisions: [],
-            repository_errors: [],
-          });
+            summary: { needs_review_count: 5 },
+          }));
         }
         if (url.endsWith(`/api/v2/repositories/${REPO_B_ID}/snapshot`)) {
           return jsonResponse({
             api_version: "2.0",
             observed_at: "2026-12-07T16:00:00Z",
             machine: { id: "host-b", kind: "remote", label: "companion-node" },
-            repository: {
-              id: REPO_B_ID,
-              label: "repo-companion",
-              project_id: "proj-companion",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
-            },
+            repository: makeRepository({ id: REPO_B_ID, label: "repo-companion", project_id: "proj-companion" }),
             snapshot: {
               payload: {
                 prds: [{ ref: { prd_id: "default" }, title: "Companion PRD", status: "approved" }],
                 features: [],
                 tasks: [
-                  {
-                    ref: { prd_id: "default", task_id: "T099" },
-                    unplanned: false,
-                    local_id: "T099",
-                    prd_ref: { prd_id: "default" },
-                    title: "Companion Host Task",
-                    status: "ready",
-                    priority: "high",
-                    dependency_refs: [],
-                    acceptance_criteria: ["Runs on Companion"],
-                  },
+                  makeTask("T099", "Companion Host Task", { acceptance_criteria: ["Runs on Companion"] }),
                 ],
               },
             },
@@ -413,85 +350,31 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
 
       // Host A (initial local controller)
       if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
+        return jsonResponse(makeCatalog({
           machine: { id: "host-a", kind: "local", label: "local-node" },
-          repositories: [
-            {
-              id: REPO_A_ID,
-              label: "repo-local",
-              project_id: "proj-local",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
-            },
-          ],
+          repositories: [makeRepository({ id: REPO_A_ID, label: "repo-local", project_id: "proj-local" })],
           workflow: { enabled: true, actor: "local-op", reason: null },
           csrf_token: "csrf-host-a",
-        });
+        }));
       }
       if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 1,
-            decision_count: 0,
-          },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
+        return jsonResponse(makeInbox({ summary: { needs_review_count: 1 } }));
       }
       if (url.endsWith(`/api/v2/repositories/${REPO_A_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
+        return jsonResponse(makeSnapshot({
+          prds: [{ ref: { prd_id: "default" }, title: "Local PRD", status: "approved" }],
+          tasks: [
+            makeTask("T001", "Local Host Task", { priority: "medium", acceptance_criteria: ["Runs locally"] }),
+          ],
+        }, {
           machine: { id: "host-a", kind: "local", label: "local-node" },
-          repository: {
-            id: REPO_A_ID,
-            label: "repo-local",
-            project_id: "proj-local",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Local PRD", status: "approved" }],
-              features: [],
-              tasks: [
-                {
-                  ref: { prd_id: "default", task_id: "T001" },
-                  unplanned: false,
-                  local_id: "T001",
-                  prd_ref: { prd_id: "default" },
-                  title: "Local Host Task",
-                  status: "ready",
-                  priority: "medium",
-                  dependency_refs: [],
-                  acceptance_criteria: ["Runs locally"],
-                },
-              ],
-            },
-          },
+          repository: makeRepository({ id: REPO_A_ID, label: "repo-local", project_id: "proj-local" }),
           task_revisions: { "default:T001": 1 },
-          task_editability: {},
-          workflow: { enabled: true, versions: {}, actions: {} },
-        });
+        }));
       }
       if (url.endsWith(`/api/v2/repositories/${REPO_A_ID}/tasks/default/T001/inspection`)) {
-        return jsonResponse({
-          api_version: "2.0",
+        return jsonResponse(makeInspection({
           repository_id: REPO_A_ID,
-          prd_id: "default",
-          task_id: "T001",
-          stored_task_id: "T001",
-          revision: 1,
-          editable: true,
           editability_reason: null,
           task: {
             unplanned: false,
@@ -504,14 +387,8 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
             verification: { commands: [] },
             likely_files: [],
           },
-          actions: [],
           execution: { run: false },
-          evidence: null,
-          attempt_view: {},
-          evidence_preflight: {},
-          reviews: [],
-          git_diff: { available: false, files_changed_count: 0 },
-        });
+        }));
       }
       if (url.endsWith("/api/v2/host")) {
         return jsonResponse({
@@ -738,29 +615,15 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
+        return jsonResponse(makeCatalog({
           machine: { id: "local", kind: "local", label: "local-node" },
           repositories: [],
           workflow: { enabled: false, actor: null, reason: "ro" },
           csrf_token: null,
-        });
+        }));
       }
       if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          summary: {
-            repositories_total: 0,
-            repositories_ok: 0,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            decision_count: 0,
-          },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
+        return jsonResponse(makeInbox({ summary: { repositories_total: 0, repositories_ok: 0 } }));
       }
       return jsonResponse({});
     });
@@ -837,53 +700,34 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
         });
       }
       if (url === "/hosts/companion-node/api/v2/catalog") {
-        return jsonResponse({
-          api_version: "2.0",
+        return jsonResponse(makeCatalog({
           machine: { id: "companion-node", kind: "local", label: "Companion Node" },
-          repositories: [
-            {
-              id: REPO_B_ID,
-              label: "Companion Fleet Repo",
-              project_id: "companion-proj",
-              expected_schema_version: 28,
-              writable: true,
-              native_writer: true,
-            },
-          ],
+          repositories: [makeRepository({
+            id: REPO_B_ID,
+            label: "Companion Fleet Repo",
+            project_id: "companion-proj",
+          })],
           workflow: { enabled: true, actor: "fleet-op", reason: null },
           csrf_token: "csrf-companion",
-        });
+        }));
       }
       if (url === `/hosts/companion-node/api/v2/repositories/${REPO_B_ID}/snapshot`) {
         return jsonResponse({
           api_version: "2.0",
           observed_at: "2026-12-07T15:00:00Z",
           machine: { id: "companion-node", kind: "local", label: "Companion Node" },
-          repository: {
+          repository: makeRepository({
             id: REPO_B_ID,
             label: "Companion Fleet Repo",
             project_id: "companion-proj",
-            expected_schema_version: 28,
-            writable: true,
-            native_writer: true,
-          },
+          }),
           snapshot: {
             snapshot_digest: "b".repeat(64),
             payload: {
               prds: [{ ref: { prd_id: "default" }, title: "Companion PRD", status: "approved" }],
               features: [],
               tasks: [
-                {
-                  ref: { prd_id: "default", task_id: "T001" },
-                  unplanned: false,
-                  local_id: "T001",
-                  prd_ref: { prd_id: "default" },
-                  title: "Proxied Companion Task",
-                  status: "ready",
-                  priority: "high",
-                  dependency_refs: [],
-                  acceptance_criteria: ["Runs via proxy"],
-                },
+                makeTask("T001", "Proxied Companion Task", { acceptance_criteria: ["Runs via proxy"] }),
               ],
             },
           },
@@ -894,53 +738,34 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
         });
       }
       if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
+        return jsonResponse(makeCatalog({
           machine: { id: "primary-node", kind: "local", label: "Primary Node" },
-          repositories: [
-            {
-              id: REPO_A_ID,
-              label: "Primary Alpha Repo",
-              project_id: "primary-proj",
-              expected_schema_version: 28,
-              writable: true,
-              native_writer: true,
-            },
-          ],
+          repositories: [makeRepository({
+            id: REPO_A_ID,
+            label: "Primary Alpha Repo",
+            project_id: "primary-proj",
+          })],
           workflow: { enabled: true, actor: "primary-op", reason: null },
           csrf_token: "csrf-primary",
-        });
+        }));
       }
       if (url.endsWith(`/api/v2/repositories/${REPO_A_ID}/snapshot`)) {
         return jsonResponse({
           api_version: "2.0",
           observed_at: "2026-12-07T15:00:00Z",
           machine: { id: "primary-node", kind: "local", label: "Primary Node" },
-          repository: {
+          repository: makeRepository({
             id: REPO_A_ID,
             label: "Primary Alpha Repo",
             project_id: "primary-proj",
-            expected_schema_version: 28,
-            writable: true,
-            native_writer: true,
-          },
+          }),
           snapshot: {
             snapshot_digest: "a".repeat(64),
             payload: {
               prds: [{ ref: { prd_id: "default" }, title: "Primary PRD", status: "approved" }],
               features: [],
               tasks: [
-                {
-                  ref: { prd_id: "default", task_id: "T001" },
-                  unplanned: false,
-                  local_id: "T001",
-                  prd_ref: { prd_id: "default" },
-                  title: "Primary Local Task",
-                  status: "ready",
-                  priority: "high",
-                  dependency_refs: [],
-                  acceptance_criteria: ["Runs locally"],
-                },
+                makeTask("T001", "Primary Local Task", { acceptance_criteria: ["Runs locally"] }),
               ],
             },
           },
@@ -951,20 +776,7 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
         });
       }
       if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            decision_count: 0,
-          },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
+        return jsonResponse(makeInbox());
       }
       return jsonResponse({});
     });
@@ -1070,36 +882,18 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
         });
       }
       if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
+        return jsonResponse(makeCatalog({
           machine: { id: "local", kind: "local", label: "container-node" },
-          repositories: [
-            {
-              id: REPO_A_ID,
-              label: "Protected Repo",
-              project_id: "protected",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
-            },
-          ],
-          workflow: { enabled: true, actor: "operator", reason: null },
+          repositories: [makeRepository({ id: REPO_A_ID, label: "Protected Repo", project_id: "protected" })],
           csrf_token: "csrf-auth-sse",
-        });
+        }));
       }
       if (url.endsWith(`/api/v2/repositories/${REPO_A_ID}/snapshot`)) {
         return jsonResponse({
           api_version: "2.0",
           observed_at: "2026-12-12T00:00:00Z",
           machine: { id: "local", kind: "local", label: "container-node" },
-          repository: {
-            id: REPO_A_ID,
-            label: "Protected Repo",
-            project_id: "protected",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
+          repository: makeRepository({ id: REPO_A_ID, label: "Protected Repo", project_id: "protected" }),
           snapshot: {
             payload: {
               project: { name: "Protected Repo", id: "protected" },
@@ -1123,20 +917,7 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
         });
       }
       if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-12T00:00:00Z",
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            decision_count: 0,
-          },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
+        return jsonResponse(makeInbox({ observed_at: "2026-12-12T00:00:00Z" }));
       }
       return jsonResponse({});
     });
@@ -1199,37 +980,15 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
       }),
     );
 
-    const makeSnapshot = (hostId: string, label: string) => ({
-      api_version: "2.0",
+    const hostSnapshot = (hostId: string, label: string) => makeSnapshot({}, {
       observed_at: "2026-12-20T20:00:00Z",
       machine: { id: hostId, kind: "local", label },
-      repository: {
-        id: REPO_A_ID,
-        label: "shared-repo",
-        project_id: "shared-proj",
-        expected_schema_version: 28,
-        native_writer: true,
-        writable: true,
-      },
-      snapshot: { payload: { prds: [], features: [], tasks: [] } },
-      task_revisions: {},
-      task_editability: {},
-      workflow: { enabled: true, versions: {}, actions: {} },
+      repository: makeRepository({ id: REPO_A_ID, label: "shared-repo", project_id: "shared-proj" }),
     });
 
-    const makeInbox = (questionText: string) => ({
-      api_version: "2.0",
+    const hostInbox = (questionText: string) => makeInbox({
       observed_at: "2026-12-20T20:00:00Z",
-      summary: {
-        repositories_total: 1,
-        repositories_ok: 1,
-        repositories_failed: 0,
-        needs_review_count: 0,
-        decision_count: 0,
-        question_count: 1,
-      },
-      tasks: [],
-      decisions: [],
+      summary: { question_count: 1 },
       notices: [],
       questions: [
         {
@@ -1246,7 +1005,6 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
           blocked_task: false,
         },
       ],
-      repository_errors: [],
     });
 
     let hostAAnswered = false;
@@ -1258,14 +1016,7 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
           api_version: "2.0",
           machine: { id: isHostB ? "host-b" : "host-a", kind: isHostB ? "remote" : "local", label: isHostB ? "Host B" : "Host A" },
           repositories: [
-            {
-              id: REPO_A_ID,
-              label: "shared-repo",
-              project_id: "shared-proj",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
-            },
+            makeRepository({ id: REPO_A_ID, label: "shared-repo", project_id: "shared-proj" }),
           ],
           workflow: { enabled: true, actor: "owner", reason: null },
           csrf_token: isHostB ? "csrf-b" : "csrf-a",
@@ -1273,20 +1024,20 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
       }
       if (url.endsWith("/api/v2/inbox")) {
         if (isHostB) {
-          return jsonResponse(makeInbox("Host B unanswered Q-1?"));
+          return jsonResponse(hostInbox("Host B unanswered Q-1?"));
         }
         return jsonResponse(
           hostAAnswered
             ? {
-                ...makeInbox(""),
+                ...hostInbox(""),
                 questions: [],
-                summary: { ...makeInbox("").summary, question_count: 0 },
+                summary: { ...hostInbox("").summary, question_count: 0 },
               }
-            : makeInbox("Host A open Q-1?"),
+            : hostInbox("Host A open Q-1?"),
         );
       }
       if (url.includes(`/repositories/${REPO_A_ID}/snapshot`)) {
-        return jsonResponse(makeSnapshot(isHostB ? "host-b" : "host-a", isHostB ? "Host B" : "Host A"));
+        return jsonResponse(hostSnapshot(isHostB ? "host-b" : "host-a", isHostB ? "Host B" : "Host A"));
       }
       if (url.endsWith(`/repositories/${REPO_A_ID}/questions/Q-1/answer`) && init?.method === "POST") {
         hostAAnswered = true;
