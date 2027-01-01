@@ -85,6 +85,7 @@ dependencies = [
  "anvil-core",
  "anvil-git",
  "anvil-store",
+ "percent-encoding",
  "rustc_lexer",
  "serde",
  "serde_json",
