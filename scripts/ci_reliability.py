@@ -34,6 +34,7 @@ SCHEMA_VERSION = "1.0"
 DEFAULT_BASELINE = BUILD_VERIFICATION_DIR / "baseline.json"
 DEFAULT_SUMMARY = BUILD_VERIFICATION_DIR / "summary.json"
 DEFAULT_MIN_WINDOW = 5
+SUITE_COUNT_FIELDS = ("vitest_passed", "scripts_passed", "playwright_passed", "unit_tests")
 
 LINUX_RELEASE_SLO_ENV = {
     "CARGO_PROFILE_RELEASE_LTO": "false",
@@ -445,7 +446,7 @@ def load_rollback_observations(
                     started_at=job.get("started_at"),
                 )
                 extra_counts: dict[str, Any] = {}
-                for key in ("vitest_passed", "scripts_passed", "playwright_passed", "unit_tests", "smoke_passed", "lingering"):
+                for key in (*SUITE_COUNT_FIELDS, "smoke_passed", "lingering"):
                     if key in job:
                         extra_counts[key] = job[key]
                 observations.append(
@@ -650,6 +651,23 @@ def reconcile_attempts(observations: list[dict[str, Any]]) -> list[dict[str, Any
     return reconciled
 
 
+def _positive_count(value: object) -> bool:
+    return type(value) is int and value > 0
+
+
+def _require_positive_window(minimum: int) -> None:
+    if not _positive_count(minimum):
+        raise ValueError("--min-window must be a positive integer")
+
+
+def _has_suite_results(counts: object) -> bool:
+    # Count the boolean smoke result separately and ignore cleanup metadata.
+    return isinstance(counts, dict) and (
+        counts.get("smoke_passed") is True
+        or any(_positive_count(counts.get(key)) for key in SUITE_COUNT_FIELDS)
+    )
+
+
 def evaluate_clean_window(
     observations: list[dict[str, Any]],
     *,
@@ -669,6 +687,7 @@ def evaluate_clean_window(
     proposed window cannot establish a clean window. A successful retry never
     replaces a failed first attempt. A clean window alone never proves a fix.
     """
+    _require_positive_window(min_consecutive)
     canonical_os = normalize_os(target_os)
     required = set(required_tests or [])
     disqualifiers: set[str] = set()
@@ -699,7 +718,7 @@ def evaluate_clean_window(
             checked = job["checked_tests"]
             count = checked.get("inventory_count")
             names = checked.get("checked_test_names", [])
-            if not ((count is not None and count > 0) or names or checked.get("suite_counts")):
+            if not (_positive_count(count) or names or _has_suite_results(checked.get("suite_counts"))):
                 disqualifiers.add("empty")
             elif not required.isdisjoint(checked.get("skipped_test_names", [])):
                 disqualifiers.add("skipped")
@@ -818,6 +837,7 @@ def summarize_observations(
     min_window: int = DEFAULT_MIN_WINDOW,
 ) -> dict[str, Any]:
     """Build the complete CI reliability report preserving first failures and retries."""
+    _require_positive_window(min_window)
     reconciled = reconcile_attempts(observations)
     by_job_id = {job["job_id"]: job for job in reconciled}
     groups = defaultdict(list)
@@ -1003,6 +1023,7 @@ def run_linux_release_slo(*, repo_root: Path = ROOT) -> dict[str, Any]:
             "executed_count": 0,
             "expected_tests": list(LINUX_RELEASE_SLO_TESTS),
             "passed_tests": [],
+            "ignored_tests": [],
             "failed_tests": [],
             "missing_tests": list(LINUX_RELEASE_SLO_TESTS),
             "diagnostics": [],
@@ -1121,6 +1142,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Output format (default: json)",
     )
     args = parser.parse_args(argv)
+    _require_positive_window(args.min_window)
 
     if args.linux_release:
         slo_result = run_linux_release_slo(repo_root=ROOT)
