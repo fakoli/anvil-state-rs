@@ -997,6 +997,13 @@ where
     Ok(recoveries)
 }
 
+#[derive(Clone, Copy)]
+struct PendingCommand<'a> {
+    check_id: &'a str,
+    running_seq: u64,
+    is_last: bool,
+}
+
 /// Execute all commands in a pending check row in order under `runner.lock` (`F002`).
 ///
 /// - On early non-passing command, transitions the pending row to `Completed` without emitting a
@@ -1015,20 +1022,25 @@ fn run_pending_check(
 ) -> Result<Option<(CheckRunOutcome, usize)>, CheckError> {
     let worker_attempts = row.worker_attempts.saturating_add(1);
     let running = worker_update(row, PendingCheckStatus::Running, worker_attempts);
-    match store.record_check_queued(running, actor.clone(), now) {
-        Ok(_) => {}
+    let running_seq = match store.record_check_queued(running, actor.clone(), now) {
+        Ok(event) => event.seq,
         Err(StoreError::Transition(_)) => return Ok(None),
         Err(err) => return Err(err.into()),
-    }
+    };
 
     let mut row_cfg = config.clone();
     row_cfg.fresh |= row.fresh;
-    let total = row.commands.len();
-    let mut last_outcome: Option<CheckRunOutcome> = None;
-    let mut executed_count: usize = 0;
-
     for (idx, command) in row.commands.iter().enumerate() {
-        let is_last = idx + 1 == total;
+        // Queue updates take state.lock, independently of the project runner lock.
+        if idx > 0 && !store.check_is_running(&row.task_id, &row.check_id, running_seq)? {
+            return Ok(None);
+        }
+        let executed_count = idx + 1;
+        let step = PendingCommand {
+            check_id: &row.check_id,
+            running_seq,
+            is_last: executed_count == row.commands.len(),
+        };
         let req = CheckRequest {
             task_id: row.task_id.clone(),
             claim_id: row.claim_id.clone(),
@@ -1039,46 +1051,18 @@ fn run_pending_check(
             actor: actor.clone(),
             now,
         };
-        let link_id = if is_last {
-            Some(row.check_id.clone())
-        } else {
-            None
-        };
         let wipe_clean_copy = row_cfg.fresh && idx == 0;
-        match run_check_locked(store, paths, &req, &row_cfg, link_id, wipe_clean_copy) {
+        match run_check_locked(store, paths, &req, &row_cfg, Some(step), wipe_clean_copy) {
             Ok(outcome) => {
-                executed_count = executed_count.saturating_add(1);
-                let passed = outcome.result.outcome.is_reusable_pass();
-                if !passed && !is_last {
-                    // `run_check_locked` already recorded the single `check_results` row; mark the
-                    // pending row `Completed` without duplicating `check_results` (`F002`).
-                    let completed_pending =
-                        worker_update(row, PendingCheckStatus::Completed, worker_attempts);
-                    store.record_check_queued(completed_pending, actor.clone(), now)?;
-                }
-                last_outcome = Some(outcome);
-                if !passed {
-                    break;
+                if step.is_last || !outcome.result.outcome.is_reusable_pass() {
+                    return Ok(Some((outcome, executed_count)));
                 }
             }
+            Err(CheckError::Store(StoreError::Transition(_))) => return Ok(None),
             Err(err) => {
-                executed_count = executed_count.saturating_add(1);
-                let extract = redact_text(&format!(
-                    "Check could not run before command execution: {err}"
-                ));
-                match record_pending_terminal_result(
-                    store,
-                    paths,
-                    row,
-                    command,
-                    &row_cfg,
-                    actor,
-                    now,
-                    CheckOutcomeKind::CouldNotRun,
-                    extract,
-                    Some("anvil-rs submit --wait".to_owned()),
-                ) {
+                match record_pending_error(store, paths, &req, &row_cfg, step, &err) {
                     Ok(fallback) => return Ok(Some((fallback, executed_count))),
+                    Err(CheckError::Store(StoreError::Transition(_))) => return Ok(None),
                     Err(CheckError::InvalidInput(_)) => {
                         // Malformed pending row cannot produce valid R004 reuse inputs: cancel it
                         // so it is never stranded in `Running` or blocking other tasks (`F002`).
@@ -1093,47 +1077,49 @@ fn run_pending_check(
         }
     }
 
-    Ok(last_outcome.map(|o| (o, executed_count)))
+    Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_pending_terminal_result(
+fn record_pending_error(
     store: &Store,
     paths: &RunnerPaths,
-    row: &PendingCheckView,
-    command: &str,
+    req: &CheckRequest,
     config: &CheckRunnerConfig,
-    actor: &ActorId,
-    now: Timestamp,
-    outcome: CheckOutcomeKind,
-    output_extract: String,
-    next_step: Option<String>,
+    step: PendingCommand<'_>,
+    error: &CheckError,
 ) -> Result<CheckRunOutcome, CheckError> {
-    let (reuse_inputs, reuse_key) = build_reuse_inputs(&row.tree_sha, command, config)?;
-    let result_id = next_id("chkres", &row.task_id, &row.commit_sha);
+    let (reuse_inputs, reuse_key) = build_reuse_inputs(&req.tree_sha, &req.command, config)?;
+    let result_id = next_id("chkres", &req.task_id, &req.commit_sha);
     let completed = CheckCompletedData {
         result_id: result_id.clone(),
-        check_id: Some(row.check_id.clone()),
-        task_id: row.task_id.clone(),
-        claim_id: row.claim_id.clone(),
-        commit_sha: Some(row.commit_sha.clone()),
+        check_id: Some(step.check_id.to_owned()),
+        task_id: req.task_id.clone(),
+        claim_id: req.claim_id.clone(),
+        commit_sha: Some(req.commit_sha.clone()),
         reuse_inputs,
         reuse_key,
-        outcome,
+        outcome: CheckOutcomeKind::CouldNotRun,
         exit_code: None,
         attempt_count: 1,
         test_count: None,
-        output_extract,
-        next_step,
+        output_extract: redact_text(&format!(
+            "Check could not run before command execution: {error}"
+        )),
+        next_step: Some("anvil-rs submit --wait".to_owned()),
         reused_from_result_id: None,
         duration_ms: 0,
         host_id: config.host.host_id.clone(),
         os: config.host.os.clone(),
         arch: config.host.arch.clone(),
     };
-    store.record_check_completed(completed, actor.clone(), now)?;
+    store.record_check_completed_checked(
+        completed,
+        Some((step.check_id, step.running_seq)),
+        req.actor.clone(),
+        req.now,
+    )?;
     Ok(CheckRunOutcome {
-        result: recorded_result(store, &row.task_id, &result_id)?,
+        result: recorded_result(store, &req.task_id, &result_id)?,
         reused: false,
         judgment: None,
         setup_ran: false,
@@ -1275,13 +1261,12 @@ fn run_check_locked(
     paths: &RunnerPaths,
     req: &CheckRequest,
     config: &CheckRunnerConfig,
-    pending_check_id: Option<String>,
+    pending: Option<PendingCommand<'_>>,
     wipe_clean_copy: bool,
 ) -> Result<CheckRunOutcome, CheckError> {
     let lookup = lookup_check(store, req, config)?;
-    // Unlinked hits return the original result without allocating a new ID.
-    // Queued checks must report their own task, commit and event sequence.
-    if pending_check_id.is_none()
+    // Only the final cache hit needs a new event to complete a queued check.
+    if pending.is_none_or(|step| !step.is_last)
         && let Some(existing) = lookup.cached
     {
         return Ok(CheckRunOutcome {
@@ -1296,19 +1281,24 @@ fn run_check_locked(
     }
 
     let LockedCheck {
-        prepared,
+        mut prepared,
         setup_ran,
         mut build_dir_cleared,
-    } = execute_locked(
-        lookup,
-        paths,
-        req,
-        config,
-        pending_check_id,
-        wipe_clean_copy,
-    )?;
+    } = execute_locked(lookup, paths, req, config, None, wipe_clean_copy)?;
     let result_id = prepared.completed.result_id.clone();
-    store.record_check_completed(prepared.completed, req.actor.clone(), req.now)?;
+    // A failure ends the queue entry even if more commands were planned. Earlier passes
+    // keep the queue running, but still need the same under-lock ownership check.
+    if let Some(step) = pending
+        && (step.is_last || !prepared.completed.outcome.is_reusable_pass())
+    {
+        prepared.completed.check_id = Some(step.check_id.to_owned());
+    }
+    store.record_check_completed_checked(
+        prepared.completed,
+        pending.map(|step| (step.check_id, step.running_seq)),
+        req.actor.clone(),
+        req.now,
+    )?;
     if !prepared.reused {
         build_dir_cleared |= enforce_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
     }
