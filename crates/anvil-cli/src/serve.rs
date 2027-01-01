@@ -1531,12 +1531,13 @@ fn enforce_startup_wal_mount_policy(
         .collect();
 
     if allow_writes && !non_local.is_empty() && !allow_unsafe_wal_mount {
+        const REMEDIATION: &str = "Move Anvil state to a local POSIX filesystem or container-owned named volume, or pass --allow-unsafe-wal-mount for this single invocation only.";
         let diag = json!({
             "event": "wal_mount_refused",
             "allow_writes": true,
             "unsafe_wal_mount_override": false,
             "persisted": false,
-            "remediation": "Move Anvil state to a local POSIX filesystem or container-owned named volume, or pass --allow-unsafe-wal-mount for this single invocation only.",
+            "remediation": REMEDIATION,
             "checks": check_values,
         });
         if let Ok(line) = serde_json::to_string(&diag) {
@@ -1548,28 +1549,31 @@ fn enforce_startup_wal_mount_policy(
             let _ = writeln!(stderr, "{line}");
         }
 
-        let summary_parts: Vec<String> = non_local
-            .iter()
-            .take(3)
-            .map(|(target, report)| {
-                let fs_label = report.fs_type.as_deref().unwrap_or("unavailable");
-                format!(
-                    "{}={} (status={}, fs_type={})",
-                    target.scope,
-                    redact_text(&report.state_dir.display().to_string()),
-                    report.status.as_str(),
-                    fs_label
-                )
-            })
-            .collect();
+        // Keep the remedy and mount types ahead of paths that may be truncated.
+        let mut mounts = Vec::new();
+        let mut paths = Vec::new();
+        for (target, report) in non_local.iter().take(3) {
+            mounts.push(format!(
+                "{} (status={}, fs_type={})",
+                target.scope,
+                report.status.as_str(),
+                report.fs_type.as_deref().unwrap_or("unavailable")
+            ));
+            paths.push(format!(
+                "{}={}",
+                target.scope,
+                redact_text(&report.state_dir.display().to_string())
+            ));
+        }
         let extra = if non_local.len() > 3 {
             format!(" (+{} more)", non_local.len() - 3)
         } else {
             String::new()
         };
         let msg = format!(
-            "refusing writable startup (--allow-writes) on unsafe or unknown SQLite WAL state mount(s): {}{extra}. Move state to a local POSIX filesystem or container-owned named volume, or pass --allow-unsafe-wal-mount for this invocation only.",
-            summary_parts.join("; ")
+            "refusing writable startup (--allow-writes) on unsafe or unknown SQLite WAL state mount(s). {REMEDIATION} Detected {}{extra}. {}",
+            mounts.join("; "),
+            paths.join("; ")
         );
         return Err(CliError::Server(ServerError::InvalidConfig(
             bound_error_message(&msg),

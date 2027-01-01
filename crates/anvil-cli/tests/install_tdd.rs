@@ -45,6 +45,22 @@ use stdio::StdioMcpProcess;
 mod command;
 use command::{CliCommand, isolated_command};
 
+#[test]
+fn cli_json_requires_valid_utf8_and_json_whitespace() {
+    for bytes in [
+        b"{\"ok\":true,\"data\":\"\xff\"}".as_slice(),
+        b"\xc2\xa0{\"ok\":false}",
+    ] {
+        let (parsed, diagnostic) = command::decode_stdout(bytes);
+        assert_eq!(parsed, Value::Null, "accepted malformed JSON: {diagnostic}");
+        assert_eq!(diagnostic, String::from_utf8_lossy(bytes));
+    }
+    let valid = "{\"ok\":true,\"data\":\"\u{fffd}\"}\r\n";
+    let (parsed, diagnostic) = command::decode_stdout(valid.as_bytes());
+    assert_eq!(parsed, json!({"ok":true, "data":"\u{fffd}"}));
+    assert_eq!(diagnostic, valid);
+}
+
 fn project_dirs(root: &Path) -> (PathBuf, PathBuf) {
     let home = root.join("home");
     let project = root.join("project");
