@@ -13,7 +13,6 @@ on:
         options:
           - linux
           - macos
-          - windows
           - all
 
 permissions:
@@ -250,110 +249,28 @@ jobs:
             store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
             thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
 
-  windows-preflight:
-    name: Preflight Windows Workspace Test Suite (${{ matrix.group }})
-    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'windows' || inputs.platforms == 'all'
-    runs-on: windows-latest
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        group: [tools, workspace, performance]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: windows-preflight-${{ matrix.group }}
-
-      - name: Run Clippy (Windows)
-        if: matrix.group == 'tools'
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-      - name: Run published proof cases (CLI and MCP)
-        if: matrix.group == 'tools'
-        run: cargo test --locked -p anvil-cli --test proof_cases_tdd
-
-      - name: Run workspace tests (debug)
-        if: matrix.group == 'workspace'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat <<'EOF'
-          === Windows Debug Workspace Test Skips (deferred vs platform-skipped) ===
-          Covered by dedicated Windows checks:
-          - proof_cases_tdd_* : proof cases in the tools group
-          - cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical : release SLO in the performance group
-          - server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity : release SLO in the performance group
-          - store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks : isolated debug replay and release performance checks
-          - thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs : release SLO in the performance group
-          - large_log_50k_events_snapshot_returns_complete_board_state_under_50ms : release SLO in the performance group
-
-          Skipped on Windows (enforced on Linux CI/preflight; Linux-calibrated write-fsync SLOs):
-          - large_log_50k_events_cli_status_next_claim_under_250ms : Windows NTFS flush + process spawn latency on shared CI runner; enforced on Linux
-          - mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 : Windows NTFS flush submit write latency on shared CI runner; enforced on Linux
-          === Total permanently skipped on Windows: 2 tests ===
-          EOF
-          cargo test --workspace --locked --no-fail-fast -- \
-            --skip proof_cases_tdd_ \
-            --skip cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
-            --skip mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
-            --skip server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
-            --skip store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
-            --skip thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs \
-            --skip large_log_50k_events_cli_status_next_claim_under_250ms \
-            --skip large_log_50k_events_snapshot_returns_complete_board_state_under_50ms
-
-      - name: Check batch replay and latency without competing store tests (debug)
-        if: matrix.group == 'workspace'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked -p anvil-store --test store_tdd --color never -- \
-            --exact --test-threads=1 \
-            store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
-            | tee "$RUNNER_TEMP/store-batch-windows.log"
-          # An exact filter that matches no tests also exits successfully.
-          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/store-batch-windows.log"
-
-      - name: Verify release SLOs (Windows)
-        if: matrix.group == 'performance'
-        shell: bash
-        env:
-          CARGO_PROFILE_RELEASE_LTO: "false"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-        run: |
-          set -euo pipefail
-          cargo test --locked --release --no-fail-fast -p anvil-cli -p anvil-server -p anvil-store \
-            --test cli_tdd --test serve_cli_tdd \
-            --test server_tdd --test snapshot_perf_tdd --test store_tdd -- \
-            --exact --test-threads=1 --nocapture \
-            cli_tdd_retained_commands_cold_start_and_end_to_end \
-            cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
-            large_log_50k_events_snapshot_returns_complete_board_state_under_50ms \
-            serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path \
-            server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
-            store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
-            thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
-
   binaries:
     name: Build Native Binary (${{ matrix.target }})
-    needs: [preflight, macos-preflight, windows-preflight]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && (needs.macos-preflight.result == 'success' || needs.macos-preflight.result == 'skipped') && (needs.windows-preflight.result == 'success' || needs.windows-preflight.result == 'skipped') }}
+    needs: [preflight, macos-preflight]
+    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && (needs.macos-preflight.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.platforms == 'linux' && needs.macos-preflight.result == 'skipped')) }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson((github.event_name != 'workflow_dispatch' || inputs.platforms == 'all') && '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","archive":"tar.gz","bin_ext":"","native_smoke":"true"},{"os":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","archive":"tar.gz","bin_ext":"","native_smoke":"true"},{"os":"macos-15","target":"aarch64-apple-darwin","archive":"tar.gz","bin_ext":"","native_smoke":"true"},{"os":"macos-15","target":"x86_64-apple-darwin","archive":"tar.gz","bin_ext":"","native_smoke":"false"},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","archive":"zip","bin_ext":".exe","native_smoke":"true"}]' || inputs.platforms == 'linux' && '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","archive":"tar.gz","bin_ext":"","native_smoke":"true"},{"os":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","archive":"tar.gz","bin_ext":"","native_smoke":"true"}]' || inputs.platforms == 'macos' && '[{"os":"macos-15","target":"aarch64-apple-darwin","archive":"tar.gz","bin_ext":"","native_smoke":"true"},{"os":"macos-15","target":"x86_64-apple-darwin","archive":"tar.gz","bin_ext":"","native_smoke":"false"}]' || '[{"os":"windows-latest","target":"x86_64-pc-windows-msvc","archive":"zip","bin_ext":".exe","native_smoke":"true"}]') }}
+        include: >-
+          ${{ fromJSON(
+            (github.event_name != 'workflow_dispatch' || inputs.platforms == 'all') &&
+              '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu"},
+                {"os":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu"},
+                {"os":"macos-15","target":"aarch64-apple-darwin"},
+                {"os":"macos-15","target":"x86_64-apple-darwin"}]' ||
+            inputs.platforms == 'linux' &&
+              '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu"},
+                {"os":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu"}]' ||
+            inputs.platforms == 'macos' &&
+              '[{"os":"macos-15","target":"aarch64-apple-darwin"},
+                {"os":"macos-15","target":"x86_64-apple-darwin"}]' ||
+            '[]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -377,22 +294,21 @@ jobs:
           cargo build --release --locked --target "$TARGET_TRIPLE" -p anvil-cli
 
       - name: Set up Python for native binary smoke test
-        if: matrix.native_smoke == 'true'
+        if: matrix.target != 'x86_64-apple-darwin'
         id: setup-python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Smoke-test native binary
-        if: matrix.native_smoke == 'true'
+        if: matrix.target != 'x86_64-apple-darwin'
         shell: bash
         env:
           TARGET_TRIPLE: ${{ matrix.target }}
-          BIN_EXT: ${{ matrix.bin_ext }}
           PYTHON_BIN: ${{ steps.setup-python.outputs.python-path }}
         run: |
           set -euo pipefail
-          ANVIL_BIN="target/$TARGET_TRIPLE/release/anvil-rs$BIN_EXT"
+          ANVIL_BIN="target/$TARGET_TRIPLE/release/anvil-rs"
           "$ANVIL_BIN" --version
           "$PYTHON_BIN" scripts/install_smoke.py --anvil-bin "$ANVIL_BIN" --json
 
@@ -467,72 +383,10 @@ jobs:
             exit 1
           fi
 
-      - name: Windows Authenticode and Artifact Signing readiness hook
-        if: runner.os == 'Windows'
-        shell: bash
-        env:
-          TARGET_TRIPLE: ${{ matrix.target }}
-          ANVIL_REQUIRE_SIGNING: ${{ vars.ANVIL_REQUIRE_SIGNING }}
-          WINDOWS_SIGNING_ENDPOINT: ${{ secrets.WINDOWS_SIGNING_ENDPOINT }}
-          WINDOWS_SIGNING_ACCOUNT: ${{ secrets.WINDOWS_SIGNING_ACCOUNT }}
-          WINDOWS_SIGNING_CERT_PROFILE: ${{ secrets.WINDOWS_SIGNING_CERT_PROFILE }}
-          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
-          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
-        run: |
-          set -euo pipefail
-          BIN_PATH="target/$TARGET_TRIPLE/release/anvil-rs.exe"
-
-          has_pfx=0
-          if [ -n "$WINDOWS_CERT_PFX_B64" ] || [ -n "$WINDOWS_CERT_PASSWORD" ]; then
-            has_pfx=1
-          fi
-          has_azure=0
-          if [ -n "$WINDOWS_SIGNING_ENDPOINT" ] || [ -n "$WINDOWS_SIGNING_ACCOUNT" ] || [ -n "$WINDOWS_SIGNING_CERT_PROFILE" ]; then
-            has_azure=1
-          fi
-
-          if [ "$has_pfx" -eq 0 ] && [ "$has_azure" -eq 0 ]; then
-            if [ "$ANVIL_REQUIRE_SIGNING" = "true" ] || [ "$ANVIL_REQUIRE_SIGNING" = "1" ]; then
-              echo "ERROR: ANVIL_REQUIRE_SIGNING is enabled but Windows signing secrets are absent." >&2
-              exit 1
-            fi
-            echo "[signing-hook] Windows Authenticode / Artifact Signing credentials not configured; continuing unsigned (set vars.ANVIL_REQUIRE_SIGNING=true to enforce)."
-            exit 0
-          fi
-
-          if [ "$has_pfx" -eq 1 ]; then
-            if [ -z "$WINDOWS_CERT_PFX_B64" ] || [ -z "$WINDOWS_CERT_PASSWORD" ]; then
-              echo "ERROR: partial Windows PFX signing configuration detected; aborting fail-closed." >&2
-              exit 1
-            fi
-            umask 077
-            WORK_DIR="$(mktemp -d)"
-            trap 'rm -rf "$WORK_DIR"' EXIT
-            printf '%s' "$WINDOWS_CERT_PFX_B64" | base64 --decode > "$WORK_DIR/codesign.pfx"
-            SIGNTOOL="$(command -v signtool.exe || ls -1 "/c/Program Files (x86)/Windows Kits/10/bin"/*/x64/signtool.exe 2>/dev/null | sort -V | tail -n 1 || true)"
-            if [ -z "$SIGNTOOL" ]; then
-              echo "ERROR: signtool.exe not found on runner; aborting fail-closed." >&2
-              exit 1
-            fi
-            PFX_WIN="$(cygpath -w "$WORK_DIR/codesign.pfx")"
-            BIN_WIN="$(cygpath -w "$BIN_PATH")"
-            MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*" "$SIGNTOOL" sign /fd SHA256 /f "$PFX_WIN" /p "$WINDOWS_CERT_PASSWORD" /tr https://timestamp.digicert.com /td SHA256 "$BIN_WIN"
-            MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*" "$SIGNTOOL" verify /pa "$BIN_WIN"
-          elif [ "$has_azure" -eq 1 ]; then
-            if [ -z "$WINDOWS_SIGNING_ENDPOINT" ] || [ -z "$WINDOWS_SIGNING_ACCOUNT" ] || [ -z "$WINDOWS_SIGNING_CERT_PROFILE" ]; then
-              echo "ERROR: partial Windows Artifact Signing configuration detected; aborting fail-closed." >&2
-              exit 1
-            fi
-            echo "ERROR: Azure Artifact Signing secrets configured; wire azure/artifact-signing-action before enforcing signed Windows releases." >&2
-            exit 1
-          fi
-
       - name: Package standalone native archive
         shell: bash
         env:
           TARGET_TRIPLE: ${{ matrix.target }}
-          ARCHIVE_FORMAT: ${{ matrix.archive }}
-          BIN_EXT: ${{ matrix.bin_ext }}
         run: |
           set -euo pipefail
           VERSION="$(awk -F'"' '/^\[workspace\.package\]/{in_ws=1;next} /^\[/{in_ws=0} in_ws && /^version[[:space:]]*=/{print $2;exit}' Cargo.toml)"
@@ -542,26 +396,17 @@ jobs:
           fi
           STAGE_DIR="dist/anvil-rs-${VERSION}-${TARGET_TRIPLE}"
           mkdir -p "$STAGE_DIR"
-          cp "target/$TARGET_TRIPLE/release/anvil-rs$BIN_EXT" "$STAGE_DIR/"
+          cp "target/$TARGET_TRIPLE/release/anvil-rs" "$STAGE_DIR/"
           cp README.md "$STAGE_DIR/"
 
-          if [ "$ARCHIVE_FORMAT" = "tar.gz" ]; then
-            tar -C dist -czf "dist/anvil-rs-${VERSION}-${TARGET_TRIPLE}.tar.gz" "anvil-rs-${VERSION}-${TARGET_TRIPLE}"
-          elif [ "$ARCHIVE_FORMAT" = "zip" ]; then
-            (cd dist && 7z a -tzip "anvil-rs-${VERSION}-${TARGET_TRIPLE}.zip" "anvil-rs-${VERSION}-${TARGET_TRIPLE}" >/dev/null)
-          else
-            echo "ERROR: unsupported archive format: $ARCHIVE_FORMAT" >&2
-            exit 1
-          fi
+          tar -C dist -czf "$STAGE_DIR.tar.gz" "${STAGE_DIR##*/}"
           rm -rf "$STAGE_DIR"
 
       - name: Upload native archive artifact
         uses: actions/upload-artifact@v4
         with:
           name: binary-${{ matrix.target }}
-          path: |
-            dist/*.tar.gz
-            dist/*.zip
+          path: dist/*.tar.gz
           if-no-files-found: error
 
   package-and-attest:
@@ -587,7 +432,7 @@ jobs:
           set -euo pipefail
           cd release-assets
           shopt -s nullglob
-          files=( *.tar.gz *.zip )
+          files=( *.tar.gz )
           if [ "${#files[@]}" -eq 0 ]; then
             echo "ERROR: no release artifacts found to checksum" >&2
             exit 1
@@ -602,14 +447,15 @@ jobs:
         with:
           subject-path: |
             release-assets/*.tar.gz
-            release-assets/*.zip
             release-assets/SHA256SUMS.txt
 
       - name: Upload attested release bundle
         uses: actions/upload-artifact@v4
         with:
           name: release-bundle
-          path: release-assets/
+          path: |
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS.txt
           if-no-files-found: error
 
   publish-github-release:
@@ -641,4 +487,4 @@ jobs:
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          gh release create --repo "$GH_REPO" --verify-tag --generate-notes -- "$GITHUB_REF_NAME" release-assets/*
+          gh release create --repo "$GH_REPO" --verify-tag --generate-notes -- "$GITHUB_REF_NAME" release-assets/*.tar.gz release-assets/SHA256SUMS.txt

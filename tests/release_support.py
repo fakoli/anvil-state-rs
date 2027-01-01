@@ -14,6 +14,10 @@ from unittest.mock import patch
 
 REPOSITORY = "fakoli/anvil-state-rs"
 WORKFLOW = ".github/workflows/release.yml"
+NATIVE_TARGETS = {
+    "linux": {"x86_64-unknown-linux-gnu": "ubuntu-latest", "aarch64-unknown-linux-gnu": "ubuntu-24.04-arm"},
+    "macos": {"aarch64-apple-darwin": "macos-15", "x86_64-apple-darwin": "macos-15"},
+}
 FORBIDDEN_PUBLIC_TOKENS = ("/home/", "/Users/", "/data/", "localhost:")
 COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")

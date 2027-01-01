@@ -31,7 +31,7 @@ HISTORICAL_QUALIFICATION_REF = "docs/release-runs.json"
 ACTIVE_CHANNELS = ("github_releases",)
 LEGACY_CHANNELS = ("github_releases", "ghcr")
 LEGACY_REHEARSAL_COMMIT = "9f8395783df5acd707728af01460418a4e7240f1"
-AFFECTED_PLATFORMS = ("linux", "macos", "windows")
+LEGACY_VERSIONS = ("0.1.0", "0.2.0")
 ALLOWED_EVIDENCE_KINDS = ("local_native_and_ci", "hosted_native_ci", "hosted_native_ci_partial")
 ALLOWED_ACTIVE_RESULTS = ("published", "unpublished", "unknown", "failed")
 ALLOWED_OVERALL_STATUSES = ("complete", "partial", "unknown", "unpublished", "failed")
@@ -120,7 +120,7 @@ def reconcile_release_record(record: Any, repo_root: Path, prefix: str = "releas
         return errors
 
     # Preserve the original requirements of the two tags cut before image publishing ended.
-    required_channels = LEGACY_CHANNELS if version in ("0.1.0", "0.2.0") else ACTIVE_CHANNELS
+    required_channels = LEGACY_CHANNELS if version in LEGACY_VERSIONS else ACTIVE_CHANNELS
     extra_active = set(active_channels) - set(required_channels)
     if extra_active:
         errors.append(f"{prefix}.active_channels contains unexpected channels: {sorted(extra_active)}")
@@ -184,6 +184,15 @@ def reconcile_release_record(record: Any, repo_root: Path, prefix: str = "releas
             observed_artifacts = []
 
         if channel == "github_releases" and valid_version:
+            required = {"SHA256SUMS.txt"}
+            for targets in release.NATIVE_TARGETS.values():
+                required.update(f"anvil-rs-{version}-{target}.tar.gz" for target in targets)
+            if version in LEGACY_VERSIONS:
+                required.add(f"anvil-rs-{version}-x86_64-pc-windows-msvc.zip")
+            if sorted(expected_artifacts) != sorted(required):
+                errors.append(f"{cp}.expected_artifacts must match the native bundle for {tag}")
+            if set(observed_artifacts) - required:
+                errors.append(f"{cp}.observed_artifacts contains unexpected release assets")
             for field_name, items in (
                 ("expected_artifacts", expected_artifacts),
                 ("observed_artifacts", observed_artifacts),
@@ -391,7 +400,12 @@ def validate_combined_rehearsal(
     if not isinstance(plat_ev, dict):
         errors.append(f"{prefix}.platform_evidence must be a JSON object")
     else:
-        for plat in AFFECTED_PLATFORMS:
+        platforms = set(release.NATIVE_TARGETS)
+        if commit == LEGACY_REHEARSAL_COMMIT:
+            platforms.add("windows")
+        if set(plat_ev) != platforms:
+            errors.append(f"{prefix}.platform_evidence must contain exactly {sorted(platforms)}")
+        for plat in sorted(platforms):
             pp = f"{prefix}.platform_evidence.{plat}"
             entry = plat_ev.get(plat)
             if not isinstance(entry, dict):
@@ -452,6 +466,7 @@ class ReleaseReliabilityTest(unittest.TestCase):
         if "combined_rehearsal" in payload:
             payload["combined_rehearsal"]["integrated_commit"] = commit
             del payload["combined_rehearsal"]["channel_rehearsal_status"]["ghcr"]
+            del payload["combined_rehearsal"]["platform_evidence"]["windows"]
         return payload
 
     def test_derive_overall_status_requires_github_releases(self) -> None:
@@ -495,8 +510,14 @@ class ReleaseReliabilityTest(unittest.TestCase):
         github = record["active_channels"]["github_releases"]
         github["reference"] = f"https://github.com/{release.REPOSITORY}/releases/tag/v0.2.1"
         for field in ("expected_artifacts", "observed_artifacts"):
-            github[field] = [name.replace("0.1.0", "0.2.1") for name in github[field]]
-        self.assertEqual(reconcile_release_record(record, repo), [])
+            github[field] = [name.replace("0.1.0", "0.2.1") for name in github[field] if not name.endswith(".zip")]
+        artifacts = github["expected_artifacts"]
+        windows = "anvil-rs-0.2.1-x86_64-pc-windows-msvc.zip"
+        release.check_rejections(self, lambda: reconcile_release_record(record, repo), [
+            (github, "expected_artifacts", artifacts[1:], "must match the native bundle"),
+            (github, "expected_artifacts", [*artifacts, windows], "must match the native bundle"),
+            (github, "observed_artifacts", [*artifacts, windows], "unexpected release assets"),
+        ])
         github["observed_artifacts"].remove("SHA256SUMS.txt")
         self.assertTrue(reconcile_release_record(record, repo))
         github.update(result="unknown", observed_artifacts=[])
@@ -544,6 +565,8 @@ class ReleaseReliabilityTest(unittest.TestCase):
 
         release.check_rejections(self, validate, [
             (record, "tag", "v0.1.1", "version conflict"),
+            (github, "expected_artifacts", [a for a in artifacts if not a.endswith(".zip")],
+             "must match the native bundle"),
             (github, "observed_artifacts", ["anvil-rs-0.2.0-aarch64-apple-darwin.tar.gz", *artifacts[1:]],
              "version conflict"),
             (github, "observed_artifacts", artifacts[:-1], "absent expected artifacts"),
@@ -592,6 +615,7 @@ class ReleaseReliabilityTest(unittest.TestCase):
         rehearsal = base["combined_rehearsal"]
         macos = rehearsal["platform_evidence"]["macos"]
         release.check_rejections(self, lambda: validate_release_reliability(base, repo), [
+            (rehearsal["platform_evidence"], "windows", macos, "platform_evidence must contain exactly"),
             (macos, "named_tests_passed", 0, "named_tests_passed must be a positive int"),
             (macos, "evidence_kind", {}, "evidence_kind must be one of"),
             (rehearsal["ci_inventory"], "original_failure_count", 0, "ci_inventory.original_failure_count mismatch"),

@@ -7,7 +7,7 @@ Validates `.github/workflows/release.yml` using stdlib Python only:
 - Native-only release graph: preflight/platform gates and `binaries` feed
   `package-and-attest`, and `publish-github-release` depends only on `package-and-attest`.
 - No container qualification/handoff jobs or GHCR publishing.
-- Non-publishing `workflow_dispatch` rehearsals (`linux`, `macos`, `windows`, `all`)
+- Non-publishing `workflow_dispatch` rehearsals (`linux`, `macos`, `all`)
   exercise native bundling/attestations without publishing, even for a tag ref.
 """
 
@@ -15,11 +15,17 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import json
 import pathlib
 import re
 import tempfile
 import unittest
 from typing import Any
+
+if __package__:
+    from .release_support import NATIVE_TARGETS
+else:
+    from release_support import NATIVE_TARGETS
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 RELEASE_YML_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
@@ -150,10 +156,14 @@ def _simulate_release_dag(
             # Verify each `needs.<x>.result == 'success'` or `'skipped'` clause.
             for need_name in job["needs"]:
                 res = need_results[need_name]
-                allow_skipped = f"needs.{need_name}.result == 'skipped'" in expr
                 if res == "success":
                     continue
-                if res == "skipped" and allow_skipped:
+                skip_guard = (
+                    "github.event_name == 'workflow_dispatch' && inputs.platforms == 'linux'"
+                    f" && needs.{need_name}.result == 'skipped'"
+                )
+                if (res == "skipped" and skip_guard in expr
+                        and event_name == "workflow_dispatch" and platforms_input == "linux"):
                     continue
                 return False
             return True
@@ -185,14 +195,13 @@ class ReleaseGateIsolationTest(unittest.TestCase):
     def test_native_smoke_runs_local_installer_on_this_build(self) -> None:
         step = self.raw_yaml.split("      - name: Smoke-test native binary\n", 1)[1].split("\n      - name:", 1)[0]
         settings, script = step.split("        run: |\n")
-        self.assertIn("        if: matrix.native_smoke == 'true'", settings.splitlines())
+        self.assertIn("        if: matrix.target != 'x86_64-apple-darwin'", settings.splitlines())
         self.assertNotIn("continue-on-error", settings)
         self.assertIn("          TARGET_TRIPLE: ${{ matrix.target }}", settings.splitlines())
-        self.assertIn("          BIN_EXT: ${{ matrix.bin_ext }}", settings.splitlines())
         self.assertIn("          PYTHON_BIN: ${{ steps.setup-python.outputs.python-path }}", settings.splitlines())
         self.assertEqual([line.strip() for line in script.splitlines() if line.strip()], [
             "set -euo pipefail",
-            'ANVIL_BIN="target/$TARGET_TRIPLE/release/anvil-rs$BIN_EXT"',
+            'ANVIL_BIN="target/$TARGET_TRIPLE/release/anvil-rs"',
             '"$ANVIL_BIN" --version',
             '"$PYTHON_BIN" scripts/install_smoke.py --anvil-bin "$ANVIL_BIN" --json',
         ])
@@ -231,8 +240,8 @@ class ReleaseGateIsolationTest(unittest.TestCase):
                 "binary-x86_64-unknown-linux-gnu": {
                     "anvil-rs-0.2.0-x86_64-unknown-linux-gnu.tar.gz": b"fake-linux-amd64-archive",
                 },
-                "binary-x86_64-pc-windows-msvc": {
-                    "anvil-rs-0.2.0-x86_64-pc-windows-msvc.zip": b"fake-windows-archive",
+                "binary-aarch64-apple-darwin": {
+                    "anvil-rs-0.2.0-aarch64-apple-darwin.tar.gz": b"fake-macos-archive",
                 },
             }
             for art_name, files in uploaded_artifacts.items():
@@ -251,7 +260,7 @@ class ReleaseGateIsolationTest(unittest.TestCase):
             self.assertEqual(
                 downloaded_names,
                 [
-                    "anvil-rs-0.2.0-x86_64-pc-windows-msvc.zip",
+                    "anvil-rs-0.2.0-aarch64-apple-darwin.tar.gz",
                     "anvil-rs-0.2.0-x86_64-unknown-linux-gnu.tar.gz",
                 ],
             )
@@ -259,7 +268,7 @@ class ReleaseGateIsolationTest(unittest.TestCase):
 
             # Checksum manifest covers only isolated binary archives (never unrelated image artifacts).
             expected_sums = [
-                f"{hashlib.sha256(b'fake-windows-archive').hexdigest()}  anvil-rs-0.2.0-x86_64-pc-windows-msvc.zip",
+                f"{hashlib.sha256(b'fake-macos-archive').hexdigest()}  anvil-rs-0.2.0-aarch64-apple-darwin.tar.gz",
                 f"{hashlib.sha256(b'fake-linux-amd64-archive').hexdigest()}  anvil-rs-0.2.0-x86_64-unknown-linux-gnu.tar.gz",
             ]
             actual_sums = [
@@ -282,8 +291,8 @@ class ReleaseGateIsolationTest(unittest.TestCase):
         self.assertEqual(clean_tag["package-and-attest"], "success")
         self.assertEqual(clean_tag["publish-github-release"], "success")
 
-        for gate in ("preflight", "macos-preflight", "windows-preflight", "binaries", "package-and-attest"):
-            for outcome in ("failure", "cancelled"):
+        for gate in ("preflight", "macos-preflight", "binaries", "package-and-attest"):
+            for outcome in ("failure", "cancelled", "skipped"):
                 with self.subTest(gate=gate, outcome=outcome):
                     blocked = _simulate_release_dag(
                         self.jobs,
@@ -296,48 +305,33 @@ class ReleaseGateIsolationTest(unittest.TestCase):
                         self.assertEqual(blocked["package-and-attest"], "skipped")
                     self.assertEqual(blocked["publish-github-release"], "skipped")
 
-    def test_windows_matrix_covers_every_check_in_its_group(self) -> None:
-        ci_jobs = _parse_release_jobs(RELEASE_YML_PATH.with_name("ci.yml").read_text(encoding="utf-8"))
-        shared = {
-            "Run Clippy (Windows)": "tools",
-            "Run published proof cases (CLI and MCP)": "tools",
-            "Run workspace tests (debug)": "workspace",
-            "Check batch replay and latency without competing store tests (debug)": "workspace",
-            "Verify release SLOs (Windows)": "performance",
-        }
-        ci_only = {
-            "Set up Python for Windows install smoke test": "tools",
-            "Run Windows install and workflow smoke test": "tools",
-            "Capture native Windows SSE measurements": "workspace",
-        }
-        setup = ["Checkout repository", "Install Rust toolchain", "Cache Cargo artifacts"]
-        for job_name, jobs, checks in (
-            ("windows-test", ci_jobs, shared | ci_only),
-            ("windows-preflight", self.jobs, shared),
-        ):
-            with self.subTest(job=job_name):
-                job = "\n".join(jobs[job_name]["raw_lines"])
-                self.assertIn("fail-fast: false", job)
-                self.assertIn("group: [tools, workspace, performance]", job)
-                self.assertIn("key: " + job_name + "-${{ matrix.group }}", job)
-                self.assertNotIn("continue-on-error:", job)
-                self.assertNotIn("max-parallel:", job)
-                # Include unconditional setup so a missing guard cannot silently run a check three times.
-                steps = job.split("\n      - name: ")[1:]
-                actual = [(step.splitlines()[0], re.findall(r"(?m)^        if: (.+)$", step)) for step in steps]
-                expected = [(name, []) for name in setup]
-                expected.extend((name, [f"matrix.group == '{group}'"]) for name, group in checks.items())
-                self.assertCountEqual(actual, expected)
+    def test_only_supported_native_targets_ship_and_container_smoke_stays_in_pr_ci(self) -> None:
+        ci = RELEASE_YML_PATH.with_name("ci.yml").read_text(encoding="utf-8")
+        for workflow in (ci, self.raw_yaml):
+            self.assertNotRegex(workflow.lower(), r"windows|powershell|pwsh|\.ps1|\.exe|signtool")
+        smoke = _parse_release_jobs(ci)["container-smoke"]
+        self.assertIn("    runs-on: ubuntu-latest", smoke["raw_lines"])
+        self.assertIn("python3 scripts/container_acceptance.py", smoke["runs"])
+        self.assertNotIn("continue-on-error:", "\n".join(smoke["raw_lines"]))
+
+        choices = self.raw_yaml.split("        options:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual([line.strip() for line in choices.splitlines()], ["- linux", "- macos", "- all"])
+        matrix = "\n".join(self.jobs["binaries"]["raw_lines"]).split("    steps:", 1)[0]
+        self.assertIn("github.event_name != 'workflow_dispatch' || inputs.platforms == 'all'", matrix)
+        groups = re.findall(r"inputs\.platforms == '([a-z]+)'\)?\s*&&\s*'(\[.*?\])'", matrix, re.S)
+        expected = {"all": NATIVE_TARGETS["linux"] | NATIVE_TARGETS["macos"], **NATIVE_TARGETS}
+        self.assertCountEqual([group for group, _ in groups], expected.keys())
+        for group, rows in groups:
+            with self.subTest(platform=group):
+                self.assertCountEqual(json.loads(rows), [
+                    {"os": runner, "target": target} for target, runner in expected[group].items()
+                ])
+        self.assertIn("path: dist/*.tar.gz", self.raw_yaml)
+        self.assertNotIn("*.zip", self.raw_yaml)  # A temporary notarization ZIP never ships.
 
     def test_workflow_dispatch_rehearsals_run_native_checks_without_publishing(self) -> None:
-        platform_expectations = {
-            "all": {"macos-preflight": "success", "windows-preflight": "success"},
-            "linux": {"macos-preflight": "skipped", "windows-preflight": "skipped"},
-            "macos": {"macos-preflight": "success", "windows-preflight": "skipped"},
-            "windows": {"macos-preflight": "skipped", "windows-preflight": "success"},
-        }
         # Manual rehearsals never publish, including when dispatched against a tag ref.
-        for plat, expected_gates in platform_expectations.items():
+        for plat in ("all", "linux", "macos"):
             for git_ref in ("refs/heads/main", "refs/tags/v0.2.0"):
                 with self.subTest(platforms_input=plat, git_ref=git_ref):
                     res = _simulate_release_dag(
@@ -347,8 +341,7 @@ class ReleaseGateIsolationTest(unittest.TestCase):
                         platforms_input=plat,
                     )
                     self.assertEqual(res["preflight"], "success")
-                    for gate, outcome in expected_gates.items():
-                        self.assertEqual(res[gate], outcome)
+                    self.assertEqual(res["macos-preflight"], "skipped" if plat == "linux" else "success")
                     self.assertEqual(res["binaries"], "success")
                     self.assertEqual(res["package-and-attest"], "success")
                     self.assertEqual(res["publish-github-release"], "skipped")
