@@ -486,13 +486,16 @@ fn closing_guard_for_command(command: &Commands) -> Result<(), CliError> {
         return Ok(());
     }
     let blocked_action: Option<&str> = match command {
-        Commands::Init(_) => Some("init"),
-        Commands::Plan(_) => Some("plan"),
-        Commands::Add(_) => Some("add"),
-        Commands::Claim(_) => Some("claim"),
-        Commands::Release(_) => Some("release"),
-        Commands::Submit(_) => Some("submit"),
-        Commands::Apply(_) => Some("apply"),
+        Commands::Init(_)
+        | Commands::Plan(_)
+        | Commands::Add(_)
+        | Commands::Claim(_)
+        | Commands::Release(_)
+        | Commands::Ask(_)
+        | Commands::Answer(_)
+        | Commands::Submit(_)
+        | Commands::Apply(_)
+        | Commands::Snapshot(_) => Some(command_label(command)),
         Commands::Prd(args) => match &args.action {
             PrdAction::Managed(prd::PrdCommand::Parse { compare: false, .. }) => Some("prd parse"),
             PrdAction::Managed(prd::PrdCommand::Approve { .. }) => Some("prd approve"),
@@ -502,7 +505,6 @@ fn closing_guard_for_command(command: &Commands) -> Result<(), CliError> {
         Commands::Packet(args) if args.write_to_packets_dir => {
             Some("packet --write-to-packets-dir")
         }
-        Commands::Snapshot(_) => Some("snapshot"),
         Commands::Doctor(args) if args.repair => Some("doctor --repair"),
         Commands::Install(args) if args.write || args.rollback => Some("install"),
         Commands::Serve(args)
