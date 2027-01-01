@@ -94,6 +94,20 @@ pub struct ParsedCountedTestCommand {
     pub args: Vec<String>,
 }
 
+impl ParsedCountedTestCommand {
+    // These files are test inputs for this command only. Reviewer commits
+    // still have to satisfy the independent test-only path policy.
+    fn node_test_files(&self) -> impl Iterator<Item = &str> {
+        let files = match (self.runner, self.args.as_slice()) {
+            (TestRunnerKind::NodeTest, [_, files @ ..]) => files,
+            _ => &[],
+        };
+        files
+            .iter()
+            .map(|file| file.strip_prefix("./").unwrap_or(file))
+    }
+}
+
 /// A finding and its zero to two delivered confirmations. The comparison is summarized in the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedClosingFinding {
@@ -810,10 +824,14 @@ fn cargo_test_identity(target: &str, name: &str) -> String {
     anvil_core::sha256_hex(format!("{target}\0{name}").as_bytes())
 }
 
-fn test_source(checkout: &Path, path: &str) -> Option<Vec<u8>> {
+fn discovered_test_source(checkout: &Path, path: &str) -> Option<Vec<u8>> {
     if !is_closing_test_path(path) {
         return None;
     }
+    read_test_source(checkout, path)
+}
+
+fn read_test_source(checkout: &Path, path: &str) -> Option<Vec<u8>> {
     validate_safe_relative_test_path(path).ok()?;
     ensure_no_symlink_components(checkout, Path::new(path)).ok()?;
     anvil_core::fs_safe::read_nofollow_regular_file_bounded(
@@ -844,7 +862,7 @@ fn test_source_digests(checkout: &Path, patterns: &[&str]) -> BTreeMap<String, S
         .split(|byte| *byte == 0)
         .filter_map(|entry| {
             let path = std::str::from_utf8(entry).ok()?;
-            let source = test_source(checkout, path)?;
+            let source = discovered_test_source(checkout, path)?;
             Some((path.to_owned(), anvil_core::sha256_hex(&source)))
         })
         .collect()
@@ -974,7 +992,7 @@ impl CargoReplay<'_> {
         anvil_core::fs_safe::create_private_dir(&copy_dir).ok()?;
         let _guard = TempDirGuard(copy_dir.clone());
         materialize_isolated_commit_copy(self.repo_dir, &copy_dir, self.original_commit).ok()?;
-        let source = test_source(&copy_dir, path)?;
+        let source = discovered_test_source(&copy_dir, path)?;
         Some(anvil_core::sha256_hex(&source))
     }
 }
@@ -990,7 +1008,7 @@ fn cargo_assertion(checkout: &Path, output: &str) -> Option<CountedFailure> {
     if !Path::new(file).ends_with(target) {
         return None;
     }
-    let source = test_source(checkout, file)?;
+    let source = discovered_test_source(checkout, file)?;
     let row = std::str::from_utf8(&source)
         .ok()?
         .lines()
@@ -1164,16 +1182,16 @@ fn execute_counted_test_once(
     let sources = match runner {
         TestRunnerKind::CargoTest | TestRunnerKind::CargoNextest => cargo_source_digests(root),
         TestRunnerKind::NodeTest => {
-            let files: Vec<_> = parsed.args.iter().skip(1).map(String::as_str).collect();
-            if files.iter().any(|file| {
-                ensure_no_symlink_components(root, Path::new(file)).is_err()
-                    || !root.join(file).is_file()
-            }) {
-                return CountedTestRunResult::unavailable(
-                    "Node test must be a regular file inside the review copy",
-                );
+            let mut sources = BTreeMap::new();
+            for file in parsed.node_test_files() {
+                let Some(source) = read_test_source(root, file) else {
+                    return CountedTestRunResult::unavailable(
+                        "Node test must be a readable regular file inside the review copy",
+                    );
+                };
+                sources.insert(file.to_owned(), anvil_core::sha256_hex(&source));
             }
-            test_source_digests(root, &files)
+            sources
         }
         TestRunnerKind::Pytest => test_source_digests(root, &["*.py"]),
         TestRunnerKind::Vitest => {
