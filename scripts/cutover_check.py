@@ -28,6 +28,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,7 @@ BARE_TASK_RE = re.compile(r"^(T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})$")
 TASK_HEADING_RE = re.compile(
     r"^###\s+((?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}:)?T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})\b"
 )
+FENCE_RE = re.compile(r"^(?:`{3,}|~{3,})")
 BOLD_DEPS_RE = re.compile(r"^(\s*)\*\*Dependencies:?\*\*:?(.*)$", re.IGNORECASE)
 BULLET_RE = re.compile(r"^(\s*[-*+]\s+)(.*)$")
 PYTHON_ANVIL_STATE_RE = re.compile(r"\banvil-state\b(?!-rs)")
@@ -133,25 +135,23 @@ def extract_tracker_tasks(tracker_cmd: list[str], cwd: Path | None = None) -> tu
     return unwrap_task_list(payload)
 
 
+def parse_task(task: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Return the status, original task ID, normalized PRD and bare task number."""
+    status = str(task.get("status") or "").strip().lower()
+    task_id = str(task.get("task_id") or task.get("id") or "").strip()
+    if qualified := PRD_QUALIFIED_TASK_RE.match(task_id):
+        return status, task_id, normalize_prd_slug(qualified.group(1)), qualified.group(2)
+    prd = str(task.get("prd_id") or task.get("prd") or "")
+    return status, task_id, normalize_prd_slug(prd), task_id.split(":", 1)[-1]
+
+
 def build_qualified_task_map(tasks: list[dict[str, Any]]) -> dict[tuple[str, str], str]:
-    """Map `(normalized_prd_slug, bare_task_id)` -> lowercase status string."""
-    mapping: dict[tuple[str, str], str] = {}
-    for task in tasks:
-        raw_id = str(task.get("task_id") or task.get("id") or "").strip()
-        raw_prd = str(task.get("prd_id") or task.get("prd") or "").strip()
-        status = str(task.get("status") or "").strip().lower()
-        if not raw_id:
-            continue
-        m_qual = PRD_QUALIFIED_TASK_RE.match(raw_id)
-        if m_qual:
-            prd_slug = normalize_prd_slug(m_qual.group(1))
-            bare = m_qual.group(2)
-        else:
-            bare = raw_id.split(":", 1)[-1]
-            prd_slug = normalize_prd_slug(raw_prd) if raw_prd else ""
-        if prd_slug and bare:
-            mapping[(prd_slug, bare)] = status
-    return mapping
+    """Never match a finished task from another PRD by its bare number."""
+    return {
+        (prd, bare): status
+        for status, _, prd, bare in map(parse_task, tasks)
+        if prd and bare
+    }
 
 
 def normalize_task_reference(raw_ref: str) -> str:
@@ -969,44 +969,47 @@ def is_task_finished(token: str, finished_ids: set[str], finished_bare: set[str]
     return cleaned in finished_ids or cleaned in finished_bare
 
 
-def normalize_kept_dependency(token: str, target_prd: str | None) -> tuple[str, str | None]:
-    """Normalize unfinished same-PRD qualified deps to bare `Txxx`; flag cross-PRD deps."""
-    cleaned = token.strip()
-    bare_tok = cleaned.strip("`")
-    if ":" in bare_tok:
-        dep_prd_raw, dep_bare = bare_tok.split(":", 1)
-        dep_prd = normalize_prd_slug(dep_prd_raw)
-        if target_prd and dep_prd == target_prd:
-            return dep_bare, None
-        return cleaned, dep_prd
-    return cleaned, None
+def dependency_tokens(value: str, lines: list[str], start: int) -> tuple[list[str], int]:
+    """Read an inline list or one dependency per bullet, preserving trailing blank lines."""
+    if value.strip():
+        return value.split(","), start
+
+    tokens = []
+    end = start
+    for index in range(start, len(lines)):
+        if not lines[index].strip():
+            continue
+        bullet = BULLET_RE.match(lines[index].rstrip("\r\n"))
+        if not bullet:
+            break
+        tokens.append(bullet.group(2))
+        end = index + 1
+    return tokens, end
 
 
-def strip_finished_from_dep_list(
-    raw_val: str,
+def kept_dependencies(
+    tokens: list[str],
     finished_ids: set[str],
     finished_bare: set[str],
-    target_prd: str | None = None,
+    target_prd: str | None,
 ) -> tuple[list[str], list[tuple[str, str]]]:
-    """Filter finished task IDs out of a comma-separated dependency value.
-
-    Returns `(kept_tokens, cross_prd_deps)` where each cross-PRD entry is `(raw_dep, dep_prd)`.
-    """
-    kept: list[str] = []
-    cross_prd: list[tuple[str, str]] = []
-    for token in raw_val.split(","):
-        cleaned = token.strip()
-        bare = cleaned.strip("`")
-        if not bare or bare.lower() == "none":
+    """Keep dependency order, deduplicate normalized IDs and report cross-PRD references."""
+    dependencies = []
+    cross_prd = []
+    for token in tokens:
+        dependency = token.strip()
+        bare = dependency.strip("`")
+        if not bare or bare.lower() == "none" or is_task_finished(bare, finished_ids, finished_bare):
             continue
-        if is_task_finished(bare, finished_ids, finished_bare):
-            continue
-        norm_dep, other_prd = normalize_kept_dependency(cleaned, target_prd)
-        if other_prd is not None:
-            cross_prd.append((bare, other_prd))
-        if norm_dep not in kept:
-            kept.append(norm_dep)
-    return kept, cross_prd
+        if ":" in bare:
+            prefix, number = bare.split(":", 1)
+            prd = normalize_prd_slug(prefix)
+            if target_prd and prd == target_prd:
+                dependency = number
+            else:
+                cross_prd.append((bare, prd))
+        dependencies.append(dependency)
+    return list(dict.fromkeys(dependencies)), cross_prd
 
 
 def rewrite_prd_carrying_unfinished(
@@ -1015,162 +1018,51 @@ def rewrite_prd_carrying_unfinished(
     finished_bare: set[str],
     target_prd: str | None = None,
 ) -> tuple[str, int, int, list[tuple[str, str, str]]]:
-    """Return `(new_markdown, kept_count, dropped_count, cross_prd_deps)`."""
+    """Filter the first Tasks section, ignoring headings and dependencies in code fences."""
     lines = markdown.splitlines(keepends=True)
-    # Locate `## Tasks` section boundaries outside code fences.
-    in_fence: tuple[str, int] | None = None
-    tasks_start: int | None = None
-    tasks_end: int = len(lines)
-
-    for idx, line in enumerate(lines):
-        stripped = line.lstrip()
-        if in_fence is not None:
-            ch, flen = in_fence
-            run = len(stripped) - len(stripped.lstrip(ch))
-            if run >= flen and stripped[run:].strip() == "":
-                in_fence = None
-            continue
-        if stripped.startswith(("```", "~~~")):
-            ch = stripped[0]
-            run = len(stripped) - len(stripped.lstrip(ch))
-            if run >= 3:
-                in_fence = (ch, run)
-                continue
-        if stripped.startswith("## "):
-            heading = stripped[3:].strip().lower()
-            if tasks_start is None and heading == "tasks":
-                tasks_start = idx
-            elif tasks_start is not None:
-                tasks_end = idx
-                break
-
-    if tasks_start is None:
-        return markdown, 0, 0, []
-
-    # Partition `lines[tasks_start+1 : tasks_end]` into preamble + `### <TaskId>` blocks.
-    in_fence = None
-    block_starts: list[tuple[int, str]] = []
-    for idx in range(tasks_start + 1, tasks_end):
-        stripped = lines[idx].lstrip()
-        if in_fence is not None:
-            ch, flen = in_fence
-            run = len(stripped) - len(stripped.lstrip(ch))
-            if run >= flen and stripped[run:].strip() == "":
-                in_fence = None
-            continue
-        if stripped.startswith(("```", "~~~")):
-            ch = stripped[0]
-            run = len(stripped) - len(stripped.lstrip(ch))
-            if run >= 3:
-                in_fence = (ch, run)
-                continue
-        m_task = TASK_HEADING_RE.match(stripped)
-        if m_task:
-            block_starts.append((idx, m_task.group(1)))
-
-    if not block_starts:
-        return markdown, 0, 0, []
-
-    out_lines: list[str] = list(lines[: block_starts[0][0]])
-    kept_count = 0
-    dropped_count = 0
+    output: list[str] = []
     cross_prd_deps: list[tuple[str, str, str]] = []
-
-    for b_idx, (start_i, task_id) in enumerate(block_starts):
-        end_i = block_starts[b_idx + 1][0] if b_idx + 1 < len(block_starts) else tasks_end
-        if is_task_finished(task_id, finished_ids, finished_bare):
-            dropped_count += 1
+    kept = dropped = 0
+    in_tasks = False
+    fence = ""
+    task_id = ""
+    keep_block = True
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        stripped = line.lstrip()
+        if fence:
+            if stripped.startswith(fence) and not stripped.lstrip(fence[0]).strip():
+                fence = ""
+        elif opening := FENCE_RE.match(stripped):
+            fence = opening.group()
+        elif stripped.startswith("## "):
+            if in_tasks:
+                output.extend(lines[index - 1 :])
+                break
+            in_tasks = stripped[3:].strip().lower() == "tasks"
+        elif in_tasks and (heading := TASK_HEADING_RE.match(stripped)):
+            task_id = heading.group(1)
+            keep_block = not is_task_finished(task_id, finished_ids, finished_bare)
+            if keep_block:
+                kept += 1
+            else:
+                dropped += 1
+        elif keep_block and task_id and (field := BOLD_DEPS_RE.match(line.rstrip("\r\n"))):
+            # anvil-core parses inline comma-separated dependencies only.
+            tokens, index = dependency_tokens(field.group(2), lines, index)
+            dependencies, cross_prd = kept_dependencies(tokens, finished_ids, finished_bare, target_prd)
+            cross_prd_deps.extend((task_id, dep, prd) for dep, prd in cross_prd)
+            if dependencies:
+                newline = line[field.end() :]
+                output.append(f"{field.group(1)}**Dependencies:** {', '.join(dependencies)}{newline}")
             continue
 
-        kept_count += 1
-        block = lines[start_i:end_i]
-        filtered_block: list[str] = []
-        i = 0
-        block_fence: tuple[str, int] | None = None
-        while i < len(block):
-            line = block[i]
-            stripped = line.lstrip()
-            if block_fence is not None:
-                ch, flen = block_fence
-                run = len(stripped) - len(stripped.lstrip(ch))
-                if run >= flen and stripped[run:].strip() == "":
-                    block_fence = None
-                filtered_block.append(line)
-                i += 1
-                continue
-            if stripped.startswith(("```", "~~~")):
-                ch = stripped[0]
-                run = len(stripped) - len(stripped.lstrip(ch))
-                if run >= 3:
-                    block_fence = (ch, run)
-                filtered_block.append(line)
-                i += 1
-                continue
+        if keep_block:
+            output.append(line)
 
-            m_dep = BOLD_DEPS_RE.match(line.rstrip("\r\n"))
-            if m_dep:
-                indent = m_dep.group(1)
-                val = m_dep.group(2).strip()
-                newline = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
-                if val:
-                    kept_deps, inline_cross = strip_finished_from_dep_list(
-                        val, finished_ids, finished_bare, target_prd=target_prd
-                    )
-                    for raw_dep, dep_prd in inline_cross:
-                        cross_prd_deps.append((task_id, raw_dep, dep_prd))
-                    if kept_deps:
-                        filtered_block.append(
-                            f"{indent}**Dependencies:** {', '.join(kept_deps)}{newline}"
-                        )
-                    i += 1
-                    continue
-                # Multiline bullet list under `**Dependencies:**` (including optional blank lines
-                # before/between bullets) -> normalize to inline comma-separated syntax because
-                # `anvil-core` `prd_parser.rs` only parses inline comma-separated deps.
-                j = i + 1
-                kept_ids: list[str] = []
-                seen_bullet = False
-                last_bullet_end = i + 1
-                while j < len(block):
-                    b_line = block[j]
-                    if b_line.strip() == "":
-                        j += 1
-                        continue
-                    m_bul = BULLET_RE.match(b_line.rstrip("\r\n"))
-                    if not m_bul:
-                        break
-                    seen_bullet = True
-                    item_raw = m_bul.group(2).strip()
-                    item_val = item_raw.strip("`")
-                    if (
-                        item_val
-                        and item_val.lower() != "none"
-                        and not is_task_finished(item_val, finished_ids, finished_bare)
-                    ):
-                        norm_dep, other_prd = normalize_kept_dependency(item_raw, target_prd)
-                        if other_prd is not None:
-                            cross_prd_deps.append((task_id, item_val, other_prd))
-                        if norm_dep not in kept_ids:
-                            kept_ids.append(norm_dep)
-                    j += 1
-                    last_bullet_end = j
-                if seen_bullet:
-                    if kept_ids:
-                        filtered_block.append(
-                            f"{indent}**Dependencies:** {', '.join(kept_ids)}{newline}"
-                        )
-                    i = last_bullet_end
-                    continue
-                i += 1
-                continue
-
-            filtered_block.append(line)
-            i += 1
-
-        out_lines.extend(filtered_block)
-
-    out_lines.extend(lines[tasks_end:])
-    return "".join(out_lines), kept_count, dropped_count, cross_prd_deps
+    return "".join(output), kept, dropped, cross_prd_deps
 
 
 def carry_prd(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -1183,17 +1075,18 @@ def carry_prd(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     out_dir = Path(args.out)
     dest_path = out_dir / source_path.name
+    already_exists = {
+        "ok": False,
+        "mode": "carry",
+        "error": f"destination already exists and will not be overwritten: {dest_path}",
+    }
     if dest_path.exists() or dest_path.is_symlink():
-        return 1, {
-            "ok": False,
-            "mode": "carry",
-            "error": f"destination already exists and will not be overwritten: {dest_path}",
-        }
+        return 1, already_exists
 
     if args.tasks_json:
         try:
             raw_tasks = json.loads(Path(args.tasks_json).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             return 1, {"ok": False, "mode": "carry", "error": f"failed reading --tasks-json: {exc}"}
         tasks, err = unwrap_task_list(raw_tasks)
         if err is not None:
@@ -1205,25 +1098,9 @@ def carry_prd(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         if err is not None:
             return 1, {"ok": False, "mode": "carry", "error": err}
 
-    parsed_tasks: list[tuple[str, str, str, str]] = []
-    distinct_prds: set[str] = set()
-    has_unqualified_prd = False
-    for task in tasks:
-        status = str(task.get("status") or "").strip().lower()
-        raw_tid = str(task.get("task_id") or task.get("id") or "").strip()
-        raw_prd = str(task.get("prd_id") or task.get("prd") or "").strip()
-        m_qual = PRD_QUALIFIED_TASK_RE.match(raw_tid)
-        if m_qual:
-            task_prd = normalize_prd_slug(m_qual.group(1))
-            bare = m_qual.group(2)
-        else:
-            task_prd = normalize_prd_slug(raw_prd) if raw_prd else ""
-            bare = raw_tid.split(":", 1)[-1]
-        if task_prd:
-            distinct_prds.add(task_prd)
-        elif raw_tid:
-            has_unqualified_prd = True
-        parsed_tasks.append((status, raw_tid, task_prd, bare))
+    parsed_tasks = list(map(parse_task, tasks))
+    distinct_prds = {prd for _, _, prd, _ in parsed_tasks if prd}
+    has_unqualified_prd = any(task_id and not prd for _, task_id, prd, _ in parsed_tasks)
 
     target_prd = normalize_prd_slug(args.prd) if args.prd else None
     if target_prd is None:
@@ -1249,7 +1126,11 @@ def carry_prd(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         if bare and target_prd and task_prd == target_prd:
             finished_bare.add(bare)
 
-    source_text = source_path.read_text(encoding="utf-8")
+    try:
+        # Keep original line endings outside rewritten dependency fields.
+        source_text = source_path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        return 1, {"ok": False, "mode": "carry", "error": f"failed reading source PRD: {exc}"}
     carried_text, kept_count, dropped_count, cross_prd_deps = rewrite_prd_carrying_unfinished(
         source_text, finished_ids, finished_bare, target_prd=target_prd
     )
@@ -1271,27 +1152,24 @@ def carry_prd(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             ],
         }
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    # Atomic exclusive creation via temp file + hard link (never overwrites existing file or symlink).
-    fd, tmp_name = tempfile.mkstemp(prefix=".cutover-carry-", suffix=".tmp", dir=str(out_dir))
+    # Hard-link a complete temporary file so a concurrent creator cannot be overwritten.
+    temporary = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-            handle.write(carried_text)
-        os.chmod(tmp_name, 0o644)
-        os.link(tmp_name, dest_path)
-    except FileExistsError:
-        return 1, {
-            "ok": False,
-            "mode": "carry",
-            "error": f"destination already exists and will not be overwritten: {dest_path}",
-        }
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=out_dir, prefix=".cutover-carry-", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(carried_text.encode("utf-8"))
+        temporary.chmod(0o644)
+        try:
+            os.link(temporary, dest_path)
+        except FileExistsError:
+            return 1, already_exists
     except OSError as exc:
         return 1, {"ok": False, "mode": "carry", "error": f"failed writing {dest_path}: {exc}"}
     finally:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink()
 
     return 0, {
         "ok": True,

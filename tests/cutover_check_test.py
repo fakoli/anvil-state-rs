@@ -630,6 +630,44 @@ Verify same-PRD qualified dependencies and blank-line-separated bullet dependenc
 
         self._check_carried_plan(dest, "norm-prd")
 
+    def test_carry_preserves_line_endings_fences_preamble_and_trailing_sections(self) -> None:
+        source = self.tmp / "mixed.md"
+        tasks = self.tmp / "tasks.json"
+        tasks.write_text(json.dumps(task_records("mixed", T001="done", T002="ready")), encoding="utf-8")
+        output = self.tmp / "out"
+        preamble = b"~~~md\r\n## Tasks\r\n### T001: Example\r\n~~~\r\n## Tasks\r\nIntro\n"
+        done = b"### T001: Done\r\n\r\n"
+        retained = (
+            b"### T002: Remaining\r\n"
+            b"````md\r\n## Example\r\n```\r\n### T001: Example\r\n"
+            b"**Dependencies:** T001\r\n````\r\n"
+        )
+        tail = b"\r\n## Notes\r\n### T001: Unrelated\n**Dependencies:** T001"
+        original = preamble + done + retained + b"**Dependencies:** T001\r\n" + tail
+        source.write_bytes(original)
+        result = self._carry(source, tasks, output)
+        self.assertEqual((result["kept_tasks"], result["dropped_tasks"]), (1, 1))
+        self.assertEqual((output / source.name).read_bytes(), preamble + retained + tail)
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_carry_reports_unreadable_inputs_and_blocked_output_as_json(self) -> None:
+        source = self.tmp / "source.md"
+        tasks = self.tmp / "tasks.json"
+        output = self.tmp / "destination"
+        for path, expected in (
+            (source, "failed reading source"),
+            (tasks, "failed reading --tasks-json"),
+            (output, "failed writing"),
+        ):
+            with self.subTest(path=path):
+                source.write_bytes(b"## Tasks\n### T001: Remaining\n")
+                tasks.write_bytes(b"[]")
+                path.write_bytes(b"\xff")
+                result = self._carry(source, tasks, output, rejected=True)
+                self.assertIn(expected, result["error"])
+                self.assertEqual(path.read_bytes(), b"\xff")
+                self.assertFalse((output / source.name).exists())
+
     def test_carry_tasks_json_unwraps_anvil_envelope_and_rejects_malformed_shapes(self) -> None:
         source_prd = self.tmp / "env-prd.md"
         source_prd.write_text(
