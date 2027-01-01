@@ -2,7 +2,7 @@
 //! `(actor, host_id, claim_id)` custody enforcement, and optional
 //! `require_pushed_commit` verification (`v0.7-central-hub:T005`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -947,10 +947,19 @@ pub async fn hub_get_next(
             .into_iter()
             .map(|claim| (claim.claim_id.to_string(), claim))
             .collect();
-        let done_ids: std::collections::HashSet<&str> = all_tasks
+        let done_ids: HashSet<_> = all_tasks
             .iter()
-            .filter(|t| t.status == TaskStatus::Done)
-            .map(|t| t.task_id.as_str())
+            .filter(|task| task.status == TaskStatus::Done)
+            .map(|task| &task.task_id)
+            .collect();
+        // A revision can leave tasks Ready while revoking their owner's approval.
+        // Only the built-in small list is unplanned. Closing repairs still have an owner.
+        let approved_prds: HashSet<_> = reader
+            .list_prds()
+            .map_err(store_error)?
+            .into_iter()
+            .filter(|prd| prd.validate_approval().is_ok())
+            .map(|prd| prd.prd_id)
             .collect();
 
         let prd_norm = prd_filter
@@ -962,22 +971,12 @@ pub async fn hub_get_next(
         let mut blocked_by_conflicts = 0u64;
         let mut selected: Option<HubTaskSummaryV2> = None;
 
-        for task in &all_tasks {
-            if let Some(ref pf) = prd_norm
-                && task.prd_id != *pf
-            {
-                continue;
-            }
-            if task.status != TaskStatus::Ready {
-                continue;
-            }
-            let deps_satisfied = task
-                .depends_on
-                .iter()
-                .all(|dep| done_ids.contains(dep.as_str()));
-            if !deps_satisfied {
-                continue;
-            }
+        for task in all_tasks.iter().filter(|task| {
+            task.status == TaskStatus::Ready
+                && prd_norm.as_ref().is_none_or(|id| *id == task.prd_id)
+                && (task.unplanned || approved_prds.contains(&task.prd_id))
+                && task.depends_on.iter().all(|dep| done_ids.contains(dep))
+        }) {
             ready_count += 1;
             if reservations
                 .values()
