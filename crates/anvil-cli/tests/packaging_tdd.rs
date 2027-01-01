@@ -3349,7 +3349,14 @@ fn audit_error_lint_allows(source: &str, label: &str) -> Vec<String> {
             let (word, tail) = rest.split_at(token.len + usize::from(raw_c));
             rest = tail;
             if !matches!(token.kind, BlockComment { .. } | LineComment | Whitespace) {
-                return Some((source.len() - rest.len() - word.len(), word));
+                let offset = source.len() - rest.len() - word.len();
+                // Clippy treats raw and ordinary names alike. Keep offsets in source bytes.
+                let name = if token.kind == rustc_lexer::TokenKind::RawIdent {
+                    &word[2..]
+                } else {
+                    word
+                };
+                return Some((offset, name));
             }
         }
         None
@@ -3504,6 +3511,11 @@ fn t006_workspace_error_lints_enforced_in_ci_and_reject_disposable_fixtures() {
     //    qualified paths, commented-out reasons, and allows after `'"'`/`b'"'` char/byte literals,
     //    while accepting valid reasoned attributes (including raw strings with quotes/brackets).
     for (case_name, fixture) in [
+        ("raw lint name", "#[allow(clippy::r#map_err_ignore)]"),
+        (
+            "blanket expect with raw names",
+            r#"#![r#cfg_attr(test, r#expect(clippy::r#let_underscore_must_use, reason = "global"))]"#,
+        ),
         (
             "unreasoned local allow",
             "#[allow(clippy::let_underscore_must_use)]\nfn f() { let _ = Ok::<(), ()>(()); }\n",
@@ -3543,6 +3555,10 @@ fn t006_workspace_error_lints_enforced_in_ci_and_reject_disposable_fixtures() {
         (
             "comment before raw-string reason with quotes and brackets",
             "#[allow(\n    clippy::let_underscore_must_use,\n    // reason: cleanup\n    reason = r#\"\"tmp\" [cleanup]\"#\n)]\nfn ok() {}\n",
+        ),
+        (
+            "raw reason name",
+            r#"#[allow(clippy::map_err_ignore, r#reason = "local")]"#,
         ),
         (
             "cfg_attr local allow with reason",
