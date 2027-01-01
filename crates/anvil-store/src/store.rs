@@ -3952,7 +3952,8 @@ impl Store {
                     reason: "task revision changed before pending check transition".to_owned(),
                 });
             }
-            if let Some(status) = pending_check_status(conn, &data.task_id, &data.check_id)? {
+            if let Some(row) = pending_check_for_task(conn, &data.task_id, &data.check_id)? {
+                let status = row.status;
                 let current_status = status.as_str();
                 if matches!(
                     status,
@@ -4000,26 +4001,39 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        if data.result_id.trim().is_empty() {
-            return Err(StoreError::InvalidCheckResult {
-                reason: "result_id must be non-empty".to_owned(),
-            });
-        }
-        data.reuse_inputs
-            .validate()
-            .map_err(|reason| StoreError::InvalidCheckResult {
-                reason: reason.to_owned(),
-            })?;
-        let expected_key = data.reuse_inputs.reuse_key()?;
-        if data.reuse_key != expected_key {
-            return Err(StoreError::InvalidCheckResult {
-                reason: "reuse_key does not match canonical R004 reuse_inputs digest".to_owned(),
-            });
-        }
+        self.record_check_completed_checked(data, None, actor, now)
+    }
+
+    /// Record one command result, optionally requiring the exact `Running` event that started
+    /// the worker. The guard is independent of `data.check_id`: linking an intermediate pass
+    /// to the queue would prematurely mark the whole check completed.
+    pub fn record_check_completed_checked(
+        &self,
+        data: CheckCompletedData,
+        expected_running: Option<(&str, u64)>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        validate_check_completed_data(&data)?;
         let target_id = data.task_id.to_string();
         self.run_locked_mutation(&actor, "check_completed", &target_id, now, |lock, conn| {
             projection::load_task(conn, &data.task_id)?;
-            if let Some(check_id) = &data.check_id {
+            if let Some((id, seq)) = expected_running {
+                if data.check_id.as_deref().is_some_and(|linked| linked != id) {
+                    return Err(StoreError::InvalidCheckResult {
+                        reason: "linked check does not match the running check".to_owned(),
+                    });
+                }
+                if !check_is_running(conn, &data.task_id, id, seq)? {
+                    return Err(StoreError::Transition(
+                        TransitionError::EvidenceGateFailed {
+                            reason: format!(
+                                "worker for check `{id}` no longer owns the running check"
+                            ),
+                        },
+                    ));
+                }
+            } else if let Some(check_id) = &data.check_id {
                 require_current_check(conn, &data.task_id, check_id, Some(data.outcome))?;
             }
             self.append_and_project_locked(
@@ -4030,6 +4044,17 @@ impl Store {
                 EventPayload::CheckCompleted(data),
             )
         })
+    }
+
+    /// Check whether a worker still owns the queue entry before starting another command.
+    pub fn check_is_running(
+        &self,
+        task_id: &TaskId,
+        check_id: &str,
+        running_seq: u64,
+    ) -> Result<bool, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        check_is_running(&conn, task_id, check_id, running_seq)
     }
 
     /// List pending/historical check queue rows (optionally filtered to `task_id`).
@@ -9476,16 +9501,29 @@ fn submit_check_ids<'a>(
 
 // Check IDs are global. Filtering by task first would hide a row owned by a
 // different task, then let a write update it by check ID alone.
-fn pending_check_status(
+fn pending_check_for_task(
     conn: &Connection,
     task_id: &TaskId,
     check_id: &str,
-) -> Result<Option<PendingCheckStatus>, StoreError> {
+) -> Result<Option<PendingCheckView>, StoreError> {
     let Some(row) = projection::pending_check(conn, check_id)? else {
         return Ok(None);
     };
     require_submit_target(task_id, &row.task_id, "pending check")?;
-    Ok(Some(row.status))
+    Ok(Some(row))
+}
+
+fn check_is_running(
+    conn: &Connection,
+    task_id: &TaskId,
+    check_id: &str,
+    running_seq: u64,
+) -> Result<bool, StoreError> {
+    Ok(
+        pending_check_for_task(conn, task_id, check_id)?.is_some_and(|row| {
+            row.status == PendingCheckStatus::Running && row.last_event_seq == running_seq
+        }),
+    )
 }
 
 // Check new writes under state.lock, leaving historical replay unchanged.
@@ -9496,7 +9534,7 @@ fn require_current_check(
     check_id: &str,
     standalone_outcome: Option<anvil_core::CheckOutcomeKind>,
 ) -> Result<(), StoreError> {
-    match pending_check_status(conn, task_id, check_id)? {
+    match pending_check_for_task(conn, task_id, check_id)?.map(|row| row.status) {
         // Worker recovery records CouldNotRun after marking the check cancelled.
         Some(PendingCheckStatus::Cancelled)
             if standalone_outcome.is_some_and(|outcome| !outcome.is_reusable_pass()) =>

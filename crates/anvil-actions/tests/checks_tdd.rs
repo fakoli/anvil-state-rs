@@ -395,6 +395,97 @@ fn queued_reuse_returns_the_recorded_result_for_the_requesting_task() {
 }
 
 #[test]
+fn interrupted_check_stops_if_its_worker_is_replaced_or_cancelled_mid_command() {
+    use PendingCheckStatus::{Cancelled, Running, Superseded};
+    use std::time::{Duration, Instant};
+
+    // A second Running event represents a different worker taking over the same queue ID.
+    for status in [Cancelled, Superseded, Running] {
+        let fixture = CheckFixture::new(1);
+        let store = &fixture.store;
+        let repo = &fixture.repo;
+        let (first, script) = if cfg!(windows) {
+            (
+                "first.cmd",
+                "@echo off\r\n\
+                 echo ready > \"%ANVIL_MAIN_REPO_DIR%\\started\"\r\n\
+                 :wait\r\n\
+                 if not exist \"%ANVIL_MAIN_REPO_DIR%\\resume\" goto wait\r\n",
+            )
+        } else {
+            (
+                "sh first.cmd",
+                "echo ready > \"$ANVIL_MAIN_REPO_DIR/started\"\n\
+                 until test -f \"$ANVIL_MAIN_REPO_DIR/resume\"; do sleep 0.01; done\n",
+            )
+        };
+        fs::write(repo.join("first.cmd"), script).unwrap();
+        let (commit_sha, tree_sha) = commit_all(repo, "interrupted checks");
+        let second = repo.join("second");
+        let row = CheckQueuedData {
+            check_id: "chk-interrupted".to_owned(),
+            task_id: fixture.tasks[0].clone(),
+            claim_id: None,
+            commands: vec![
+                first.to_owned(),
+                format!("echo ran > \"{}\"", second.display()),
+            ],
+            commit_sha,
+            tree_sha,
+            status: Running,
+            worker_attempts: 1,
+            worker_pid: None,
+            fresh: false,
+        };
+        let update = |data| store.record_check_queued(data, fixture.actor.clone(), fixture.now);
+        update(row.clone()).unwrap();
+        let config = CheckRunnerConfig {
+            timeout_secs: 10,
+            ..shell_runner()
+        };
+        let (_, key) =
+            anvil_actions::checks::build_reuse_inputs(&row.tree_sha, first, &config).unwrap();
+
+        let recovery = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                recover_interrupted_checks_with_liveness(
+                    store,
+                    repo,
+                    &config,
+                    &fixture.actor,
+                    fixture.now,
+                    |_| false,
+                )
+            });
+            // A handshake makes the queue change happen strictly inside command one.
+            let started = repo.join("started");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !started.exists() && !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let in_progress = started.exists();
+            let replaced = update(CheckQueuedData {
+                status,
+                worker_attempts: 2,
+                ..row
+            });
+            fs::write(repo.join("resume"), "resume").unwrap();
+            assert!(in_progress, "first command never started");
+            replaced.unwrap();
+            worker.join().unwrap()
+        });
+        assert!(
+            store.find_reusable_pass(&key).unwrap().is_none(),
+            "stale worker published a pass after {status:?}"
+        );
+        assert!(!second.exists(), "ran the second command after {status:?}");
+        assert!(store.list_check_results(None).unwrap().is_empty());
+        assert!(recovery.unwrap().is_empty());
+        assert_eq!(store.list_pending_checks(None).unwrap()[0].status, status);
+    }
+}
+
+#[test]
 fn gap_mkt_b_2_broken_code_after_pass_never_reuses_stored_pass() {
     let fixture = CheckFixture::new(1);
     let store = &fixture.store;
@@ -806,6 +897,7 @@ fn r2_f001_f002_f003_f005_f006_regressions() {
         .find(|r| r.check_id == "chk-multi-fail-early")
         .unwrap();
     assert_eq!(multi_row.status, PendingCheckStatus::Completed);
+    assert_eq!(multi_row.last_event_seq, drained[0].result.event_seq);
     let malformed_row = store
         .list_pending_checks(Some(&t2_id))
         .unwrap()
@@ -1007,6 +1099,9 @@ fn r4_f001_f003_fresh_multicommand_bypasses_reuse_for_cmd2_and_os_includes_arch(
         .expect("drain fresh multi");
     assert_eq!(drained.len(), 1);
     assert_eq!(drained[0].result.outcome, CheckOutcomeKind::Passed);
+    let pending = &store.list_pending_checks(Some(t1_id)).unwrap()[0];
+    assert_eq!(pending.status, PendingCheckStatus::Completed);
+    assert_eq!(pending.last_event_seq, drained[0].result.event_seq);
     assert!(
         !drained[0].reused,
         "command 2 of a --fresh multi-command check must NOT reuse cached pass"
