@@ -160,6 +160,56 @@ fn non_loopback_http_and_localhost_server_urls_fail_closed_without_local_fallbac
 }
 
 #[test]
+fn keyless_cli_uses_the_loopback_hub_only_when_no_credentials_are_configured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, repo) = init_satellite_git_repo(tmp.path());
+    let cli = || satellite(&home, &repo);
+    let config = home.join(".anvil-rs/config.yaml");
+    let local = |writable| {
+        LiveHub::start_with_auth(
+            "local-hub",
+            HubRepo::Empty,
+            anvil_server::WebAuthMode::None,
+            writable,
+        )
+    };
+    let hub = local(true);
+    let settings = format!(
+        "server: {}\nhub_project: local-hub\nhost_id: cli-host\n",
+        hub.origin
+    );
+    write_restricted_file(&config, &settings);
+    assert_eq!(cli().json(&["status"])["data"]["mode"], "hub");
+    fs::write(repo.join("prd.md"), sample_hub_prd()).unwrap();
+    let created = cli().json(&["prd", "parse", "--expect-absent"]);
+    assert_eq!(created["data"]["prd"]["revision"], 1);
+
+    write_restricted_file(
+        &config,
+        &format!("{settings}api_key_env: ANVIL_TEST_MISSING_KEY\n"),
+    );
+    assert_eq!(
+        cli().refused(&["status"])["error"]["code"],
+        "hub_auth_failed"
+    );
+    write_restricted_file(&config, &settings);
+    let readonly = local(false);
+    assert_eq!(
+        cli().json(&["--server", &readonly.origin, "status"])["data"]["mode"],
+        "hub"
+    );
+    let denied = cli().refused(&["--server", &readonly.origin, "prd", "parse"]);
+    assert_eq!(denied["error"]["code"], "read_only_session");
+    let protected = LiveHub::start("local-hub", HubRepo::Empty);
+    for origin in [protected.origin.as_str(), "https://hub.example.test"] {
+        let reply = cli().refused(&["--server", origin, "status"]);
+        assert_eq!(reply["error"]["code"], "hub_auth_failed", "{reply}");
+    }
+    assert!(!repo.join(".anvil-rs").exists());
+    assert!(!home.join(".anvil-rs/workspaces").exists());
+}
+
+#[test]
 fn unreachable_hub_and_bad_api_key_fail_closed_with_recovery_hints_and_zero_local_state() {
     let tmp = tempfile::tempdir().unwrap();
     let (home, repo) = init_satellite_git_repo(tmp.path());

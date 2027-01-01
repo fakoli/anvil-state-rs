@@ -99,6 +99,10 @@ struct LiveHub {
 
 impl LiveHub {
     async fn start(hub_project_key: &str) -> Self {
+        Self::start_with_auth(hub_project_key, WebAuthMode::ApiKey).await
+    }
+
+    async fn start_with_auth(hub_project_key: &str, auth: WebAuthMode) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let hub_repo = tmp.path().join("hub-repo");
         let hub_state = tmp.path().join("hub-state");
@@ -124,8 +128,10 @@ impl LiveHub {
 
         let enrolled = EnrolledRepository::new("MCP Hub Demo", hub_repo, hub_state, "mcp-hub-demo");
         let mut cfg = ServerConfig::loopback(tmp.path().join("hub-settings.yaml"));
-        cfg.auth_mode = WebAuthMode::ApiKey;
-        cfg.api_key = Some(ApiKeySecret::new(HUB_API_KEY).unwrap());
+        cfg.auth_mode = auth;
+        if auth == WebAuthMode::ApiKey {
+            cfg.api_key = Some(ApiKeySecret::new(HUB_API_KEY).unwrap());
+        }
         cfg.allow_writes = true;
         cfg.actor = Some(ActorId::new("hub-operator").unwrap());
         cfg.repositories = vec![enrolled];
@@ -231,6 +237,37 @@ async fn assert_task_list(mcp: &mut LiveMcpClient, filter: Value, expected: &[(&
         assert_eq!(task["id"], id, "{filter}");
         assert_eq!(task["status"], status, "{filter}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyless_stdio_mcp_reads_and_writes_only_on_an_opted_in_loopback_hub() {
+    let hub = LiveHub::start_with_auth("loopback-mcp", WebAuthMode::None).await;
+    let (_tmp, home, repo) = satellite_workspace();
+    let settings = home.join(".anvil-rs/config.yaml");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(&settings, "hub_project: loopback-mcp\nhost_id: mcp-local\n").unwrap();
+    let config = |origin: &str| McpServerConfig {
+        project_root: Some(repo.clone()),
+        actor: Some("alice".to_owned()),
+        server: Some(origin.to_owned()),
+        ..Default::default()
+    };
+    let mut mcp = satellite_client(&home, config(&hub.origin)).await;
+    let id = add_ready_task(&mut mcp, "Loopback task", "src/a.txt").await;
+    assert_task_list(&mut mcp, json!({}), &[(&id, "ready")]).await;
+    mcp.shutdown().await;
+    hub.stop().await;
+
+    let protected = LiveHub::start("loopback-mcp").await;
+    for origin in [protected.origin.as_str(), "https://hub.example.test"] {
+        let mut mcp = satellite_client(&home, config(origin)).await;
+        let error = mcp.call_tool_err("status", json!({})).await;
+        assert_eq!(error["code"], "hub_auth_failed", "{error}");
+        mcp.shutdown().await;
+    }
+    protected.stop().await;
+    assert!(!repo.join(".anvil-rs").exists());
+    assert!(!home.join(".anvil-rs/workspaces").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

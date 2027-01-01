@@ -39,9 +39,7 @@ use anvil_protocol::v2::{
     HubPrdApproveRequestV2, HubPrdCloseRequestV2, HubPrdCloseResolutionV2, HubPrdParseRequestV2,
     HubReleaseRequestV2, HubSubmitRequestV2, HubTaskSummaryV2, QuestionAnswerDecisionV2,
 };
-use anvil_remote::{
-    BlockingHubClient, HUB_API_KEY_ENV, HubApiKey, HubClientConfig, HubOrigin, RemoteError,
-};
+use anvil_remote::{BlockingHubClient, HubApiKey, HubClientConfig, HubOrigin, RemoteError};
 use serde_json::{Value, json};
 
 use crate::commands::prd::{PlanArgs, PrdAction, PrdArgs, PrdCommand};
@@ -118,7 +116,10 @@ pub fn resolve_hub_context(global: &GlobalOpts) -> Result<Option<HubCliContext>,
     let origin_display = origin.origin.clone();
 
     // 5. Resolve API key strictly from operator-controlled sources (never from repo config).
-    let api_key = resolve_operator_api_key(global, &operator_layer)?;
+    let api_key =
+        HubApiKey::from_operator(global.api_key_file.as_deref(), &operator_layer, |name| {
+            std::env::var_os(name)
+        })?;
 
     // 6. Resolve stable `host_id` attribution (`--host-id` / `ANVIL_RS_HOST_ID` > operator global > hostname).
     let host_id = resolve_host_id(global.host_id.as_deref(), operator_layer.host_id.as_ref())?;
@@ -342,66 +343,6 @@ fn same_path_or_canonical(a: &Path, b: &Path) -> bool {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => false,
     }
-}
-
-fn resolve_operator_api_key(
-    global: &GlobalOpts,
-    operator_layer: &ConfigLayer,
-) -> Result<HubApiKey, CliError> {
-    if let Some(ref key_file) = global.api_key_file {
-        return Ok(HubApiKey::from_file(key_file)?);
-    }
-    if let Ok(raw_env) = std::env::var(HUB_API_KEY_ENV) {
-        let trimmed = raw_env.trim();
-        if !trimmed.is_empty() {
-            return Ok(HubApiKey::new(trimmed)?);
-        }
-    }
-    if let Some(ref cfg_file) = operator_layer.api_key_file {
-        let expanded = expand_tilde_path(cfg_file.trim());
-        return Ok(HubApiKey::from_file(&expanded)?);
-    }
-    if let Some(ref cfg_env) = operator_layer.api_key_env {
-        let env_name = cfg_env.trim();
-        if !env_name.is_empty()
-            && let Ok(val) = std::env::var(env_name)
-        {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Ok(HubApiKey::new(trimmed)?);
-            }
-        }
-        return Err(RemoteError::HubAuthFailed {
-            status: 401,
-            message: format!(
-                "Central Hub API key environment variable '{env_name}' is not set or empty."
-            ),
-        }
-        .into());
-    }
-    Err(RemoteError::HubAuthFailed {
-        status: 401,
-        message: "No Central Hub API key configured; pass --api-key-file, set ANVIL_RS_API_KEY_FILE or ANVIL_RS_API_KEY, or configure api_key_file in ~/.anvil-rs/config.yaml.".to_owned(),
-    }
-    .into())
-}
-
-fn expand_tilde_path(raw: &str) -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty());
-    if raw == "~"
-        && let Some(ref h) = home
-    {
-        return h.clone();
-    }
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
-        && let Some(ref h) = home
-    {
-        return h.join(rest);
-    }
-    PathBuf::from(raw)
 }
 
 fn resolve_host_id(

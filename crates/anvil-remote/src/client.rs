@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anvil_core::{TaskStatus, redact_text};
 use anvil_protocol::v2::{
-    HubAddTaskRequestV2, HubAddTaskResponseV2, HubAnswerQuestionRequestV2,
+    CatalogResponseV2, HubAddTaskRequestV2, HubAddTaskResponseV2, HubAnswerQuestionRequestV2,
     HubAnswerQuestionResponseV2, HubApplyRequestV2, HubApplyResponseV2, HubAskQuestionRequestV2,
     HubAskQuestionResponseV2, HubClaimRequestV2, HubClaimResponseV2, HubErrorCodeV2,
     HubErrorDetailV2, HubErrorEnvelopeV2, HubNextResponseV2, HubPacketResponseV2, HubPlanRequestV2,
@@ -56,7 +56,7 @@ const MAX_PROTOCOL_SNIPPET_BYTES: usize = 256;
 pub struct HubClientConfig {
     /// Validated Hub server origin (`https://...` or loopback `http://127.0.0.1[:port]`).
     pub origin: HubOrigin,
-    /// Redacted Bearer API key sent on every Hub API v2 request.
+    /// Redacted Bearer credential. Only local loopback clients may omit the key.
     pub api_key: HubApiKey,
     /// Maximum time to establish a TCP connection.
     pub connect_timeout: Duration,
@@ -148,6 +148,15 @@ impl fmt::Debug for HubClient {
 impl HubClient {
     /// Construct a new async Hub API v2 client backed by the OS platform TLS certificate verifier.
     pub fn new(config: HubClientConfig) -> Result<Self, RemoteError> {
+        if config.api_key.as_secret().is_none()
+            && (config.origin.scheme != HubScheme::HttpLoopback
+                || config.origin.host != "127.0.0.1")
+        {
+            return Err(RemoteError::HubAuthFailed {
+                status: 401,
+                message: "A remote Hub requires a credential. Set --api-key-file or api_key_file in the operator config.".to_owned(),
+            });
+        }
         Ok(Self {
             config: Arc::new(config),
             tls_connector: Arc::new(OnceLock::new()),
@@ -319,7 +328,8 @@ impl HubClient {
         &self,
         path_and_query: &str,
     ) -> Result<Resp, RemoteError> {
-        self.execute_json(Method::GET, path_and_query, None).await
+        self.execute_json(Method::GET, path_and_query, None, None)
+            .await
     }
 
     async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
@@ -330,8 +340,33 @@ impl HubClient {
         let serialized = serde_json::to_vec(body).map_err(|err| RemoteError::InvalidInput {
             reason: format!("Failed to serialize Hub request JSON: {err}."),
         })?;
-        self.execute_json(Method::POST, path_and_query, Some(Bytes::from(serialized)))
-            .await
+        // A keyless local client uses the same write authorization as the Workbench.
+        // A fresh catalog also handles a server restart without retrying a mutation.
+        let csrf = if self.config.api_key.as_secret().is_none() {
+            let catalog: CatalogResponseV2 = self.get_json("/api/v2/catalog").await?;
+            Some(catalog.csrf_token.ok_or_else(|| RemoteError::HubApi {
+                status: 403,
+                detail: Box::new(HubErrorDetailV2 {
+                    code: HubErrorCodeV2::ReadOnlySession,
+                    message: "The local Hub is read-only.".to_owned(),
+                    retryable: false,
+                    claim_id: None,
+                    holder_actor: None,
+                    holder_host_id: None,
+                    lease_expires_at: None,
+                    expected_commit_sha: None,
+                }),
+            })?)
+        } else {
+            None
+        };
+        self.execute_json(
+            Method::POST,
+            path_and_query,
+            Some(Bytes::from(serialized)),
+            csrf.as_deref(),
+        )
+        .await
     }
 
     async fn execute_json<Resp: DeserializeOwned>(
@@ -339,18 +374,12 @@ impl HubClient {
         method: Method,
         path_and_query: &str,
         body: Option<Bytes>,
+        csrf: Option<&str>,
     ) -> Result<Resp, RemoteError> {
         let host_hdr = HeaderValue::from_str(&self.config.origin.authority).map_err(|err| {
             RemoteError::InvalidUrl {
                 reason: format!("Invalid Hub Host header authority: {err}."),
             }
-        })?;
-        let auth_hdr = HeaderValue::from_str(&format!(
-            "Bearer {}",
-            self.config.api_key.as_secret()
-        ))
-        .map_err(|err| RemoteError::InvalidApiKey {
-            reason: format!("Hub API key cannot be encoded as Authorization header: {err}."),
         })?;
         let ua_hdr = HeaderValue::from_static(concat!("anvil-remote/", env!("CARGO_PKG_VERSION")));
 
@@ -358,10 +387,17 @@ impl HubClient {
             .method(method)
             .uri(path_and_query)
             .header(header::HOST, host_hdr)
-            .header(header::AUTHORIZATION, auth_hdr)
             .header(header::ACCEPT, HeaderValue::from_static("application/json"))
             .header(header::USER_AGENT, ua_hdr)
             .header(header::CONNECTION, HeaderValue::from_static("close"));
+
+        if let Some(key) = self.config.api_key.as_secret() {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {key}"));
+        } else if let Some(token) = csrf {
+            builder = builder
+                .header(header::ORIGIN, &self.config.origin.origin)
+                .header("X-Anvil-CSRF", token);
+        }
 
         let payload = match body {
             Some(bytes) => {
@@ -697,10 +733,9 @@ impl HubClient {
     }
 
     fn sanitize(&self, input: &str) -> String {
-        let scrubbed = if self.config.api_key.as_secret().is_empty() {
-            input.to_owned()
-        } else {
-            input.replace(self.config.api_key.as_secret(), "[REDACTED]")
+        let scrubbed = match self.config.api_key.as_secret() {
+            Some(key) => input.replace(key, "[REDACTED]"),
+            None => input.to_owned(),
         };
         redact_text(&scrubbed)
     }

@@ -317,6 +317,25 @@ fn api_key_loader_enforces_permissions_regular_files_size_cap_and_redaction() {
     let loaded = HubApiKey::from_file(&good_file).expect("load 0600 key file");
     assert_eq!(loaded, key);
 
+    let config = anvil_core::ConfigLayer {
+        api_key_file: Some("~/hub.key".to_owned()),
+        ..Default::default()
+    };
+    let resolve = |file, value: &str| {
+        HubApiKey::from_operator(file, &config, |name| match name {
+            "HOME" => Some(tmp.path().as_os_str().to_owned()),
+            anvil_remote::HUB_API_KEY_ENV => Some(value.into()),
+            _ => None,
+        })
+    };
+    assert_eq!(resolve(Some(&good_file), "other").unwrap(), key);
+    assert_eq!(
+        resolve(None, "other").unwrap(),
+        HubApiKey::new("other").unwrap()
+    );
+    assert_eq!(resolve(None, "").unwrap(), key);
+    assert!(resolve(Some(tmp.path()), TEST_API_KEY).is_err());
+
     // Directory is refused.
     assert!(HubApiKey::from_file(tmp.path()).is_err());
 
