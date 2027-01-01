@@ -10,11 +10,7 @@ use std::path::{Path, PathBuf};
 
 #[path = "support/closing.rs"]
 pub mod closing;
-#[path = "support/stdio.rs"]
-pub mod stdio;
-use anvil_actions::closing::{
-    ClosingReviewPaths, compute_prd_delivery_status, inspect_closing_waiter,
-};
+use anvil_actions::closing::{ClosingReviewPaths, compute_prd_delivery_status};
 use anvil_actions::findings::{apply_closing_owner_decision, list_owner_closing_inbox};
 use anvil_core::{
     ActorId, CheckOutcomeKind, ClosingFindingStatus, ClosingFindingTestPhase,
@@ -22,9 +18,11 @@ use anvil_core::{
     sha256_hex,
 };
 use anvil_store::{ReadOnlyStore, Store};
-use closing::{ANVIL, CliCommand, Project, PytestCase, cli, git, pytest, stub};
+use closing::{
+    ANVIL, CliCommand, Project, PytestCase, StdioMcpProcess, cli, git, mcp, pytest, stub,
+    wait_for_idle, wait_until,
+};
 use serde_json::{Value, json};
-use stdio::StdioMcpProcess;
 
 const FIXTURE_MARKER: &str = "private-fixture-input";
 
@@ -84,15 +82,6 @@ const CASES: [PytestCase; 6] = [
         marker: "COUNT_OK",
     },
 ];
-
-fn mcp(repo: &Path, home: &Path, state: &Path) -> StdioMcpProcess {
-    StdioMcpProcess::connect(
-        cli(repo, home, state).arg("mcp"),
-        "2024-11-05",
-        "closing-journey-test",
-        "1.0",
-    )
-}
 
 fn write_stub_pi_reviewer(bin: &Path, report: &Path, state: &Path, guard: &Path) {
     #[cfg(unix)]
@@ -224,31 +213,6 @@ fn mixed_result_findings_fixture(
         ],
         "findings": findings
     })
-}
-
-fn wait_until(label: &str, timeout_secs: u64, mut pending: impl FnMut() -> Option<&'static str>) {
-    let started = std::time::Instant::now();
-    while let Some(reason) = pending() {
-        assert!(
-            started.elapsed().as_secs() < timeout_secs,
-            "timed out after {timeout_secs}s waiting for {label} ({reason})"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(35));
-    }
-}
-
-fn wait_for_idle(state_dir: &Path, phase: &str) {
-    let selected = state_dir.join("check-runner/closing-selected.json");
-    // One review can launch dozens of Git commands and repeat several checks.
-    wait_until(phase, 60, || {
-        if selected.exists() {
-            return Some("selection pending");
-        }
-        inspect_closing_waiter(state_dir, anvil_actions::checks::default_is_pid_alive)
-            .unwrap()
-            .running
-            .then_some("worker still running")
-    });
 }
 
 fn delivery(
@@ -389,10 +353,7 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
         "HEADER_OK\nBUG_MISSING_FLUSH\n",
     );
     check_delivery("waiting_to_land");
-    let snapshot = root.join("pre-landing");
-    project
-        .cli()
-        .json(&["snapshot", "create", "--out", snapshot.to_str().unwrap()]);
+    let snapshot = project.snapshot("pre-landing");
     let events_before_reviewer = fs::read(state.join("events.jsonl")).unwrap();
     project.git(&["merge", "-q", "--ff-only", &branch]);
 
@@ -797,17 +758,7 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
         assert_eq!(recorded["reason"], reason);
     }
     // An upgrade or restore may expose older landed work. Reading cannot enqueue it.
-    let restored = root.join("earlier");
-    let restore = |target: &Path| {
-        project.cli().json(&[
-            "snapshot",
-            "restore",
-            snapshot.to_str().unwrap(),
-            "--target-state-dir",
-            target.to_str().unwrap(),
-        ]);
-    };
-    restore(&restored);
+    let restored = project.restore(&snapshot, "earlier");
     let mut earlier = mcp(repo, home, &restored);
     let older = delivery(repo, home, &restored, &mut earlier, "not_reviewed");
     assert!(older["review_id"].is_null());
@@ -882,8 +833,7 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     // Explicit MCP landing with no waiter and no reviewer configuration.
     let no_reviewer = root.join("no-reviewer");
     fs::create_dir_all(&no_reviewer).unwrap();
-    let mcp_landing_state = root.join("second-state");
-    restore(&mcp_landing_state);
+    let mcp_landing_state = project.restore(&snapshot, "second-state");
     let main_head = git(repo, home, &["rev-parse", "HEAD"]);
     let mut no_waiter = mcp(repo, &no_reviewer, &mcp_landing_state);
     let applied = no_waiter.call_ok(

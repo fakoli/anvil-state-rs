@@ -17,7 +17,7 @@ use serde_json::Value;
 pub mod closing;
 use closing::{CliCommand, Project};
 #[cfg(unix)]
-use closing::{PytestCase, cli, git, pytest, stub};
+use closing::{PytestCase, cli, git, mcp, pytest, stub, wait_for_idle};
 
 impl Project {
     fn initialized(name: &str) -> Self {
@@ -874,6 +874,21 @@ while test -e "$HOME/pause"; do
     if test "$limit" -gt 220; then exit 1; fi
     sleep 0.05
 done
+if test -d "$HOME/capture"; then
+    review=$(sed -n 's/.*"review_id": "\([^"]*\)".*/\1/p' INSTRUCTIONS.md)
+    inputs="$HOME/capture/$review"
+    git -C copy diff --quiet HEAD
+    head=$(git -C copy rev-parse HEAD)
+    if test -d "$inputs"; then
+        test "$(cat "$inputs/head")" = "$head"
+        cmp "$inputs/APPROVED_PRD.md" APPROVED_PRD.md
+        cmp "$inputs/COMBINED_DIFF.patch" COMBINED_DIFF.patch
+    else
+        mkdir "$inputs"
+        echo "$head" > "$inputs/head"
+        cp APPROVED_PRD.md COMBINED_DIFF.patch "$inputs/"
+    fi
+fi
 case "$id" in
     PRD-bad) exit 1 ;;
     PRD-retry) if test ! -e "$HOME/once"; then touch "$HOME/once"; exit 1; fi ;;
@@ -898,7 +913,12 @@ esac
         }
 
         fn plan(&self, slug: &str) {
+            self.plan_path(slug, "README.md");
+        }
+
+        fn plan_path(&self, slug: &str, file: &str) {
             let markdown = sample_prd_markdown(slug)
+                .replace("README.md", file)
                 .replace("cargo test --locked -p demo", "git diff --check");
             self.plan_file(
                 &format!("PRD-{slug}"),
@@ -913,16 +933,16 @@ esac
         }
 
         fn submit_task(&self, task: &str, reused: bool) -> String {
-            let (tree, sha) = self.commit_readme(task, "updated repo\n");
+            let (tree, sha) = self.commit_file(task, "README.md", "updated repo\n");
             self.submit_from(&tree, task, reused);
             sha
         }
 
-        fn commit_readme(&self, task: &str, body: &str) -> (PathBuf, String) {
+        fn commit_file(&self, task: &str, file: &str, body: &str) -> (PathBuf, String) {
             let claim = self.call(&["--actor", "test-author", "claim", task, "--worktree"]);
             let tree = PathBuf::from(claim["worktree_path"].as_str().unwrap());
-            fs::write(tree.join("README.md"), body).unwrap();
-            git(&tree, &self.home, &["add", "README.md"]);
+            fs::write(tree.join(file), body).unwrap();
+            git(&tree, &self.home, &["add", file]);
             git(&tree, &self.home, &["commit", "-qm", task, "--allow-empty"]);
             let sha = git(&tree, &self.home, &["rev-parse", "HEAD"]);
             (tree, sha)
@@ -1183,6 +1203,152 @@ esac
     }
 
     #[test]
+    fn overlapping_squash_landings_keep_each_review_patch_through_retry_and_replay() {
+        use anvil_core::ClosingAttemptOutcome::{Crashed, Started, Succeeded};
+        let project = Project::new();
+        let home = &project.home;
+        let capture = home.join("capture");
+        fs::create_dir(&capture).unwrap();
+        let store = project.store();
+        let submit = |task, path, body| {
+            let (tree, checked) = project.commit_file(task, path, body);
+            project.submit_from(&tree, task, false);
+            (tree, checked)
+        };
+        let squash = |sha: &str, subject: &str| {
+            project.git(&["merge", "--squash", sha]);
+            project.git(&["commit", "-qm", subject]);
+            project.git(&["rev-parse", "HEAD"])
+        };
+
+        // Both checks start at the same base. Expose both squash commits to the
+        // waiter in a single update so neither can be reviewed prematurely.
+        project.plan("retry");
+        project.plan_path("guide", "GUIDE.md");
+        let (first_tree, journal) = submit("retry:T001", "README.md", "repo version one\n");
+        let (_, guide) = submit("guide:T001", "GUIDE.md", "Guide to the board\n");
+        let pre_landing = project.snapshot("pre-landing");
+        project.git(&["checkout", "-qb", "integration"]);
+        let first = squash(&journal, "land journal");
+        let second = squash(&guide, "land guide");
+        project.git(&["checkout", "-q", "main"]);
+        project.git(&["merge", "--ff-only", "integration"]);
+        project.settled();
+
+        let current =
+            |store: &Store, prd: &PrdId| store.current_closing_review(prd).unwrap().unwrap();
+        let check = |slug: &str,
+                     checked: &str,
+                     landing: &str,
+                     integrated: &str,
+                     attempts: &[anvil_core::ClosingAttemptOutcome]| {
+            let prd = PrdId::new(format!("PRD-{slug}")).unwrap();
+            let review = current(&store, &prd);
+            assert_eq!(review.status, ClosingReviewStatus::Completed);
+            assert!(!review.manual);
+            assert_eq!(review.integrated_commit, integrated);
+            assert_eq!(
+                review.task_commits[&TaskId::new(format!("{slug}:T001")).unwrap()],
+                checked
+            );
+            let outcomes: Vec<_> = store
+                .list_closing_review_attempts(Some(&review.review_id))
+                .unwrap()
+                .into_iter()
+                .map(|a| a.outcome)
+                .collect();
+            assert_eq!(outcomes, attempts);
+
+            let inputs = capture.join(&review.review_id);
+            let read = |name: &str| fs::read_to_string(inputs.join(name)).unwrap();
+            assert_eq!(
+                read("APPROVED_PRD.md"),
+                fs::read_to_string(home.join(format!("{slug}.md"))).unwrap()
+            );
+            assert_eq!(read("head").trim(), integrated);
+            let patch = read("COMBINED_DIFF.patch");
+            assert_ne!(checked, landing);
+            for commit in [checked, landing] {
+                let diff = project.git(&["diff", &format!("{commit}^"), commit]);
+                assert_eq!(patch, format!("{diff}\n"), "{slug}");
+            }
+            review
+        };
+        let once = [Started, Succeeded];
+        let retry = [Started, Crashed, Started, Succeeded];
+        let original = check("retry", &journal, &first, &second, &retry);
+        let neighbor = check("guide", &guide, &second, &second, &once);
+
+        // Select explicitly from before landing. The stub compares each fresh
+        // patch with the one it received for the same automatic review.
+        let manual = project.restore(&pre_landing, "manual");
+        let manual_store = Store::open(&manual).unwrap();
+        for review in [&original, &neighbor] {
+            let prd = review.prd_id.as_str();
+            let reply = cli(&project.repo, home, &manual).json(&["prd", "close", "--id", prd]);
+            assert_eq!(reply["data"]["created"], true);
+            assert_eq!(reply["data"]["review_id"], review.review_id);
+            wait_for_idle(&manual, "manual overlap review");
+            let selected = current(&manual_store, &review.prd_id);
+            assert!(selected.manual);
+            assert_eq!(selected.status, ClosingReviewStatus::Completed);
+            assert_eq!(selected.integrated_commit, second);
+            assert_eq!(selected.requirement_results, review.requirement_results);
+        }
+
+        // Replace only the journal on the newer base.
+        project.call(&[
+            "apply",
+            "retry:T001",
+            "--reject",
+            "--rationale",
+            "revise the journal",
+        ]);
+        // Keep the first checkout but free the generated names for the new claim.
+        git(&first_tree, home, &["branch", "-m", "first-journal"]);
+        let previous = first_tree.to_str().unwrap();
+        project.git(&["worktree", "move", previous, "../original"]);
+        let (_, replacement) = submit("retry:T001", "README.md", "repo version two\n");
+        let landed = squash(&replacement, "replace journal");
+        project.call(&["apply", "retry:T001", "--landed", "--commit", &landed]);
+        project.settled();
+        let revised = check("retry", &replacement, &landed, &landed, &once);
+        assert_ne!(revised.review_id, original.review_id);
+        let history = store.list_closing_reviews(Some(&original.prd_id)).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].status, ClosingReviewStatus::Superseded);
+        assert_eq!(current(&store, &neighbor.prd_id), neighbor);
+
+        let calls = project.reviewer_calls();
+        let restored = project.restore(&project.snapshot("completed"), "replayed");
+        let (replayed, _) = Store::replay_from_empty(&restored).unwrap();
+        assert_eq!(
+            replayed.list_closing_reviews(None).unwrap(),
+            store.list_closing_reviews(None).unwrap()
+        );
+        assert_eq!(
+            replayed.list_closing_review_attempts(None).unwrap(),
+            store.list_closing_review_attempts(None).unwrap()
+        );
+        let mut reader = mcp(&project.repo, home, &restored);
+        for review in [&revised, &neighbor] {
+            let prd = review.prd_id.as_str();
+            let reused = project.call(&["prd", "close", prd]);
+            assert_eq!(reused["created"], false);
+            assert_eq!(reused["review_id"], review.review_id);
+            let delivered = project.delivery(prd, "delivered");
+            assert_eq!(delivered["counts"]["requirements_shown"], 4);
+            assert_eq!(
+                reader.call_ok("show_prd", serde_json::json!({"prd":prd}))["delivery"],
+                delivered
+            );
+        }
+        reader.shutdown_cleanly();
+        project.settled();
+        assert_eq!(project.reviewer_calls(), calls);
+    }
+
+    #[test]
     fn a_new_plan_supersedes_the_completed_review_and_runs_once_on_landing() {
         let p = Project::new();
         let first = p.submit("replan", false);
@@ -1416,8 +1582,11 @@ esac
 
         let repair_task = setup_linked_repair(p, &store, &review_before.review_id);
 
-        let (tree, repair_sha) =
-            p.commit_readme(repair_task.as_str(), "updated repo with repaired detail\n");
+        let (tree, repair_sha) = p.commit_file(
+            repair_task.as_str(),
+            "README.md",
+            "updated repo with repaired detail\n",
+        );
         if reused_repair_check {
             // The repair changes the tree. Seed reuse with a real pass on that exact tree.
             use anvil_actions::checks::{ApprovedChecksRequest, run_approved_checks_for_task};
