@@ -28,7 +28,11 @@ DEFAULT_TIMEOUT_SECS = 300
 SHELL_LANGS = frozenset({"sh", "shell", "bash"})
 FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\n]*)$")
 SH_LINE_ERR_RE = re.compile(r"(?:^|\n)[^:\n]+:\s*(?:line\s+)?(\d+):")
-UNITTEST_RAN_RE = re.compile(r"\bRan\s+(\d+)\s+test(?:s)?\b")
+# unittest includes skips in each "Ran N tests" total and reports them on the result line.
+UNITTEST_RAN_RE = re.compile(
+    r"\bRan\s+(?P<ran>\d+)\s+tests?\b"
+    r"(?:[^\n]*\n\s*(?:OK|FAILED) \([^\n)]*\bskipped=(?P<skipped>\d+))?"
+)
 REQUIRED_SNIPPETS = (
     ("anvil-rs init", "workspace initialization"),
     ("anvil-rs add", "small task creation via add"),
@@ -278,10 +282,13 @@ def _verify_task_file_and_test(
 
 def _test_count(output: str, zero_error: str, *, line: int | None = None) -> int:
     """A command can run multiple suites. Any explicit zero-test run is a failure."""
-    counts = [int(match.group(1)) for match in UNITTEST_RAN_RE.finditer(output)]
-    if 0 in counts:
-        raise GuideError(zero_error, line=line)
-    return sum(counts)
+    total = 0
+    for result in UNITTEST_RAN_RE.finditer(output):
+        executed = int(result["ran"]) - int(result["skipped"] or 0)
+        if executed <= 0:
+            raise GuideError(zero_error, line=line)
+        total += executed
+    return total
 
 
 def _verify_test_output_executed(block_outputs: list[tuple[CommandBlock, str, str]]) -> None:

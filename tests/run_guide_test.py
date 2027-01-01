@@ -48,7 +48,10 @@ def _commit_fixture(root: Path, *, empty: bool = False) -> tuple[Path, dict[str,
             'import unittest\nfrom pathlib import Path\n'
             'class Hello(unittest.TestCase):\n'
             '    def test_greeting(self):\n'
-            '        self.assertEqual(Path("hello.txt").read_text().strip(), "hello")\n',
+            '        self.assertEqual(Path("hello.txt").read_text().strip(), "hello")\n'
+            '    @unittest.skip("optional")\n'
+            '    def test_optional(self):\n'
+            '        self.fail("skipped tests must not count")\n',
             encoding="utf-8",
         )
         (repo / "test_empty.py").touch()
@@ -191,13 +194,15 @@ class RunGuideTest(unittest.TestCase):
             repo, env, head = _commit_fixture(Path(tmp))
             for command, reason in [
                 ("echo ok", "no recognized positive test-execution evidence"),
+                (f"{UNITTEST} test_hello.Hello.test_optional", "executed 0 tests"),
+                (f"{UNITTEST} test_hello && {UNITTEST} test_hello.Hello.test_optional", "executed 0 tests"),
                 (f"{UNITTEST} test_hello; {UNITTEST} test_empty; {UNITTEST} test_hello", "executed 0 tests"),
             ]:
                 task = {"task_id": "small:T001", "checked_commit": head, "checks": [{"command": command}]}
                 with self.subTest(command=command), self.assertRaisesRegex(run_guide.GuideError, reason):
                     run_guide._verify_tests_in_committed_trees(verified_tasks=[task], proj_dir=repo, env=env)
 
-    def test_first_commit_files_and_all_test_runs_are_counted(self) -> None:
+    def test_first_commit_files_and_only_executed_tests_across_runs_are_counted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo, env, head = _commit_fixture(Path(tmp))
             self.assertEqual(
