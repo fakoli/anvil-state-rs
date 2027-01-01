@@ -301,6 +301,40 @@ class CleanWindowQualificationTests(unittest.TestCase):
                 self.assertEqual(window["disqualifiers"], [])
                 self.assertEqual(window["eligible_first_attempt_count"], 5)
 
+    def test_suite_evidence_requires_a_positive_test_count_or_successful_smoke_test(self) -> None:
+        head = "e" * 40
+        jobs = _observations(_five_clean_jobs(head))
+        for counts, expected in (
+            ({}, 0),
+            ({"vitest_passed": 0, "unit_tests": 0, "smoke_passed": False, "lingering": 0}, 0),
+            ({"lingering": 1, "duration_ms": 42}, 0),
+            ({"vitest_passed": True, "unit_tests": -1, "scripts_passed": "2"}, 0),
+            ({"smoke_passed": True, "lingering": 0}, 5),
+            ({"vitest_passed": 1}, 5),
+            ({"playwright_passed": 1}, 5),
+            ({"scripts_passed": 1}, 5),
+            ({"unit_tests": 1}, 5),
+        ):
+            with self.subTest(counts=counts):
+                for job in jobs:
+                    job["checked_tests"] = {"suite_counts": counts}
+                window = ci_reliability.evaluate_clean_window(jobs, target_head_sha=head, target_os="macos")
+                self.assertEqual(window["eligible_first_attempt_count"], expected)
+                self.assertEqual(window["status"], "clean" if expected else "not_clean")
+                self.assertEqual("empty" in window["disqualifiers"], not expected)
+
+    def test_nonpositive_minimum_cannot_qualify_retries_alone(self) -> None:
+        head = "a" * 40
+        jobs = [_make_job(attempt=2)]
+        for minimum in (0, -1):
+            with self.subTest(minimum=minimum), self.assertRaisesRegex(ValueError, "positive"):
+                self._window(head, jobs, min_consecutive=minimum, require_ordinary_ci=False)
+        with self.assertRaisesRegex(ValueError, "positive"):
+            ci_reliability.summarize_observations([], min_window=0)
+        window = self._window(head, jobs, min_consecutive=1, require_ordinary_ci=False)
+        self.assertEqual(window["eligible_first_attempt_count"], 0)
+        self.assertIn("shorter_than_window", window["disqualifiers"])
+
     def test_all_disqualifiers_block_clean_window(self) -> None:
         head = "e" * 40
 
@@ -425,9 +459,20 @@ class InventoryRedactionAndCliTests(unittest.TestCase):
         self.assertEqual(run(*options)["status"], "not_clean")
         with self.assertRaisesRegex(ValueError, "must be provided together"):
             run("--input", str(jobs_file), "--window-head", head)
+        with self.assertRaisesRegex(ValueError, "positive"):
+            run("--input", str(jobs_file), *options, "--min-window", "0", "--no-require-ci")
 
 
 class LinuxReleaseSloRunnerTests(unittest.TestCase):
+    def test_launch_failure_keeps_the_release_result_fields(self) -> None:
+        with patch("subprocess.run", side_effect=OSError("cannot start Cargo")):
+            result = ci_reliability.run_linux_release_slo()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["critical_phase"], "launch")
+        self.assertEqual(result["ignored_tests"], [])
+        self.assertEqual(result["missing_tests"], result["expected_tests"])
+        self.assertEqual(result.keys(), ci_reliability.analyze_selected_test_output("").keys())
+
     def test_linux_release_selectors_match_ci_workflow(self) -> None:
         ci_text = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn('CARGO_PROFILE_RELEASE_LTO: "false"', ci_text)
