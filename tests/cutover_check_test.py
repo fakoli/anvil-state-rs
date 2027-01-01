@@ -692,6 +692,17 @@ More examples
 2. Second item
    ### T001: Still a numbered list
 
+- > A quoted paragraph
+lazy continuation
+  ### T001: Literal in a list with a quote
+  **Dependencies:** T001
+
+- More
+  > Quoted text
+continued
+  ### T001: Another literal heading
+  **Dependencies:** T001
+
 Keep the explanation before the next task.
 """
         middle = task_block("T004: Middle", "medium", "Ready.", " T001, T002").replace(
@@ -730,7 +741,7 @@ Keep the explanation before the next task.
             "-\n", "- - -", "* * *", "2. Item\n   ### T001: Example\nEnd.\n",
             "- Sample\n> Quote", "- Sample\n<div>\nNote\n</div>\n",
             "- Sample\n  <pre>\n  text\n  </PRE>\n**Dependencies:** none",
-            "- <pre>Sample</pre>\nEnd.", "- > Quote\nEnd.",
+            "- <pre>Sample</pre>\nEnd.", "- > Quote\n\nEnd.", "- > # Title\nEnd.", "- >\nEnd.",
         )):
             with self.subTest(prose=prose):
                 source.write_text(CARRY_HEADER + completed + "\n" + prose + "\n" + kept)

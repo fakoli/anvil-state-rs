@@ -57,7 +57,7 @@ RAW_BLOCK_RE = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?=[ \t>]|$)", re
 LIST_ITEM_RE = re.compile(r"^( {0,3}(?:[-+*]|([0-9]{1,9})[.)]))( +|$)")
 # Only block starters interrupt a lazy paragraph. Inline tags and hashtags do not.
 BLOCK_START_RE = re.compile(
-    r"#{1,6}(?: |$)|>|<!--|</?(?:pre|script|style|textarea|address|article|aside|base|basefont|"
+    r"#{1,6}(?: |$)|<!--|</?(?:pre|script|style|textarea|address|article|aside|base|basefont|"
     r"blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|"
     r"figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|"
     r"menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|"
@@ -981,6 +981,14 @@ def kept_dependencies(
     return list(dict.fromkeys(dependencies)), cross_prd
 
 
+def _starts_paragraph(text: str) -> bool:
+    # Examine the content of nested quotes, not their markers.
+    content = text.lstrip("> ")
+    return bool(content and not (
+        BLOCK_START_RE.match(content) or THEMATIC_BREAK_RE.fullmatch(content) or FENCE_RE.match(content)
+    ))
+
+
 class _CarryList:
     """Track the outer item only. Its indented children are all literal for carry."""
 
@@ -1003,9 +1011,11 @@ class _CarryList:
         )
         if self.indent and indent >= self.indent:
             self.empty = False
-            self.paragraph = not block
+            self.paragraph = _starts_paragraph(text)
             return True
-        if block:
+        # A dedented quote starts a new block. Inside an item, quoted
+        # prose can still have lazy continuations belonging to that item.
+        if block or text.startswith(">"):
             self.indent = 0
             self.paragraph = False
             return False
@@ -1017,7 +1027,7 @@ class _CarryList:
             padding = len(marker[3])
             self.indent = len(marker[1]) + (padding if not empty and 1 <= padding <= 4 else 1)
             self.empty = empty
-            self.paragraph = not empty and not BLOCK_START_RE.match(line, marker.end())
+            self.paragraph = _starts_paragraph(line[marker.end():])
             return True
         # An unindented paragraph continuation can still have indented children.
         if not self.paragraph:
