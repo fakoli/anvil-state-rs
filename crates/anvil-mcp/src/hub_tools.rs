@@ -1156,17 +1156,7 @@ pub async fn hub_apply(
             "claim is not yet supported on Hub `apply` via Central Hub API v2.".to_owned(),
         ));
     }
-    let mut raw_ids = params.task_ids.clone();
-    if let Some(single) = params.task_id
-        && !single.trim().is_empty()
-    {
-        raw_ids.push(single);
-    }
-    if raw_ids.is_empty() {
-        return Err(ToolError::InvalidInput(
-            "provide task_id or task_ids for apply".to_owned(),
-        ));
-    }
+    let params = params.validated()?;
     let decision = if params.reopen {
         HubApplyDecisionV2::Reopened
     } else if params.reject {
@@ -1190,7 +1180,7 @@ pub async fn hub_apply(
     )?;
     let prd_scope = resolve_mcp_prd_scope(server, params.prd.as_deref())?;
     let mut results = Vec::new();
-    for raw_id in &raw_ids {
+    for raw_id in &params.task_ids {
         let task_id = resolve_hub_task_id(hub, raw_id, prd_scope.as_deref()).await?;
         let shown = hub.client.show_task(&hub.project_key, &task_id).await?;
         let pushed_verified = shown
@@ -1274,6 +1264,11 @@ pub async fn hub_release(
     hub: &McpHubContext,
     params: ReleaseTaskParams,
 ) -> Result<Value, ToolError> {
+    if params.blocked.is_some() {
+        return Err(ToolError::InvalidInput(
+            "`blocked` is unsupported in Hub mode. Hub release cannot block a task.".to_owned(),
+        ));
+    }
     let actor = resolve_mcp_actor(server, params.actor.as_deref(), "agent")?;
     let list = hub.client.list_tasks(&hub.project_key, None, None).await?;
     let target = list
@@ -1295,7 +1290,7 @@ pub async fn hub_release(
         actor: actor.as_str().to_owned(),
         host: hub.host.clone(),
         claim_id: Some(claim_id),
-        reason: params.reason.or(params.blocked),
+        reason: params.reason,
         force: params.force,
     };
     let resp = hub
@@ -1319,6 +1314,25 @@ pub async fn hub_parse_prd(
     hub: &McpHubContext,
     params: PrdFileParams,
 ) -> Result<Value, ToolError> {
+    if params.expected_digest.is_some()
+        || params.expected_workspace_key.is_some()
+        || params.expected_prd_id.is_some()
+    {
+        return Err(ToolError::InvalidInput(
+            "Hub mode cannot enforce `expected_digest`, `expected_workspace_key`, or `expected_prd_id`."
+                .to_owned(),
+        ));
+    }
+    let expected_revision = match (params.expect_absent, params.expected_revision) {
+        (true, Some(_)) => {
+            return Err(ToolError::InvalidInput(
+                "Cannot combine `expect_absent` with `expected_revision`.".to_owned(),
+            ));
+        }
+        // Hub revisions start at one, so zero requires an absent PRD.
+        (true, None) => Some(0),
+        (false, revision) => revision,
+    };
     let actor = resolve_mcp_actor(server, params.actor.as_deref(), "agent")?;
     let prd_id = match params.id.as_deref().or(params.prd.as_deref()) {
         Some(raw) => normalize_prd_input(raw)?.to_string(),
@@ -1336,7 +1350,7 @@ pub async fn hub_parse_prd(
         host: hub.host.clone(),
         markdown,
         title: Some(parsed.title),
-        expected_revision: params.expected_revision,
+        expected_revision,
     };
     let resp = hub
         .client

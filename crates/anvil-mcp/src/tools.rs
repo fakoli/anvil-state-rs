@@ -3186,35 +3186,44 @@ pub(crate) fn handle_show_prd(
     Ok(payload)
 }
 
+impl ApplyReviewDecisionParams {
+    pub(crate) fn validated(mut self) -> Result<Self, ToolError> {
+        self.task_ids.extend(self.task_id.take());
+        if self.task_ids.is_empty() || self.task_ids.iter().any(|id| id.trim().is_empty()) {
+            return Err(ToolError::InvalidInput(
+                "apply requires one or more non-empty task IDs (`task_id` or `task_ids`)"
+                    .to_owned(),
+            ));
+        }
+
+        let mode_count = usize::from(self.supersede)
+            + usize::from(self.reopen)
+            + usize::from(self.reject)
+            + usize::from(self.landed)
+            + usize::from(self.decision.is_some());
+        if mode_count > 1 {
+            return Err(ToolError::InvalidInput(
+                "Pass only one of `supersede`, `reopen`, `reject`, `landed`, or `decision`."
+                    .to_owned(),
+            ));
+        }
+        if self.commit.is_some() && !self.landed {
+            return Err(ToolError::InvalidInput(
+                "`commit` may only be supplied with `landed: true`.".to_owned(),
+            ));
+        }
+
+        Ok(self)
+    }
+}
+
 pub(crate) fn handle_apply_review_decision(
     server: &AnvilMcpServer,
     params: ApplyReviewDecisionParams,
     now: Timestamp,
 ) -> Result<Value, ToolError> {
-    let mut target_ids = params.task_ids;
-    target_ids.extend(params.task_id);
-    if target_ids.is_empty() || target_ids.iter().any(|id| id.trim().is_empty()) {
-        return Err(ToolError::InvalidInput(
-            "apply requires one or more non-empty task IDs (`task_id` or `task_ids`)".to_owned(),
-        ));
-    }
-
-    let mode_count = usize::from(params.supersede)
-        + usize::from(params.reopen)
-        + usize::from(params.reject)
-        + usize::from(params.landed)
-        + usize::from(params.decision.is_some());
-    if mode_count > 1 {
-        return Err(ToolError::InvalidInput(
-            "Pass only one of `supersede`, `reopen`, `reject`, `landed`, or `decision`.".to_owned(),
-        ));
-    }
-    if params.commit.is_some() && !params.landed {
-        return Err(ToolError::InvalidInput(
-            "`commit` may only be supplied with `landed: true`.".to_owned(),
-        ));
-    }
-
+    let params = params.validated()?;
+    let target_ids = params.task_ids;
     let ws = resolve_workspace(server, params.cwd.as_deref(), params.state_dir.as_deref())?;
     let store = Store::open(&ws.state_dir)?;
     let prd_opt = effective_prd(params.prd.as_deref(), server.env_lookup());

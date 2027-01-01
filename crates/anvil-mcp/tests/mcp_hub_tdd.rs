@@ -240,6 +240,51 @@ async fn assert_task_list(mcp: &mut LiveMcpClient, filter: Value, expected: &[(&
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hub_parse_prd_enforces_create_only_and_refuses_unsupported_write_guards() {
+    let hub = LiveHub::start("mcp-hub-prds").await;
+    let (_tmp, home, repo) = satellite_workspace();
+    let mut mcp = hub.connect(&repo, &home, "mcp-host-1").await;
+    let draft = repo.join("prd.md");
+    fs::write(&draft, sample_prd()).unwrap();
+    let create = json!({ "expect_absent": true });
+    let created = mcp.call_ok("parse_prd", create.clone()).await;
+    assert_eq!(created["revision"], 1);
+
+    fs::write(
+        &draft,
+        sample_prd().replace("MCP Hub Parity", "Revised PRD"),
+    )
+    .unwrap();
+    let conflict = mcp.call_tool_err("parse_prd", create).await;
+    assert_eq!(conflict["code"], "stale_state");
+    for guard in [
+        json!({ "expected_revision": 1, "expected_digest": "0".repeat(64) }),
+        json!({ "expected_workspace_key": "other-workspace" }),
+        json!({ "expected_prd_id": "PRD-other" }),
+        json!({ "expect_absent": true, "expected_revision": 1 }),
+        json!({ "expect_absent": true, "expected_digest": created["source_sha256"] }),
+        json!({ "base_revision": 1, "base_digest": created["source_sha256"] }),
+        json!({ "expected_source_sha256": created["source_sha256"] }),
+        json!({ "workspace_key": "other-workspace" }),
+    ] {
+        let refused = mcp.call_tool_err("parse_prd", guard.clone()).await;
+        assert_eq!(refused["code"], "invalid_input", "{guard}: {refused}");
+    }
+    let unchanged = mcp.call_ok("show_prd", json!({})).await;
+    assert_eq!(unchanged["revision"], 1);
+    assert_eq!(unchanged["state_version"], created["state_version"]);
+    assert_eq!(unchanged["markdown"], sample_prd());
+
+    let update = json!({ "expected_revision": 1 });
+    let updated = mcp.call_ok("parse_prd", update.clone()).await;
+    assert_eq!(updated["revision"], 2);
+    let stale = mcp.call_tool_err("parse_prd", update).await;
+    assert_eq!(stale["code"], "stale_state");
+    mcp.shutdown().await;
+    hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyless_stdio_mcp_reads_and_writes_only_on_an_opted_in_loopback_hub() {
     let hub = LiveHub::start_with_auth("loopback-mcp", WebAuthMode::None).await;
     let (_tmp, home, repo) = satellite_workspace();
@@ -409,7 +454,18 @@ async fn mcp_hub_mode_forwards_all_12_tools_cleanly_with_zero_local_state() {
 
     // 12. claim + release on task 2
     let claimed2 = mcp.call_ok("claim", json!({ "task_id": t2 })).await;
-    let cid2 = claimed2["claim_id"].as_str().unwrap().to_owned();
+    let cid2 = claimed2["claim_id"].as_str().unwrap();
+    for args in [
+        json!({ "claim_id": cid2, "blocked": "waiting" }),
+        json!({ "claim_id": cid2, "blocked": "waiting", "reason": "handoff" }),
+    ] {
+        let refused = mcp.call_tool_err("release", args).await;
+        assert_eq!(refused["code"], "invalid_input");
+        assert!(refused["message"].as_str().unwrap().contains("blocked"));
+    }
+    let held = mcp.call_ok("get_task", json!({ "task_id": t2 })).await;
+    assert_eq!(held["task"]["active_claim_id"], cid2);
+    assert_eq!(held["task"]["status"], "claimed");
 
     let released = mcp
         .call_ok(
@@ -454,6 +510,25 @@ async fn mcp_hub_mode_fails_closed_on_unreachable_bad_auth_read_only_and_tracked
     let res = mcp_dead.call_tool_err("status", json!({})).await;
     assert_eq!(res["code"], "hub_unreachable");
     assert!(res["recovery_hint"].as_str().is_some_and(|s| !s.is_empty()));
+    // Unsupported mutations must be refused before contacting the Hub.
+    fs::write(sat_repo.join("prd.md"), sample_prd()).unwrap();
+    for (tool, args) in [
+        (
+            "release",
+            json!({ "claim_id": "CLM-demo", "blocked": "waiting" }),
+        ),
+        (
+            "parse_prd",
+            json!({ "expected_workspace_key": "other-workspace" }),
+        ),
+        (
+            "apply",
+            json!({ "task_id": "T001", "reopen": true, "reject": true }),
+        ),
+    ] {
+        let refused = mcp_dead.call_tool_err(tool, args).await;
+        assert_eq!(refused["code"], "invalid_input", "{tool}: {refused}");
+    }
     mcp_dead.shutdown().await;
 
     // 2. Bad API key against live Hub fails closed with hub_auth_failed and zero secret echo.
@@ -581,33 +656,43 @@ async fn mcp_hub_f001_to_f005_fail_closed_unsupported_params_and_unclaimed_check
         assert_eq!(res["code"], "invalid_input");
     }
 
-    // Submit legitimately, then verify F001 (`apply` with `no_complete: true`) fails closed!
+    // A rejected parameter combination must leave the submission available for review.
     mcp.call_ok("submit", json!({ "task_id": tid, "cwd": wt_root }))
         .await;
 
-    for (option, value) in [
-        ("no_complete", json!(true)),
-        ("claim", json!("CLM-explicit")),
+    let review = |mut args: Value| {
+        args["task_id"] = json!(tid);
+        args["reviewer"] = json!("bob");
+        args["rationale"] = json!("Missing tests");
+        args
+    };
+    for mode in [
+        json!({ "decision": "approved", "no_complete": true }),
+        json!({ "decision": "approved", "claim": "CLM-explicit" }),
+        json!({ "decision": "approved", "reject": true }),
     ] {
-        let error = mcp
-            .call_tool_err(
-                "apply",
-                json!({
-                    "task_id": tid,
-                    "reviewer": "bob",
-                    "decision": "approved",
-                    (option): value
-                }),
-            )
-            .await;
-        assert_eq!(
-            error["code"], "invalid_input",
-            "unsupported option {option}"
-        );
+        let refused = mcp.call_tool_err("apply", review(mode)).await;
+        assert_eq!(refused["code"], "invalid_input");
     }
-
     let got_after = mcp.call_ok("get_task", json!({ "task_id": tid })).await;
     assert_eq!(got_after["task"]["status"], "needs_review");
+
+    let rejected = mcp
+        .call_ok("apply", review(json!({ "reject": true })))
+        .await;
+    assert_eq!(rejected["status"], "rejected");
+    for mode in [
+        json!({ "reopen": true, "decision": "approved" }),
+        json!({ "reopen": true, "reject": true }),
+        json!({ "reopen": true, "reject": true, "decision": "rejected" }),
+    ] {
+        let refused = mcp.call_tool_err("apply", review(mode)).await;
+        assert_eq!(refused["code"], "invalid_input");
+    }
+    let reopened = mcp
+        .call_ok("apply", review(json!({ "reopen": true })))
+        .await;
+    assert_eq!(reopened["status"], "ready");
 
     mcp.shutdown().await;
     hub.stop().await;
