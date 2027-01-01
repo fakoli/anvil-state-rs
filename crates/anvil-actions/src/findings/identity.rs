@@ -292,12 +292,36 @@ fn node_assertion(output: &str) -> Option<(&str, &str, usize, usize)> {
         };
         location(site)
     })?;
-    Some((
-        name,
-        file.strip_prefix("file://").unwrap_or(file),
-        line,
-        col,
-    ))
+    Some((name, file, line, col))
+}
+
+// Node prints a file URL for ES modules and a filesystem path for CommonJS.
+// Accept only local absolute URLs and preserve the original segment boundaries.
+fn node_file_url_path(encoded: &str) -> Option<String> {
+    if !encoded.starts_with('/') || encoded.contains(['?', '#', ' ']) {
+        return None;
+    }
+    // percent_decode_str leaves malformed escapes intact. They must not match
+    // a directory whose name happens to contain the same literal percent sign.
+    for escape in encoded.split('%').skip(1) {
+        let hex = escape.get(..2)?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) || hex.eq_ignore_ascii_case("2f") {
+            return None;
+        }
+    }
+    let path = percent_encoding::percent_decode_str(encoded)
+        .decode_utf8()
+        .ok()?;
+    if path.contains('\\')
+        || path.chars().any(char::is_control)
+        || path
+            .split('/')
+            .skip(1)
+            .any(|segment| matches!(segment, "" | "." | ".."))
+    {
+        return None;
+    }
+    Some(path.into_owned())
 }
 
 fn pytest_assertion(output: &str) -> Option<(&str, &str, usize, usize)> {
@@ -398,23 +422,27 @@ pub(super) fn assertion(
     {
         return None;
     }
+    let normalized = match (runner, raw.strip_prefix("file://")) {
+        (NodeTest, Some(encoded)) => node_file_url_path(encoded)?,
+        _ => raw.replace('\\', "/"),
+    };
+    let file = normalized.as_str();
     #[cfg(windows)]
-    let raw = raw
+    let file = file
         .strip_prefix('/')
         .filter(|path| Path::new(path).is_absolute())
-        .unwrap_or(raw);
-    let file = raw.replace('\\', "/");
+        .unwrap_or(file);
     let path = match runner {
         GoTest => single(
             sources
                 .keys()
-                .filter(|path| Path::new(path).ends_with(&file)),
+                .filter(|path| Path::new(path).ends_with(file)),
         )?
         .as_str(),
-        NodeTest if Path::new(&file).is_absolute() => {
-            Path::new(&file).strip_prefix(root).ok()?.to_str()?
+        NodeTest if Path::new(file).is_absolute() => {
+            Path::new(file).strip_prefix(root).ok()?.to_str()?
         }
-        _ => &file,
+        _ => file,
     };
     // A diagnostic cannot nominate a file outside the inputs pinned before execution.
     sources.get(path)?;
@@ -468,16 +496,82 @@ mod tests {
         let report = "not ok 1 - original\n  code: 'ERR_ASSERTION'\n  stack: |-\n    check (file:///tests/a.mjs:4:9)\n    TestContext.<anonymous> (file:///tests/a.mjs:6:3)";
         assert_eq!(
             node_assertion(report),
-            Some(("original", "/tests/a.mjs", 4, 9))
+            Some(("original", "file:///tests/a.mjs", 4, 9))
         );
         for bare in ["file:///tests/a.mjs:5:3", "at file:///tests/a.mjs:5:3"] {
             let callback = report.replace("check (file:///tests/a.mjs:4:9)", bare);
             assert_eq!(
                 node_assertion(&callback),
-                Some(("original", "/tests/a.mjs", 5, 3))
+                Some(("original", "file:///tests/a.mjs", 5, 3))
             );
         }
         assert!(node_assertion(&report.replace("ERR_ASSERTION", "ERR_SETUP")).is_none());
+    }
+
+    #[test]
+    fn node_file_urls_match_only_the_selected_source_after_one_decode() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("café + #literal%20");
+        let selected = "left/probe.mjs";
+        let source = "assert.ok(ready())";
+        for folder in ["left", "right"] {
+            std::fs::create_dir_all(root.join(folder))?;
+            std::fs::write(root.join(folder).join("probe.mjs"), source)?;
+        }
+        let sources = BTreeMap::from([(selected.into(), sha256_hex(source.as_bytes()))]);
+        let identify = |site: &str| {
+            let report = format!(
+                "not ok 1 - rows\n  code: 'ERR_ASSERTION'\n  stack: |-\n    TestContext.<anonymous> ({site}:1:1)"
+            );
+            assertion(&root, NodeTest, &report, &sources).map(|failure| failure.path)
+        };
+        let plain = root.join(selected).to_string_lossy().replace('\\', "/");
+        const ESCAPES: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+            .add(b' ')
+            .add(b'%')
+            .add(b'#')
+            .add(b'?');
+        let encoded = percent_encoding::utf8_percent_encode(&plain, ESCAPES).to_string();
+        let url = format!("file:///{}", encoded.trim_start_matches('/'));
+        for frame in [selected, &plain, &url] {
+            assert_eq!(identify(frame).as_deref(), Some(selected), "{frame}");
+        }
+        for frame in [
+            encoded,
+            url.replace("%2520", "%20"),
+            url.replace("/left/", "/right/"),
+            url.replace("/left/", "/left%2f"),
+            url.replace("/left/", "/%2E/left/"),
+            url.replace("file://", "file://example.test"),
+            "file://left/probe.mjs".into(),
+            "probe.mjs".into(),
+        ] {
+            assert_eq!(identify(&frame), None, "{frame}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn node_file_urls_reject_malformed_or_ambiguous_paths() {
+        for path in [
+            "host/probe.mjs",
+            "//host/probe.mjs",
+            "/a//probe.mjs",
+            "/%/probe.mjs",
+            "/%2/probe.mjs",
+            "/%zz/probe.mjs",
+            "/%FF/probe.mjs",
+            "/%00/probe.mjs",
+            "/%0A/probe.mjs",
+            "/a%5Cprobe.mjs",
+            "/a%2Fprobe.mjs",
+            "/a/../probe.mjs",
+            "/a probe.mjs",
+            "/probe.mjs?query",
+            "/probe.mjs#fragment",
+        ] {
+            assert_eq!(node_file_url_path(path), None, "{path}");
+        }
     }
 
     #[test]

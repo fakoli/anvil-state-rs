@@ -3168,35 +3168,35 @@ async fn security_hardening_settings_redaction_symlinks_and_config_validation() 
     let t1 = TaskId::new("T001").expect("T001");
     ready_drafted_task(&store, &t1, &h.actor, now);
     let cid = anvil_core::ClaimId::new("CLM-REDACT1").expect("cid");
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: t1.clone(),
-            claim_id: cid.clone(),
-            holder: h.actor.clone(),
-            lease_ttl_secs: 3600,
-            max_claim_age_secs: 14_400,
-            identity: ClaimIdentity {
-                harness_name: Some("test".to_owned()),
-                session_id: Some(format!("sess-{}", h.repo_root.display())),
-                session_tag: None,
-                worktree_kind: None,
-            },
-            now,
-        })
-        .expect("claim");
+    let session = "redaction-test";
+    let mut claim = local_claim(t1.clone(), cid.clone(), h.actor.clone(), now);
+    claim.identity.harness_name = Some("test".to_owned());
+    claim.identity.session_id = Some(session.to_owned());
+    store.claim_task(claim).expect("claim");
     store
         .record_progress(RecordProgressInput {
             claim_id: cid.clone(),
             task_id: t1.clone(),
             actor: h.actor.clone(),
             expected_generation: None,
-            session_id: Some(format!("sess-{}", h.repo_root.display())),
-            phase: "implementation".to_owned(),
+            session_id: Some(session.to_owned()),
+            phase: format!("implementation {}", h.repo_root.display()),
             summary: "Progress recorded".to_owned(),
-            files_touched: Vec::new(),
+            files_touched: vec!["lib.rs".to_owned()],
             now,
         })
         .expect("progress");
+
+    // Inspect the live claim before submission. The temporary path belongs in
+    // progress, since session identifiers are limited to 128 bytes.
+    let snapshot: Value = get_json(&router, &h.url("snapshot")).await;
+    let active = &snapshot["snapshot"]["payload"]["active_claims"][0];
+    assert_eq!(active["session_id"], session);
+    assert_eq!(active["latest_progress_phase"], "implementation [path]");
+    let root = serde_json::to_string(&h.repo_root).unwrap();
+    let escaped_root = root.trim_matches('"');
+    assert!(!snapshot.to_string().contains(escaped_root));
+
     let secret_cmd = format!(
         "TOKEN=sk-proj-leakproof9999999999999999999 cat {}",
         h.repo_root.display()
@@ -3218,35 +3218,21 @@ async fn security_hardening_settings_redaction_symlinks_and_config_validation() 
         )
         .expect("submit evidence");
 
-    let snap_resp = send(&router, get_req(&h.url("snapshot"))).await;
-    let snap_bytes = snap_resp
-        .into_body()
-        .collect()
-        .await
-        .expect("bytes")
-        .to_bytes();
-    let snap_text = String::from_utf8(snap_bytes.to_vec()).expect("utf8");
+    let inspection: Value = get_json(&router, &h.url("tasks/default/T001/inspection")).await;
+    let records = inspection["evidence"]["records"].as_array().unwrap();
+    let proof = records
+        .iter()
+        .find(|r| r["proof_id"] == "PRF-RED1")
+        .unwrap();
     assert!(
-        !snap_text.contains(&h.repo_root.display().to_string()),
-        "snapshot active_claims must scrub repo_root"
+        proof["payload"]["command"]
+            .as_str()
+            .unwrap()
+            .contains("[path]")
     );
-
-    let insp_resp = send(&router, get_req(&h.url("tasks/default/T001/inspection"))).await;
-    let insp_bytes = insp_resp
-        .into_body()
-        .collect()
-        .await
-        .expect("bytes")
-        .to_bytes();
-    let insp_text = String::from_utf8(insp_bytes.to_vec()).expect("utf8");
-    assert!(
-        !insp_text.contains("sk-proj-leakproof"),
-        "task_inspection evidence records must redact secrets"
-    );
-    assert!(
-        !insp_text.contains(&h.repo_root.display().to_string()),
-        "task_inspection evidence records must scrub repo_root"
-    );
+    let inspection = inspection.to_string();
+    assert!(!inspection.contains("sk-proj-leakproof"));
+    assert!(!inspection.contains(escaped_root));
 
     // 5. Unix symlinked missing-parent ancestor on load_global_settings & symlinked state_dir in ReadOnlyPool + frontier scan.
     #[cfg(unix)]
@@ -9013,6 +8999,85 @@ fn accept_without_completing(h: &TestHarness, store: &Store, claim: ClaimTaskInp
     };
     let outcome = apply::apply(store, review, now, |_, _| Ok(())).unwrap();
     assert_eq!(outcome.status, TaskStatus::Accepted);
+}
+
+#[tokio::test]
+async fn hub_next_and_standalone_rank_available_tasks_by_priority_age_and_id() {
+    use anvil_core::TaskPriority::{Critical, High, Low};
+    use anvil_protocol::v2::HubNextResponseV2;
+
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let now = Timestamp::now();
+    let owner = PrdId::new("PRD-default").unwrap();
+    let other = PrdId::new("PRD-other").unwrap();
+    sync_prd(&store, &other, SAMPLE_PRD_MD, &h.actor, now);
+    approve_prd(&store, &other, &h.actor, now);
+
+    let held = TaskId::new("T001").unwrap();
+    ready_drafted_task(&store, &held, &h.actor, now);
+    let claim = anvil_core::ClaimId::new("CLM-held").unwrap();
+    store
+        .claim_task(local_claim(
+            held,
+            claim.clone(),
+            ActorId::new("agent:builder").unwrap(),
+            now,
+        ))
+        .unwrap();
+
+    let task = |id, title| server_task(&owner, id, title, "Verify recommendation");
+    let add = |input: CreateTaskInput, priority, seconds| {
+        let id = input.task_id.clone();
+        let created = now.checked_add_secs(seconds).unwrap();
+        store
+            .create_task_with_metadata(input, String::new(), priority, h.actor.clone(), created)
+            .unwrap();
+        ready_drafted_task(&store, &id, &h.actor, created);
+    };
+    let mut waiting = task("T003", "Unfinished dependency");
+    waiting.depends_on.push(TaskId::new("T002").unwrap());
+    add(waiting, Critical, 0);
+    let mut reserved = task("T004", "Reserved by the active claim");
+    reserved.conflict_groups.push("server-core".into());
+    add(reserved, Critical, 0);
+
+    // Insert the exact tie in reverse ID order. A newer task has a smaller ID.
+    add(task("T005", "Earlier low priority"), Low, 1);
+    add(task("T008", "Older high priority"), High, 2);
+    add(task("T007", "Older high priority with smaller ID"), High, 2);
+    add(task("T006", "Newer high priority"), High, 3);
+    add(
+        server_task(&other, "other:T001", "Critical fix", "Verify fix"),
+        Critical,
+        4,
+    );
+
+    let before = store.read_events(0, None).unwrap();
+    let lease = store.get_claim(&claim).unwrap();
+    let router = build_hub_server(&h, false).router();
+    for (scope, expected, ready, blocked) in [
+        (None, "other:T001", 6, 1),
+        (Some(&owner), "T007", 5, 1),
+        (Some(&other), "other:T001", 1, 0),
+    ] {
+        let local =
+            anvil_actions::claims::next(&h.state_dir, scope, &h.actor, None, now, &h.repo_root)
+                .unwrap()
+                .unwrap();
+        assert_eq!(local.task_id.as_str(), expected);
+        let query = scope.map(|id| format!("?prd_id={id}")).unwrap_or_default();
+        let url = format!("/api/v2/hub/projects/demo-proj/next{query}");
+        let hub: HubNextResponseV2 = hub_get(&router, &url).await;
+        assert_eq!(hub.state_version, before.last().unwrap().seq);
+        assert_eq!(
+            (hub.ready_count, hub.blocked_by_conflicts),
+            (ready, blocked)
+        );
+        assert_eq!(hub.task.unwrap().id, expected, "{url}");
+    }
+    assert_eq!(store.get_claim(&claim).unwrap(), lease);
+    assert_eq!(store.read_events(0, None).unwrap(), before);
 }
 
 #[tokio::test]

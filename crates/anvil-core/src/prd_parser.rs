@@ -1717,11 +1717,30 @@ fn byte_offset_to_line(line_starts: &[usize], offset: usize) -> usize {
     line_starts.partition_point(|&start| start <= offset).max(1)
 }
 
+// pulldown-cmark accepts mixed-case raw block openers but looks for lowercase
+// closers. Preserve source offsets and bytes when locating the next real task.
+fn structural_markdown(markdown: &str) -> std::borrow::Cow<'_, str> {
+    let mut text = std::borrow::Cow::Borrowed(markdown);
+    for (start, _) in markdown.match_indices("</") {
+        for close in ["</pre>", "</style>", "</script>", "</textarea>"] {
+            let end = start + close.len();
+            if let Some(tag) = markdown.get(start..end)
+                && tag != close
+                && tag.eq_ignore_ascii_case(close)
+            {
+                text.to_mut()[start..end].make_ascii_lowercase();
+            }
+        }
+    }
+    text
+}
+
 fn extract_root_atx_headings(markdown: &str, line_starts: &[usize]) -> Vec<RootHeading> {
     let mut out = Vec::new();
     let mut container_depth = 0usize;
+    let structure = structural_markdown(markdown);
 
-    for (event, range) in MdParser::new(markdown).into_offset_iter() {
+    for (event, range) in MdParser::new(&structure).into_offset_iter() {
         match event {
             MdEvent::Start(
                 Tag::BlockQuote(_) | Tag::List(_) | Tag::Item | Tag::CodeBlock(_) | Tag::HtmlBlock,
@@ -2400,7 +2419,7 @@ fn leading_indent(line: &str) -> usize {
     for b in line.bytes() {
         match b {
             b' ' => cols += 1,
-            b'\t' => cols += 4,
+            b'\t' => cols += 4 - cols % 4,
             _ => break,
         }
     }
@@ -3218,6 +3237,64 @@ fn parse_features_section(
     out
 }
 
+// A list marker's width, initial indent and padding determine the content
+// column. Blank items and indented code use just one space of padding.
+fn item_content_column(item: &str) -> usize {
+    let marker = item.split_ascii_whitespace().next().unwrap_or_default();
+    let mut column = leading_indent(item) + marker.len();
+    let minimum = column + 1;
+    for byte in item.bytes().skip(column) {
+        match byte {
+            b' ' => column += 1,
+            b'\t' => column += 4 - column % 4,
+            b'\r' | b'\n' => break,
+            _ => return column,
+        }
+        if column >= minimum + 4 {
+            break;
+        }
+    }
+    minimum
+}
+
+// Classify source lines before stripping comments can expose a field label.
+// Lazy continuations can include real fields dedented from an item.
+fn task_example_lines(markdown: &str, section: &H2Section<'_>, line_starts: &[usize]) -> Vec<bool> {
+    let body = structural_markdown(&markdown[section.body.clone()]);
+    let mut examples = vec![false; line_starts.len() + 1];
+    let mut covered_until = 0;
+    for (event, range) in MdParser::new(&body).into_offset_iter() {
+        if range.start < covered_until {
+            continue;
+        }
+        let block = &body[range.clone()];
+        let min_indent = match event {
+            MdEvent::Start(Tag::HtmlBlock) => {
+                let tag = block
+                    .trim_start()
+                    .split([' ', '\t', '\r', '\n', '>'])
+                    .next()
+                    .unwrap_or_default();
+                if !["<pre", "<style", "<script", "<textarea"]
+                    .iter()
+                    .any(|raw| tag.eq_ignore_ascii_case(raw))
+                {
+                    continue;
+                }
+                0
+            }
+            MdEvent::Start(Tag::Item) => item_content_column(block),
+            _ => continue,
+        };
+        covered_until = range.end;
+        let first_line = byte_offset_to_line(line_starts, section.body.start + range.start);
+        for (offset, line) in block.lines().enumerate() {
+            examples[first_line + offset] = leading_indent(line) >= min_indent;
+        }
+    }
+    examples
+}
+
 fn parse_tasks_section(
     markdown: &str,
     section: &H2Section<'_>,
@@ -3250,6 +3327,7 @@ fn parse_tasks_section(
 
     let mut tasks = Vec::new();
     let mut seen_task_ids: BTreeSet<TaskId> = BTreeSet::new();
+    let example_lines = task_example_lines(markdown, section, line_starts);
 
     for (idx, h3) in h3s.iter().enumerate() {
         let block_end = h3s.get(idx + 1).map_or(section_end, |next| next.start);
@@ -3358,7 +3436,7 @@ fn parse_tasks_section(
                 list_fence = Some((ch, len));
                 continue;
             }
-            if in_fenced_block(line, &mut desc_fence) {
+            if !example_lines[line_no] && in_fenced_block(line, &mut desc_fence) {
                 list_mode = ListMode::None;
                 list_blank_lines = 0;
                 desc_lines.push(line);
@@ -3378,7 +3456,8 @@ fn parse_tasks_section(
                 *seen = true;
                 true
             };
-            if let Some(value) = strip_bold_field(trimmed, "Feature") {
+            let field = if example_lines[line_no] { "" } else { trimmed };
+            if let Some(value) = strip_bold_field(field, "Feature") {
                 list_mode = ListMode::None;
                 if first_field("Feature", &mut saw_feature) {
                     if known_feature_ids.contains(value) {
@@ -3394,7 +3473,7 @@ fn parse_tasks_section(
                 }
                 continue;
             }
-            if let Some(value) = strip_bold_field(trimmed, "Priority") {
+            if let Some(value) = strip_bold_field(field, "Priority") {
                 list_mode = ListMode::None;
                 if first_field("Priority", &mut saw_priority) {
                     let value = value.to_ascii_lowercase();
@@ -3410,7 +3489,7 @@ fn parse_tasks_section(
                 }
                 continue;
             }
-            if let Some(value) = strip_bold_field(trimmed, "Type") {
+            if let Some(value) = strip_bold_field(field, "Type") {
                 list_mode = ListMode::None;
                 if first_field("Type", &mut saw_type) {
                     match TaskType::parse(value) {
@@ -3428,7 +3507,7 @@ fn parse_tasks_section(
                 }
                 continue;
             }
-            if let Some(val) = strip_bold_field(trimmed, "Likely files") {
+            if let Some(val) = strip_bold_field(field, "Likely files") {
                 list_mode = ListMode::None;
                 for raw_path in val.split(',') {
                     let p = raw_path.trim().trim_matches('`');
@@ -3447,7 +3526,7 @@ fn parse_tasks_section(
                 }
                 continue;
             }
-            if let Some(val) = strip_bold_field(trimmed, "Dependencies") {
+            if let Some(val) = strip_bold_field(field, "Dependencies") {
                 list_mode = ListMode::None;
                 for raw_dep in val.split(',') {
                     let dep = raw_dep.trim().trim_matches('`');
@@ -3466,7 +3545,7 @@ fn parse_tasks_section(
                 }
                 continue;
             }
-            if let Some(val) = strip_bold_field(trimmed, "Claims") {
+            if let Some(val) = strip_bold_field(field, "Claims") {
                 list_mode = ListMode::None;
                 parse_claims_field(
                     val,
@@ -3478,19 +3557,19 @@ fn parse_tasks_section(
                 );
                 continue;
             }
-            if strip_bold_field(trimmed, "Acceptance criteria").is_some() {
+            if strip_bold_field(field, "Acceptance criteria").is_some() {
                 list_mode = ListMode::AcceptanceCriteria;
                 list_base_indent = 0;
                 list_blank_lines = 0;
                 continue;
             }
-            if strip_bold_field(trimmed, "Verification").is_some() {
+            if strip_bold_field(field, "Verification").is_some() {
                 list_mode = ListMode::Verification;
                 list_base_indent = 0;
                 list_blank_lines = 0;
                 continue;
             }
-            if strip_bold_field(trimmed, "Artifact assertions").is_some() {
+            if strip_bold_field(field, "Artifact assertions").is_some() {
                 list_mode = ListMode::None;
                 list_blank_lines = 0;
                 let consumed = parse_artifact_assertions_block(

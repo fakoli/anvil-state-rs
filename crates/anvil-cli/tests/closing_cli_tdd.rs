@@ -603,6 +603,72 @@ fn closing_cli_t105_ac2_prd_close_manual_idempotent_and_closing_guard() {
     project.await_not_reviewed("PRD-history", "no reviewer");
 }
 
+#[test]
+fn closing_a_landed_task_preserves_a_completed_review_of_its_parent() {
+    let project = Project::initialized("older-review");
+    project.plan_prd("PRD-default", "Earlier review");
+    let parent = project.git(&["rev-parse", "HEAD"]);
+    project.git(&["switch", "-qc", "feature"]);
+    fs::write(project.repo.join("README.md"), "Implemented\n").unwrap();
+    project.git(&["commit", "-qam", "implement task"]);
+    let landed = project.git(&["rev-parse", "HEAD"]);
+    let tree = project.git(&["rev-parse", "HEAD^{tree}"]);
+    project.git(&["switch", "-q", "main"]);
+
+    // Older versions could queue a review at submission, before integration.
+    let store = project.store();
+    let now = Timestamp::now();
+    let task = TaskId::new("T001").unwrap();
+    let prd = PrdId::new("PRD-default").unwrap();
+    mark_task_done_with_check(&store, &task, &landed, &tree, now);
+    let mut record = review(&prd, task, &landed, &parent);
+    let actor = ActorId::new("tester").unwrap();
+    store
+        .record_closing_review(
+            record.clone(),
+            actor.clone(),
+            now.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    project.git(&["merge", "--ff-only", "feature"]);
+    record.status = ClosingReviewStatus::Completed;
+    record.requirement_results = vec![ClosingRequirementResult {
+        requirement_id: "R001".into(),
+        status: ClosingRequirementStatus::ReportedNotMet,
+        test_command: None,
+        reason: Some("Implementation absent from the reviewed tree".into()),
+    }];
+    store
+        .record_closing_review(record.clone(), actor, now.checked_add_secs(3).unwrap())
+        .unwrap();
+
+    let events = fs::read(project.state.join("events.jsonl")).unwrap();
+    let restored = project.restore(&project.snapshot("historical"), "restored");
+    for state in [&project.state, &restored] {
+        for main_ref in [&landed[..], "main"] {
+            let reply = closing::cli(&project.repo, &project.home, state).json(&[
+                "prd",
+                "close",
+                "default",
+                "--main-ref",
+                main_ref,
+            ]);
+            let result = &reply["data"];
+            assert_eq!(result["created"], false);
+            assert_eq!(result["status"], "completed");
+            assert_eq!(result["review_id"], record.review_id);
+            assert_eq!(result["integrated_commit"], parent);
+        }
+        let reviews = Store::open(state)
+            .unwrap()
+            .list_closing_reviews(Some(&prd))
+            .unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].requirement_results, record.requirement_results);
+        assert_eq!(fs::read(state.join("events.jsonl")).unwrap(), events);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn closing_cli_t105_manual_close_worker_qualification_and_review() {

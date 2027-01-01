@@ -210,11 +210,116 @@ fn naming_a_node_file_does_not_authorize_a_reviewer_to_edit_it() {
 
 // The stubs emit runner diagnostics only. The checkout, task, evidence, routing and replay are real.
 #[cfg(unix)]
-#[test]
-fn assertion_identity_survives_confirmation_routing_and_repair() {
-    use anvil_actions::findings::ClosingVerificationConfig;
+fn stub_runner(
+    dir: &Path,
+    command: &str,
+    script: String,
+) -> anvil_actions::findings::ClosingVerificationConfig {
     use std::os::unix::fs::PermissionsExt;
 
+    let stub = dir.join(command.split_whitespace().next().unwrap());
+    fs::write(&stub, script).unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+    anvil_actions::findings::ClosingVerificationConfig {
+        path_override: Some(dir.into()),
+        low_priority: false,
+        timeout_secs: 10,
+    }
+}
+
+#[cfg(unix)]
+const NODE_PASS: &str = "✔ test_rows (1ms)\nℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1";
+#[cfg(unix)]
+const NODE_FAILURE: &str = "✖ test_rows (1ms)\nℹ tests 1\nℹ suites 0\nℹ pass 0\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1\n✖ failing tests:\n✖ test_rows (1ms)\n  AssertionError [ERR_ASSERTION]: expected\n    at TestContext.<anonymous> (probe.mjs:2:3)";
+
+#[cfg(unix)]
+#[test]
+fn node_passes_do_not_require_a_bounded_assertion_source() {
+    use anvil_actions::closing::MAX_CLOSING_FINDINGS_BYTES;
+
+    let limit = MAX_CLOSING_FINDINGS_BYTES as usize;
+    let skipped = "ℹ tests 1\nℹ suites 0\nℹ pass 0\nℹ fail 0\nℹ cancelled 0\nℹ skipped 1\nℹ todo 0\nℹ duration_ms 1";
+    for (bytes, output, shown, confirmed) in [
+        (limit - 1, NODE_PASS, 1, 0),
+        (limit, NODE_PASS, 1, 0),
+        (limit + 1, NODE_PASS, 1, 0),
+        (limit + 1, skipped, 0, 0),
+        (limit, NODE_FAILURE, 0, 1),
+        (limit + 1, NODE_FAILURE, 0, 0),
+    ] {
+        let (dir, store) = fixture();
+        let repo = dir.path().join("repo");
+        let task = prepare(&store, &repo, false).remove(0);
+        let mut source = b"test('test_rows', () => {\n  assert.ok(ready())\n})\n//".to_vec();
+        source.resize(bytes, b'x');
+        fs::write(repo.join("probe.mjs"), source).unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "test inputs"]);
+        fs::write(repo.join("broken"), "").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "deliver change"]);
+        let (review, workspace) = prepare_review(&store, &repo, &task);
+
+        let failed = output == NODE_FAILURE;
+        let status = u8::from(failed);
+        let command = "node --test ./probe.mjs";
+        let config = stub_runner(
+            dir.path(),
+            command,
+            format!(
+                r#"#!/bin/sh
+if [ ! -f broken ]; then echo '{NODE_PASS}'; exit 0; fi
+echo '{output}'
+exit {status}
+"#
+            ),
+        );
+        let findings = if failed {
+            serde_json::json!([{"title":"Rows missing","user_impact":"Data missing","test_command":command}])
+        } else {
+            serde_json::json!([])
+        };
+        let report = serde_json::json!({
+            "requirements":[{"req_id":"R001","status":"met","test_command":command}],
+            "findings":findings
+        });
+        let result = verify_closing_report(
+            &store,
+            &repo,
+            &workspace,
+            &review,
+            &report.to_string(),
+            &config,
+            &actor(),
+            Timestamp::now(),
+        )
+        .unwrap();
+        assert_eq!(
+            result.shown_requirements_count, shown,
+            "{bytes}: {result:?}"
+        );
+        if failed {
+            let runs = &result.findings[0].runs;
+            assert_eq!(runs.len(), 2);
+            assert!(
+                runs.iter()
+                    .all(|run| run.exit_code == Some(1) && run.test_count == Some(1))
+            );
+            let repairs =
+                route_confirmed_findings(&store, &review.review_id, &actor(), Timestamp::now())
+                    .unwrap();
+            assert_eq!(
+                (result.confirmed_count, repairs.created_tasks.len()),
+                (confirmed, confirmed),
+                "{bytes}: {result:?}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn assertion_identity_survives_confirmation_routing_and_repair() {
     for (command, path, source, failed, passed) in [
         (
             "pytest tests/test_history.py",
@@ -234,8 +339,8 @@ fn assertion_identity_survives_confirmation_routing_and_repair() {
             "node --test ./probe.mjs",
             "probe.mjs",
             "test('test_rows', () => {\n  assert.ok(ready())\n  assert.ok(complete())\n})\n",
-            "✖ test_rows (1ms)\nℹ tests 1\nℹ suites 0\nℹ pass 0\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1\n✖ failing tests:\n✖ test_rows (1ms)\n  AssertionError [ERR_ASSERTION]: expected\n    at TestContext.<anonymous> (probe.mjs:2:3)",
-            "✔ test_rows (1ms)\nℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1",
+            NODE_FAILURE,
+            NODE_PASS,
         ),
         (
             "go test .",
@@ -287,9 +392,9 @@ fn assertion_identity_survives_confirmation_routing_and_repair() {
             if mode == "stale cache" {
                 fs::write(workspace.build_dir.join("previous"), "old result").unwrap();
             }
-            let stub = dir.path().join(command.split_whitespace().next().unwrap());
-            fs::write(
-                &stub,
+            let config = stub_runner(
+                dir.path(),
+                command,
                 format!(
                     r#"#!/bin/sh
 if [ "{mode}" = "stale cache" ] && [ ! -f "$CARGO_TARGET_DIR/previous" ]; then
@@ -322,14 +427,7 @@ exit {status}
                         1
                     },
                 ),
-            )
-            .unwrap();
-            fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
-            let config = ClosingVerificationConfig {
-                path_override: Some(dir.path().into()),
-                low_priority: false,
-                timeout_secs: 10,
-            };
+            );
             let report = serde_json::json!({
                 "requirements":[{"req_id":"R001","status":"could_not_tell"}],
                 "findings":[{"title":"Rows missing","user_impact":"Data missing","test_command":command}]

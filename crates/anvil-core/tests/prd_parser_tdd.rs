@@ -670,6 +670,39 @@ fn fenced_metadata_remains_prose_across_blank_lines_and_shorter_delimiters() {
 }
 
 #[test]
+fn prd_parser_ignores_example_dependencies_but_keeps_adjacent_task_fields() {
+    let field = "**Dependencies:** T001";
+    for example in [
+        "<PRE class=\"sample\">\n### T999: Sample\n**Feature:** F999\n<!-- note -->**Dependencies:** T999\n</PRE>\n",
+        "- Example\n  ### T999: Sample\n  **Priority:** critical\n  <!-- note -->**Dependencies:** T999\n",
+        "1. Example\n   **Dependencies:** T999\n",
+        "- A list followed by a real field\n",
+        "1. Prior work\n  ",
+        "  - Prior work\n  ",
+        "  1. Prior work\n  ",
+        "  1. Prior work\n \t",
+        "   - Prior work\n  \t",
+        "  1. Prior work\n\t",
+        "   - Prior work\n    ",
+        "- Outer\n  1. Inner\n\n     **Dependencies:** T999\n",
+        "<!-- real field follows -->",
+    ] {
+        let source = valid_prd_template("Example").replace(field, &format!("\n{example}{field}"));
+        let parsed = parse_prd(&source).unwrap();
+        assert_eq!(parsed.tasks.len(), 2);
+        assert_eq!(
+            parsed.tasks[1].dependencies,
+            [TaskId::new("T001").unwrap()],
+            "{example}"
+        );
+        expect_prd_error(
+            &source.replace(field, "**Dependencies:** T999"),
+            PrdErrorCode::UnknownReference,
+        );
+    }
+}
+
+#[test]
 fn prd_parser_ignores_fields_inside_task_code_fences_and_handles_crlf_and_4tick_yaml() {
     let md = r#####"# Project: Alpha
 

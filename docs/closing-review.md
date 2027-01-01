@@ -27,6 +27,14 @@ The command returns the review ID immediately. Repeating it reuses that identity
 
 Anvil checks `origin/main` by default, then local `main`, then the equivalent `master` refs. Use `--main-ref release` to check the `release` branch. In this workspace, Anvil checks linked fixes for that review against the same branch. A new revision gets its own review.
 
+### When an older review predates the landing
+
+An older installation could queue a review before the implementation reached the main branch. Check the saved result with `anvil-rs --json --full prd show --id PRD-older`. Compare `delivery.integrated_commit` with the verified landing for the task. A squash merge can change commit IDs while preserving the work, so compare the relevant files too.
+
+If the reviewed tree lacks the implementation, preserve the review ID, commit and requirement results. Repeating `prd close` with a newer `--main-ref` reuses the completed review for the same approved revision and task commits. Restoring a snapshot preserves that result too.
+
+To verify the landing, check out the verified landing commit in a disposable worktree and run the original requirement checks there. Keep the commit, commands, outcomes and original review ID in a test report outside Anvil. Leave the completed review unchanged. If a requirement still fails, track the repair separately.
+
 ## Understand the result
 
 | Delivery state | What to check |

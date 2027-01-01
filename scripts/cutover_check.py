@@ -53,6 +53,18 @@ TASK_HEADING_RE = re.compile(
     r"^ {0,3}###[ \t]+((?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}:)?T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})\b"
 )
 FENCE_RE = re.compile(r"^(?:`{3,}(?=[^`]*$)|~{3,})")
+RAW_BLOCK_RE = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?=[ \t>]|$)", re.IGNORECASE)
+LIST_ITEM_RE = re.compile(r"^( {0,3}(?:[-+*]|([0-9]{1,9})[.)]))( +|$)")
+# Only block starters interrupt a lazy paragraph. Inline tags and hashtags do not.
+BLOCK_START_RE = re.compile(
+    r"#{1,6}(?: |$)|<\?|<!(?:--|[a-z]|\[CDATA\[)|</?(?:pre|script|style|textarea|address|article|aside|base|basefont|"
+    r"blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|"
+    r"figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|"
+    r"menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|"
+    r"th|thead|title|tr|track|ul)(?= |/?>|$)",
+    re.IGNORECASE,
+)
+THEMATIC_BREAK_RE = re.compile(r" {0,3}([*_-])(?: *\1){2,} *")
 CODE_OR_COMMENT_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|<!--.*?(?:-->|$)")
 BOLD_DEPS_RE = re.compile(r"^(\s*)\*\*Dependencies(?::\*\*|\*\*:)(.*)$", re.IGNORECASE)
 BULLET_RE = re.compile(r"^(\s*[-*+]\s+)(.*)$")
@@ -969,13 +981,87 @@ def kept_dependencies(
     return list(dict.fromkeys(dependencies)), cross_prd
 
 
+def _starts_paragraph(content: str) -> bool:
+    return bool(content and not (
+        BLOCK_START_RE.match(content) or THEMATIC_BREAK_RE.fullmatch(content) or FENCE_RE.match(content)
+    ))
+
+
+class _CarryList:
+    """Track the outer item only. Its indented children are all literal for carry."""
+
+    def __init__(self) -> None:
+        self.indent = 0
+        self.empty = False
+        self.paragraph = False
+        self.raw_end = ""
+
+    def _item_line(self, text: str) -> None:
+        # Each list marker consumes one required space. Four more begin
+        # indented code, even inside nested quotes or list items.
+        if not self.raw_end:
+            text = re.sub(r"^(?: {0,3}(?:> ?|(?:[-+*]|[0-9]{1,9}[.)])(?: |$)))+", "", text)
+            if text.startswith("    "):
+                self.paragraph = False
+                return
+            text = text.lstrip(" ")
+            if tag := RAW_BLOCK_RE.match(text):
+                self.raw_end = f"</{tag[1].lower()}>"
+        self.paragraph = not self.raw_end and _starts_paragraph(text)
+        if self.raw_end and self.raw_end in text.lower():
+            self.raw_end = ""
+
+    def contains(self, line: str, indent: int) -> bool:
+        text = line[indent:]
+        if not text:
+            if self.empty:
+                self.indent = 0
+            self.paragraph = False
+            return False
+        # Four extra columns are code or continuation text. They cannot
+        # start a new block or interrupt an existing paragraph.
+        if self.indent and indent >= self.indent:
+            self.empty = False
+            if self.raw_end or indent - self.indent < 4:
+                self._item_line(text)
+            return True
+        self.raw_end = ""
+        if indent >= 4:
+            if not self.paragraph:
+                self.indent = 0
+            return False
+        # A dedented quote starts a new block. Inside an item, quoted
+        # prose can still have lazy continuations belonging to that item.
+        underline = self.paragraph and not self.indent and re.fullmatch(r"(?:=+|-+) *", text)
+        if text.startswith(">") or underline or not _starts_paragraph(text):
+            self.indent = 0
+            self.paragraph = False
+            return False
+        if marker := LIST_ITEM_RE.match(line):
+            empty = marker.end() == len(line)
+            # A sibling marker sets a new content column even when numbered above one.
+            # Only nonempty bullets or an ordered item numbered one can interrupt prose.
+            if self.paragraph and not self.indent and (empty or int(marker[2] or 1) != 1):
+                return False
+            padding = len(marker[3])
+            self.indent = len(marker[1]) + (padding if not empty and 1 <= padding <= 4 else 1)
+            self.empty = empty
+            self._item_line(text)
+            return True
+        # An unindented paragraph continuation can still have indented children.
+        if not self.paragraph:
+            self.indent = 0
+        self.paragraph = True
+        return False
+
+
 def rewrite_prd_carrying_unfinished(
     markdown: str,
     finished_ids: set[str],
     finished_bare: set[str],
     target_prd: str | None = None,
 ) -> tuple[str, int, int, list[tuple[str, str, str]]]:
-    """Filter the first Tasks section, keeping comments and fenced examples out of the scan."""
+    """Filter real task headings and dependencies in the first Tasks section."""
     lines = markdown.splitlines(keepends=True)
     output: list[str] = []
     cross_prd_deps: list[tuple[str, str, str]] = []
@@ -984,6 +1070,8 @@ def rewrite_prd_carrying_unfinished(
     in_comment = False
     fence = ""
     nested_fence = False
+    raw_end = ""
+    list_context = _CarryList()
     task_id = ""
     keep_block = True
     index = 0
@@ -994,14 +1082,23 @@ def rewrite_prd_carrying_unfinished(
         newline = line[len(body):]
         heading = "" if in_comment else body
         prefix = ""
-        stripped = heading.lstrip()
-        indented = heading.startswith(("    ", "\t"))
+        expanded = heading.expandtabs(4)
+        stripped = expanded.lstrip()
+        indent = len(expanded) - len(stripped)
+        indented = indent >= 4
         # A list item can have a deeper fence, but it cannot hide the next root heading.
         if nested_fence and not indented and stripped.startswith("#"):
             fence = ""
         if fence:
             if (nested_fence or not indented) and stripped.startswith(fence) and not stripped.lstrip(fence[0]).strip():
                 fence = ""
+            heading = body = ""
+        elif not raw_end and not in_comment and list_context.contains(expanded, indent):
+            heading = body = ""
+        elif raw_end or (tag := RAW_BLOCK_RE.match(heading)):
+            raw_end = raw_end or f"</{tag[1].lower()}>"
+            if raw_end in heading.lower():
+                raw_end = ""
             heading = body = ""
         elif opening := FENCE_RE.match(stripped):
             fence = opening.group()

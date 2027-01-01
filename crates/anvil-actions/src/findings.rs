@@ -22,6 +22,7 @@ pub(crate) use comparison::status_after_owner_decision;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use anvil_core::{
@@ -832,13 +833,16 @@ fn discovered_test_source(checkout: &Path, path: &str) -> Option<Vec<u8>> {
 }
 
 fn read_test_source(checkout: &Path, path: &str) -> Option<Vec<u8>> {
-    validate_safe_relative_test_path(path).ok()?;
-    ensure_no_symlink_components(checkout, Path::new(path)).ok()?;
+    read_bounded_test_source(checkout, path).ok()
+}
+
+fn read_bounded_test_source(checkout: &Path, path: &str) -> io::Result<Vec<u8>> {
+    validate_safe_relative_test_path(path).map_err(io::Error::other)?;
+    ensure_no_symlink_components(checkout, Path::new(path)).map_err(io::Error::other)?;
     anvil_core::fs_safe::read_nofollow_regular_file_bounded(
         &checkout.join(path),
         MAX_CLOSING_FINDINGS_BYTES,
     )
-    .ok()
 }
 
 fn cargo_source_digests(checkout: &Path) -> BTreeMap<String, String> {
@@ -1184,10 +1188,16 @@ fn execute_counted_test_once(
         TestRunnerKind::NodeTest => {
             let mut sources = BTreeMap::new();
             for file in parsed.node_test_files() {
-                let Some(source) = read_test_source(root, file) else {
-                    return CountedTestRunResult::unavailable(
-                        "Node test must be a readable regular file inside the review copy",
-                    );
+                let source = match read_bounded_test_source(root, file) {
+                    Ok(bytes) => bytes,
+                    // The bounded reader opened a regular file but it exceeded the
+                    // identity budget. It can pass, but cannot prove an assertion.
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
+                    Err(_) => {
+                        return CountedTestRunResult::unavailable(
+                            "Node test must be a readable regular file inside the review copy",
+                        );
+                    }
                 };
                 sources.insert(file.to_owned(), anvil_core::sha256_hex(&source));
             }
