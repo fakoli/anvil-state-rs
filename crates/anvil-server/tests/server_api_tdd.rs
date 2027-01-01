@@ -7780,7 +7780,7 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
                 title: "Flaky timing observation".to_owned(),
                 user_impact: "Could not reproduce twice.".to_owned(),
                 test_command: "cargo test --locked flaky_test".to_owned(),
-                requirement_id: None,
+                requirement_id: Some("R002".to_owned()),
                 high_impact: false,
                 test_commit_ref: None,
                 status: ClosingFindingStatus::Unconfirmed,
@@ -7804,28 +7804,44 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
     assert_eq!(delivery_open.counts.requirements_broken, 1);
     assert_eq!(delivery_open.counts.requirements_not_shown, 1);
     assert_eq!(delivery_open.findings.len(), 3);
-    // Ensure local repo_root was scrubbed from test output_extract!
-    let f1_doc = delivery_open
-        .findings
-        .iter()
-        .find(|f| f.finding_id == "F001")
-        .expect("F001 in PRD delivery");
+    let finding = |id: &str| {
+        delivery_open
+            .findings
+            .iter()
+            .find(|item| item.finding_id == id)
+            .expect("published finding")
+    };
+    let f1_doc = finding("F001");
     assert_eq!(f1_doc.test_runs.len(), 1);
     assert!(f1_doc.unconfirmed_reason.is_none());
     assert!(!f1_doc.test_runs[0].passed);
-    let f3_doc = delivery_open
-        .findings
-        .iter()
-        .find(|f| f.finding_id == "F003")
-        .expect("F003 in PRD delivery");
-    assert_eq!(
-        f3_doc.unconfirmed_reason.as_deref(),
-        Some("failed only once")
-    );
     assert!(
         !f1_doc.test_runs[0]
             .output_extract
             .contains(&h.repo_root.to_string_lossy().to_string())
+    );
+
+    // The reviewer's proposed link stays in the record. Only a verified break gets a badge.
+    assert_eq!(
+        finding("F002").broken_requirement_id.as_deref(),
+        Some("R001")
+    );
+    let observed = finding("F003");
+    assert_eq!(observed.status, ClosingFindingStatus::Unconfirmed);
+    assert_eq!(observed.title, "Flaky timing observation");
+    assert_eq!(
+        observed.unconfirmed_reason.as_deref(),
+        Some("failed only once")
+    );
+    assert_eq!(observed.broken_requirement_id, None);
+    assert!(
+        store
+            .list_closing_findings(Some(active_review_id))
+            .unwrap()
+            .iter()
+            .any(|item| {
+                item.finding_id == "F003" && item.requirement_id.as_deref() == Some("R002")
+            })
     );
 
     // 5. Verify GET /api/v2/inbox lists ONLY active awaiting_owner findings (F001 + F002; excludes F-OLD & F003).

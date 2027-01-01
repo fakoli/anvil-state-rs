@@ -4032,13 +4032,7 @@ fn build_prd_delivery_status(
         }
         let test_runs = tests_by_finding.remove(&f.finding_id).unwrap_or_default();
         let owner_decision = decision_by_finding.remove(&f.finding_id);
-        let unconfirmed_reason = (f.status == ClosingFindingStatus::Unconfirmed)
-            .then(|| {
-                f.status_reason
-                    .as_deref()
-                    .map(|s| scrub_untruncated(s, forbidden))
-            })
-            .flatten();
+        let unconfirmed = f.status == ClosingFindingStatus::Unconfirmed;
         findings.push(ClosingFindingItemV2 {
             review_id: f.review_id,
             finding_id: f.finding_id,
@@ -4046,9 +4040,12 @@ fn build_prd_delivery_status(
             user_impact: scrub_untruncated(&f.user_impact, forbidden),
             test_command: scrub_untruncated(&f.test_command, forbidden),
             status: f.status,
-            broken_requirement_id: f.requirement_id,
+            broken_requirement_id: f.requirement_id.filter(|_| !unconfirmed),
             high_impact: f.high_impact,
-            unconfirmed_reason,
+            unconfirmed_reason: f
+                .status_reason
+                .filter(|_| unconfirmed)
+                .map(|reason| scrub_untruncated(&reason, forbidden)),
             test_commit_ref: f.test_commit_ref,
             linked_task_id: f.linked_task_id.map(|id| id.to_string()),
             disputed_reason: f
