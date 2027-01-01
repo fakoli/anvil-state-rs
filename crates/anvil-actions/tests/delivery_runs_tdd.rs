@@ -6,13 +6,19 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 
-use anvil_actions::delivery_runs::{DeliveryRunsRequest, RunProvenance, correlate_delivery_runs};
+#[path = "support/task.rs"]
+mod task;
+
+use anvil_actions::delivery_runs::{
+    DeliveryRunsCorrelation, DeliveryRunsRequest, RunProvenance, correlate_delivery_runs,
+};
 use anvil_actions::observations::{
     ObservationDiagnostic, ObservationOutcome, ObservationSourceStatus,
 };
 use anvil_core::{
-    ActorId, ApprovalAuthority, CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId,
+    ActorId, ApprovalAuthority, CheckCompletedData, CheckOutcomeKind, ClaimId,
     ClosingFindingRecordedData, ClosingFindingStatus, ClosingOwnerDecisionKind,
     ClosingOwnerDecisionRecordedData, ClosingResultIdentity, ClosingReviewRecordedData,
     ClosingReviewStatus, CommandProof, DiffProof, EvidenceBundle, EvidenceGatePolicy, PrdId,
@@ -22,7 +28,7 @@ use anvil_store::{
     AUDIT_LOG_FILENAME, ClaimIdentity, ClaimTaskInput, CreateTaskInput, EVENTS_LOG_FILENAME,
     STATE_DB_FILENAME, Store,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn ts(iso: &str) -> Timestamp {
@@ -38,7 +44,7 @@ fn sha40(hex_pair: &str) -> String {
 }
 
 fn seed_prd_and_tasks(
-    state_dir: &std::path::Path,
+    state_dir: &Path,
     project_name: &str,
     prd_name: &str,
     task_names: &[&str],
@@ -66,26 +72,21 @@ fn seed_prd_and_tasks(
             t0.checked_add_secs(1).unwrap(),
         )
         .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            None,
-            None,
-            lead.clone(),
-            t0.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            None,
-            Some(&auth),
-            lead.clone(),
-            t0.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
+    for (status, authority, offset) in [
+        (PrdStatus::Reviewed, None, 2),
+        (PrdStatus::Approved, Some(&auth), 3),
+    ] {
+        store
+            .transition_prd(
+                &prd_id,
+                status,
+                None,
+                authority,
+                lead.clone(),
+                t0.checked_add_secs(offset).unwrap(),
+            )
+            .unwrap();
+    }
 
     let mut tids = Vec::new();
     for name in task_names {
@@ -109,28 +110,51 @@ fn seed_prd_and_tasks(
                 t0.checked_add_secs(5).unwrap(),
             )
             .unwrap();
-        store
-            .transition_task(
-                &tid,
-                TaskStatus::Reviewed,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(6).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_task(
-                &tid,
-                TaskStatus::Ready,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(7).unwrap(),
-            )
-            .unwrap();
+        for (status, offset) in [(TaskStatus::Reviewed, 6), (TaskStatus::Ready, 7)] {
+            store
+                .transition_task(
+                    &tid,
+                    status,
+                    None,
+                    lead.clone(),
+                    t0.checked_add_secs(offset).unwrap(),
+                )
+                .unwrap();
+        }
         tids.push(tid);
     }
 
     (store, project_id, prd_id, tids, lead)
+}
+
+fn correlate_read_only(
+    state: &Path,
+    tasks: Vec<TaskId>,
+    now: Timestamp,
+    observations: &[Value],
+) -> DeliveryRunsCorrelation {
+    let path = state.with_file_name("observations.jsonl");
+    let lines = observations
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, format!("{lines}\n")).unwrap();
+    let events_before = fs::read(state.join(EVENTS_LOG_FILENAME)).unwrap();
+    let db_before = fs::read(state.join(STATE_DB_FILENAME)).unwrap();
+
+    let report = correlate_delivery_runs(
+        state,
+        &DeliveryRunsRequest::new(tasks, now).with_observations_path(path),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(state.join(EVENTS_LOG_FILENAME)).unwrap(),
+        events_before
+    );
+    assert_eq!(fs::read(state.join(STATE_DB_FILENAME)).unwrap(), db_before);
+    assert!(!state.join(AUDIT_LOG_FILENAME).exists());
+    report
 }
 
 #[test]
@@ -168,77 +192,41 @@ fn reviewer_timeout_retry_old_head_approval_and_changes_requested_stay_distinct_
 
     let old_head = sha40("aa");
     let new_head = sha40("bb");
-    let reuse_inputs = CheckReuseInputs {
-        tree: sha40("11"),
-        command: "cargo test".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "rustc-1.98".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: BTreeMap::new(),
-    };
-    let reuse_key = reuse_inputs.reuse_key().unwrap();
-
-    // Native failed check on old_head MUST stay preserved even after a later pass on new_head!
-    store
-        .record_check_completed(
-            CheckCompletedData {
-                result_id: "chkres-fail-old".to_owned(),
-                check_id: None,
-                task_id: t1.clone(),
-                claim_id: Some(clm1.clone()),
-                commit_sha: Some(old_head.clone()),
-                reuse_inputs: reuse_inputs.clone(),
-                reuse_key: reuse_key.clone(),
-                outcome: CheckOutcomeKind::CheckFailed,
-                exit_code: Some(1),
-                attempt_count: 1,
-                test_count: Some(4),
-                output_extract: "1 failed".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
-                duration_ms: 90,
-                host_id: None,
-                os: None,
-                arch: None,
-            },
-            worker.clone(),
-            t0.checked_add_secs(20).unwrap(),
-        )
-        .unwrap();
-
-    // Native passing check + evidence submitted on new_head (still NeedsReview, NOT natively approved).
-    let new_reuse_inputs = CheckReuseInputs {
-        tree: sha40("22"),
-        ..reuse_inputs
-    };
-    let new_reuse_key = new_reuse_inputs.reuse_key().unwrap();
-    store
-        .record_check_completed(
-            CheckCompletedData {
-                result_id: "chkres-pass-new".to_owned(),
-                check_id: None,
-                task_id: t1.clone(),
-                claim_id: Some(clm1.clone()),
-                commit_sha: Some(new_head.clone()),
-                reuse_inputs: new_reuse_inputs,
-                reuse_key: new_reuse_key,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
-                test_count: Some(4),
-                output_extract: "4 passed".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
-                duration_ms: 110,
-                host_id: None,
-                os: None,
-                arch: None,
-            },
-            worker.clone(),
-            t0.checked_add_secs(60).unwrap(),
-        )
-        .unwrap();
+    // A passing check on the new head must leave the recorded failure visible.
+    for (id, head, tree, outcome, output, duration_ms, offset) in [
+        (
+            "chkres-fail-old",
+            &old_head,
+            "11",
+            CheckOutcomeKind::CheckFailed,
+            "1 failed",
+            90,
+            20,
+        ),
+        (
+            "chkres-pass-new",
+            &new_head,
+            "22",
+            CheckOutcomeKind::Passed,
+            "4 passed",
+            110,
+            60,
+        ),
+    ] {
+        let inputs = task::inputs(sha40(tree), "cargo test", "rustc-1.98");
+        store
+            .record_check_completed(
+                CheckCompletedData {
+                    test_count: Some(4),
+                    output_extract: output.to_owned(),
+                    duration_ms,
+                    ..task::check_result(id, &t1, Some(&clm1), head, inputs, outcome)
+                },
+                worker.clone(),
+                t0.checked_add_secs(offset).unwrap(),
+            )
+            .unwrap();
+    }
 
     let ev_time = t0.checked_add_secs(65).unwrap();
     let bundle = EvidenceBundle {
@@ -328,117 +316,77 @@ fn reviewer_timeout_retry_old_head_approval_and_changes_requested_stay_distinct_
         )
         .unwrap();
 
-    // Write local observations:
-    // 1. Review attempt 1 on old_head: timed out (`execution_failed`) with recovery_ref
-    // 2. Review attempt 2 on old_head: retried and reported `approved` (STALE for new_head!)
-    // 3. Review attempt 3 on new_head: reported `changes_requested` (distinct from `execution_failed`)
-    // 4. Review attempt 4 on old_head: `cancelled`
-    // 5. CI attempt 1 on old_head: `superseded`
-    let obs_path = tmp.path().join("observations.jsonl");
+    let attempt =
+        |id: &str, run: &str, head: &str, [queued, started, finished]: [i64; 3], details: Value| {
+            let mut row = json!({
+                "schema_version": 1, "project_id": project_id, "observation_id": id, "run_id": run,
+                "source": "anvil-review", "kind": "review_attempt", "head_sha": head,
+                "task_attempts": [{ "task_id": t1, "claim_id": clm1, "generation": 1 }],
+                "queued_at": t0.checked_add_secs(queued).unwrap(),
+                "started_at": t0.checked_add_secs(started).unwrap(),
+                "finished_at": t0.checked_add_secs(finished).unwrap()
+            });
+            row.as_object_mut()
+                .unwrap()
+                .extend(details.as_object().unwrap().clone());
+            row
+        };
     let lines = [
-        json!({
-            "schema_version": 1,
-            "observation_id": "obs-rev-timeout-1",
-            "project_id": project_id.as_str(),
-            "kind": "review_attempt",
-            "source": "anvil-review",
-            "run_id": "run-rev-old-1",
-            "task_attempts": [{ "task_id": t1.as_str(), "claim_id": clm1.as_str(), "generation": 1 }],
-            "head_sha": old_head,
-            "queued_at": "2026-12-20T10:00:25Z",
-            "started_at": "2026-12-20T10:00:26Z",
-            "finished_at": "2026-12-20T10:00:40Z",
-            "outcome": "execution_failed",
-            "review_stage": "verifier_judge",
-            "review_round": 1,
-            "recovery_ref": "retry-rev-old-2",
-            "case_id": "case-missing-never-opened-1"
-        }),
-        json!({
-            "schema_version": 1,
-            "observation_id": "obs-rev-retry-old-approved",
-            "project_id": project_id.as_str(),
-            "kind": "review_attempt",
-            "source": "anvil-review",
-            "run_id": "run-rev-old-2",
-            "task_attempts": [{ "task_id": t1.as_str(), "claim_id": clm1.as_str(), "generation": 1 }],
-            "head_sha": old_head,
-            "queued_at": "2026-12-20T10:00:41Z",
-            "started_at": "2026-12-20T10:00:42Z",
-            "finished_at": "2026-12-20T10:00:55Z",
-            "outcome": "approved",
-            "review_stage": "verifier_judge",
-            "review_round": 1,
-            "recovery_ref": "retry-rev-old-2",
-            "case_id": "case-missing-never-opened-1"
-        }),
-        json!({
-            "schema_version": 1,
-            "observation_id": "obs-rev-new-changes-req",
-            "project_id": project_id.as_str(),
-            "kind": "review_attempt",
-            "source": "anvil-review",
-            "run_id": "run-rev-new-1",
-            "task_attempts": [{ "task_id": t1.as_str(), "claim_id": clm1.as_str(), "generation": 1 }],
-            "head_sha": new_head,
-            "queued_at": "2026-12-20T10:01:10Z",
-            "started_at": "2026-12-20T10:01:12Z",
-            "finished_at": "2026-12-20T10:01:30Z",
-            "outcome": "changes_requested",
-            "review_stage": "verifier_judge",
-            "review_round": 2,
-            "finding_ids": ["F001"],
-            "closing_disposition_ref": "CRV-runs-1",
-            "followup_ids": ["FUP-001"]
-        }),
-        json!({
-            "schema_version": 1,
-            "observation_id": "obs-rev-cancelled",
-            "project_id": project_id.as_str(),
-            "kind": "review_attempt",
-            "source": "anvil-review",
-            "run_id": "run-rev-cancel-1",
-            "task_attempts": [{ "task_id": t1.as_str(), "claim_id": clm1.as_str(), "generation": 1 }],
-            "head_sha": old_head,
-            "queued_at": "2026-12-20T10:00:56Z",
-            "started_at": "2026-12-20T10:00:57Z",
-            "finished_at": "2026-12-20T10:00:59Z",
-            "outcome": "cancelled",
-            "review_stage": "security_specialist",
-            "review_round": 1
-        }),
-        json!({
-            "schema_version": 1,
-            "observation_id": "obs-ci-superseded",
-            "project_id": project_id.as_str(),
-            "kind": "ci_attempt",
-            "source": "github-actions",
-            "run_id": "ci-run-101",
-            "task_attempts": [{ "task_id": t1.as_str(), "claim_id": clm1.as_str(), "generation": 1 }],
-            "head_sha": old_head,
-            "queued_at": "2026-12-20T10:00:22Z",
-            "started_at": "2026-12-20T10:00:24Z",
-            "finished_at": "2026-12-20T10:00:58Z",
-            "outcome": "superseded",
-            "ci_attempt": 1
-        }),
+        attempt(
+            "obs-rev-timeout-1",
+            "run-rev-old-1",
+            &old_head,
+            [25, 26, 40],
+            json!({
+                "outcome": "execution_failed", "review_stage": "verifier_judge", "review_round": 1,
+                "recovery_ref": "retry-rev-old-2", "case_id": "case-missing-never-opened-1"
+            }),
+        ),
+        attempt(
+            "obs-rev-retry-old-approved",
+            "run-rev-old-2",
+            &old_head,
+            [41, 42, 55],
+            json!({
+                "outcome": "approved", "review_stage": "verifier_judge", "review_round": 1,
+                "recovery_ref": "retry-rev-old-2", "case_id": "case-missing-never-opened-1"
+            }),
+        ),
+        attempt(
+            "obs-rev-new-changes-req",
+            "run-rev-new-1",
+            &new_head,
+            [70, 72, 90],
+            json!({
+                "outcome": "changes_requested", "review_stage": "verifier_judge", "review_round": 2,
+                "finding_ids": ["F001"], "closing_disposition_ref": "CRV-runs-1", "followup_ids": ["FUP-001"]
+            }),
+        ),
+        attempt(
+            "obs-rev-cancelled",
+            "run-rev-cancel-1",
+            &old_head,
+            [56, 57, 59],
+            json!({
+                "outcome": "cancelled", "review_stage": "security_specialist", "review_round": 1
+            }),
+        ),
+        attempt(
+            "obs-ci-superseded",
+            "ci-run-101",
+            &old_head,
+            [22, 24, 58],
+            json!({
+                "kind": "ci_attempt", "source": "github-actions", "outcome": "superseded", "ci_attempt": 1
+            }),
+        ),
     ];
-    let payload = lines
-        .iter()
-        .map(|v| serde_json::to_string(v).unwrap())
-        .collect::<Vec<_>>()
-        .join("\n");
-    fs::write(&obs_path, format!("{payload}\n")).unwrap();
-
-    let events_before = fs::read(state_dir.join(EVENTS_LOG_FILENAME)).unwrap();
-    let db_before = fs::read(state_dir.join(STATE_DB_FILENAME)).unwrap();
-
-    let corr = correlate_delivery_runs(
+    let corr = correlate_read_only(
         &state_dir,
-        &DeliveryRunsRequest::new(vec![t1], t0.checked_add_secs(120).unwrap())
-            .with_observations_path(&obs_path),
-    )
-    .unwrap();
+        vec![t1],
+        t0.checked_add_secs(120).unwrap(),
+        &lines,
+    );
 
     assert_eq!(
         corr.observation_source_status,
@@ -539,15 +487,6 @@ fn reviewer_timeout_retry_old_head_approval_and_changes_requested_stay_distinct_
     )));
 
     // Strictly read-only: zero state changes, zero audit logs, zero case-file reruns.
-    assert_eq!(
-        fs::read(state_dir.join(EVENTS_LOG_FILENAME)).unwrap(),
-        events_before
-    );
-    assert_eq!(
-        fs::read(state_dir.join(STATE_DB_FILENAME)).unwrap(),
-        db_before
-    );
-    assert!(!state_dir.join(AUDIT_LOG_FILENAME).exists());
 }
 
 #[test]
@@ -585,136 +524,62 @@ fn shared_native_proof_with_verified_reuse_shows_both_task_links_one_execution_o
     }
 
     let shared_commit = sha40("cc");
-    let reuse_inputs = CheckReuseInputs {
-        tree: sha40("33"),
-        command: "cargo test --locked --workspace".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "rustc-1.98".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: BTreeMap::new(),
-    };
-    let reuse_key = reuse_inputs.reuse_key().unwrap();
-
-    // Task 1 executes the check once.
-    store
-        .record_check_completed(
-            CheckCompletedData {
-                result_id: "chkres-origin-1".to_owned(),
-                check_id: None,
-                task_id: t1.clone(),
-                claim_id: Some(clm1.clone()),
-                commit_sha: Some(shared_commit.clone()),
-                reuse_inputs: reuse_inputs.clone(),
-                reuse_key: reuse_key.clone(),
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
-                test_count: Some(12),
-                output_extract: "12 passed".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
-                duration_ms: 450,
-                host_id: None,
-                os: None,
-                arch: None,
-            },
-            worker.clone(),
-            t0.checked_add_secs(30).unwrap(),
-        )
-        .unwrap();
-
-    // Task 2 records a verified reuse pointing to `chkres-origin-1`.
-    store
-        .record_check_completed(
-            CheckCompletedData {
-                result_id: "chkres-reuse-2".to_owned(),
-                check_id: None,
-                task_id: t2.clone(),
-                claim_id: Some(clm2.clone()),
-                commit_sha: Some(shared_commit.clone()),
-                reuse_inputs,
-                reuse_key,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
-                test_count: Some(12),
-                output_extract: "reused 12 passed".to_owned(),
-                next_step: None,
-                reused_from_result_id: Some("chkres-origin-1".to_owned()),
-                duration_ms: 0,
-                host_id: None,
-                os: None,
-                arch: None,
-            },
-            worker,
-            t0.checked_add_secs(35).unwrap(),
-        )
-        .unwrap();
-
-    // Observation references a non-existent case file ID (`case-missing-404`) and is emitted once
-    // per task with the same `(source, run_id)` to verify shared-run deduplication + per-task links!
-    let obs_path = tmp.path().join("shared_obs.jsonl");
-    let obs_lines = [
-        json!({
-            "schema_version": 1,
-            "observation_id": "obs-shared-rev-a",
-            "project_id": project_id.as_str(),
-            "kind": "review_attempt",
-            "source": "anvil-review",
-            "run_id": "run-shared-pr-1",
-            "task_attempts": [{ "task_id": t1.as_str(), "claim_id": clm1.as_str(), "generation": 1 }],
-            "head_sha": shared_commit,
-            "queued_at": "2026-12-20T11:00:40Z",
-            "started_at": "2026-12-20T11:00:42Z",
-            "finished_at": "2026-12-20T11:01:00Z",
-            "outcome": "approved",
-            "review_stage": "verifier_judge",
-            "review_round": 1,
-            "case_id": "case-missing-404",
-            "token_delta": { "input_tokens": 100, "cached_input_tokens": 75, "output_tokens": 10 }
-        }),
-        json!({
-            "schema_version": 1,
-            "observation_id": "obs-shared-rev-b",
-            "project_id": project_id.as_str(),
-            "kind": "review_attempt",
-            "source": "anvil-review",
-            "run_id": "run-shared-pr-1",
-            "task_attempts": [{ "task_id": t2.as_str(), "claim_id": clm2.as_str(), "generation": 1 }],
-            "head_sha": shared_commit,
-            "queued_at": "2026-12-20T11:00:40Z",
-            "started_at": "2026-12-20T11:00:42Z",
-            "finished_at": "2026-12-20T11:01:00Z",
-            "outcome": "approved",
-            "review_stage": "verifier_judge",
-            "review_round": 1,
-            "case_id": "case-missing-404",
-            "token_delta": { "input_tokens": 100, "cached_input_tokens": 75, "output_tokens": 10 }
-        }),
-    ];
-    fs::write(
-        &obs_path,
-        format!(
-            "{}\n{}\n",
-            serde_json::to_string(&obs_lines[0]).unwrap(),
-            serde_json::to_string(&obs_lines[1]).unwrap()
+    let inputs = task::inputs(sha40("33"), "cargo test --locked --workspace", "rustc-1.98");
+    for (id, task, claim, origin, duration_ms, output, offset) in [
+        ("chkres-origin-1", &t1, &clm1, None, 450, "12 passed", 30),
+        (
+            "chkres-reuse-2",
+            &t2,
+            &clm2,
+            Some("chkres-origin-1"),
+            0,
+            "reused 12 passed",
+            35,
         ),
-    )
-    .unwrap();
+    ] {
+        store
+            .record_check_completed(
+                CheckCompletedData {
+                    test_count: Some(12),
+                    output_extract: output.to_owned(),
+                    reused_from_result_id: origin.map(str::to_owned),
+                    duration_ms,
+                    ..task::check_result(
+                        id,
+                        task,
+                        Some(claim),
+                        &shared_commit,
+                        inputs.clone(),
+                        CheckOutcomeKind::Passed,
+                    )
+                },
+                worker.clone(),
+                t0.checked_add_secs(offset).unwrap(),
+            )
+            .unwrap();
+    }
 
-    let events_before = fs::read(state_dir.join(EVENTS_LOG_FILENAME)).unwrap();
-    let db_before = fs::read(state_dir.join(STATE_DB_FILENAME)).unwrap();
-
-    let corr = correlate_delivery_runs(
+    // The same review is reported once per task, in reverse observation ID order.
+    let observations = [(&t2, &clm2, "b"), (&t1, &clm1, "a")].map(|(task, claim, suffix)| {
+        json!({
+            "schema_version": 1, "project_id": project_id, "observation_id": format!("obs-shared-rev-{suffix}"),
+            "kind": "review_attempt", "source": "anvil-review", "run_id": "run-shared-pr-1",
+            "task_attempts": [{ "task_id": task, "claim_id": claim, "generation": 1 }],
+            "head_sha": shared_commit, "queued_at": "2026-12-20T11:00:40Z",
+            "started_at": "2026-12-20T11:00:42Z", "finished_at": "2026-12-20T11:01:00Z",
+            "outcome": "approved", "review_stage": "verifier_judge", "review_round": 1,
+            "finding_ids": ["F001", format!("finding-{suffix}")],
+            "followup_ids": [format!("followup-{suffix}")],
+            "case_id": "case-missing-404",
+            "token_delta": { "input_tokens": 100, "cached_input_tokens": 75, "output_tokens": 10 }
+        })
+    });
+    let corr = correlate_read_only(
         &state_dir,
-        &DeliveryRunsRequest::new(
-            vec![t1.clone(), t2.clone()],
-            t0.checked_add_secs(90).unwrap(),
-        )
-        .with_observations_path(&obs_path),
-    )
-    .unwrap();
+        tids,
+        t0.checked_add_secs(90).unwrap(),
+        &observations,
+    );
 
     // AC #2: One native execution, one verified reuse, both task links in one shared proof group.
     assert_eq!(corr.distinct_native_executions, 1);
@@ -749,15 +614,14 @@ fn shared_native_proof_with_verified_reuse_shows_both_task_links_one_execution_o
     assert_eq!(corr.duplicate_observations_collapsed, 1);
     assert!(!corr.review_attempts[0].grants_native_approval);
 
+    let review = &corr.review_attempts[0];
     assert_eq!(
-        fs::read(state_dir.join(EVENTS_LOG_FILENAME)).unwrap(),
-        events_before
+        review.observation_ids,
+        ["obs-shared-rev-a", "obs-shared-rev-b"]
     );
-    assert_eq!(
-        fs::read(state_dir.join(STATE_DB_FILENAME)).unwrap(),
-        db_before
-    );
-    assert!(!state_dir.join(AUDIT_LOG_FILENAME).exists());
+    assert_eq!(review.finding_ids, ["F001", "finding-a", "finding-b"]);
+    assert_eq!(review.followup_ids, ["followup-a", "followup-b"]);
+    assert!(review.applies_to_current_candidate);
 }
 
 #[test]
@@ -806,5 +670,73 @@ fn invalid_scoped_associations_keep_the_real_source_line_after_sorting() {
         }) if observation_id == "earlier" && detail.contains(reason)),
             "{error}"
         );
+    }
+}
+
+#[test]
+fn shared_runs_keep_attempts_wait_reasons_and_per_task_merges_distinct() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let now = ts("2026-12-20T12:00:00Z");
+    let (_store, project, _, tasks, _) = seed_prd_and_tasks(
+        &state,
+        "prj-shared",
+        "PRD-shared",
+        &["shared:T001", "shared:T002", "shared:T003"],
+        now,
+    );
+    let mut observations = Vec::new();
+    for (id, task, pr) in [
+        ("b", &tasks[1], 22),
+        ("a", &tasks[0], 11),
+        ("unselected", &tasks[2], 33),
+    ] {
+        for (kind, field, values) in [
+            ("ci_attempt", "ci_attempt", [json!(1), json!(2)]),
+            (
+                "resource_wait",
+                "wait_reason",
+                [json!("ci_runner"), json!("review_slot")],
+            ),
+            (
+                "integration",
+                "change_reason",
+                [json!("rebase"), json!("recovery")],
+            ),
+        ] {
+            for (index, value) in values.into_iter().enumerate() {
+                observations.push(json!({
+                    "schema_version": 1, "project_id": project, "observation_id": format!("{kind}-{index}-{id}"),
+                    "kind": kind, "source": "harness", "run_id": "shared-run",
+                    "task_attempts": [{"task_id": task}], "pr_number": pr, "finding_ids": [id],
+                    "outcome": if kind == "integration" { "merged" } else { "passed" },
+                    "finished_at": now, (field): value
+                }));
+            }
+        }
+    }
+    let report = correlate_read_only(&state, tasks[..2].to_vec(), now, &observations);
+    assert_eq!(report.matched_observations, 12);
+    assert_eq!(report.duplicate_observations_collapsed, 6);
+    assert_eq!(report.ci_attempts.len(), 2);
+    for (index, ci) in report.ci_attempts.iter().enumerate() {
+        assert_eq!(ci.ci_attempt, Some(index as u32 + 1));
+        assert_eq!(ci.task_attempts.len(), 2);
+        assert_eq!(ci.observation_ids.len(), 2);
+        assert_eq!(ci.pr_number, Some(11));
+        assert!(!ci.applies_to_current_candidate);
+    }
+    for runs in [&report.resource_waits, &report.integrations] {
+        assert_eq!(runs.len(), 2);
+        for run in runs {
+            assert_eq!(run.finding_ids, ["a", "b"]);
+            assert_eq!(run.task_attempts.len(), 2);
+            assert_eq!(run.observation_ids.len(), 2);
+        }
+    }
+    for (summary, number) in report.tasks.iter().zip([11, 22]) {
+        assert_eq!(summary.reported_pr_numbers, [number]);
+        assert_eq!(summary.reported_merge_at, Some(now));
+        assert_eq!(summary.native_landed_at, None);
     }
 }
