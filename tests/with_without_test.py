@@ -113,7 +113,38 @@ class ManifestAndDocsTest(unittest.TestCase):
                 )
 
 
+def slot_key(row):
+    return row["task_id"], row["condition"], row["repeat"]
+
+
 class OfflineRunnerTest(unittest.TestCase):
+    def setUp(self):
+        self.fixture = RUNNER.generate_fake_fixture(RUNNER.select_tasks(pilot=True))
+        self.slots = {slot_key(row): row for row in self.fixture["runs"]}
+
+    def _report(self):
+        return RUNNER.build_report(self.fixture, pilot=True, mode="recorded_fixture")
+
+    def _check_excluded_pair(self):
+        report = self._report()
+        self.assertEqual(report["excluded_infra_failure_count"], 2)
+        self.assertEqual(report["missing_run_count"], 0)
+        self.assertFalse(report["has_gaps"])
+        self.assertEqual(len(report["excluded_runs"]), 2)
+        for excluded in report["excluded_runs"]:
+            self.assertEqual(excluded["status"], "infra_failure")
+            self.assertIsNone(excluded["hidden_tests_passed"])
+            self.assertEqual(excluded["outcome_label"], "EXCLUDED (infra)")
+        for condition in RUNNER.CONDITIONS:
+            summary = report["summaries"][condition]
+            self.assertEqual(summary["expected_runs"], 4)
+            self.assertEqual(summary["completed_runs"], 3)
+            self.assertEqual(summary["excluded_infra_failures"], 1)
+            self.assertLess(summary["total_wall_seconds"], 10_000.0)
+            self.assertLess(summary["total_tokens"], 5_000_000)
+            self.assertLess(summary["total_command_count"], 500)
+        return RUNNER.format_markdown_report(report)
+
     def test_fake_full_run_produces_complete_report_with_zero_model_calls(self) -> None:
         exit_code, report = RUNNER.run_comparison(fake=True, fail_on_missing=True)
         self.assertEqual(exit_code, 0)
@@ -161,128 +192,77 @@ class OfflineRunnerTest(unittest.TestCase):
         self.assertEqual(report["model_calls"], 0)
 
     def test_infra_failure_excluded_from_both_groups_and_listed_separately(self) -> None:
-        fixture = RUNNER.generate_fake_fixture(RUNNER.select_tasks(pilot=True))
-        # Mark one with_anvil run and one without_anvil run as infra failures with
-        # extreme synthetic numbers to verify they do not pollute group stats.
-        for run in fixture["runs"]:
-            if run["task_id"] == "T-SMALL-01" and run["repeat"] == 1:
-                run["status"] = "infra_failure"
-                run["hidden_tests_passed"] = True  # Must be ignored/nulled!
-                run["wall_seconds"] = 99999.0
-                run["total_tokens"] = 99_999_999
-                run["command_count"] = 9999
-                run["failure_reason"] = "Transient container OOM outside agent work."
-
-        report = RUNNER.build_report(fixture, pilot=True, mode="recorded_fixture")
-        self.assertEqual(report["excluded_infra_failure_count"], 2)
-        self.assertEqual(report["missing_run_count"], 0)
-        self.assertFalse(report["has_gaps"])
-        self.assertEqual(len(report["excluded_runs"]), 2)
-
-        for excluded in report["excluded_runs"]:
-            self.assertEqual(excluded["status"], "infra_failure")
-            self.assertIsNone(excluded["hidden_tests_passed"])
-            self.assertEqual(excluded["outcome_label"], "EXCLUDED (infra)")
-
-        for cond in RUNNER.CONDITIONS:
-            summary = report["summaries"][cond]
-            self.assertEqual(summary["expected_runs"], 4)
-            self.assertEqual(summary["completed_runs"], 3)
-            self.assertEqual(summary["excluded_infra_failures"], 1)
-            self.assertLess(summary["total_wall_seconds"], 10_000.0)
-            self.assertLess(summary["total_tokens"], 5_000_000)
-            self.assertLess(summary["total_command_count"], 500)
-
-        md = RUNNER.format_markdown_report(report)
-        self.assertIn("Transient container OOM outside agent work.", md)
-        self.assertIn("EXCLUDED (infra)", md)
+        # Extreme measurements must not pollute either group.
+        for condition in RUNNER.CONDITIONS:
+            self.slots["T-SMALL-01", condition, 1].update(
+                status="infra_failure", hidden_tests_passed=True,
+                wall_seconds=99999.0, total_tokens=99_999_999, command_count=9999,
+                failure_reason="Transient container OOM outside agent work.",
+            )
+        markdown = self._check_excluded_pair()
+        self.assertIn("Transient container OOM outside agent work.", markdown)
+        self.assertIn("EXCLUDED (infra)", markdown)
 
     def test_single_arm_infra_failure_excludes_paired_opposite_condition(self) -> None:
-        fixture = RUNNER.generate_fake_fixture(RUNNER.select_tasks(pilot=True))
-        for run in fixture["runs"]:
-            if (
-                run["task_id"] == "T-SMALL-01"
-                and run["condition"] == "with_anvil"
-                and run["repeat"] == 1
-            ):
-                run["status"] = "infra_failure"
-                run["failure_reason"] = "Host sandbox\npipe | error"
-
-        report = RUNNER.build_report(fixture, pilot=True, mode="recorded_fixture")
-        # Both with_anvil AND paired without_anvil for (T-SMALL-01, repeat=1) are excluded.
-        self.assertEqual(report["excluded_infra_failure_count"], 2)
-        self.assertEqual(report["summaries"]["with_anvil"]["completed_runs"], 3)
-        self.assertEqual(report["summaries"]["without_anvil"]["completed_runs"], 3)
-        self.assertEqual(report["summaries"]["with_anvil"]["excluded_infra_failures"], 1)
-        self.assertEqual(report["summaries"]["without_anvil"]["excluded_infra_failures"], 1)
-
-        md = RUNNER.format_markdown_report(report)
-        self.assertIn(r"Host sandbox pipe \| error", md)
+        self.slots["T-SMALL-01", "with_anvil", 1].update(
+            status="infra_failure", failure_reason="Host sandbox\npipe | error",
+        )
+        self.assertIn(r"Host sandbox pipe \| error", self._check_excluded_pair())
 
     def test_omitted_task_rev_and_negative_tokens_recorded_as_gaps(self) -> None:
-        fixture = RUNNER.generate_fake_fixture(RUNNER.select_tasks(pilot=True))
-        for run in fixture["runs"]:
-            if (
-                run["task_id"] == "T-SMALL-01"
-                and run["condition"] == "with_anvil"
-                and run["repeat"] == 1
-            ):
-                del run["task_rev"]
-            if (
-                run["task_id"] == "T-SMALL-01"
-                and run["condition"] == "without_anvil"
-                and run["repeat"] == 1
-            ):
-                del run["total_tokens"]
-                run["input_tokens"] = -1
-                run["output_tokens"] = 500
-
-        report = RUNNER.build_report(fixture, pilot=True, mode="recorded_fixture")
+        del self.slots["T-SMALL-01", "with_anvil", 1]["task_rev"]
+        other = self.slots["T-SMALL-01", "without_anvil", 1]
+        del other["total_tokens"]
+        other.update(input_tokens=-1, output_tokens=500)
+        report = self._report()
         self.assertTrue(report["has_gaps"])
         self.assertEqual(report["missing_run_count"], 2)
         self.assertEqual(report["completed_total_runs"], 6)
 
     def test_recorded_at_validation_fails_closed_without_crashing(self) -> None:
-        for bad_ts in (None, "2026-12-10T00:00:00+00:00", "2026-02-30T00:00:00Z", "not-a-date"):
-            fixture = RUNNER.generate_fake_fixture(RUNNER.select_tasks(pilot=True))
-            fixture["runs"][0]["recorded_at"] = bad_ts
-            report = RUNNER.build_report(fixture, pilot=True, mode="recorded_fixture")
-            self.assertFalse(
-                report["decision_rule"]["preceded_all_runs"],
-                f"Expected preceded_all_runs=False for recorded_at={bad_ts!r}",
-            )
+        for bad_ts in (
+            None, "2026-12-10T00:00:00+00:00", "2026-02-30T00:00:00Z", "not-a-date",
+            "0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00",
+        ):
+            with self.subTest(timestamp=bad_ts):
+                self.fixture["runs"][0]["recorded_at"] = bad_ts
+                self.assertFalse(self._report()["decision_rule"]["preceded_all_runs"])
+
+    def test_oversized_metrics_are_reported_as_gaps(self) -> None:
+        # The first value overflows during conversion, the second during summation.
+        first, second = self.fixture["runs"][:2]
+        for field in ("wall_seconds", "total_tokens", "command_count"):
+            for value in (10**400, 10**308):
+                with (
+                    self.subTest(field=field, value=value),
+                    mock.patch.dict(first, {field: value}),
+                    mock.patch.dict(second, {field: value}),
+                ):
+                    report = self._report()
+                    self.assertEqual(report["completed_total_runs"], 6)
+                    self.assertEqual(report["missing_run_count"], 2)
+                    for gap in report["missing_runs"]:
+                        self.assertIn(field, gap["failure_reason"])
+
+    def test_counts_can_use_a_total_or_both_components_but_never_booleans(self) -> None:
+        first, second = self.fixture["runs"][:2]
+        expected = [first.pop("total_tokens"), second["total_tokens"]]
+        del second["input_tokens"], second["output_tokens"]
+        report = self._report()
+        self.assertEqual(report["missing_run_count"], 0)
+        self.assertEqual([row["total_tokens"] for row in report["runs"][:2]], expected)
+        for field in ("input_tokens", "output_tokens", "total_tokens", "command_count", "wall_seconds"):
+            with self.subTest(field=field), mock.patch.dict(first, {field: True}):
+                self.assertIn(field, self._report()["missing_runs"][0]["failure_reason"])
 
     def test_missing_or_incomplete_result_reported_as_gap_never_pass(self) -> None:
-        fixture = RUNNER.generate_fake_fixture(RUNNER.select_tasks(pilot=True))
-        # 1. Drop one run completely.
-        fixture["runs"] = [
-            r
-            for r in fixture["runs"]
-            if not (
-                r["task_id"] == "T-SMALL-01"
-                and r["condition"] == "with_anvil"
-                and r["repeat"] == 2
-            )
-        ]
-        # 2. Corrupt another run by omitting hidden_tests_passed.
-        for run in fixture["runs"]:
-            if (
-                run["task_id"] == "T-MED-01"
-                and run["condition"] == "without_anvil"
-                and run["repeat"] == 1
-            ):
-                del run["hidden_tests_passed"]
-            # 3. Corrupt a third run with a mismatched task_rev.
-            if (
-                run["task_id"] == "T-MED-01"
-                and run["condition"] == "with_anvil"
-                and run["repeat"] == 1
-            ):
-                run["task_rev"] = "0" * 40
+        self.fixture["runs"].remove(self.slots["T-SMALL-01", "with_anvil", 2])
+        del self.slots["T-MED-01", "without_anvil", 1]["hidden_tests_passed"]
+        self.slots["T-MED-01", "with_anvil", 1]["task_rev"] = "0" * 40
 
         with tempfile.TemporaryDirectory() as tmpdir:
             fixture_path = Path(tmpdir) / "incomplete.json"
-            fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+            fixture_path.write_text(json.dumps(self.fixture), encoding="utf-8")
             exit_code, report = RUNNER.run_comparison(
                 fixture_path=fixture_path,
                 pilot=True,
@@ -311,10 +291,9 @@ class OfflineRunnerTest(unittest.TestCase):
         self.assertIn("MISSING (gap)", md)
 
     def test_duplicate_slot_in_fixture_rejected(self) -> None:
-        fixture = RUNNER.generate_fake_fixture(RUNNER.select_tasks(pilot=True))
-        fixture["runs"].append(copy.deepcopy(fixture["runs"][0]))
-        with self.assertRaises(ValueError):
-            RUNNER.build_report(fixture, pilot=True)
+        self.fixture["runs"].append(dict(self.fixture["runs"][0]))
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            self._report()
 
     def test_live_mode_fails_closed_without_owner_approval(self) -> None:
         with self.assertRaises(PermissionError):
@@ -323,85 +302,48 @@ class OfflineRunnerTest(unittest.TestCase):
             RUNNER.run_comparison(live=True, owner_approved_budget=True)
 
     def test_r002_live_decision_logic(self) -> None:
-        # Case 1: no pass-rate benefit + large token/wall overhead -> trim recommended.
-        summaries_trim: dict[str, dict[str, Any]] = {
-            "with_anvil": {
-                "completed_runs": 4,
-                "passed_runs": 3,
-                "pass_rate": 0.75,
-                "median_wall_seconds": 600.0,
-                "median_total_tokens": 500_000,
-            },
-            "without_anvil": {
-                "completed_runs": 4,
-                "passed_runs": 3,
-                "pass_rate": 0.75,
-                "median_wall_seconds": 400.0,
-                "median_total_tokens": 300_000,
-            },
-        }
-        decision = RUNNER.evaluate_r002_decision(summaries_trim, [], mode="live")
-        self.assertEqual(decision["verdict"], "trim_packet_or_guide")
-        self.assertTrue(decision["cut_recommended"])
-
-        # Case 2: with_anvil passes more -> keep current packet/guide.
-        summaries_keep = copy.deepcopy(summaries_trim)
-        summaries_keep["with_anvil"]["passed_runs"] = 4
-        summaries_keep["with_anvil"]["pass_rate"] = 1.0
-        decision_keep = RUNNER.evaluate_r002_decision(summaries_keep, [], mode="live")
-        self.assertEqual(decision_keep["verdict"], "keep_current_packet_and_guide")
-        self.assertFalse(decision_keep["cut_recommended"])
+        control = dict(completed_runs=4, passed_runs=3, pass_rate=0.75,
+                       median_wall_seconds=400.0, median_total_tokens=300_000)
+        for changes, trim in (
+            (dict(median_wall_seconds=600.0, median_total_tokens=500_000), True),
+            (dict(median_wall_seconds=600.0, median_total_tokens=500_000, passed_runs=4, pass_rate=1.0), False),
+            (dict(median_wall_seconds=500.0), True),
+            (dict(median_total_tokens=375_000), True),
+            (dict(median_wall_seconds=499.9, median_total_tokens=374_999), False),
+        ):
+            with self.subTest(changes=changes):
+                summaries = {"without_anvil": control, "with_anvil": {**control, **changes}}
+                decision = RUNNER.evaluate_r002_decision(summaries, [], mode="live")
+                expected = "trim_packet_or_guide" if trim else "keep_current_packet_and_guide"
+                self.assertEqual(decision["verdict"], expected)
+                self.assertIs(decision["cut_recommended"], trim)
 
 
 class CliSubprocessTest(unittest.TestCase):
-    def test_cli_validate_manifest_and_fake_outputs(self) -> None:
-        proc_manifest = subprocess.run(
-            [sys.executable, str(RUN_PY_PATH), "--validate-manifest"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
+    def _run(self, *args, timeout=30):
+        return subprocess.run(
+            [sys.executable, RUN_PY_PATH, *args], capture_output=True, text=True, timeout=timeout, check=False,
         )
-        self.assertEqual(proc_manifest.returncode, 0, proc_manifest.stderr)
-        manifest_out = json.loads(proc_manifest.stdout)
-        self.assertTrue(manifest_out["ok"])
-        self.assertEqual(manifest_out["task_count"], len(RUNNER.TASKS))
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            out_json = Path(tmpdir) / "report.json"
-            out_md = Path(tmpdir) / "report.md"
-            proc_fake = subprocess.run(
-                [
-                    sys.executable,
-                    str(RUN_PY_PATH),
-                    "--fake",
-                    "--fail-on-missing",
-                    "--out-json",
-                    str(out_json),
-                    "--out-md",
-                    str(out_md),
-                    "--json",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            self.assertEqual(proc_fake.returncode, 0, proc_fake.stderr)
-            parsed = json.loads(proc_fake.stdout)
-            self.assertEqual(parsed["model_calls"], 0)
-            self.assertEqual(parsed["completed_total_runs"], len(RUNNER.TASKS) * 4)
-            self.assertTrue(out_json.is_file())
-            self.assertTrue(out_md.is_file())
+    def test_cli_validate_manifest_and_fake_outputs(self) -> None:
+        manifest = self._run("--validate-manifest")
+        self.assertEqual(manifest.returncode, 0, manifest.stderr)
+        validated = json.loads(manifest.stdout)
+        self.assertTrue(validated["ok"])
+        self.assertEqual(validated["task_count"], len(RUNNER.TASKS))
+
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        out_json, out_md = directory / "report.json", directory / "report.md"
+        result = self._run("--fake", "--fail-on-missing", "--out-json", out_json, "--out-md", out_md, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        parsed = json.loads(result.stdout)
+        self.assertEqual(parsed["model_calls"], 0)
+        self.assertEqual(parsed["completed_total_runs"], len(RUNNER.TASKS) * 4)
+        self.assertEqual(json.loads(out_json.read_bytes()), parsed)
+        self.assertEqual(out_md.read_text(encoding="utf-8"), RUNNER.format_markdown_report(parsed))
 
     def test_cli_live_refused_with_nonzero_exit(self) -> None:
-        proc = subprocess.run(
-            [sys.executable, str(RUN_PY_PATH), "--live"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
+        proc = self._run("--live", timeout=15)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("owner budget approval", proc.stderr)
 

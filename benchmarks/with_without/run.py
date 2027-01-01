@@ -479,11 +479,13 @@ def _is_strict_int(value: Any) -> bool:
 
 
 def _is_strict_finite_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        # Arbitrarily large JSON integers cannot be used in floating-point summaries.
+        return False
 
 
 def select_tasks(pilot: bool = False) -> tuple[BenchmarkTask, ...]:
@@ -707,49 +709,25 @@ def _validate_task_git_refs(
     errors: list[str],
 ) -> None:
     env = _clean_git_env()
-    for label, sha in (("base_sha", task.base_sha), ("merged_sha", task.merged_sha)):
-        proc = subprocess.run(
-            ["git", "-C", str(repo_root), "cat-file", "-e", f"{sha}^{{commit}}"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
+
+    def inspect(*args):
+        return subprocess.run(
+            ["git", "-C", str(repo_root), *args], env=env,
+            capture_output=True, text=True, timeout=15, check=False,
         )
-        if proc.returncode != 0:
+
+    for label, sha in (("base_sha", task.base_sha), ("merged_sha", task.merged_sha)):
+        if inspect("cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:
             errors.append(f"{task.task_id}: {label} {sha} does not exist in git repo")
             return
 
-    parent_proc = subprocess.run(
-        ["git", "-C", str(repo_root), "rev-parse", f"{task.merged_sha}^"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
-    if parent_proc.returncode != 0 or parent_proc.stdout.strip() != task.base_sha:
+    parent = inspect("rev-parse", f"{task.merged_sha}^")
+    if parent.returncode != 0 or parent.stdout.strip() != task.base_sha:
         errors.append(
             f"{task.task_id}: base_sha {task.base_sha} is not the first parent of {task.merged_sha}"
         )
 
-    changed_proc = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo_root),
-            "diff-tree",
-            "--no-commit-id",
-            "--name-only",
-            "-r",
-            task.merged_sha,
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
+    changed_proc = inspect("diff-tree", "--no-commit-id", "--name-only", "-r", task.merged_sha)
     if changed_proc.returncode != 0:
         errors.append(f"{task.task_id}: failed to inspect changed files in {task.merged_sha}")
         return
@@ -813,167 +791,80 @@ def generate_fake_fixture(tasks: tuple[BenchmarkTask, ...] = TASKS) -> dict[str,
     }
 
 
+def _valid_measurement(value: Any) -> bool:
+    """Require a nonnegative value that can be summed across a complete study."""
+    max_runs = len(TASKS) * len(CONDITIONS) * REPEATS_PER_CONDITION
+    return _is_strict_finite_number(value) and 0 <= value <= sys.float_info.max / max_runs
+
+
 def _normalize_run_entry(
     task: BenchmarkTask,
     condition: str,
     repeat: int,
     raw: dict[str, Any] | None,
 ) -> RunRecord:
+    timestamp = raw.get("recorded_at") if raw is not None else None
+    slot = dict(
+        task_id=task.task_id, task_rev=task.base_sha, size=task.size,
+        condition=condition, repeat=repeat,
+        recorded_at=timestamp if isinstance(timestamp, str) else None,
+    )
+
+    def missing(reason: str) -> RunRecord:
+        return RunRecord(
+            **slot, status="missing", hidden_tests_passed=None, wall_seconds=None,
+            input_tokens=None, output_tokens=None, total_tokens=None, command_count=None,
+            failure_reason=reason,
+        )
+
     if raw is None:
-        return RunRecord(
-            task_id=task.task_id,
-            task_rev=task.base_sha,
-            size=task.size,
-            condition=condition,
-            repeat=repeat,
-            status="missing",
-            hidden_tests_passed=None,
-            wall_seconds=None,
-            input_tokens=None,
-            output_tokens=None,
-            total_tokens=None,
-            command_count=None,
-            failure_reason="No recorded run result found for this (task, condition, repeat) slot.",
-            recorded_at=None,
-        )
+        return missing("No recorded run result found for this (task, condition, repeat) slot.")
+    revision = raw.get("task_rev")
+    if not isinstance(revision, str) or revision != task.base_sha:
+        return missing(f"Task revision mismatch: expected {task.base_sha}, got {revision!r}.")
 
-    raw_status = raw.get("status", "missing")
-    recorded_at = raw.get("recorded_at") if isinstance(raw.get("recorded_at"), str) else None
-    raw_rev = raw.get("task_rev")
-    if not isinstance(raw_rev, str) or raw_rev != task.base_sha:
-        return RunRecord(
-            task_id=task.task_id,
-            task_rev=task.base_sha,
-            size=task.size,
-            condition=condition,
-            repeat=repeat,
-            status="missing",
-            hidden_tests_passed=None,
-            wall_seconds=None,
-            input_tokens=None,
-            output_tokens=None,
-            total_tokens=None,
-            command_count=None,
-            failure_reason=(
-                f"Task revision mismatch: expected {task.base_sha}, got {raw_rev!r}."
-            ),
-            recorded_at=recorded_at,
-        )
+    status = raw.get("status", "missing")
+    reason = raw.get("failure_reason")
+    detail = reason if isinstance(reason, str) and reason.strip() else None
+    if status not in ("completed", "infra_failure"):
+        return missing(detail or f"Result marked as {status!r}; not counted as a pass.")
 
-    if raw_status == "infra_failure":
-        reason = raw.get("failure_reason")
-        if not isinstance(reason, str) or not reason.strip():
-            reason = "Infrastructure failure outside agent work (no detail provided)."
-        wall = float(raw["wall_seconds"]) if _is_strict_finite_number(raw.get("wall_seconds")) else None
-        in_tok = raw["input_tokens"] if _is_strict_int(raw.get("input_tokens")) else None
-        out_tok = raw["output_tokens"] if _is_strict_int(raw.get("output_tokens")) else None
-        tot_tok = raw["total_tokens"] if _is_strict_int(raw.get("total_tokens")) else None
-        cmds = raw["command_count"] if _is_strict_int(raw.get("command_count")) else None
+    wall = raw.get("wall_seconds")
+    counts = {name: raw.get(name) for name in ("input_tokens", "output_tokens", "total_tokens", "command_count")}
+    if status == "infra_failure":
         return RunRecord(
-            task_id=task.task_id,
-            task_rev=task.base_sha,
-            size=task.size,
-            condition=condition,
-            repeat=repeat,
-            status="infra_failure",
-            hidden_tests_passed=None,
-            wall_seconds=wall,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            total_tokens=tot_tok,
-            command_count=cmds,
-            failure_reason=reason,
-            recorded_at=recorded_at,
-        )
-
-    if raw_status != "completed":
-        reason = raw.get("failure_reason")
-        if not isinstance(reason, str) or not reason.strip():
-            reason = f"Result marked as {raw_status!r}; not counted as a pass."
-        return RunRecord(
-            task_id=task.task_id,
-            task_rev=task.base_sha,
-            size=task.size,
-            condition=condition,
-            repeat=repeat,
-            status="missing",
-            hidden_tests_passed=None,
-            wall_seconds=None,
-            input_tokens=None,
-            output_tokens=None,
-            total_tokens=None,
-            command_count=None,
-            failure_reason=reason,
-            recorded_at=recorded_at,
+            **slot, status=status, hidden_tests_passed=None,
+            wall_seconds=float(wall) if _is_strict_finite_number(wall) else None,
+            **{key: value if _is_strict_int(value) else None for key, value in counts.items()},
+            failure_reason=detail or "Infrastructure failure outside agent work (no detail provided).",
         )
 
     passed = raw.get("hidden_tests_passed")
-    wall = raw.get("wall_seconds")
-    in_tok = raw.get("input_tokens")
-    out_tok = raw.get("output_tokens")
-    tot_tok = raw.get("total_tokens")
-    cmds = raw.get("command_count")
-
-    if (
-        tot_tok is None
-        and _is_strict_int(in_tok)
-        and _is_strict_int(out_tok)
-        and in_tok >= 0
-        and out_tok >= 0
-    ):
-        tot_tok = in_tok + out_tok
-
-    missing_fields: list[str] = []
+    invalid: list[str] = []
     if not isinstance(passed, bool):
-        missing_fields.append("hidden_tests_passed")
-    if not _is_strict_finite_number(wall) or float(wall) < 0:
-        missing_fields.append("wall_seconds")
-    if in_tok is not None and (not _is_strict_int(in_tok) or in_tok < 0):
-        missing_fields.append("input_tokens")
-    if out_tok is not None and (not _is_strict_int(out_tok) or out_tok < 0):
-        missing_fields.append("output_tokens")
-    if not _is_strict_int(tot_tok) or tot_tok < 0:
-        missing_fields.append("total_tokens")
-    if not _is_strict_int(cmds) or cmds < 0:
-        missing_fields.append("command_count")
+        invalid.append("hidden_tests_passed")
+    if not _valid_measurement(wall):
+        invalid.append("wall_seconds")
 
-    if missing_fields:
-        return RunRecord(
-            task_id=task.task_id,
-            task_rev=task.base_sha,
-            size=task.size,
-            condition=condition,
-            repeat=repeat,
-            status="missing",
-            hidden_tests_passed=None,
-            wall_seconds=None,
-            input_tokens=None,
-            output_tokens=None,
-            total_tokens=None,
-            command_count=None,
-            failure_reason=(
-                "Incomplete run result (missing or invalid fields: "
-                + ", ".join(missing_fields)
-                + "); recorded as a gap, never a pass."
-            ),
-            recorded_at=recorded_at,
+    # Older fixtures can provide only the total, or only its two components.
+    inputs, outputs = counts["input_tokens"], counts["output_tokens"]
+    if counts["total_tokens"] is None and all(_is_strict_int(n) and n >= 0 for n in (inputs, outputs)):
+        counts["total_tokens"] = inputs + outputs
+    for name, value in counts.items():
+        if name in ("input_tokens", "output_tokens") and value is None:
+            continue
+        if not _is_strict_int(value) or not _valid_measurement(value):
+            invalid.append(name)
+    if invalid:
+        return missing(
+            f"Incomplete run result (missing or invalid fields: {', '.join(invalid)}); "
+            "recorded as a gap, never a pass."
         )
 
     return RunRecord(
-        task_id=task.task_id,
-        task_rev=task.base_sha,
-        size=task.size,
-        condition=condition,
-        repeat=repeat,
-        status="completed",
-        hidden_tests_passed=passed,
-        wall_seconds=round(float(wall), 3),
-        input_tokens=in_tok if _is_strict_int(in_tok) and in_tok >= 0 else None,
-        output_tokens=out_tok if _is_strict_int(out_tok) and out_tok >= 0 else None,
-        total_tokens=int(tot_tok),
-        command_count=int(cmds),
-        failure_reason=raw["failure_reason"] if not passed and isinstance(raw.get("failure_reason"), str) else None,
-        recorded_at=recorded_at,
+        **slot, status=status, hidden_tests_passed=passed,
+        wall_seconds=round(float(wall), 3), **counts,
+        failure_reason=reason if not passed and isinstance(reason, str) else None,
     )
 
 
@@ -1023,71 +914,52 @@ def evaluate_r002_decision(
     with_s = summaries["with_anvil"]
     without_s = summaries["without_anvil"]
 
-    if mode != "live":
+    def decision(verdict: str, summary: str, *, cut: bool = False) -> dict[str, Any]:
         return {
             "decision_rule_date": DECISION_RULE_DATE,
             "decision_rule": DECISION_RULE_TEXT,
-            "verdict": "offline_validation_only",
-            "cut_recommended": False,
-            "summary": (
-                "Offline fixture validation only (zero live model runs). "
-                "No packet or guide change is authorized until measured live runs complete."
-            ),
+            "verdict": verdict,
+            "cut_recommended": cut,
+            "summary": summary,
         }
 
+    if mode != "live":
+        return decision(
+            "offline_validation_only",
+            "Offline fixture validation only (zero live model runs). "
+            "No packet or guide change is authorized until measured live runs complete.",
+        )
     if missing_runs or with_s["completed_runs"] == 0 or without_s["completed_runs"] == 0:
-        return {
-            "decision_rule_date": DECISION_RULE_DATE,
-            "decision_rule": DECISION_RULE_TEXT,
-            "verdict": "incomplete_gap",
-            "cut_recommended": False,
-            "summary": (
-                "Comparison has missing run results; gaps are reported instead of "
-                "treating missing runs as passes. Complete missing runs before deciding."
-            ),
-        }
+        return decision(
+            "incomplete_gap",
+            "Comparison has missing run results; gaps are reported instead of "
+            "treating missing runs as passes. Complete missing runs before deciding.",
+        )
+
+    def ratio(key: str) -> float:
+        numerator, denominator = with_s[key], without_s[key]
+        return numerator / denominator if numerator and denominator else 1.0
 
     with_pass = with_s["pass_rate"] or 0.0
     without_pass = without_s["pass_rate"] or 0.0
-    no_sign_of_benefit = with_pass <= without_pass
+    wall_ratio = ratio("median_wall_seconds")
+    token_ratio = ratio("median_total_tokens")
+    if with_pass <= without_pass and (wall_ratio >= 1.25 or token_ratio >= 1.25):
+        return decision(
+            "trim_packet_or_guide",
+            f"With-Anvil showed no pass-rate benefit ({with_pass:.1%} vs {without_pass:.1%}) "
+            f"while adding clear overhead (wall ratio {wall_ratio:.2f}x, token ratio {token_ratio:.2f}x). "
+            "Cut packet/guide parts that add time or tokens without helping.",
+            cut=True,
+        )
 
-    wall_ratio = (
-        (with_s["median_wall_seconds"] / without_s["median_wall_seconds"])
-        if with_s["median_wall_seconds"] and without_s["median_wall_seconds"]
-        else 1.0
+    return decision(
+        "keep_current_packet_and_guide",
+        f"Pass rate: with_anvil={with_pass:.1%} ({with_s['passed_runs']}/{with_s['completed_runs']}) "
+        f"vs without_anvil={without_pass:.1%} ({without_s['passed_runs']}/{without_s['completed_runs']}); "
+        f"wall ratio={wall_ratio:.2f}x, token ratio={token_ratio:.2f}x. "
+        "Small sample size can show only a large difference; no cut is warranted.",
     )
-    token_ratio = (
-        (with_s["median_total_tokens"] / without_s["median_total_tokens"])
-        if with_s["median_total_tokens"] and without_s["median_total_tokens"]
-        else 1.0
-    )
-    clearly_adds_overhead = wall_ratio >= 1.25 or token_ratio >= 1.25
-
-    if no_sign_of_benefit and clearly_adds_overhead:
-        return {
-            "decision_rule_date": DECISION_RULE_DATE,
-            "decision_rule": DECISION_RULE_TEXT,
-            "verdict": "trim_packet_or_guide",
-            "cut_recommended": True,
-            "summary": (
-                f"With-Anvil showed no pass-rate benefit ({with_pass:.1%} vs {without_pass:.1%}) "
-                f"while adding clear overhead (wall ratio {wall_ratio:.2f}x, token ratio {token_ratio:.2f}x). "
-                "Cut packet/guide parts that add time or tokens without helping."
-            ),
-        }
-
-    return {
-        "decision_rule_date": DECISION_RULE_DATE,
-        "decision_rule": DECISION_RULE_TEXT,
-        "verdict": "keep_current_packet_and_guide",
-        "cut_recommended": False,
-        "summary": (
-            f"Pass rate: with_anvil={with_pass:.1%} ({with_s['passed_runs']}/{with_s['completed_runs']}) "
-            f"vs without_anvil={without_pass:.1%} ({without_s['passed_runs']}/{without_s['completed_runs']}); "
-            f"wall ratio={wall_ratio:.2f}x, token ratio={token_ratio:.2f}x. "
-            "Small sample size can show only a large difference; no cut is warranted."
-        ),
-    }
 
 
 def _parse_utc_date(timestamp: str | None) -> datetime.date | None:
@@ -1098,11 +970,11 @@ def _parse_utc_date(timestamp: str | None) -> datetime.date | None:
         normalized = normalized[:-1] + "+00:00"
     try:
         parsed = datetime.datetime.fromisoformat(normalized)
-    except ValueError:
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(datetime.timezone.utc).date()
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(datetime.timezone.utc).date()
 
 
 def build_report(
@@ -1160,25 +1032,14 @@ def build_report(
         pair_key = (rec.task_id, rec.repeat)
         if rec.status == "completed" and pair_key in infra_failed_pairs:
             failed_conds = ", ".join(sorted(infra_failed_pairs[pair_key]))
-            rec = RunRecord(
-                task_id=rec.task_id,
-                task_rev=rec.task_rev,
-                size=rec.size,
-                condition=rec.condition,
-                repeat=rec.repeat,
-                status="infra_failure",
-                hidden_tests_passed=None,
-                wall_seconds=rec.wall_seconds,
-                input_tokens=rec.input_tokens,
-                output_tokens=rec.output_tokens,
-                total_tokens=rec.total_tokens,
-                command_count=rec.command_count,
+            rec = dataclasses.replace(
+                rec, status="infra_failure", hidden_tests_passed=None,
                 failure_reason=(
                     f"Excluded from both groups: paired run ({failed_conds}) "
                     "suffered an infrastructure failure."
                 ),
-                recorded_at=rec.recorded_at,
             )
+
         if rec.status == "completed":
             run_date = _parse_utc_date(rec.recorded_at)
             if run_date is None or run_date < rule_date:
@@ -1249,11 +1110,8 @@ def format_markdown_report(report: dict[str, Any]) -> str:
     summaries = report["summaries"]
     r002 = report["r002_evaluation"]
 
-    scope_label = (
-        f"{report['task_count']}-task pilot ({report['expected_total_runs']} runs)"
-        if report["pilot_only"]
-        else f"{report['task_count']}-task comparison ({report['expected_total_runs']} runs)"
-    )
+    scope = "pilot" if report["pilot_only"] else "comparison"
+    scope_label = f"{report['task_count']}-task {scope} ({report['expected_total_runs']} runs)"
 
     count_label = "agent sessions" if report["mode"] in {"live_pilot", "live"} else "model calls"
     lines: list[str] = [
@@ -1302,42 +1160,29 @@ def format_markdown_report(report: dict[str, Any]) -> str:
             f"{_fmt_num(run['total_tokens'])} | {_fmt_num(run['command_count'])} | {notes} |"
         )
 
-    lines.extend(["", "## Excluded Infrastructure Failures", ""])
-    setup = report.get("excluded_setup_sessions")
-    if not report["excluded_runs"]:
-        lines.append("None among the matched runs." if setup else "None.")
-    else:
-        lines.extend(
-            [
-                "| Task | Base Rev | Condition | Repeat | Failure Reason |",
-                "| --- | --- | --- | --- | --- |",
-            ]
-        )
-        for run in report["excluded_runs"]:
+    def reasons(rows: list[dict], label: str, empty: str = "None.") -> None:
+        if not rows:
+            lines.append(empty)
+            return
+        lines.extend([
+            f"| Task | Base Rev | Condition | Repeat | {label} |",
+            "| --- | --- | --- | --- | --- |",
+        ])
+        for run in rows:
             lines.append(
                 f"| `{run['task_id']}` | `{str(run['task_rev'])[:12]}` | "
                 f"`{run['condition']}` | {run['repeat']} | {_md_cell(run['failure_reason'])} |"
             )
 
+    lines.extend(["", "## Excluded Infrastructure Failures", ""])
+    setup = report.get("excluded_setup_sessions")
+    reasons(report["excluded_runs"], "Failure Reason", "None among the matched runs." if setup else "None.")
     if setup:
         lines.extend(["", f"The {len(setup['attempts'])} excluded setup sessions used "
                       f"{setup['total_tokens']:,} tokens. They do not enter the pilot or forecast."])
 
     lines.extend(["", "## Missing Results (Gaps)", ""])
-    if not report["missing_runs"]:
-        lines.append("None.")
-    else:
-        lines.extend(
-            [
-                "| Task | Base Rev | Condition | Repeat | Gap Reason |",
-                "| --- | --- | --- | --- | --- |",
-            ]
-        )
-        for run in report["missing_runs"]:
-            lines.append(
-                f"| `{run['task_id']}` | `{str(run['task_rev'])[:12]}` | "
-                f"`{run['condition']}` | {run['repeat']} | {_md_cell(run['failure_reason'])} |"
-            )
+    reasons(report["missing_runs"], "Gap Reason")
 
     for incident in report.get("setup_incidents", []):
         lines.extend(["", "## Setup before a model request", "",
