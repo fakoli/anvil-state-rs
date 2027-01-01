@@ -70,6 +70,26 @@ fn pred(path: &str, op: PredicateOp, value: impl Into<Option<AssertionValue>>) -
 }
 
 #[test]
+fn decimal_comparison_rejects_exponents_outside_the_supported_range() {
+    let doc = json_value_to_assertion_value(&serde_json::json!({"score": 1}));
+    for (exponent, operator, valid) in [
+        (-10_000, PredicateOp::Gt, true),
+        (10_000, PredicateOp::Lt, true),
+        (-10_001, PredicateOp::Gt, false),
+        (10_001, PredicateOp::Lt, false),
+        (i64::MIN, PredicateOp::Gt, false),
+    ] {
+        let predicate = pred("score", operator, decimal(&format!("1e{exponent}")));
+        let assertion = json_artifact("report.json", vec![predicate]);
+        assert_eq!(
+            evaluate_assertion_value(&assertion, &doc).passed,
+            valid,
+            "{exponent}"
+        );
+    }
+}
+
+#[test]
 fn assertions_all_12_operators_wildcards_vacuous_truth_and_exact_decimals() {
     use AssertionValue::Int;
     use PredicateOp::{
@@ -99,6 +119,7 @@ fn assertions_all_12_operators_wildcards_vacuous_truth_and_exact_decimals() {
         "report.json",
         vec![
             pred("nullable", Exists, None),
+            pred("empty_items", Exists, None),
             pred("stage_timings_ms.llm_ms", NotNull, None),
             pred(
                 "candidate_identity.candidate_id",
@@ -140,6 +161,8 @@ fn assertions_all_12_operators_wildcards_vacuous_truth_and_exact_decimals() {
         vec![
             pred("missing", Exists, None),
             pred("nullable", NotNull, None),
+            pred("empty_items[*]", Exists, None),
+            pred("empty_items[*].id", Exists, None),
             pred("empty_items[*]", NotNull, None),
             pred("flag", Equals, Int(1)),
             pred("flag", Gt, Int(0)),
@@ -150,7 +173,7 @@ fn assertions_all_12_operators_wildcards_vacuous_truth_and_exact_decimals() {
     );
     let fail_res = evaluate_assertion_value(&failing, &doc);
     assert!(!fail_res.passed);
-    assert_eq!(fail_res.failures.len(), 8);
+    assert_eq!(fail_res.failures.len(), 10);
     assert!(canonical_json_bytes(&fail_res).is_ok());
 
     // Malformed path syntax MUST NEVER pass vacuously under NotContains / NotEquals!
