@@ -893,7 +893,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pending_queue_retains_newest_complete_lines_in_order_within_both_limits() {
+    fn pending_queue_retains_newest_complete_lines_in_order_within_both_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
         for prefix_len in [1, 64] {
             let entries: Vec<_> = (0..MAX_PENDING_PR_STATUSES + 3)
                 .map(|index| PendingPrStatus {
@@ -904,11 +905,12 @@ mod tests {
                     recorded_at: "2026-12-20T18:00:00.123456789Z".to_owned(),
                 })
                 .collect();
-            let encoded = serialize_pending_entries(&entries).unwrap();
+            let encoded = serialize_pending_entries(&entries)?;
             let retained: Vec<_> = encoded
                 .lines()
-                .map(|line| parse_pending_line(line).unwrap())
-                .collect();
+                .map(parse_pending_line)
+                .collect::<Option<_>>()
+                .ok_or("invalid pending entry after encoding")?;
             let first = entries.len() - retained.len();
             assert_eq!(retained, entries[first..]);
             assert!(encoded.len() as u64 <= MAX_PENDING_PR_STATUS_BYTES);
@@ -916,10 +918,11 @@ mod tests {
                 assert_eq!(retained.len(), MAX_PENDING_PR_STATUSES);
             } else {
                 assert!(retained.len() < MAX_PENDING_PR_STATUSES);
-                let previous = serde_json::to_string(&entries[first - 1]).unwrap();
+                let previous = serde_json::to_string(&entries[first - 1])?;
                 assert!((encoded.len() + previous.len() + 1) as u64 > MAX_PENDING_PR_STATUS_BYTES);
             }
         }
+        Ok(())
     }
 
     #[cfg(unix)]
