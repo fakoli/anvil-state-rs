@@ -337,6 +337,26 @@ class CleanWindowQualificationTests(unittest.TestCase):
 
 
 class InventoryRedactionAndCliTests(unittest.TestCase):
+    def test_scalar_list_and_nested_inventory_fields_keep_their_precedence(self) -> None:
+        job = _make_job(failed_cases=["failed"], skipped_tests=["skip"])
+        nested = {
+            "checked_test_names": [AFFECTED_TEST, AFFECTED_TEST],
+            "inventory_count": 949,
+            "inventory_sha256": job["inventory_sha256"],
+        }
+        overrides = dict(job, inventory_count=0, inventory_sha256="different", checked_tests=nested)
+        flat, wrapped = _observations([job, overrides])
+        self.assertEqual(flat["checked_tests"], wrapped["checked_tests"])
+        self.assertEqual(wrapped["checked_tests"]["failed_cases"], ["failed"])
+        self.assertEqual(wrapped["checked_tests"]["skipped_test_names"], ["skip"])
+
+        del job["inventory_count"]
+        del job["inventory_sha256"]
+        implicit, aliased = _observations([job, dict(job, result_lines=42, result_sha256="alias")])
+        self.assertEqual(implicit["checked_tests"]["inventory_count"], 1)
+        self.assertEqual(aliased["checked_tests"]["inventory_count"], 42)
+        self.assertEqual(aliased["checked_tests"]["inventory_sha256"], "alias")
+
     def test_inventory_extraction_matches_t001_rules(self) -> None:
         sample_log = "\n".join(
             [
@@ -387,12 +407,13 @@ class InventoryRedactionAndCliTests(unittest.TestCase):
         jobs_file = directory / "jobs.json"
         jobs = _five_clean_jobs(head, os_name="windows", test="win_proc_cleanup")
         jobs_file.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
-        window = run(
-            "--input", str(jobs_file), "--window-head", head,
-            "--window-os", "windows", "--require-test", "win_proc_cleanup",
-        )
+        options = ["--window-head", head, "--window-os", "windows", "--require-test", "win_proc_cleanup"]
+        window = run("--input", str(jobs_file), *options)
         self.assertEqual(window["status"], "clean")
         self.assertFalse(window["proves_fix"])
+        self.assertEqual(run(*options)["status"], "not_clean")
+        with self.assertRaisesRegex(ValueError, "must be provided together"):
+            run("--input", str(jobs_file), "--window-head", head)
 
 
 class LinuxReleaseSloRunnerTests(unittest.TestCase):

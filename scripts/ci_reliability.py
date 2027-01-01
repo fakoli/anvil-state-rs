@@ -10,7 +10,7 @@ Raw logs remain private and are never emitted in reports.
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import hashlib
 import json
 import math
@@ -234,9 +234,9 @@ def classify_step_phase(step_name: str) -> str:
     lowered = step_name.strip().lower()
     if any(keyword in lowered for keyword in SCHEDULING_STEP_KEYWORDS):
         return "scheduling"
-    if any(lowered.startswith(prefix) for prefix in CLEANUP_STEP_PREFIXES):
+    if lowered.startswith(CLEANUP_STEP_PREFIXES):
         return "cleanup"
-    if any(lowered.startswith(prefix) for prefix in SETUP_STEP_PREFIXES):
+    if lowered.startswith(SETUP_STEP_PREFIXES):
         return "setup"
     if any(keyword in lowered for keyword in LAUNCH_STEP_KEYWORDS):
         return "launch"
@@ -271,10 +271,7 @@ def classify_job_failure(
     if failed_step is not None:
         return classify_step_phase(failed_step), failed_step
 
-    if not steps:
-        return "scheduling", None
-
-    if conclusion == "cancelled":
+    if not steps or conclusion == "cancelled":
         return "scheduling", None
 
     return "unknown", None
@@ -535,25 +532,14 @@ def normalize_custom_observations(
             started_at=raw.get("started_at"),
             explicit_phase=raw.get("critical_phase"),
         )
-        checked_raw = raw.get("checked_tests")
-        if isinstance(checked_raw, list):
-            checked_names = [str(item) for item in checked_raw]
-            inv_count = raw.get("inventory_count", raw.get("result_lines", len(checked_names)))
-            inv_sha = raw.get("inventory_sha256", raw.get("result_sha256"))
-            failed_cases = [str(item) for item in raw.get("failed_cases", [])]
-            skipped_names = [str(item) for item in raw.get("skipped_tests", [])]
-        elif isinstance(checked_raw, dict):
-            checked_names = [str(item) for item in checked_raw.get("checked_test_names", [])]
-            inv_count = checked_raw.get("inventory_count", raw.get("inventory_count", raw.get("result_lines")))
-            inv_sha = checked_raw.get("inventory_sha256", raw.get("inventory_sha256", raw.get("result_sha256")))
-            failed_cases = [str(item) for item in checked_raw.get("failed_cases", raw.get("failed_cases", []))]
-            skipped_names = [str(item) for item in checked_raw.get("skipped_test_names", raw.get("skipped_tests", []))]
-        else:
-            checked_names = []
-            inv_count = raw.get("inventory_count", raw.get("result_lines"))
-            inv_sha = raw.get("inventory_sha256", raw.get("result_sha256"))
-            failed_cases = [str(item) for item in raw.get("failed_cases", [])]
-            skipped_names = [str(item) for item in raw.get("skipped_tests", [])]
+        checked = raw.get("checked_tests")
+        nested = checked if isinstance(checked, dict) else {}
+        names = checked if isinstance(checked, list) else nested.get("checked_test_names", [])
+        default_count = len(checked) if isinstance(checked, list) else None
+        inv_count = raw.get("inventory_count", raw.get("result_lines", default_count))
+        inv_sha = raw.get("inventory_sha256", raw.get("result_sha256"))
+        failed = nested.get("failed_cases", raw.get("failed_cases", []))
+        skipped = nested.get("skipped_test_names", raw.get("skipped_tests", []))
 
         normalized.append(
             {
@@ -585,11 +571,11 @@ def normalize_custom_observations(
                 "checked_tests": _build_checked_tests(
                     os_name=os_name,
                     job_name=job_name,
-                    inventory_count=inv_count,
-                    inventory_sha256=inv_sha,
-                    failed_cases=failed_cases,
-                    checked_test_names=checked_names,
-                    skipped_test_names=skipped_names,
+                    inventory_count=nested.get("inventory_count", inv_count),
+                    inventory_sha256=nested.get("inventory_sha256", inv_sha),
+                    failed_cases=list(map(str, failed)),
+                    checked_test_names=list(map(str, names)),
+                    skipped_test_names=list(map(str, skipped)),
                     reference_inventories=refs,
                 ),
             }
@@ -660,7 +646,7 @@ def reconcile_attempts(observations: list[dict[str, Any]]) -> list[dict[str, Any
         job = dict(row)
         job["retry_job_ids"] = list(dict.fromkeys(map(int, row.get("retry_job_ids", []))))
         slot = (job["head_sha"], int(job["run_id"]), job["job_name"], job["os"])
-        earlier = executed[slot]
+        earlier = executed[slot] if job["attempt"] > 1 else []
         if earlier and earlier[-1]["attempt"] == job["attempt"]:
             earlier = [prior for prior in earlier if prior["attempt"] < job["attempt"]]
         source = _carried_source(job, earlier)
@@ -697,133 +683,143 @@ def evaluate_clean_window(
     replaces a failed first attempt. A clean window alone never proves a fix.
     """
     canonical_os = normalize_os(target_os)
-    required_test_set = sorted(set(required_tests or []))
+    required = set(required_tests or [])
     disqualifiers: set[str] = set()
+    eligible: list[dict[str, Any]] = []
+    failures: list[int] = []
+    retries: list[int] = []
+    carried: list[int] = []
+    other_revision: list[int] = []
+    other_os: list[int] = []
 
     if not observations:
         disqualifiers.add("empty")
-
-    reconciled = reconcile_attempts(observations)
-    eligible_first_attempts: list[dict[str, Any]] = []
-    first_attempt_failures: list[dict[str, Any]] = []
-    retries: list[dict[str, Any]] = []
-    carried_ignored: list[int] = []
-    other_revision_jobs: list[int] = []
-    other_os_jobs: list[int] = []
-    has_clean_ordinary_ci = False
-
-    for obs in reconciled:
-        if obs["head_sha"] != target_head_sha:
-            other_revision_jobs.append(obs["job_id"])
-            continue
-        if obs["os"] != canonical_os:
-            other_os_jobs.append(obs["job_id"])
-            continue
-        if obs["carried"]:
-            carried_ignored.append(obs["job_id"])
-            continue
-        if obs["attempt"] > 1:
-            retries.append(obs)
-            continue
-
-        # Attempt 1 on target (head_sha, os)
-        conclusion = obs["conclusion"]
-        checked = obs["checked_tests"]
-        inv_count = checked.get("inventory_count")
-        checked_names = set(checked.get("checked_test_names", []))
-        skipped_names = set(checked.get("skipped_test_names", []))
-
-        if conclusion == "cancelled":
-            disqualifiers.add("cancelled")
-            first_attempt_failures.append(obs)
-            continue
-        if conclusion == "skipped":
-            disqualifiers.add("skipped")
-            first_attempt_failures.append(obs)
-            continue
-        if conclusion != "success":
-            disqualifiers.add("first_attempt_failure")
-            first_attempt_failures.append(obs)
-            continue
-
-        # Check for empty execution (no tests counted and no suite counts).
-        suite_counts = checked.get("suite_counts") or {}
-        has_tests = (inv_count is not None and inv_count > 0) or bool(checked_names) or bool(suite_counts)
-        if not has_tests:
-            disqualifiers.add("empty")
-            continue
-
-        # Check required affected tests.
-        if required_test_set:
-            if any(name in skipped_names for name in required_test_set):
+    for job in reconcile_attempts(observations):
+        job_id = job["job_id"]
+        if job["head_sha"] != target_head_sha:
+            other_revision.append(job_id)
+        elif job["os"] != canonical_os:
+            other_os.append(job_id)
+        elif job["carried"]:
+            carried.append(job_id)
+        elif job["attempt"] > 1:
+            retries.append(job_id)
+        elif job["conclusion"] != "success":
+            failures.append(job_id)
+            outcome = job["conclusion"]
+            disqualifiers.add(outcome if outcome in ("cancelled", "skipped") else "first_attempt_failure")
+        else:
+            checked = job["checked_tests"]
+            count = checked.get("inventory_count")
+            names = checked.get("checked_test_names", [])
+            if not ((count is not None and count > 0) or names or checked.get("suite_counts")):
+                disqualifiers.add("empty")
+            elif not required.isdisjoint(checked.get("skipped_test_names", [])):
                 disqualifiers.add("skipped")
-                continue
-            if not set(required_test_set).issubset(checked_names):
+            elif (
+                not required.issubset(names)
+                or (expected_inventory_count is not None and count != expected_inventory_count)
+                or (expected_inventory_sha256 is not None and checked.get("inventory_sha256") != expected_inventory_sha256)
+            ):
                 disqualifiers.add("missing_affected_test")
-                continue
+            else:
+                eligible.append(job)
 
-        # Check expected inventory rules when requested.
-        if expected_inventory_count is not None and inv_count != expected_inventory_count:
-            disqualifiers.add("missing_affected_test")
-            continue
-        if (
-            expected_inventory_sha256 is not None
-            and checked.get("inventory_sha256") != expected_inventory_sha256
-        ):
-            disqualifiers.add("missing_affected_test")
-            continue
-
-        eligible_first_attempts.append(obs)
-        if obs.get("source_kind", "ci") == "ci":
-            has_clean_ordinary_ci = True
-
-    # Note: a window with any first-attempt failure on (head, os) is NOT clean even if
-    # there were also >= min_consecutive passing attempt-1 jobs or passing retries.
-    if first_attempt_failures and "first_attempt_failure" not in disqualifiers and not (
-        disqualifiers & {"cancelled", "skipped"}
-    ):
-        disqualifiers.add("first_attempt_failure")
-
-    if len(eligible_first_attempts) < min_consecutive:
+    if len(eligible) < min_consecutive:
         disqualifiers.add("shorter_than_window")
-        if other_revision_jobs:
+        if other_revision:
             disqualifiers.add("other_revision")
-        if other_os_jobs:
+        if other_os:
             disqualifiers.add("other_os")
-
-    if require_ordinary_ci and not has_clean_ordinary_ci:
+    if require_ordinary_ci and not any(job.get("source_kind", "ci") == "ci" for job in eligible):
         disqualifiers.add("missing_ordinary_ci")
-
-    is_clean = (
-        not disqualifiers
-        and not first_attempt_failures
-        and len(eligible_first_attempts) >= min_consecutive
-        and (not require_ordinary_ci or has_clean_ordinary_ci)
-    )
 
     return {
         "head_sha": target_head_sha,
         "os": canonical_os,
         "required_window": min_consecutive,
         "require_ordinary_ci": require_ordinary_ci,
-        "required_tests": required_test_set,
-        "status": "clean" if is_clean else "not_clean",
+        "required_tests": sorted(required),
+        "status": "not_clean" if disqualifiers else "clean",
         "proves_fix": False,
         "regression_status": (
             "reproduced_before_fix" if regression_reproduced is True else "unresolved_observation"
         ),
         "disqualifiers": sorted(disqualifiers),
-        "eligible_first_attempt_count": len(eligible_first_attempts),
-        "eligible_first_attempt_job_ids": [obs["job_id"] for obs in eligible_first_attempts],
-        "first_attempt_failure_count": len(first_attempt_failures),
-        "first_attempt_failure_job_ids": [obs["job_id"] for obs in first_attempt_failures],
+        "eligible_first_attempt_count": len(eligible),
+        "eligible_first_attempt_job_ids": [obs["job_id"] for obs in eligible],
+        "first_attempt_failure_count": len(failures),
+        "first_attempt_failure_job_ids": failures,
         "retry_count": len(retries),
-        "retry_job_ids": [obs["job_id"] for obs in retries],
-        "carried_ignored_job_ids": carried_ignored,
-        "other_revision_job_ids": other_revision_jobs,
-        "other_os_job_ids": other_os_jobs,
-        "checked_test_counts": [obs["checked_tests"].get("inventory_count") for obs in eligible_first_attempts],
-        "durations_ms": [obs["counted_elapsed_ms"] for obs in eligible_first_attempts],
+        "retry_job_ids": retries,
+        "carried_ignored_job_ids": carried,
+        "other_revision_job_ids": other_revision,
+        "other_os_job_ids": other_os,
+        "checked_test_counts": [obs["checked_tests"].get("inventory_count") for obs in eligible],
+        "durations_ms": [obs["counted_elapsed_ms"] for obs in eligible],
+    }
+
+
+def _execution_counts(jobs: list[dict[str, Any]], *, overall: bool = False) -> dict[str, Any]:
+    """Use identical execution and cost rules for the complete report and each head/OS."""
+    executed = [job for job in jobs if not job["carried"]]
+    first = [job for job in executed if job["attempt"] == 1]
+    retries = [job for job in executed if job["attempt"] > 1]
+    # A baseline may name a retry without including the retry's job metadata.
+    recorded_only = {rid for job in first for rid in job["retry_job_ids"]}
+    recorded_only.difference_update(job["job_id"] for job in retries)
+    outcomes = Counter(job["conclusion"] for job in first)
+    attempts = {
+        "first_attempt_passes": outcomes["success"],
+        "first_attempt_failures": outcomes["failure"],
+        "first_attempt_cancellations": outcomes["cancelled"],
+        "first_attempt_skipped": outcomes["skipped"],
+    }
+    phases = dict.fromkeys((*CRITICAL_PHASES, "unknown"), 0)
+    for job in executed:
+        if job["conclusion"] != "success":
+            phase = job["critical_phase"]
+            phases[phase if phase in phases else "unknown"] += 1
+    counted_ms = sum(job["counted_elapsed_ms"] for job in jobs)
+    cost = {
+        "counted_runner_ms": counted_ms,
+        "counted_runner_minutes": round(counted_ms / 60000, 3),
+        "phase_counts": phases,
+    }
+    retry_count = len(retries) + len(recorded_only)
+    carried_count = len(jobs) - len(executed)
+    if overall:
+        return {
+            "total_records": len(jobs),
+            "executed_jobs": len(executed),
+            "carried_jobs": carried_count,
+            "first_attempt_jobs": len(first),
+            **attempts,
+            "retries": retry_count,
+            **cost,
+        }
+    passed_retries = sum(job["conclusion"] == "success" for job in retries)
+    return {
+        "first_attempt_count": len(first),
+        **attempts,
+        "retry_count": retry_count,
+        "retry_passes": passed_retries,
+        "retry_failures": len(retries) - passed_retries,
+        "recorded_only_retry_job_ids": sorted(recorded_only),
+        "carried_count": carried_count,
+        **cost,
+        "first_attempt_elapsed_ms": [job["counted_elapsed_ms"] for job in first],
+    }
+
+
+def _retry_outcome(job_id: int, by_job_id: dict[int, dict[str, Any]]) -> dict[str, Any]:
+    job = by_job_id.get(job_id)
+    return {
+        "job_id": job_id,
+        "attempt": job["attempt"] if job else 2,
+        "conclusion": job["conclusion"] if job else "recorded_by_id_only",
+        "elapsed_ms": job["counted_elapsed_ms"] if job else None,
+        "critical_phase": job["critical_phase"] if job else "unknown",
     }
 
 
@@ -834,169 +830,55 @@ def summarize_observations(
     reference_inventories: dict[str, dict[str, Any]] | None = None,
     min_window: int = DEFAULT_MIN_WINDOW,
 ) -> dict[str, Any]:
-    """Build the complete CI reliability report preserving first failures and retry accounting."""
+    """Build the complete CI reliability report preserving first failures and retries."""
     reconciled = reconcile_attempts(observations)
-    by_job_id = {obs["job_id"]: obs for obs in reconciled}
-
-    phase_counts = {phase: 0 for phase in (*CRITICAL_PHASES, "unknown")}
-    by_head_os_raw: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-    original_failures: list[dict[str, Any]] = []
-
-    for obs in reconciled:
-        by_head_os_raw[(obs["head_sha"], obs["os"])].append(obs)
-        if not obs["carried"] and obs["conclusion"] != "success":
-            phase = obs["critical_phase"] if obs["critical_phase"] in phase_counts else "unknown"
-            phase_counts[phase] += 1
-        if not obs["carried"] and obs["attempt"] == 1 and obs["conclusion"] != "success":
-            retry_outcomes = []
-            for rid in obs["retry_job_ids"]:
-                retry_obs = by_job_id.get(rid)
-                if retry_obs is not None:
-                    retry_outcomes.append(
-                        {
-                            "job_id": retry_obs["job_id"],
-                            "attempt": retry_obs["attempt"],
-                            "conclusion": retry_obs["conclusion"],
-                            "elapsed_ms": retry_obs["counted_elapsed_ms"],
-                            "critical_phase": retry_obs["critical_phase"],
-                        }
-                    )
-                else:
-                    retry_outcomes.append(
-                        {
-                            "job_id": rid,
-                            "attempt": 2,
-                            "conclusion": "recorded_by_id_only",
-                            "elapsed_ms": None,
-                            "critical_phase": "unknown",
-                        }
-                    )
-            original_failures.append(
-                {
-                    "run_id": obs["run_id"],
-                    "attempt": obs["attempt"],
-                    "job_id": obs["job_id"],
-                    "job_name": obs["job_name"],
-                    "os": obs["os"],
-                    "head_sha": obs["head_sha"],
-                    "source": obs["source"],
-                    "conclusion": obs["conclusion"],
-                    "critical_phase": obs["critical_phase"],
-                    "failed_step": obs["failed_step"],
-                    "elapsed_ms": obs["counted_elapsed_ms"],
-                    "checked_tests": obs["checked_tests"],
-                    "retry_job_ids": list(obs["retry_job_ids"]),
-                    "retry_outcomes": retry_outcomes,
-                }
+    by_job_id = {job["job_id"]: job for job in reconciled}
+    groups = defaultdict(list)
+    original_failures = []
+    for job in reconciled:
+        groups[job["head_sha"], job["os"]].append(job)
+        if job["carried"] or job["attempt"] != 1 or job["conclusion"] == "success":
+            continue
+        failure = {
+            field: job[field]
+            for field in (
+                "run_id", "attempt", "job_id", "job_name", "os", "head_sha", "source",
+                "conclusion", "critical_phase", "failed_step",
             )
+        }
+        original_failures.append({
+            **failure,
+            "elapsed_ms": job["counted_elapsed_ms"],
+            "checked_tests": job["checked_tests"],
+            "retry_job_ids": list(job["retry_job_ids"]),
+            "retry_outcomes": [_retry_outcome(rid, by_job_id) for rid in job["retry_job_ids"]],
+        })
 
-    by_head_os: dict[str, dict[str, Any]] = {}
-    window_checks: dict[str, dict[str, Any]] = {}
-
-    for (head_sha, os_name), group in sorted(by_head_os_raw.items()):
+    attempt_fields = (
+        "run_id", "attempt", "job_id", "job_name", "source", "conclusion",
+        "critical_phase", "failed_step", "carried", "carried_from_job_id", "retry_of_job_id",
+        "retry_job_ids", "elapsed_ms", "counted_elapsed_ms", "checked_tests",
+    )
+    by_head_os = {}
+    window_checks = {}
+    for (head_sha, os_name), group in sorted(groups.items()):
         key = f"{head_sha}:{os_name}"
-        executed = [obs for obs in group if not obs["carried"]]
-        carried = [obs for obs in group if obs["carried"]]
-        first_attempts = [obs for obs in executed if obs["attempt"] == 1]
-        retries = [obs for obs in executed if obs["attempt"] > 1]
-        # Count recorded-by-id-only retries from baseline.json without double counting
-        # retries that also exist as explicit attempt > 1 observations.
-        explicit_retry_ids = {obs["job_id"] for obs in retries}
-        referenced_only_retry_ids = sorted(
-            {
-                rid
-                for obs in first_attempts
-                for rid in obs["retry_job_ids"]
-                if rid not in explicit_retry_ids
-            }
-        )
-        counted_ms = sum(obs["counted_elapsed_ms"] for obs in group)
-        group_phases = {phase: 0 for phase in (*CRITICAL_PHASES, "unknown")}
-        for obs in executed:
-            if obs["conclusion"] != "success":
-                phase = obs["critical_phase"] if obs["critical_phase"] in group_phases else "unknown"
-                group_phases[phase] += 1
-
         by_head_os[key] = {
             "head_sha": head_sha,
             "os": os_name,
-            "first_attempt_count": len(first_attempts),
-            "first_attempt_passes": sum(obs["conclusion"] == "success" for obs in first_attempts),
-            "first_attempt_failures": sum(obs["conclusion"] == "failure" for obs in first_attempts),
-            "first_attempt_cancellations": sum(obs["conclusion"] == "cancelled" for obs in first_attempts),
-            "first_attempt_skipped": sum(obs["conclusion"] == "skipped" for obs in first_attempts),
-            "retry_count": len(retries) + len(referenced_only_retry_ids),
-            "retry_passes": sum(obs["conclusion"] == "success" for obs in retries),
-            "retry_failures": sum(obs["conclusion"] != "success" for obs in retries),
-            "recorded_only_retry_job_ids": referenced_only_retry_ids,
-            "carried_count": len(carried),
-            "counted_runner_ms": counted_ms,
-            "counted_runner_minutes": round(counted_ms / 60000, 3),
-            "phase_counts": group_phases,
-            "first_attempt_elapsed_ms": [obs["counted_elapsed_ms"] for obs in first_attempts],
-            "attempts": [
-                {
-                    "run_id": obs["run_id"],
-                    "attempt": obs["attempt"],
-                    "job_id": obs["job_id"],
-                    "job_name": obs["job_name"],
-                    "source": obs["source"],
-                    "conclusion": obs["conclusion"],
-                    "critical_phase": obs["critical_phase"],
-                    "failed_step": obs["failed_step"],
-                    "carried": obs["carried"],
-                    "carried_from_job_id": obs["carried_from_job_id"],
-                    "retry_of_job_id": obs["retry_of_job_id"],
-                    "retry_job_ids": list(obs["retry_job_ids"]),
-                    "elapsed_ms": obs["elapsed_ms"],
-                    "counted_elapsed_ms": obs["counted_elapsed_ms"],
-                    "checked_tests": obs["checked_tests"],
-                }
-                for obs in group
-            ],
+            **_execution_counts(group),
+            "attempts": [{field: job[field] for field in attempt_fields} for job in group],
         }
         window_checks[key] = evaluate_clean_window(
-            group,
-            target_head_sha=head_sha,
-            target_os=os_name,
-            min_consecutive=min_window,
-            require_ordinary_ci=True,
+            group, target_head_sha=head_sha, target_os=os_name, min_consecutive=min_window,
         )
-
-    executed_all = [obs for obs in reconciled if not obs["carried"]]
-    carried_all = [obs for obs in reconciled if obs["carried"]]
-    first_all = [obs for obs in executed_all if obs["attempt"] == 1]
-    explicit_retries_all = [obs for obs in executed_all if obs["attempt"] > 1]
-    explicit_retry_ids_all = {obs["job_id"] for obs in explicit_retries_all}
-    referenced_only_retries_all = sorted(
-        {
-            rid
-            for obs in first_all
-            for rid in obs["retry_job_ids"]
-            if rid not in explicit_retry_ids_all
-        }
-    )
-    total_counted_ms = sum(obs["counted_elapsed_ms"] for obs in reconciled)
 
     return {
         "schema_version": SCHEMA_VERSION,
         "offline": True,
         "sources": dict(sources or {}),
         "inventory_rules": dict(reference_inventories or {}),
-        "totals": {
-            "total_records": len(reconciled),
-            "executed_jobs": len(executed_all),
-            "carried_jobs": len(carried_all),
-            "first_attempt_jobs": len(first_all),
-            "first_attempt_passes": sum(obs["conclusion"] == "success" for obs in first_all),
-            "first_attempt_failures": sum(obs["conclusion"] == "failure" for obs in first_all),
-            "first_attempt_cancellations": sum(obs["conclusion"] == "cancelled" for obs in first_all),
-            "first_attempt_skipped": sum(obs["conclusion"] == "skipped" for obs in first_all),
-            "retries": len(explicit_retries_all) + len(referenced_only_retries_all),
-            "counted_runner_ms": total_counted_ms,
-            "counted_runner_minutes": round(total_counted_ms / 60000, 3),
-            "phase_counts": phase_counts,
-        },
+        "totals": _execution_counts(reconciled, overall=True),
         "original_failures": original_failures,
         "by_head_os": by_head_os,
         "window_checks": window_checks,
@@ -1148,6 +1030,16 @@ def run_linux_release_slo(*, repo_root: Path = ROOT) -> dict[str, Any]:
     )
 
 
+def _default_inputs(baseline_path: Path, summary_path: Path):
+    baseline, refs, baseline_sha = load_baseline_observations(baseline_path)
+    rollback, summary_sha = load_rollback_observations(summary_path, reference_inventories=refs)
+    sources = {
+        "benchmarks/build_verification/baseline.json": baseline_sha,
+        "benchmarks/build_verification/summary.json": summary_sha,
+    }
+    return [*baseline, *rollback], refs, sources
+
+
 def build_default_report(
     *,
     baseline_path: Path = DEFAULT_BASELINE,
@@ -1155,16 +1047,9 @@ def build_default_report(
     min_window: int = DEFAULT_MIN_WINDOW,
 ) -> dict[str, Any]:
     """Build the default offline reliability report from checked-in build verification metadata."""
-    baseline_obs, refs, baseline_sha = load_baseline_observations(baseline_path)
-    rollback_obs, summary_sha = load_rollback_observations(summary_path, reference_inventories=refs)
+    observations, refs, sources = _default_inputs(baseline_path, summary_path)
     return summarize_observations(
-        [*baseline_obs, *rollback_obs],
-        sources={
-            "benchmarks/build_verification/baseline.json": baseline_sha,
-            "benchmarks/build_verification/summary.json": summary_sha,
-        },
-        reference_inventories=refs,
-        min_window=min_window,
+        observations, reference_inventories=refs, sources=sources, min_window=min_window,
     )
 
 
@@ -1268,43 +1153,27 @@ def main(argv: list[str] | None = None) -> int:
         _, refs, _ = load_baseline_observations(DEFAULT_BASELINE)
         source_name = args.input.name
         observations = normalize_custom_observations(records, source_label=source_name, reference_inventories=refs)
-        if args.window_head or args.window_os:
-            if not (args.window_head and args.window_os):
-                raise ValueError("--window-head and --window-os must be provided together")
-            result = evaluate_clean_window(
-                observations,
-                target_head_sha=args.window_head,
-                target_os=args.window_os,
-                required_tests=args.require_test,
-                min_consecutive=args.min_window,
-                require_ordinary_ci=not args.no_require_ci,
-            )
-            print(json.dumps(result, indent=2, allow_nan=False))
-            return 0
-        report = summarize_observations(
-            observations,
-            sources={source_name: build_run.fingerprint(raw_doc)},
-            reference_inventories=refs,
-            min_window=args.min_window,
-        )
+        sources = {source_name: build_run.fingerprint(raw_doc)}
     else:
-        if args.window_head or args.window_os:
-            if not (args.window_head and args.window_os):
-                raise ValueError("--window-head and --window-os must be provided together")
-            baseline_obs, refs, _ = load_baseline_observations(DEFAULT_BASELINE)
-            rollback_obs, _ = load_rollback_observations(DEFAULT_SUMMARY, reference_inventories=refs)
-            result = evaluate_clean_window(
-                [*baseline_obs, *rollback_obs],
-                target_head_sha=args.window_head,
-                target_os=args.window_os,
-                required_tests=args.require_test,
-                min_consecutive=args.min_window,
-                require_ordinary_ci=not args.no_require_ci,
-            )
-            print(json.dumps(result, indent=2, allow_nan=False))
-            return 0
-        report = build_default_report(min_window=args.min_window)
+        observations, refs, sources = _default_inputs(DEFAULT_BASELINE, DEFAULT_SUMMARY)
 
+    if args.window_head or args.window_os:
+        if not (args.window_head and args.window_os):
+            raise ValueError("--window-head and --window-os must be provided together")
+        result = evaluate_clean_window(
+            observations,
+            target_head_sha=args.window_head,
+            target_os=args.window_os,
+            required_tests=args.require_test,
+            min_consecutive=args.min_window,
+            require_ordinary_ci=not args.no_require_ci,
+        )
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return 0
+
+    report = summarize_observations(
+        observations, sources=sources, reference_inventories=refs, min_window=args.min_window,
+    )
     if args.format == "summary":
         print(format_summary_text(report))
     else:
