@@ -496,6 +496,9 @@ def _execute_step(step: dict[str, Any], *, local: bool, timeout_seconds: int) ->
                 status = getattr(response, "status", 200)
                 body = response.read(512).decode("utf-8", errors="replace")
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            # HTTP errors own a response even when urlopen raises before entering the context.
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
             return {"kind": "healthcheck", "url": url, "exit_code": 1, "stderr": str(exc)}
         return {
             "kind": "healthcheck",

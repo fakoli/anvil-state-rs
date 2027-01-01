@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import copy
 import http.server
+import io
 import json
 import os
 import pathlib
@@ -13,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from typing import Any
 
@@ -240,6 +243,22 @@ class UpgradeFleetTest(unittest.TestCase):
         self.assertEqual(res_to["hosts"][0]["status"], "failed")
         self.assertEqual(res_to["hosts"][0]["steps"][0]["exit_code"], 1)
         self.assertIn("timed out", res_to["hosts"][0]["steps"][0]["stderr"].lower())
+
+    def test_failed_healthcheck_closes_error_response(self) -> None:
+        url = "http://127.0.0.1:8780/api/v2/healthz"
+        body = io.BytesIO(b"unavailable")
+        failure = HTTPError(url, 503, "Service Unavailable", {}, body)
+        self.addCleanup(failure.close)
+        host = {
+            "name": "maintenance", "os": "linux", "transport": "local",
+            "steps": [{"kind": "healthcheck", "url": url}],
+        }
+        with mock.patch("urllib.request.urlopen", side_effect=failure):
+            report = upgrade_fleet.execute_upgrade_plan({"version": "v0.2.0", "repo": "example/tool", "hosts": [host]})
+        result = report["hosts"][0]["steps"][0]
+        self.assertEqual(result["exit_code"], 1)
+        self.assertIn("503", result["stderr"])
+        self.assertTrue(body.closed)
 
     def test_failed_step_stops_its_host_and_continues_the_next_host(self) -> None:
         with install_smoke.local_release_server(self.tmp, _ReleaseAndHealthHandler) as url:
