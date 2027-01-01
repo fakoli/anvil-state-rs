@@ -57,7 +57,7 @@ RAW_BLOCK_RE = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?=[ \t>]|$)", re
 LIST_ITEM_RE = re.compile(r"^( {0,3}(?:[-+*]|([0-9]{1,9})[.)]))( +|$)")
 # Only block starters interrupt a lazy paragraph. Inline tags and hashtags do not.
 BLOCK_START_RE = re.compile(
-    r"#{1,6}(?: |$)|<!--|</?(?:pre|script|style|textarea|address|article|aside|base|basefont|"
+    r"#{1,6}(?: |$)|<\?|<!(?:--|[a-z]|\[CDATA\[)|</?(?:pre|script|style|textarea|address|article|aside|base|basefont|"
     r"blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|"
     r"figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|"
     r"menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|"
@@ -1004,18 +1004,21 @@ class _CarryList:
                 self.indent = 0
             self.paragraph = False
             return False
-        block = (
-            BLOCK_START_RE.match(text) or THEMATIC_BREAK_RE.fullmatch(line)
-            or (self.paragraph and not self.indent and re.fullmatch(r" {0,3}(?:=+|-+) *", line))
-            or FENCE_RE.match(text)
-        )
+        # Four extra columns are code or continuation text. They cannot
+        # start a new block or interrupt an existing paragraph.
         if self.indent and indent >= self.indent:
             self.empty = False
-            self.paragraph = _starts_paragraph(text)
+            if indent - self.indent < 4:
+                self.paragraph = _starts_paragraph(text)
             return True
+        if indent >= 4:
+            if not self.paragraph:
+                self.indent = 0
+            return False
         # A dedented quote starts a new block. Inside an item, quoted
         # prose can still have lazy continuations belonging to that item.
-        if block or text.startswith(">"):
+        underline = self.paragraph and not self.indent and re.fullmatch(r"(?:=+|-+) *", text)
+        if text.startswith(">") or underline or not _starts_paragraph(text):
             self.indent = 0
             self.paragraph = False
             return False

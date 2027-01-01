@@ -739,7 +739,10 @@ Keep the explanation before the next task.
         for index, prose in enumerate((
             "Later items:\n2. Prior work", "Prior tasks\n-", "Text\n*", "Text\n1.",
             "-\n", "- - -", "* * *", "2. Item\n   ### T001: Example\nEnd.\n",
+            "- Sample\n<?test?>", "- Sample\n<!DOCTYPE html>", "- Sample\n<![CDATA[text]]>",
             "- Sample\n> Quote", "- Sample\n<div>\nNote\n</div>\n",
+            "Paragraph\n    # text\n2. More", "Paragraph\n\t> text\n2. More",
+            "Paragraph\n    <pre>\n2. More",
             "- Sample\n  <pre>\n  text\n  </PRE>\n**Dependencies:** none",
             "- <pre>Sample</pre>\nEnd.", "- > Quote\n\nEnd.", "- > # Title\nEnd.", "- >\nEnd.",
         )):
