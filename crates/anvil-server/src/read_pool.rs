@@ -230,6 +230,96 @@ mod tests {
     use axum::http::StatusCode;
 
     #[tokio::test]
+    async fn hub_gets_share_repository_read_limit_and_return_retryable_busy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{AnvilServer, EnrolledRepository, ServerConfig};
+        use anvil_core::{ActorId, EvidenceGatePolicy, ProjectId, Timestamp};
+        use anvil_protocol::v2::{HubErrorCodeV2, HubErrorEnvelopeV2};
+        use anvil_store::{SqliteStoreBackend, Store};
+        use axum::{
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        use tokio::task::JoinSet;
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join(".anvil-rs");
+        Store::init(
+            &dir,
+            ProjectId::new("demo")?,
+            "Demo",
+            ActorId::new("owner")?,
+            Timestamp::now(),
+            EvidenceGatePolicy::default(),
+        )?;
+        let repo = EnrolledRepository::new("demo", root.path().to_path_buf(), dir.clone(), "demo");
+        let mut config = ServerConfig::loopback(root.path().join("settings.yaml"));
+        config.read_pool_size = 1;
+        config.repositories.push(repo.clone());
+        let server = AnvilServer::new(config)?;
+        let router = server.router();
+        let slot = server
+            .state
+            .read_pool
+            .slot_for(&repo.id, &repo.repo_root, &dir);
+        let permit = slot.permits.clone().try_acquire_owned()?;
+        let get = |path: &str| {
+            Request::get(format!("/api/v2/hub/projects/demo/{path}"))
+                .header("Host", "127.0.0.1:8780")
+                .body(Body::empty())
+        };
+        let mut reads = JoinSet::new();
+        for path in [
+            "status",
+            "next",
+            "tasks",
+            "tasks/T001",
+            "tasks/T001/packet",
+            "prds",
+            "prds/default",
+        ] {
+            let request = get(path)?;
+            let router = router.clone();
+            reads.spawn(async move {
+                let started = std::time::Instant::now();
+                let response = router.oneshot(request).await;
+                (path, started.elapsed(), response)
+            });
+        }
+        while let Some(result) =
+            tokio::time::timeout(Duration::from_secs(5), reads.join_next()).await?
+        {
+            let (path, elapsed, response) = result?;
+            let response = response?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert!(
+                elapsed >= Duration::from_millis(200),
+                "{path} shed too early"
+            );
+            let bytes = to_bytes(response.into_body(), 4096).await?;
+            let error: HubErrorEnvelopeV2 = serde_json::from_slice(&bytes)?;
+            assert_eq!(error.error.code, HubErrorCodeV2::Busy, "{path}");
+            assert!(error.error.retryable, "{path}");
+        }
+        drop(permit);
+        assert_eq!(
+            router.clone().oneshot(get("status")?).await?.status(),
+            StatusCode::OK
+        );
+
+        // A cached connection must never bypass a registered non-local backend.
+        let custom = SqliteStoreBackend::open(&dir)?.into_arc();
+        server
+            .state
+            .backends
+            .register_backend(&repo.id, &dir, custom);
+        let refusal = router.oneshot(get("status")?).await?;
+        assert_eq!(refusal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn read_pool_sheds_sustained_saturation_with_503() {
         let pool = Arc::new(ReadOnlyPool::new(1));
         let repo_root = PathBuf::from(".");

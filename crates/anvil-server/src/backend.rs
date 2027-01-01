@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use anvil_store::{SqliteStoreBackend, Store, StoreBackend, StoreError};
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct BackendEntry {
     state_dir: PathBuf,
     backend: Arc<dyn StoreBackend>,
@@ -23,10 +23,20 @@ struct BackendEntry {
     local_store: Option<Store>,
 }
 
+impl BackendEntry {
+    fn local(&self, repo_id: &str) -> Result<&Store, StoreError> {
+        self.local_store.as_ref().ok_or_else(|| {
+            StoreError::InvalidSchema(format!(
+                "repository '{repo_id}' uses a custom StoreBackend; refusing direct local Store access to prevent split state"
+            ))
+        })
+    }
+}
+
 /// Thread-safe registry mapping enrolled repository IDs to `Arc<dyn StoreBackend>` instances.
 #[derive(Debug, Default)]
 pub struct BackendRegistry {
-    entries: Mutex<HashMap<String, BackendEntry>>,
+    entries: Mutex<HashMap<String, Arc<BackendEntry>>>,
 }
 
 impl BackendRegistry {
@@ -36,96 +46,61 @@ impl BackendRegistry {
         Self::default()
     }
 
-    /// Return the cached `Arc<dyn StoreBackend>` for `(repo_id, state_dir)` or lazily open a
-    /// [`SqliteStoreBackend`] adapter for `state_dir`.
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<BackendEntry>>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Check for a custom backend without opening any store on a read-only request.
+    pub(crate) fn require_local_backend(
+        &self,
+        repo_id: &str,
+        state_dir: &Path,
+    ) -> Result<(), StoreError> {
+        if let Some(entry) = self.entries().get(repo_id)
+            && entry.state_dir == state_dir
+        {
+            entry.local(repo_id)?;
+        }
+        Ok(())
+    }
+
+    fn open_entry(&self, repo_id: &str, state_dir: &Path) -> Result<Arc<BackendEntry>, StoreError> {
+        if let Some(existing) = self.entries().get(repo_id)
+            && existing.state_dir == state_dir
+        {
+            return Ok(Arc::clone(existing));
+        }
+        // Never hold the registry lock across a SQLite open. A concurrent registration wins.
+        let sqlite = SqliteStoreBackend::open(state_dir)?;
+        let mut entries = self.entries();
+        if let Some(existing) = entries.get(repo_id)
+            && existing.state_dir == state_dir
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let entry = Arc::new(BackendEntry {
+            state_dir: state_dir.to_path_buf(),
+            local_store: Some(sqlite.store().clone()),
+            backend: sqlite.into_arc(),
+        });
+        entries.insert(repo_id.to_owned(), Arc::clone(&entry));
+        Ok(entry)
+    }
+
+    /// Get a registered backend, opening the default local adapter on first use.
     pub fn get_or_open(
         &self,
         repo_id: &str,
         state_dir: &Path,
     ) -> Result<Arc<dyn StoreBackend>, StoreError> {
-        {
-            let guard = self
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(existing) = guard.get(repo_id)
-                && existing.state_dir == state_dir
-            {
-                return Ok(Arc::clone(&existing.backend));
-            }
-        }
-
-        let sqlite = SqliteStoreBackend::open(state_dir)?;
-        let local_store = sqlite.store().clone();
-        let opened: Arc<dyn StoreBackend> = sqlite.into_arc();
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.get(repo_id)
-            && existing.state_dir == state_dir
-        {
-            return Ok(Arc::clone(&existing.backend));
-        }
-        guard.insert(
-            repo_id.to_owned(),
-            BackendEntry {
-                state_dir: state_dir.to_path_buf(),
-                backend: Arc::clone(&opened),
-                local_store: Some(local_store),
-            },
-        );
-        Ok(opened)
+        Ok(Arc::clone(&self.open_entry(repo_id, state_dir)?.backend))
     }
 
-    /// Return the underlying local [`Store`] for `(repo_id, state_dir)` ONLY when this
-    /// repository is backed by the default [`SqliteStoreBackend`].
-    ///
-    /// Fails closed when a custom [`StoreBackend`] is registered for `(repo_id, state_dir)` so
-    /// operations that still require a concrete [`Store`] can never bypass the registered
-    /// backend and silently split repository state.
+    /// Return the local store, refusing direct access if a custom backend owns the repository.
     pub fn open_local_store(&self, repo_id: &str, state_dir: &Path) -> Result<Store, StoreError> {
-        {
-            let guard = self
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(existing) = guard.get(repo_id)
-                && existing.state_dir == state_dir
-            {
-                return existing.local_store.clone().ok_or_else(|| {
-                    StoreError::InvalidSchema(format!(
-                        "repository '{repo_id}' uses a custom StoreBackend; refusing direct local Store access to prevent split state"
-                    ))
-                });
-            }
-        }
-
-        let sqlite = SqliteStoreBackend::open(state_dir)?;
-        let local_store = sqlite.store().clone();
-        let opened: Arc<dyn StoreBackend> = sqlite.into_arc();
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.get(repo_id)
-            && existing.state_dir == state_dir
-        {
-            return existing.local_store.clone().ok_or_else(|| {
-                StoreError::InvalidSchema(format!(
-                    "repository '{repo_id}' uses a custom StoreBackend; refusing direct local Store access to prevent split state"
-                ))
-            });
-        }
-        guard.insert(
-            repo_id.to_owned(),
-            BackendEntry {
-                state_dir: state_dir.to_path_buf(),
-                backend: opened,
-                local_store: Some(local_store.clone()),
-            },
-        );
-        Ok(local_store)
+        self.open_entry(repo_id, state_dir)?.local(repo_id).cloned()
     }
 
     /// Explicitly register a custom `Arc<dyn StoreBackend>` for `(repo_id, state_dir)`.
@@ -138,27 +113,19 @@ impl BackendRegistry {
         state_dir: impl AsRef<Path>,
         backend: Arc<dyn StoreBackend>,
     ) {
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(
+        self.entries().insert(
             repo_id.into(),
-            BackendEntry {
+            Arc::new(BackendEntry {
                 state_dir: state_dir.as_ref().to_path_buf(),
                 backend,
                 local_store: None,
-            },
+            }),
         );
     }
 
     /// Evict any cached backend handle for a removed or closed repository.
     pub fn evict_repo(&self, repo_id: &str) {
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.remove(repo_id);
+        self.entries().remove(repo_id);
     }
 }
 

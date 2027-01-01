@@ -8573,6 +8573,100 @@ async fn hub_post<T: DeserializeOwned>(
     expect_json(router, hub_post_req(uri, body), StatusCode::OK).await
 }
 
+#[test]
+fn hub_project_lookup_runs_on_the_blocking_pool_before_opening_a_database() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let h = TestHarness::new();
+        let server = build_hub_server(&h, false);
+        let router = server.router();
+        // A missing project must resolve through config and Git, but never acquires a DB slot.
+        let request = hub_get_req(
+            "/api/v2/hub/projects/not-enrolled/status",
+            Some(HUB_TEST_API_KEY),
+        );
+        let (release, held) = tokio::sync::oneshot::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let occupied = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            held.blocking_recv()
+        });
+        ready.await.unwrap();
+        let mut response = std::pin::pin!(send(&router, request));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut response)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        occupied.await.unwrap().unwrap();
+        assert_eq!(response.await.status(), StatusCode::NOT_FOUND);
+    });
+}
+
+#[tokio::test]
+async fn hub_gets_read_legacy_state_without_upgrading_it() {
+    let h = TestHarness::new();
+    let db = rusqlite::Connection::open(h.state_dir.join("state.db")).unwrap();
+    // Older projections remain readable. Only a writer may add the columns back.
+    db.execute_batch(
+        "ALTER TABLE tasks DROP COLUMN revision; ALTER TABLE claims DROP COLUMN host_id;",
+    )
+    .unwrap();
+    let version: i64 = db
+        .query_row("SELECT MAX(seq) FROM events_index", [], |row| row.get(0))
+        .unwrap();
+    let server = build_hub_server(&h, false);
+    for path in [
+        "status",
+        "next",
+        "tasks",
+        "tasks/T001",
+        "tasks/T001/packet",
+        "prds",
+        "prds/default",
+    ] {
+        let response: Value = hub_get(
+            &server.router(),
+            &format!("/api/v2/hub/projects/demo-proj/{path}"),
+        )
+        .await;
+        assert_eq!(response["state_version"], version, "{path}");
+    }
+    let added_columns: i64 = db
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name='revision') +
+                (SELECT COUNT(*) FROM pragma_table_info('claims') WHERE name='host_id')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(added_columns, 0);
+}
+
+#[tokio::test]
+async fn hub_status_refuses_incomplete_repositories_without_repairing_them() {
+    use anvil_protocol::v2::{HubErrorCodeV2, HubErrorEnvelopeV2};
+    for missing in ["state.db", "events.jsonl"] {
+        let h = TestHarness::new();
+        let path = h.state_dir.join(missing);
+        std::fs::rename(&path, h._tmp.path().join(missing)).unwrap();
+        let server = build_hub_server(&h, false);
+        let request = hub_get_req(
+            "/api/v2/hub/projects/demo-proj/status",
+            Some(HUB_TEST_API_KEY),
+        );
+        let response: HubErrorEnvelopeV2 =
+            expect_json(&server.router(), request, StatusCode::INTERNAL_SERVER_ERROR).await;
+        assert_eq!(response.error.code, HubErrorCodeV2::StoreError);
+        assert!(!path.exists(), "GET must not recreate {missing}");
+    }
+}
+
 #[tokio::test]
 async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
     use anvil_protocol::v2::{
@@ -8793,6 +8887,15 @@ async fn t005_hub_api_v2_full_everyday_workflow_and_auth_guards() {
     .await;
     assert_eq!(sub_resp.status, TaskStatus::NeedsReview);
     assert_eq!(sub_resp.host_id, "sat-alpha");
+
+    let submitted: HubTaskShowResponseV2 =
+        hub_get(&router, &format!("{base}/tasks/{target_tid}")).await;
+    assert_eq!(submitted.state_version, sub_resp.state_version);
+    assert_eq!(submitted.latest_commit_sha.as_deref(), Some(commit_sha));
+    assert_eq!(
+        submitted.latest_evidence_digest,
+        Some(sub_resp.evidence_digest)
+    );
 
     let apply_resp: HubApplyResponseV2 = hub_post(
         &router,
