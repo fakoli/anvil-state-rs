@@ -10,15 +10,12 @@ fn count(n: u64, field: &str) -> Result<i64> {
         .map_err(|e| invalid_check(format!("{field} exceeds i64::MAX ({e})")))
 }
 impl Change<'_> {
-    pub(super) fn queue(&self, d: &CheckQueuedData) -> Result<bool> {
+    pub(super) fn queue(&self, d: &CheckQueuedData) -> Result<()> {
         use PendingCheckStatus::{Queued, Running};
         if !nonempty(&d.check_id) {
             return Err(invalid_check("check_id must be non-empty"));
         }
         let task = d.task_id.as_str();
-        if d.status == Queued {
-            self.run("update pending_checks set last_event_seq=?,updated_at=?,status='superseded' where status='queued' and task_id=? and check_id<>?", params![self.seq, self.at, task, d.check_id])?;
-        }
         let prior = first(
             self.db,
             "select status,queued_at from pending_checks where check_id=?",
@@ -30,7 +27,11 @@ impl Change<'_> {
                 matches!(status.as_str(), "completed" | "cancelled" | "superseded")
             })
         {
-            return Ok(false);
+            // A stale transition still advances the event head, but cannot replace a newer check.
+            return Ok(());
+        }
+        if d.status == Queued {
+            self.run("update pending_checks set last_event_seq=?,updated_at=?,status='superseded' where status='queued' and task_id=? and check_id<>?", params![self.seq, self.at, task, d.check_id])?;
         }
         let queued = prior.as_ref().map_or(&self.at, |(_, time)| time);
         self.run(
@@ -44,7 +45,7 @@ impl Change<'_> {
                 &format!("superseded by new check queued for task {task}"),
             )?;
         }
-        Ok(true)
+        Ok(())
     }
     pub(super) fn completed(&self, d: &CheckCompletedData) -> Result<()> {
         if !nonempty(&d.result_id) {

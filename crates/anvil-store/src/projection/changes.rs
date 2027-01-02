@@ -106,11 +106,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 params![change.at, d.task_id.as_str(), d.claim_id.as_str()],
             )?;
         }
-        CheckQueued(d) => {
-            if !change.queue(d)? {
-                return Ok(());
-            }
-        }
+        CheckQueued(d) => change.queue(d)?,
         CheckCompleted(d) => change.completed(d)?,
         TaskCheckAdded(d) => change.commands(&d.task_id, None, &d.command, true)?,
         TaskLabelRecorded(d) => change.record_label(d)?,

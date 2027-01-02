@@ -342,11 +342,12 @@ fn read_source(path: &Path) -> Result<Vec<u8>> {
     }
     bounded(file, "PRD source")
 }
+fn read_managed_source(path: &Path) -> Result<Vec<u8>> {
+    bounded(regular_reader(path)?, "managed PRD file")
+}
+
 pub(crate) fn read_managed_file_sha256(path: &Path) -> Result<String> {
-    Ok(sha256_hex(&bounded(
-        regular_reader(path)?,
-        "managed PRD file",
-    )?))
+    Ok(sha256_hex(&read_managed_source(path)?))
 }
 fn source_text(bytes: &[u8]) -> Result<&str> {
     if bytes.is_empty() {
@@ -402,7 +403,7 @@ fn verified_text(root: &Path, row: &PrdView, strict: bool) -> Result<Option<Stri
     if !present {
         return Ok(None);
     }
-    let bytes = match read_source(&path) {
+    let bytes = match read_managed_source(&path) {
         Err(StoreError::Io(e)) if strict && e.kind() == ErrorKind::InvalidData => {
             return Err(fail("exceeds size limit".into()));
         }
@@ -440,7 +441,7 @@ pub(crate) fn read_verified_prd_source_on_conn(
     let verified = verified_text(root, &row, false)?;
     let editable = || -> Result<Option<Vec<u8>>> {
         if inspect_regular_file(&editable_path)? {
-            read_source(&editable_path).map(Some)
+            read_managed_source(&editable_path).map(Some)
         } else {
             Ok(None)
         }
@@ -1079,7 +1080,7 @@ impl Store {
                 ensure_folder(&archive)?;
                 let stage_copy = || -> Result<Option<PendingCopy<'_>>> {
                     if inspect_regular_file(&copy)?
-                        && read_source(&copy)?.as_slice() == bytes.as_ref()
+                        && read_managed_source(&copy)?.as_slice() == bytes.as_ref()
                     {
                         return Ok(None);
                     }
@@ -1147,4 +1148,18 @@ impl Store {
             },
         )
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn managed_prd_reader_rechecks_the_file_at_open() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let managed = dir.path().join("managed.md");
+    let source = dir.path().join("source.md");
+    fs::write(&managed, b"original")?;
+    assert!(inspect_regular_file(&managed)?);
+    fs::rename(&managed, &source)?;
+    std::os::unix::fs::symlink(&source, &managed)?;
+    assert!(read_managed_source(&managed).is_err());
+    Ok(())
 }
