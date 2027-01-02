@@ -1,22 +1,29 @@
 use crate::{Checked, GitError};
-use anvil_core::redact_text;
+use anvil_core::{config::GIT_REDIRECTING_ENV, redact_text};
 use std::{
+    ffi::OsString,
     fmt, io,
     process::{Command, ExitStatus, Output},
 };
 
 pub(super) fn clear_repository_overrides(command: &mut Command) {
-    for name in [
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_WORK_TREE",
-        "GIT_DIR",
-    ] {
+    clear_repository_overrides_with_keys(command, std::env::vars_os().map(|(key, _)| key));
+}
+
+pub(super) fn clear_repository_overrides_with_keys(
+    command: &mut Command,
+    keys: impl IntoIterator<Item = OsString>,
+) {
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    for name in GIT_REDIRECTING_ENV {
         command.env_remove(name);
     }
-    command.env("GIT_TERMINAL_PROMPT", "0");
+    for name in keys {
+        let key = name.as_encoded_bytes();
+        if key.starts_with(b"GIT_CONFIG_KEY_") || key.starts_with(b"GIT_CONFIG_VALUE_") {
+            command.env_remove(name);
+        }
+    }
 }
 
 pub(super) fn arguments(args: &[&str]) -> Vec<String> {

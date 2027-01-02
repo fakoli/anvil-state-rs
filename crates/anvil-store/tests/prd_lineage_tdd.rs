@@ -1393,6 +1393,79 @@ mod backup {
     use super::*;
 
     #[test]
+    fn online_backup_preserves_pre_delegation_event_bytes_through_the_sqlite_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("live");
+        let now = ts("2026-12-08T11:00:00Z");
+        let store = test_store(&state, "legacy", "Legacy", actor("human:lead"), now);
+        let path = store.events_log_path();
+        let mut event: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(
+            event["payload"]["data"]["policy"]
+                .as_object_mut()
+                .unwrap()
+                .remove("delegated_approval")
+                .is_some()
+        );
+        let id = anvil_core::Event::compute_id_from_stored_json(&event.to_string()).unwrap();
+        assert_ne!(event["id"], id.as_str());
+        event["id"] = serde_json::json!(id);
+        let prefix = format!("{event}\r\n");
+        fs::write(&path, &prefix).unwrap();
+        let (live, _) = Store::replay_from_empty(&state).unwrap();
+
+        // A concurrent append after the copied SQLite head can still be incomplete.
+        fs::write(&path, format!("{prefix}{{")).unwrap();
+        let backup = live
+            .create_online_snapshot_backup(dir.path().join("backup"), now)
+            .unwrap();
+        assert_eq!(fs::read(&backup.events_path).unwrap(), prefix.as_bytes());
+        assert_eq!(backup.manifest.events_byte_len, prefix.len() as u64);
+        assert_eq!(backup.manifest.events_sha256, sha256_hex(prefix.as_bytes()));
+        assert_eq!(backup.manifest.last_event_id.as_ref(), Some(&id));
+        let (restored, _) =
+            restore_from_snapshot_backup(&backup.backup_dir, dir.path().join("restored")).unwrap();
+        assert_eq!(
+            fs::read(restored.events_log_path()).unwrap(),
+            prefix.as_bytes()
+        );
+    }
+
+    #[test]
+    fn online_backup_rejects_unterminated_head_and_unsigned_additions() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = ts("2026-12-08T11:00:00Z");
+        let store = test_store(
+            dir.path().join("live"),
+            "test",
+            "Test",
+            actor("human:lead"),
+            now,
+        );
+        let path = store.events_log_path();
+        let original = fs::read_to_string(&path).unwrap();
+        let mut altered: serde_json::Value = serde_json::from_str(&original).unwrap();
+        altered["extra"] = serde_json::json!(true);
+        use anvil_store::EventLogCorruptionKind::{EventIdMismatch, UnterminatedLine};
+        for (data, expected) in [
+            (original.trim_end().to_owned(), UnterminatedLine),
+            (format!("{altered}\n"), EventIdMismatch),
+        ] {
+            fs::write(&path, data).unwrap();
+            let target = dir.path().join("backup");
+            let error = store
+                .create_online_snapshot_backup(&target, now)
+                .unwrap_err();
+            assert!(
+                matches!(error, StoreError::CorruptEventLog {line: 1, kind, ..} if kind == expected)
+            );
+            assert!(!target.join(SNAPSHOT_MANIFEST_FILENAME).exists());
+            assert!(!target.join(SNAPSHOT_EVENTS_FILENAME).exists());
+        }
+    }
+
+    #[test]
     fn online_snapshot_and_replay_restore_recovers_identical_canonical_state() {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join("live-state");

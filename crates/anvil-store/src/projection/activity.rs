@@ -36,14 +36,12 @@ fn pending(r: Record) -> Result<PendingCheckView> {
         tree_sha: r.get("tree_sha")?,
         commands: r.json("commands_json")?,
         status: r.tag("status", "pending_checks status", PendingCheckStatus::parse)?,
-        worker_attempts: r.int("worker_attempts")?.try_into().unwrap_or_default(),
-        worker_pid: r
-            .get::<Option<i64>>("worker_pid")?
-            .and_then(|n| n.try_into().ok()),
+        worker_attempts: r.num("worker_attempts", "pending_checks")?,
+        worker_pid: r.opt_num("worker_pid", "pending_checks")?,
         fresh: r.get("fresh")?,
         queued_at: r.time("queued_at")?,
         updated_at: r.time("updated_at")?,
-        last_event_seq: r.int("last_event_seq")?.try_into().unwrap_or_default(),
+        last_event_seq: r.num("last_event_seq", "pending_checks")?,
     })
 }
 fn result(r: Record) -> Result<CheckResultView> {
@@ -59,19 +57,17 @@ fn result(r: Record) -> Result<CheckResultView> {
         reuse_inputs: r.json("reuse_inputs_json")?,
         outcome: r.tag("outcome", "check_results outcome", CheckOutcomeKind::parse)?,
         exit_code: r.get("exit_code")?,
-        attempt_count: r.int("attempt_count")?.try_into().unwrap_or(1),
-        test_count: r
-            .get::<Option<i64>>("test_count")?
-            .and_then(|n| n.try_into().ok()),
+        attempt_count: r.num("attempt_count", "check_results")?,
+        test_count: r.opt_num("test_count", "check_results")?,
         output_extract: r.get("output_extract")?,
         next_step: r.get("next_step")?,
         reused_from_result_id: r.get("reused_from_result_id")?,
-        duration_ms: r.int("duration_ms")?.try_into().unwrap_or_default(),
+        duration_ms: r.num("duration_ms", "check_results")?,
         host_id: r.opt_id("host_id")?,
         os: r.legacy("os", None)?,
         arch: r.legacy("arch", None)?,
         recorded_at: r.time("recorded_at")?,
-        event_seq: r.int("event_seq")?.try_into().unwrap_or_default(),
+        event_seq: r.num("event_seq", "check_results")?,
     })
 }
 pub(crate) fn pending_check(db: &Connection, id: &str) -> Result<Option<PendingCheckView>> {
@@ -217,7 +213,7 @@ pub(crate) fn list_task_labels(
 ) -> Result<Vec<TaskLabelView>> {
     by_task(db, "task_labels", task, "seq", |r| {
         Ok(TaskLabelView {
-            seq: r.int("seq")?.try_into().unwrap_or_default(),
+            seq: r.num("seq", "task_labels")?,
             task_id: r.id("task_id")?,
             label: r.get("label")?,
             commit_sha: r.get("commit_sha")?,
@@ -261,7 +257,7 @@ pub(crate) fn list_task_landings(
             reason: r.get("reason")?,
             recorded_by: r.id("recorded_by")?,
             recorded_at: r.time("recorded_at")?,
-            event_seq: r.int("event_seq")?.try_into().unwrap_or_default(),
+            event_seq: r.num("event_seq", "task_landings")?,
         })
     })
 }

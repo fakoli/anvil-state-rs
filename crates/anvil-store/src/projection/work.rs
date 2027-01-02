@@ -420,11 +420,12 @@ pub(crate) fn load_latest_submitted_commit_sha(
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        let payload: String = row.get(0)?;
-        if let Ok(EventPayload::EvidenceSubmitted(submit)) = serde_json::from_str(&payload)
-            && &submit.task_id == task
-            && &submit.claim_id == claim
-        {
+        let EventPayload::EvidenceSubmitted(submit) = Record(row).json("payload_json")? else {
+            return Err(InvalidSchema(
+                "mismatched evidence_submitted payload".into(),
+            ));
+        };
+        if &submit.task_id == task && &submit.claim_id == claim {
             return Ok(super::activity::trimmed(submit.commit_sha.as_deref()));
         }
     }

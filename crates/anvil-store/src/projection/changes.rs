@@ -308,7 +308,7 @@ impl Change<'_> {
             self.db,
             "select content_sha256,revision from prds where status=? and prd_id=?",
             params![d.from.to_string(), id],
-            |r| Ok((r.num("revision", "prds")?, r.text("content_sha256")?)),
+            |r| Ok((r.num::<u64>("revision", "prds")?, r.text("content_sha256")?)),
         )?
         .ok_or_else(|| self.bad(self.action))?;
         if d.approved_revision.is_some_and(|v| v != rev) {

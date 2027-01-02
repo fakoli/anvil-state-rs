@@ -83,10 +83,18 @@ impl Record<'_> {
     fn int(&self, key: &str) -> Result<i64> {
         self.get(key)
     }
-    fn num(&self, key: &str, table: &str) -> Result<u64> {
+    fn num<T: TryFrom<i64, Error = std::num::TryFromIntError>>(
+        &self,
+        key: &str,
+        table: &str,
+    ) -> Result<T> {
         positive(self.int(key)?, table, key)
     }
-    fn opt_num(&self, key: &str, table: &str) -> Result<Option<u64>> {
+    fn opt_num<T: TryFrom<i64, Error = std::num::TryFromIntError>>(
+        &self,
+        key: &str,
+        table: &str,
+    ) -> Result<Option<T>> {
         let raw: Option<i64> = if table == "tasks" {
             self.legacy(key, None)?
         } else {
@@ -98,8 +106,12 @@ impl Record<'_> {
         label(&self.text(key)?, kind, parse)
     }
 }
-fn positive(n: i64, table: &str, key: &str) -> Result<u64> {
-    u64::try_from(n).map_err(|e| {
+fn positive<T: TryFrom<i64, Error = std::num::TryFromIntError>>(
+    n: i64,
+    table: &str,
+    key: &str,
+) -> Result<T> {
+    T::try_from(n).map_err(|e| {
         InvalidSchema(match table {
             "closing_reviews" => format!("negative {table}.{key} {n}: {e}"),
             "task_questions"
@@ -108,7 +120,7 @@ fn positive(n: i64, table: &str, key: &str) -> Result<u64> {
             | "closing_review_attempts"
             | "closing_finding_tests"
             | "closing_owner_decisions" => format!("negative {table}.{key}: {e}"),
-            _ => format!("negative integer {n} in {table}.{key} ({e})"),
+            _ => format!("integer {n} out of range in {table}.{key} ({e})"),
         })
     })
 }
@@ -354,7 +366,7 @@ pub(crate) fn compute_prd_eligibility(db: &Connection, id: &PrdId) -> Result<Prd
 pub(crate) fn compute_prd_prerequisite_graph(db: &Connection) -> Result<PrdPrerequisiteGraph> {
     let plans = list_prds(db)?;
     let counts: BTreeMap<PrdId, (usize, usize)> = query(db, &format!("select prd_id,count(*) as total,sum(status not in ('done','closed','withdrawn')) as unfinished from tasks where prd_id not in ({OWNER}) group by prd_id"), [], |r| {
-        Ok((r.id("prd_id")?, (r.int("total")?.try_into().unwrap_or_default(), r.int("unfinished")?.try_into().unwrap_or_default())))
+        Ok((r.id("prd_id")?, (r.num("total", "tasks")?, r.num("unfinished", "tasks")?)))
     })?
     .into_iter()
     .collect();
@@ -510,4 +522,47 @@ pub(crate) fn build_canonical_snapshot(db: &mut Connection) -> Result<CanonicalS
         state_sha256: domain_separated_sha256(DOMAIN_STATE_SNAPSHOT, &document)?,
         document,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_checks_reject_invalid_worker_numbers_instead_of_defaulting() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE pending_checks AS SELECT
+             'CHK-1' check_id, 'T001' task_id, NULL claim_id, 'a' commit_sha, 'b' tree_sha,
+             '[]' commands_json, 'queued' status, 0 worker_attempts, NULL worker_pid, 0 fresh,
+             '2026-01-01T00:00:00Z' queued_at, '2026-01-01T00:00:00Z' updated_at, 1 last_event_seq",
+        )?;
+        assert_eq!(list_pending_checks(&db, None)?.len(), 1);
+        for (column, value) in [
+            ("worker_pid", -1_i64),
+            ("worker_attempts", i64::MAX),
+            ("last_event_seq", -1),
+        ] {
+            let tx = db.unchecked_transaction()?;
+            tx.execute(&format!("UPDATE pending_checks SET {column}=?"), [value])?;
+            assert!(
+                matches!(list_pending_checks(&tx, None), Err(InvalidSchema(reason)) if reason.contains(column))
+            );
+            tx.rollback()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_submission_never_falls_back_to_a_missing_commit() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE events_index AS SELECT 1 seq, 'evidence_submitted' action, '{}' payload_json")?;
+        let result = load_latest_submitted_commit_sha(
+            &db,
+            &TaskId::new("T001")?,
+            &ClaimId::new("CLM-0001")?,
+        );
+        assert!(matches!(result, Err(StoreError::Json(_))));
+        Ok(())
+    }
 }

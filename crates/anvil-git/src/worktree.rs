@@ -21,30 +21,15 @@ fn build_git_command(
     keys: impl IntoIterator<Item = OsString>,
 ) -> Command {
     let mut command = Command::new(&config.git_bin);
-    command
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .arg("-C")
-        .arg(root)
-        .args(args);
-    for name in GIT_REDIRECTING_ENV {
-        command.env_remove(name);
-    }
-    for name in keys {
-        if name
-            .to_str()
-            .is_some_and(|s| s.starts_with("GIT_CONFIG_VALUE_") || s.starts_with("GIT_CONFIG_KEY_"))
-        {
-            command.env_remove(name);
-        }
-    }
+    clear_repository_overrides_with_keys(&mut command, keys);
+    command.arg("-C").arg(root).args(args);
     command
 }
 use super::*;
-use crate::command::arguments;
+use crate::command::{arguments, clear_repository_overrides_with_keys};
 use anvil_core::{
-    ActorId, TaskId,
-    config::GIT_REDIRECTING_ENV,
-    contains_secret_literal, is_windows_unc_path, strip_windows_verbatim_drive_prefix,
+    ActorId, TaskId, contains_secret_literal, is_windows_unc_path,
+    strip_windows_verbatim_drive_prefix,
     verify::{CommandError, run_bounded_command},
 };
 use std::{
@@ -811,7 +796,7 @@ mod tests {
             envs.get(std::ffi::OsStr::new("GIT_TERMINAL_PROMPT")),
             Some(&Some(std::ffi::OsStr::new("0")))
         );
-        for var in GIT_REDIRECTING_ENV {
+        for var in anvil_core::config::GIT_REDIRECTING_ENV {
             assert_eq!(
                 envs.get(std::ffi::OsStr::new(var)),
                 Some(&None),

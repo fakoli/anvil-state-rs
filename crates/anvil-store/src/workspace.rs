@@ -4,6 +4,7 @@ use crate::{
     store::{EVENTS_LOG_FILENAME, STATE_DB_FILENAME, STATE_LOCK_FILENAME},
 };
 use anvil_core::{Event, PrdId, StateLayout, canonicalize_local_path as canonical, sha256_hex};
+use rusqlite::{Connection, OpenFlags};
 use std::{
     fs::{self, File},
     io::{self, ErrorKind, Read},
@@ -248,6 +249,32 @@ pub fn workspace_key_for_root(root: &Path) -> String {
     format!("{label}-{:.8}", digest)
 }
 
+fn state_db_version(dir: &Path) -> Result<u32> {
+    // SQLite must own the descriptor so closing it cannot drop another
+    // connection's POSIX locks. A live WAL may contain a newer user_version.
+    let db = canonical(dir)?.join(STATE_DB_FILENAME);
+    if crate::store::sqlite_sidecar_path(&db, "-wal").try_exists()? {
+        return crate::schema::inspect_readonly_schema_version(&db);
+    }
+
+    // Without a WAL, immutable mode prevents SQLite creating sidecars when
+    // inspecting a closed database, including an incompatible legacy one.
+    let mut uri = String::from("file:");
+    for &byte in db.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii() && !matches!(byte, b'%' | b'?' | b'#') {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri.push_str("?immutable=1");
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let reader = Connection::open_with_flags(uri, flags)?;
+    Ok(reader.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
 fn check_entries(dir: &Path) -> Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -284,16 +311,12 @@ fn check_entries(dir: &Path) -> Result<()> {
     let db = dir.join(STATE_DB_FILENAME);
     let log = dir.join(EVENTS_LOG_FILENAME);
     let has_events = log.symlink_metadata().is_ok();
-    if db.symlink_metadata().is_ok() {
-        let header = probe(&db, "database", 100)?;
-        if header.len() != 100 || !header.starts_with(b"SQLite format 3\0") {
-            return Err(invalid_input(format!(
-                "refusing corrupt or non-SQLite state database at {}",
-                db.display()
-            )));
-        }
-        let version = u32::from_be_bytes([header[60], header[61], header[62], header[63]]);
-        if version != SCHEMA_VERSION {
+    if crate::store::inspect_sqlite_files(&db)? {
+        let version = state_db_version(dir)?;
+        // Store::open verifies the full log under its lock before replacing
+        // an older Rust projection. A database alone is not recoverable.
+        let recoverable = has_events && (1..SCHEMA_VERSION).contains(&version);
+        if version != SCHEMA_VERSION && !recoverable {
             return Err(invalid_input(format!(
                 "refusing legacy or incompatible state database at {location} (SQLite user_version={version}, expected Rust v{SCHEMA_VERSION}). {HINT}"
             )));
@@ -336,24 +359,25 @@ fn check_entries(dir: &Path) -> Result<()> {
 pub fn validate_direct_rust_state_dir(input: impl AsRef<Path>) -> Result<PathBuf> {
     let path = input.as_ref();
     syntax(path, "state_dir")?;
+    let absolute = std::path::absolute(path)?;
     let name = path.display();
-    if path.parent().is_none() {
+    if absolute.parent().is_none() {
         return Err(invalid_input(format!(
             "refusing filesystem root as state_dir: {name}"
         )));
     }
-    if path_has_legacy_dot_anvil_component(path) {
+    if path_has_legacy_dot_anvil_component(&absolute) {
         return Err(invalid_input(format!(
             "refusing legacy `.anvil` destination as direct Rust state_dir: {name}. {HINT}"
         )));
     }
-    if git_component(path) {
+    if git_component(&absolute) {
         return Err(invalid_input(format!(
             "refusing `.git` destination as direct Rust state_dir: {name}"
         )));
     }
-    directory(path, "state_dir")?;
-    check_entries(path)?;
+    directory(&absolute, "state_dir")?;
+    check_entries(&absolute)?;
     Ok(path.into())
 }
 pub fn resolve_rust_home_dir(explicit: Option<&Path>, user: Option<&Path>) -> Result<PathBuf> {

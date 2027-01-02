@@ -132,6 +132,13 @@ fn server(authority: &str, standard: u16) -> Checked<String> {
             .ok_or_else(|| invalid("unterminated IPv6 host literal in git remote URL"))?
             + 1;
         let (literal, suffix) = lower.split_at(split);
+        literal[1..literal.len() - 1]
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|err| {
+                invalid(format!(
+                    "invalid IPv6 host literal in git remote URL: {err}"
+                ))
+            })?;
         let number = match suffix {
             "" => None,
             other => Some(other.strip_prefix(':').ok_or_else(|| {
@@ -312,6 +319,26 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_remotes_preserve_literal_spelling_path_case_and_nondefault_ports() {
+        for (url, expected) in [
+            (
+                "https://[2001:0DB8::1]:443/Org/Repo.git",
+                "[2001:0db8::1]/Org/Repo",
+            ),
+            (
+                "ssh://git@[2001:db8::1]:2222/Org/Repo",
+                "[2001:db8::1]:2222/Org/Repo",
+            ),
+            (
+                "git://[::ffff:192.0.2.1]/Org/Repo",
+                "[::ffff:192.0.2.1]/Org/Repo",
+            ),
+        ] {
+            assert_eq!(normalize_git_remote_url(url).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn local_filesystem_paths_and_malformed_remotes_are_rejected_fail_closed() {
         for bad in [
             "",
@@ -322,6 +349,12 @@ mod tests {
             "./relative/repo",
             "../parent/repo",
             "https://localhost/org/app.git",
+            "https://[]/org/app.git",
+            "https://[localhost]/org/app.git",
+            "https://[bad!chars]/org/app.git",
+            "https://[192.0.2.1]/org/app.git",
+            "ssh://git@[2001:::1]:22/org/app.git",
+            "https://[2001:db8::1]foo/org/app.git",
             "https://github.com/org/../secret.git",
             "https://github.com/org/app.git?token=abc",
             "https://github.com/.git",

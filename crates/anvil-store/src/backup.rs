@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{self, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -176,7 +176,13 @@ fn corrupt(line: usize, kind: Corruption, reason: impl Into<String>) -> StoreErr
         reason: reason.into(),
     }
 }
-fn check_link(event: &Event, number: u64, parent: Option<&EventId>, line: usize) -> Result<()> {
+fn check_link(
+    event: &Event,
+    raw: &str,
+    number: u64,
+    parent: Option<&EventId>,
+    line: usize,
+) -> Result<()> {
     let fail = |kind, text: String| corrupt(line, kind, text);
     if event.seq != number {
         return Err(fail(
@@ -215,14 +221,7 @@ fn check_link(event: &Event, number: u64, parent: Option<&EventId>, line: usize)
         }
         _ => (),
     }
-    let id = Event::compute_id(
-        number,
-        parent,
-        event.timestamp,
-        &event.actor,
-        &event.payload,
-    )
-    .map_err(|e| {
+    let id = Event::compute_id_from_stored_json(raw).map_err(|e| {
         fail(
             EventIdMismatch,
             format!("failed to recompute EventId during online backup: {e}"),
@@ -251,45 +250,60 @@ fn export_log(
     let mut length = 0u64;
     let mut previous = None;
     let mut line = 0;
-    for number in 1..=head {
-        let event = loop {
-            let raw = read_bounded_line(
-                &mut input,
-                MAX_EVENT_LINE_BYTES,
-                EVENTS_LOG_FILENAME,
-                line + 1,
-            )?
-            .ok_or_else(|| {
-                corrupt(
-                    line,
-                    SequenceGap,
-                    format!(
-                        "events.jsonl ended at seq {} before backed-up SQLite head seq {head}",
-                        number - 1
-                    ),
-                )
-            })?;
-            line += 1;
-            if !raw.trim().is_empty() {
-                break parse_event_line(&raw, line)?;
-            }
-        };
-        check_link(&event, number, previous.as_ref(), line)?;
-        let mut bytes = canonical_json_bytes(&event)?;
-        bytes.push(b'\n');
-        output.write_all(&bytes)?;
-        digest.update(&bytes);
-        length = length
-            .checked_add(bytes.len() as u64)
-            .ok_or_else(|| io::Error::other("backup event log byte overflow"))?;
-        previous = Some(event.id);
-        if number == u64::MAX {
+    let mut bytes = Vec::new();
+    let mut sequence = 0;
+    // The live log can already contain part of the next write. Stop at the
+    // SQLite snapshot head and preserve the exact bytes verified for that prefix.
+    while sequence < head {
+        bytes.clear();
+        let count = input
+            .by_ref()
+            .take(MAX_EVENT_LINE_BYTES as u64 + 2)
+            .read_until(b'\n', &mut bytes)?;
+        if count == 0 {
             return Err(corrupt(
                 line,
                 SequenceGap,
-                "event sequence overflow during online backup",
+                format!(
+                    "events.jsonl ended at seq {sequence} before backed-up SQLite head seq {head}"
+                ),
             ));
         }
+        line += 1;
+        if count > MAX_EVENT_LINE_BYTES + 1 {
+            return Err(corrupt(
+                line,
+                LineEncoding,
+                format!("events.jsonl line exceeds maximum size ({MAX_EVENT_LINE_BYTES} bytes)"),
+            ));
+        }
+        if !bytes.ends_with(b"\n") {
+            return Err(corrupt(
+                line,
+                UnterminatedLine,
+                "events.jsonl ends with an unterminated line (missing trailing newline)",
+            ));
+        }
+        let raw = std::str::from_utf8(&bytes)
+            .map_err(|e| {
+                corrupt(
+                    line,
+                    LineEncoding,
+                    format!("events.jsonl line is not valid UTF-8: {e}"),
+                )
+            })?
+            .trim_end_matches(['\n', '\r']);
+        if !raw.trim().is_empty() {
+            let event = parse_event_line(raw, line)?;
+            sequence += 1;
+            check_link(&event, raw, sequence, previous.as_ref(), line)?;
+            previous = Some(event.id);
+        }
+        output.write_all(&bytes)?;
+        digest.update(&bytes);
+        length = length
+            .checked_add(count as u64)
+            .ok_or_else(|| io::Error::other("backup event log byte overflow"))?;
     }
     if previous.as_ref() != Some(expected) {
         return Err(corrupt(
