@@ -6,14 +6,12 @@
 
 use std::path::{Path, PathBuf};
 
-use anvil_core::redact_text;
 use anvil_mcp::{AnvilMcpServer, HarnessKind, McpServerConfig};
 use anvil_store::validate_direct_rust_state_dir;
 use clap::Args;
-use serde_json::Value;
 
 use crate::commands::CommandOutput;
-use crate::workspace::GlobalOpts;
+use crate::workspace::{GlobalOpts, bound_error_message};
 
 /// Options for the stdio MCP server.
 #[derive(Debug, Clone, Default, Args)]
@@ -24,25 +22,17 @@ pub struct McpArgs {
 }
 
 pub(crate) fn mcp_stderr_error(message: &str) -> CommandOutput {
-    const MAX_LEN: usize = 512;
-    let redacted = redact_text(message);
-    let bounded = if redacted.len() <= MAX_LEN {
-        redacted
-    } else {
-        let mut end = MAX_LEN;
-        while end > 0 && !redacted.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &redacted[..end])
-    };
     CommandOutput {
-        text: String::new(),
-        data: Value::Null,
-        exit_code: 1,
-        silent: true,
-        raw_stdout: false,
-        raw_stderr: Some(format!("error: {bounded}")),
+        raw_stderr: Some(format!("error: {}", bound_error_message(message))),
+        ..CommandOutput::silent(1)
     }
+}
+
+fn trimmed(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn resolve_abs_dir(raw: &Path) -> Result<PathBuf, String> {
@@ -56,7 +46,7 @@ fn resolve_abs_dir(raw: &Path) -> Result<PathBuf, String> {
             .map_err(|err| format!("failed to resolve current directory: {err}"))?
             .join(raw)
     };
-    if !resolved.exists() || !resolved.is_dir() {
+    if !resolved.is_dir() {
         return Err(format!(
             "cwd/root path does not exist or is not a directory: {}",
             resolved.display()
@@ -69,34 +59,26 @@ fn resolve_abs_dir(raw: &Path) -> Result<PathBuf, String> {
 /// then serve MCP JSON-RPC 2.0 over stdin/stdout until client EOF.
 #[must_use]
 pub fn handle_mcp(args: McpArgs, global: &GlobalOpts) -> CommandOutput {
-    let harness_override = match args.harness.as_deref().map(str::trim) {
-        Some(raw) => match HarnessKind::from_name(raw) {
-            Some(kind) => Some(kind.as_str().to_owned()),
-            None => {
-                return mcp_stderr_error(
-                    "invalid `--harness` identifier (must be a short non-secret slug without whitespace or control characters)",
-                );
-            }
-        },
-        None => None,
-    };
+    match serve(args, global) {
+        Ok(()) => CommandOutput::silent(0),
+        Err(message) => mcp_stderr_error(&message),
+    }
+}
 
-    let project_root = match global.cwd.as_deref() {
-        Some(dir) => match resolve_abs_dir(dir) {
-            Ok(resolved) => Some(resolved),
-            Err(msg) => return mcp_stderr_error(&msg),
-        },
-        None => None,
-    };
-
-    let state_dir_override = match global
+fn serve(args: McpArgs, global: &GlobalOpts) -> Result<(), String> {
+    let harness_override = args.harness.as_deref().map(|name| {
+        HarnessKind::from_name(name.trim())
+            .map(|kind| kind.as_str().to_owned())
+            .ok_or("invalid `--harness` identifier (must be a short non-secret slug without whitespace or control characters)")
+    }).transpose()?;
+    let project_root = global.cwd.as_deref().map(resolve_abs_dir).transpose()?;
+    let state_dir_override = global
         .state_dir
         .as_deref()
         .filter(|p| !p.as_os_str().is_empty())
-    {
-        Some(raw) => {
-            if raw.as_os_str().to_string_lossy().trim().is_empty() {
-                return mcp_stderr_error("state_dir cannot be empty or whitespace-only");
+        .map(|raw| {
+            if raw.to_string_lossy().trim().is_empty() {
+                return Err("state_dir cannot be empty or whitespace-only".to_owned());
             }
             let candidate = if raw.is_absolute() {
                 raw.to_path_buf()
@@ -107,72 +89,56 @@ pub fn handle_mcp(args: McpArgs, global: &GlobalOpts) -> CommandOutput {
             } else {
                 raw.to_path_buf()
             };
-            match validate_direct_rust_state_dir(&candidate) {
-                Ok(validated) => Some(validated.into_os_string()),
-                Err(err) => return mcp_stderr_error(&err.to_string()),
-            }
-        }
-        None => None,
-    };
-    let prd_override = global
-        .prd
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let session_tag_override = global
-        .session_tag
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+            validate_direct_rust_state_dir(&candidate)
+                .map(PathBuf::into_os_string)
+                .map_err(|err| err.to_string())
+        })
+        .transpose()?;
 
     let config = McpServerConfig {
         harness_override,
         project_root,
-        actor: global
-            .actor
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
-        server: global
-            .server
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
+        actor: trimmed(global.actor.as_deref()),
+        server: trimmed(global.server.as_deref()),
         api_key_file: global.api_key_file.clone(),
-        host_id: global
-            .host_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
+        host_id: trimmed(global.host_id.as_deref()),
         ..McpServerConfig::default()
     };
-
-    let server = AnvilMcpServer::new_with_os_env(config, |key| match key {
-        "ANVIL_RS_STATE_DIR" if state_dir_override.is_some() => state_dir_override.clone(),
-        "ANVIL_PRD" if prd_override.is_some() => prd_override.clone().map(Into::into),
-        "ANVIL_SESSION_TAG" if session_tag_override.is_some() => {
-            session_tag_override.clone().map(Into::into)
+    let server = AnvilMcpServer::new_with_os_env(config, |key| {
+        match key {
+            "ANVIL_RS_STATE_DIR" => state_dir_override.clone(),
+            "ANVIL_PRD" => trimmed(global.prd.as_deref()).map(Into::into),
+            "ANVIL_SESSION_TAG" => trimmed(global.session_tag.as_deref()).map(Into::into),
+            _ => None,
         }
-        _ => std::env::var_os(key),
+        .or_else(|| std::env::var_os(key))
     });
 
-    let rt = match tokio::runtime::Builder::new_current_thread()
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            return mcp_stderr_error(&format!("failed to initialize MCP async runtime: {err}"));
-        }
-    };
+        .map_err(|err| format!("failed to initialize MCP async runtime: {err}"))?
+        .block_on(server.serve_stdio())
+        .map_err(|err| err.to_string())
+}
 
-    match rt.block_on(server.serve_stdio()) {
-        Ok(()) => CommandOutput::silent(0),
-        Err(err) => mcp_stderr_error(&err.to_string()),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_validates_relative_root_before_accepting_state_override() {
+        assert!(resolve_abs_dir(Path::new(" ")).is_err());
+        let options = GlobalOpts {
+            cwd: Some(PathBuf::from(".")),
+            state_dir: Some(PathBuf::from("  ")),
+            ..GlobalOpts::default()
+        };
+        assert_eq!(
+            serve(McpArgs::default(), &options)
+                .as_ref()
+                .map_err(String::as_str),
+            Err("state_dir cannot be empty or whitespace-only")
+        );
     }
 }

@@ -1,7 +1,5 @@
 //! Derive and validate structured task rejection provenance.
 
-use std::collections::BTreeSet;
-
 use crate::ids::ClaimId;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -127,90 +125,53 @@ fn process_predicate_for_reason(code: RejectionReasonCode) -> Option<RejectionPr
 impl TaskRejectionProvenance {
     /// Validate all structural and cross-field invariants on a [`TaskRejectionProvenance`].
     pub fn validate(&self) -> Result<(), RejectionError> {
-        if self.schema_version != 1 {
-            return Err(RejectionError::InvalidRejectionProvenance {
-                reason: "unsupported rejection provenance schema_version",
-            });
-        }
-        if self.review_attempt_id.is_empty()
-            || self.review_attempt_id.len() > 255
-            || self.review_attempt_id.chars().any(char::is_control)
-        {
-            return Err(RejectionError::InvalidRejectionProvenance {
-                reason: "review_attempt_id must be 1..=255 non-control bytes",
-            });
-        }
-        if !is_lower_hex_64(&self.supporting_evidence_digest) {
-            return Err(RejectionError::InvalidRejectionProvenance {
-                reason: "supporting_evidence_digest must be 64 lowercase hex characters",
-            });
-        }
-        if self.quality_findings.len() > MAX_REJECTION_QUALITY_FINDINGS {
-            return Err(RejectionError::InvalidRejectionProvenance {
-                reason: "quality_findings exceeds maximum length",
-            });
-        }
-        let unique: BTreeSet<RejectionQualityFindingCode> =
-            self.quality_findings.iter().copied().collect();
-        if unique.len() != self.quality_findings.len() {
-            return Err(RejectionError::InvalidRejectionProvenance {
-                reason: "rejection quality finding codes must be unique",
-            });
-        }
-
-        match self.category {
-            RejectionCategory::Quality => {
-                if self.matched_process_predicate.is_some() {
-                    return Err(RejectionError::InvalidRejectionProvenance {
-                        reason: "quality rejection cannot carry a process predicate",
-                    });
-                }
-                if !self.counts_toward_accept_rate {
-                    return Err(RejectionError::InvalidRejectionProvenance {
-                        reason: "quality rejection must count toward accept rate",
-                    });
-                }
+        use RejectionCategory::*;
+        use RejectionReasonCode::EvidenceIncomplete;
+        let findings = &self.quality_findings;
+        let predicate = self.matched_process_predicate;
+        let counts = self.counts_toward_accept_rate;
+        let reason = match self.category {
+            _ if self.schema_version != 1 => "unsupported rejection provenance schema_version",
+            _ if !(1..=255).contains(&self.review_attempt_id.len())
+                || self.review_attempt_id.chars().any(char::is_control) =>
+            {
+                "review_attempt_id must be 1..=255 non-control bytes"
             }
-            RejectionCategory::EvidenceResubmission => {
-                if self.reason_code != RejectionReasonCode::EvidenceIncomplete {
-                    return Err(RejectionError::InvalidRejectionProvenance {
-                        reason: "evidence_resubmission rejection requires evidence_incomplete",
-                    });
-                }
-                if !self.quality_findings.is_empty() || self.matched_process_predicate.is_some() {
-                    return Err(RejectionError::InvalidRejectionProvenance {
-                        reason: "evidence_resubmission rejection cannot carry findings or a process predicate",
-                    });
-                }
-                if self.counts_toward_accept_rate {
-                    return Err(RejectionError::InvalidRejectionProvenance {
-                        reason: "evidence_resubmission rejection cannot count toward accept rate",
-                    });
-                }
+            _ if !is_lower_hex_64(&self.supporting_evidence_digest) => {
+                "supporting_evidence_digest must be 64 lowercase hex characters"
             }
-            RejectionCategory::Process => {
-                if !self.quality_findings.is_empty() {
-                    return Err(RejectionError::InvalidRejectionProvenance {
-                        reason: "process rejection cannot carry quality findings",
-                    });
-                }
-                let expected = process_predicate_for_reason(self.reason_code);
-                if self.matched_process_predicate.is_none()
-                    || self.matched_process_predicate != expected
-                {
-                    return Err(RejectionError::InvalidRejectionProvenance {
-                        reason: "process rejection requires matching reason_code and predicate",
-                    });
-                }
-                if self.counts_toward_accept_rate {
-                    return Err(RejectionError::InvalidRejectionProvenance {
-                        reason: "process rejection cannot count toward accept rate",
-                    });
-                }
+            _ if findings.len() > MAX_REJECTION_QUALITY_FINDINGS => {
+                "quality_findings exceeds maximum length"
             }
-        }
-
-        Ok(())
+            _ if findings
+                .iter()
+                .enumerate()
+                .any(|(i, item)| findings[..i].contains(item)) =>
+            {
+                "rejection quality finding codes must be unique"
+            }
+            Quality if predicate.is_some() => "quality rejection cannot carry a process predicate",
+            Quality if !counts => "quality rejection must count toward accept rate",
+            EvidenceResubmission if self.reason_code != EvidenceIncomplete => {
+                "evidence_resubmission rejection requires evidence_incomplete"
+            }
+            EvidenceResubmission if !findings.is_empty() || predicate.is_some() => {
+                "evidence_resubmission rejection cannot carry findings or a process predicate"
+            }
+            EvidenceResubmission if counts => {
+                "evidence_resubmission rejection cannot count toward accept rate"
+            }
+            Process if !findings.is_empty() => "process rejection cannot carry quality findings",
+            Process
+                if predicate.is_none()
+                    || predicate != process_predicate_for_reason(self.reason_code) =>
+            {
+                "process rejection requires matching reason_code and predicate"
+            }
+            Process if counts => "process rejection cannot count toward accept rate",
+            Quality | EvidenceResubmission | Process => return Ok(()),
+        };
+        Err(RejectionError::InvalidRejectionProvenance { reason })
     }
 }
 
@@ -240,42 +201,30 @@ pub struct RejectionDerivationInput {
 /// Quality findings always take precedence over non-quality claims. Omission or unproven
 /// assertions fail safe to [`RejectionCategory::Quality`] (`counts_toward_accept_rate = true`).
 pub fn derive_task_rejection_provenance(
-    input: &RejectionDerivationInput,
+    request: &RejectionDerivationInput,
 ) -> Result<TaskRejectionProvenance, RejectionError> {
-    let mut category = RejectionCategory::Quality;
-    let mut matched_process_predicate = None;
-
-    if input.quality_findings.is_empty() {
-        if input.reason_code == RejectionReasonCode::EvidenceIncomplete
-            && !input.evidence_gate_passed
-        {
-            category = RejectionCategory::EvidenceResubmission;
-        } else if let Some(candidate) = process_predicate_for_reason(input.reason_code) {
-            let matched = match candidate {
-                RejectionProcessPredicate::ClaimStatusStale => input.claim_is_stale,
-                RejectionProcessPredicate::ClaimStatusForceReleased => {
-                    input.claim_is_force_released
-                }
-            };
-            if matched {
-                category = RejectionCategory::Process;
-                matched_process_predicate = Some(candidate);
-            }
+    use RejectionCategory::*;
+    use RejectionProcessPredicate::*;
+    use RejectionReasonCode::*;
+    let (category, predicate) = match request.reason_code {
+        _ if !request.quality_findings.is_empty() => (Quality, None),
+        EvidenceIncomplete if !request.evidence_gate_passed => (EvidenceResubmission, None),
+        ClaimStale if request.claim_is_stale => (Process, Some(ClaimStatusStale)),
+        ClaimForceReleased if request.claim_is_force_released => {
+            (Process, Some(ClaimStatusForceReleased))
         }
-    }
-
-    let counts_toward_accept_rate = category == RejectionCategory::Quality;
-    let provenance = TaskRejectionProvenance {
+        _ => (Quality, None),
+    };
+    let record = TaskRejectionProvenance {
         schema_version: 1,
         category,
-        reason_code: input.reason_code,
-        claim_id: input.claim_id.clone(),
-        review_attempt_id: input.review_attempt_id.clone(),
-        supporting_evidence_digest: input.supporting_evidence_digest.clone(),
-        quality_findings: input.quality_findings.clone(),
-        matched_process_predicate,
-        counts_toward_accept_rate,
+        reason_code: request.reason_code,
+        claim_id: request.claim_id.clone(),
+        review_attempt_id: request.review_attempt_id.clone(),
+        supporting_evidence_digest: request.supporting_evidence_digest.clone(),
+        quality_findings: request.quality_findings.clone(),
+        matched_process_predicate: predicate,
+        counts_toward_accept_rate: category == Quality,
     };
-    provenance.validate()?;
-    Ok(provenance)
+    record.validate().map(|()| record)
 }

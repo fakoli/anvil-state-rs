@@ -598,14 +598,15 @@ fn git_fail_closed_non_repo_bare_repo_linked_bare_worktree_and_zero_subprocess_g
     );
     assert_eq!(r_harness.repository_id(), r_anvil.repository_id());
 
-    // 4. Static proof: `crates/anvil-git/src/lib.rs` executes natively via `gix` with ZERO
-    //    subprocess invocations, and `crates/anvil-git/Cargo.toml` isolates `gix` read-only.
-    let lib_rs =
-        fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs")).unwrap();
-    assert!(
-        !lib_rs.contains("std::process::Command") && !lib_rs.contains("Command::new"),
-        "anvil-git read-only plumbing must execute natively via gix without spawning git subprocesses"
-    );
+    // Discovery and status must stay in the read-only gix layer.
+    for source in ["src/lib.rs", "src/checkout.rs"] {
+        let contents =
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(source)).unwrap();
+        assert!(
+            !contents.contains("std::process::Command") && !contents.contains("Command::new"),
+            "{source} must execute natively via gix without spawning git subprocesses"
+        );
+    }
     let cargo_toml =
         fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
     assert!(cargo_toml.contains("default-features = false"));

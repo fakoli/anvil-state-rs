@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -654,6 +654,15 @@ pub struct GetTaskParams {
     /// Opaque continuation token from a prior timeline page (requires `timeline: true`).
     #[serde(default)]
     pub cursor: Option<String>,
+}
+
+impl GetTaskParams {
+    pub(crate) fn has_timeline_filters(&self) -> bool {
+        self.generation.is_some()
+            || self.claim_id.is_some()
+            || self.limit.is_some()
+            || self.cursor.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -1316,19 +1325,6 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize, prefix: &str) -> Result<Stri
 }
 
 fn write_symlink_safe_file(path: &Path, contents: &str) -> Result<(), ToolError> {
-    struct TempFileGuard(Option<PathBuf>);
-    impl Drop for TempFileGuard {
-        fn drop(&mut self) {
-            if let Some(p) = self.0.take() {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort temp file cleanup inside Drop cannot propagate errors"
-                )]
-                let _ = fs::remove_file(p);
-            }
-        }
-    }
-
     if let Some(parent) = path.parent() {
         if let Ok(pmeta) = fs::symlink_metadata(parent)
             && (pmeta.file_type().is_symlink() || !pmeta.is_dir())
@@ -1364,21 +1360,7 @@ fn write_symlink_safe_file(path: &Path, contents: &str) -> Result<(), ToolError>
         seq
     );
     let tmp_path = path.with_file_name(tmp_name);
-    let mut guard = TempFileGuard(Some(tmp_path.clone()));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(&tmp_path)?;
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp_path, path)?;
-    guard.0 = None;
+    crate::serve_catalog::replace_private_file(path, &tmp_path, contents.as_bytes(), false)?;
     Ok(())
 }
 
@@ -2189,11 +2171,7 @@ pub(crate) fn handle_get_task(
     if params.timeline {
         return handle_get_task_timeline(server, params, now);
     }
-    if params.generation.is_some()
-        || params.claim_id.is_some()
-        || params.limit.is_some()
-        || params.cursor.is_some()
-    {
+    if params.has_timeline_filters() {
         return Err(ToolError::InvalidInput(
             "timeline options (`generation`, `claim_id`, `limit`, `cursor`) require `timeline: true`"
                 .to_owned(),

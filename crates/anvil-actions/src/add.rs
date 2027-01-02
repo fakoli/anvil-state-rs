@@ -23,6 +23,15 @@ pub struct ClosingTaskRequest {
     pub now: Timestamp,
 }
 
+fn creation_error(error: StoreError) -> Refusal {
+    let message = match error {
+        StoreError::Core(source) => source.to_string(),
+        StoreError::InvalidTaskRevision { reason, .. } => reason,
+        rest => return rest.into(),
+    };
+    Refusal::new(RefusalKind::InvalidInput).with_detail(message)
+}
+
 /// Create a ready corrective small task from a confirmed closing-review finding (`R009`, `R010`, `T104`).
 ///
 /// Carries the owning PRD ID and priority and is excluded from the `unplanned` count.
@@ -39,15 +48,7 @@ pub fn add_closing_task(store: &Store, request: ClosingTaskRequest) -> Result<Ad
             request.actor,
             request.now,
         )
-        .map_err(|error| match error {
-            StoreError::InvalidTaskRevision { reason, .. } => {
-                Refusal::new(RefusalKind::InvalidInput).with_detail(reason)
-            }
-            StoreError::Core(error) => {
-                Refusal::new(RefusalKind::InvalidInput).with_detail(error.to_string())
-            }
-            other => other.into(),
-        })?;
+        .map_err(creation_error)?;
     Ok(AddOutcome {
         task_id,
         unplanned: false,
@@ -89,15 +90,7 @@ pub fn add(store: &Store, request: AddRequest<'_>) -> Result<AddOutcome, Refusal
             request.actor.clone(),
             request.now,
         )
-        .map_err(|error| match error {
-            StoreError::InvalidTaskRevision { reason, .. } => {
-                Refusal::new(RefusalKind::InvalidInput).with_detail(reason)
-            }
-            StoreError::Core(error) => {
-                Refusal::new(RefusalKind::InvalidInput).with_detail(error.to_string())
-            }
-            other => other.into(),
-        })?;
+        .map_err(creation_error)?;
     // Claim after the atomic add. A refusal must leave the original task available.
     let claim = request
         .claim

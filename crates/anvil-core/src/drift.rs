@@ -142,187 +142,150 @@ pub struct DriftReport {
 /// Produce a deterministic, read-only three-source drift report across intent, state, and filesystem/git.
 #[must_use]
 pub fn diagnose_local_drift(inputs: &DriftInputs) -> DriftReport {
-    let mut discrepancies = Vec::new();
-
-    let task_map: BTreeMap<&TaskId, &DriftTaskRef> =
-        inputs.tasks.iter().map(|t| (&t.id, t)).collect();
-
-    let mut active_branches: BTreeSet<&str> = BTreeSet::new();
-    let mut active_worktrees: BTreeSet<&str> = BTreeSet::new();
-    let mut active_claim_tasks: BTreeSet<&TaskId> = BTreeSet::new();
-
-    for claim in &inputs.claims {
-        if claim.status == ClaimStatus::Active {
-            active_claim_tasks.insert(&claim.task_id);
-            if let Some(ref br) = claim.branch {
-                active_branches.insert(br.as_str());
-            }
-            if let Some(ref wt) = claim.worktree_path {
-                active_worktrees.insert(wt.as_str());
-            }
-            if claim.lease_expires_at <= inputs.as_of {
-                discrepancies.push(DriftDiscrepancy {
-                    kind: DriftKind::StaleClaim,
-                    severity: DriftSeverity::Warning,
-                    target_id: claim.claim_id.as_str().to_owned(),
-                    target_kind: DriftTargetKind::Claim,
-                    description: format!(
-                        "Active claim '{}' on task '{}' expired at {}.",
-                        claim.claim_id, claim.task_id, claim.lease_expires_at
-                    ),
-                    suggested_fix: format!("anvil-rs release {}", claim.claim_id),
-                });
-            }
+    use DriftKind::*;
+    use DriftSeverity::*;
+    use DriftTargetKind::*;
+    use TaskStatus::*;
+    let mut summary = DriftSummary::default();
+    let mut discrepancies = vec![];
+    let mut report = |kind, severity, target_id, target_kind, description, suggested_fix| {
+        summary.total += 1;
+        *summary.by_kind.entry(kind).or_default() += 1;
+        *summary.by_severity.entry(severity).or_default() += 1;
+        discrepancies.push(DriftDiscrepancy {
+            kind,
+            severity,
+            target_id,
+            target_kind,
+            description,
+            suggested_fix,
+        });
+    };
+    let mut branches: BTreeSet<_> = inputs.agent_branches.iter().collect();
+    let mut trees: BTreeSet<_> = inputs.git_worktrees.iter().collect();
+    let mut held = BTreeSet::new();
+    for current in inputs
+        .claims
+        .iter()
+        .filter(|c| c.status == ClaimStatus::Active)
+    {
+        held.insert(&current.task_id);
+        if let Some(branch) = &current.branch {
+            branches.remove(branch);
         }
-    }
-
-    let unique_branches: BTreeSet<&str> =
-        inputs.agent_branches.iter().map(String::as_str).collect();
-    for branch in unique_branches {
-        if !active_branches.contains(branch) {
-            discrepancies.push(DriftDiscrepancy {
-                kind: DriftKind::OrphanBranch,
-                severity: DriftSeverity::Info,
-                target_id: branch.to_owned(),
-                target_kind: DriftTargetKind::Branch,
-                description: format!(
-                    "Local agent branch '{branch}' has no matching active claim in state."
+        if let Some(tree) = &current.worktree_path {
+            trees.remove(tree);
+        }
+        if current.lease_expires_at <= inputs.as_of {
+            let id = &current.claim_id;
+            report(
+                StaleClaim,
+                Warning,
+                id.to_string(),
+                Claim,
+                format!(
+                    "Active claim '{id}' on task '{}' expired at {}.",
+                    current.task_id, current.lease_expires_at
                 ),
-                suggested_fix: format!("git branch -d {branch}"),
-            });
+                format!("anvil-rs release {id}"),
+            );
         }
     }
-
-    let unique_worktrees: BTreeSet<&str> =
-        inputs.git_worktrees.iter().map(String::as_str).collect();
-    for wt in unique_worktrees {
-        if !active_worktrees.contains(wt) {
-            discrepancies.push(DriftDiscrepancy {
-                kind: DriftKind::OrphanWorktree,
-                severity: DriftSeverity::Warning,
-                target_id: wt.to_owned(),
-                target_kind: DriftTargetKind::Worktree,
-                description: format!("Git worktree '{wt}' has no matching active claim in state."),
-                suggested_fix: format!("git worktree remove {wt}"),
-            });
+    for (unused, kind, severity, target, label, command) in [
+        (
+            branches,
+            OrphanBranch,
+            Info,
+            Branch,
+            "Local agent branch",
+            "git branch -d",
+        ),
+        (
+            trees,
+            OrphanWorktree,
+            Warning,
+            Worktree,
+            "Git worktree",
+            "git worktree remove",
+        ),
+    ] {
+        for name in unused {
+            report(
+                kind,
+                severity,
+                name.clone(),
+                target,
+                format!("{label} '{name}' has no matching active claim in state."),
+                format!("{command} {name}"),
+            );
         }
     }
-
-    let unique_packets: BTreeSet<&TaskId> = inputs.packet_task_ids.iter().collect();
-    for packet_tid in unique_packets {
-        let orphan = match task_map.get(packet_tid) {
-            None => true,
-            Some(task) => {
-                matches!(
-                    task.status,
-                    TaskStatus::Done | TaskStatus::Closed | TaskStatus::Accepted
-                ) && !active_claim_tasks.contains(packet_tid)
-            }
-        };
-        if orphan {
-            discrepancies.push(DriftDiscrepancy {
-                kind: DriftKind::OrphanPacket,
-                severity: DriftSeverity::Info,
-                target_id: packet_tid.as_str().to_owned(),
-                target_kind: DriftTargetKind::Packet,
-                description: format!(
-                    "Rendered packet for '{packet_tid}' belongs to a missing or terminal task."
+    let known: BTreeMap<_, _> = inputs
+        .tasks
+        .iter()
+        .map(|task| (&task.id, &task.status))
+        .collect();
+    for id in inputs.packet_task_ids.iter().collect::<BTreeSet<_>>() {
+        if known
+            .get(id)
+            .is_none_or(|status| matches!(status, Done | Accepted | Closed) && !held.contains(id))
+        {
+            report(
+                OrphanPacket,
+                Info,
+                id.to_string(),
+                Packet,
+                format!("Rendered packet for '{id}' belongs to a missing or terminal task."),
+                format!(
+                    "Review and remove the stale packet for {id} in the workspace packets directory."
                 ),
-                suggested_fix: format!("Review and remove the stale packet for {packet_tid} in the workspace packets directory."),
-            });
+            );
         }
     }
-
     for task in &inputs.tasks {
-        let should_exist = matches!(
+        if !matches!(
             task.status,
-            TaskStatus::Claimed
-                | TaskStatus::InProgress
-                | TaskStatus::NeedsReview
-                | TaskStatus::Accepted
-                | TaskStatus::Done
-        );
-        if !should_exist {
+            Claimed | InProgress | NeedsReview | Accepted | Done
+        ) {
             continue;
         }
-        let unique_files: BTreeSet<&str> = task.likely_files.iter().map(String::as_str).collect();
-        for raw_file in unique_files {
-            let file = raw_file
-                .trim()
-                .trim_start_matches("./")
-                .trim_end_matches('/');
-            if file.is_empty() {
+        for file in task.likely_files.iter().collect::<BTreeSet<_>>() {
+            let name = file.trim().trim_start_matches("./").trim_end_matches('/');
+            if name.is_empty() || inputs.existing_files.contains(name) {
                 continue;
             }
-            let dir_prefix = format!("{file}/");
-            let present = inputs.existing_files.contains(file)
-                || inputs
-                    .existing_files
-                    .iter()
-                    .any(|f| f.starts_with(&dir_prefix));
-            if !present {
-                let safe_file = sanitize_drift_text(file);
-                discrepancies.push(DriftDiscrepancy {
-                    kind: DriftKind::MissingExpectedFile,
-                    severity: DriftSeverity::Warning,
-                    target_id: format!("{}:{file}", task.id),
-                    target_kind: DriftTargetKind::Task,
-                    description: format!(
-                        "Task '{}' declares likely file '{safe_file}' which is missing from disk.",
-                        task.id
-                    ),
-                    suggested_fix: format!(
-                        "Restore '{safe_file}' or update PRD likely_files for {}",
-                        task.id
-                    ),
-                });
+            let folder = format!("{name}/");
+            if inputs
+                .existing_files
+                .range(folder.clone()..)
+                .next()
+                .is_some_and(|entry| entry.starts_with(&folder))
+            {
+                continue;
             }
+            let safe = name.replace(
+                |ch: char| {
+                    ch.is_control()
+                        || crate::is_bidi_control(ch)
+                        || matches!(ch, '\u{2028}' | '\u{2029}' | '\u{feff}')
+                },
+                " ",
+            );
+            let id = &task.id;
+            report(
+                MissingExpectedFile,
+                Warning,
+                format!("{id}:{name}"),
+                Task,
+                format!("Task '{id}' declares likely file '{safe}' which is missing from disk."),
+                format!("Restore '{safe}' or update PRD likely_files for {id}"),
+            );
         }
     }
-
-    discrepancies.sort_by(|a, b| {
-        a.kind
-            .cmp(&b.kind)
-            .then_with(|| a.target_id.cmp(&b.target_id))
-    });
-
-    let mut by_kind: BTreeMap<DriftKind, usize> = BTreeMap::new();
-    let mut by_severity: BTreeMap<DriftSeverity, usize> = BTreeMap::new();
-    for item in &discrepancies {
-        *by_kind.entry(item.kind).or_insert(0) += 1;
-        *by_severity.entry(item.severity).or_insert(0) += 1;
-    }
-
-    let summary = DriftSummary {
-        total: discrepancies.len(),
-        by_kind,
-        by_severity,
-    };
-
+    discrepancies.sort_by(|a, b| (a.kind, &a.target_id).cmp(&(b.kind, &b.target_id)));
     DriftReport {
         discrepancies,
         summary,
         read_only: true,
     }
-}
-
-fn sanitize_drift_text(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control()
-                || matches!(
-                    c,
-                    '\u{061C}'
-                        | '\u{200E}'..='\u{200F}'
-                        | '\u{2028}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{FEFF}'
-                )
-            {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
 }

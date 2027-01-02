@@ -79,124 +79,106 @@ pub struct ResolvedHubProject {
     pub config: AnvilConfig,
 }
 
-/// Serialized Central Hub write operations executed on the single-writer actor thread.
-#[derive(Debug)]
-pub enum HubWriteOp {
-    AddTask {
-        request: HubAddTaskRequestV2,
-    },
-    Claim {
-        task_id: String,
-        request: HubClaimRequestV2,
-    },
-    Submit {
-        task_id: String,
-        request: HubSubmitRequestV2,
-    },
-    Apply {
-        task_id: String,
-        request: HubApplyRequestV2,
-    },
-    Release {
-        task_id: String,
-        request: HubReleaseRequestV2,
-    },
-    AskQuestion {
-        task_id: String,
-        request: HubAskQuestionRequestV2,
-    },
-    AnswerQuestion {
-        question_id: String,
-        request: HubAnswerQuestionRequestV2,
-    },
-    PrdParse {
-        prd_id: String,
-        request: HubPrdParseRequestV2,
-    },
-    PrdApprove {
-        prd_id: String,
-        request: HubPrdApproveRequestV2,
-    },
-    PrdClose {
-        prd_id: String,
-        request: HubPrdCloseRequestV2,
-    },
-    Plan {
-        prd_id: String,
-        request: HubPlanRequestV2,
-    },
+// Keep the request, writer reply, audit labels and typed HTTP handler together.
+// Adding a task is the only operation without a target in its URL.
+macro_rules! hub_write_endpoints {
+    ($(
+        #[doc = $route:literal]
+        $handler:ident($target:ident, $request:ident) -> $response:ident
+            => $variant:ident($action:literal, $name:literal);
+    )+) => {
+        /// Serialized Central Hub write operations executed on the single-writer actor thread.
+        #[derive(Debug)]
+        pub enum HubWriteOp {
+            AddTask { request: HubAddTaskRequestV2 },
+            $($variant { $target: String, request: $request },)+
+        }
+
+        /// Typed outcome returned by the single-writer actor for [`HubWriteOp`].
+        #[derive(Debug)]
+        pub enum HubWriteOutcome {
+            AddTask(HubAddTaskResponseV2),
+            $($variant($response),)+
+        }
+
+        impl HubWriteOp {
+            /// Short audit action label for host logs and frontier broadcasts.
+            #[must_use]
+            pub const fn action_label(&self) -> &'static str {
+                match self {
+                    Self::AddTask { .. } => "hub.task.add",
+                    $(Self::$variant { .. } => $action,)+
+                }
+            }
+
+            /// Actor string for audit logging.
+            #[must_use]
+            pub fn actor_label(&self) -> &str {
+                match self {
+                    Self::AddTask { request } => &request.actor,
+                    $(Self::$variant { request, .. } => &request.actor,)+
+                }
+            }
+
+            /// Target entity identifier for audit logging.
+            #[must_use]
+            pub fn target_label(&self) -> Option<String> {
+                match self {
+                    Self::AddTask { .. } => None,
+                    $(Self::$variant { $target, .. } => Some($target.clone()),)+
+                }
+            }
+        }
+
+        $(
+            #[doc = $route]
+            pub async fn $handler(
+                State(state): State<Arc<AppState>>,
+                AxumPath((project_key, $target)): AxumPath<(String, String)>,
+                uri: Uri,
+                StrictHubJson(request): StrictHubJson<$request>,
+            ) -> Result<Json<$response>, HubApiError> {
+                let op = HubWriteOp::$variant { $target, request };
+                match dispatch_hub_write(&state, &project_key, &uri, op).await? {
+                    HubWriteOutcome::$variant(resp) => Ok(Json(resp)),
+                    _ => Err(HubApiError::unexpected_outcome($name)),
+                }
+            }
+        )+
+    };
 }
 
-impl HubWriteOp {
-    /// Short audit action label for host logs and frontier broadcasts.
-    #[must_use]
-    pub const fn action_label(&self) -> &'static str {
-        match self {
-            Self::AddTask { .. } => "hub.task.add",
-            Self::Claim { .. } => "hub.task.claim",
-            Self::Submit { .. } => "hub.task.submit",
-            Self::Apply { .. } => "hub.task.apply",
-            Self::Release { .. } => "hub.task.release",
-            Self::AskQuestion { .. } => "hub.question.ask",
-            Self::AnswerQuestion { .. } => "hub.question.answer",
-            Self::PrdParse { .. } => "hub.prd.parse",
-            Self::PrdApprove { .. } => "hub.prd.approve",
-            Self::PrdClose { .. } => "hub.prd.close",
-            Self::Plan { .. } => "hub.prd.plan",
-        }
-    }
-
-    /// Actor string for audit logging.
-    #[must_use]
-    pub fn actor_label(&self) -> &str {
-        match self {
-            Self::AddTask { request } => &request.actor,
-            Self::Claim { request, .. } => &request.actor,
-            Self::Submit { request, .. } => &request.actor,
-            Self::Apply { request, .. } => &request.actor,
-            Self::Release { request, .. } => &request.actor,
-            Self::AskQuestion { request, .. } => &request.actor,
-            Self::AnswerQuestion { request, .. } => &request.actor,
-            Self::PrdParse { request, .. } => &request.actor,
-            Self::PrdApprove { request, .. } => &request.actor,
-            Self::PrdClose { request, .. } => &request.actor,
-            Self::Plan { request, .. } => &request.actor,
-        }
-    }
-
-    /// Target entity identifier for audit logging.
-    #[must_use]
-    pub fn target_label(&self) -> Option<String> {
-        match self {
-            Self::AddTask { .. } => None,
-            Self::Claim { task_id, .. }
-            | Self::Submit { task_id, .. }
-            | Self::Apply { task_id, .. }
-            | Self::Release { task_id, .. }
-            | Self::AskQuestion { task_id, .. } => Some(task_id.clone()),
-            Self::AnswerQuestion { question_id, .. } => Some(question_id.clone()),
-            Self::PrdParse { prd_id, .. }
-            | Self::PrdApprove { prd_id, .. }
-            | Self::PrdClose { prd_id, .. }
-            | Self::Plan { prd_id, .. } => Some(prd_id.clone()),
-        }
-    }
-}
-
-/// Typed outcome returned by the single-writer actor for [`HubWriteOp`].
-#[derive(Debug)]
-pub enum HubWriteOutcome {
-    AddTask(HubAddTaskResponseV2),
-    Claim(HubClaimResponseV2),
-    Submit(HubSubmitResponseV2),
-    Apply(HubApplyResponseV2),
-    Release(HubReleaseResponseV2),
-    AskQuestion(HubAskQuestionResponseV2),
-    AnswerQuestion(HubAnswerQuestionResponseV2),
-    PrdParse(HubPrdParseResponseV2),
-    PrdApprove(HubPrdApproveResponseV2),
-    PrdClose(HubPrdCloseResponseV2),
-    Plan(HubPlanResponseV2),
+hub_write_endpoints! {
+    /// `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/claim`
+    hub_claim_task(task_id, HubClaimRequestV2) -> HubClaimResponseV2
+        => Claim("hub.task.claim", "claim");
+    /// `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/submit`
+    hub_submit_task(task_id, HubSubmitRequestV2) -> HubSubmitResponseV2
+        => Submit("hub.task.submit", "submit");
+    /// `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/apply`
+    hub_apply_task(task_id, HubApplyRequestV2) -> HubApplyResponseV2
+        => Apply("hub.task.apply", "apply");
+    /// `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/release`
+    hub_release_task(task_id, HubReleaseRequestV2) -> HubReleaseResponseV2
+        => Release("hub.task.release", "release");
+    /// `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/ask`
+    hub_ask_question(task_id, HubAskQuestionRequestV2) -> HubAskQuestionResponseV2
+        => AskQuestion("hub.question.ask", "ask question");
+    /// `POST /api/v2/hub/projects/{project_key}/questions/{question_id}/answer`
+    hub_answer_question(question_id, HubAnswerQuestionRequestV2) -> HubAnswerQuestionResponseV2
+        => AnswerQuestion("hub.question.answer", "answer question");
+    /// `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/parse`
+    hub_parse_prd(prd_id, HubPrdParseRequestV2) -> HubPrdParseResponseV2
+        => PrdParse("hub.prd.parse", "PRD parse");
+    /// `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/approve`
+    hub_approve_prd(prd_id, HubPrdApproveRequestV2) -> HubPrdApproveResponseV2
+        => PrdApprove("hub.prd.approve", "PRD approve");
+    /// `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/close`
+    hub_close_prd(prd_id, HubPrdCloseRequestV2) -> HubPrdCloseResponseV2
+        => PrdClose("hub.prd.close", "PRD close");
+    /// `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/plan`
+    hub_plan_prd(prd_id, HubPlanRequestV2) -> HubPlanResponseV2
+        => Plan("hub.prd.plan", "plan");
 }
 
 // ---------------------------------------------------------------------------
@@ -207,56 +189,34 @@ fn load_effective_repo_config(
     repo: &EnrolledRepository,
     forbidden: &[&Path],
 ) -> Result<AnvilConfig, HubApiError> {
-    let mut layer = ConfigLayer::default();
-    if ensure_no_symlink_under(&repo.state_dir, Path::new("config.yaml")).is_ok() {
-        let state_cfg = repo.state_dir.join("config.yaml");
-        match anvil_core::config::load_workspace_config_layer(&state_cfg, YamlLimits::default()) {
-            Ok(loaded) => {
-                layer = layer.merge_over(&loaded);
-            }
-            Err(ConfigError::FileNotFound { .. }) => {}
-            Err(err) => {
-                return Err(HubApiError::with_forbidden_paths(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    HubErrorCodeV2::StoreError,
-                    err.to_string(),
-                    forbidden,
-                ));
-            }
-        }
-    }
-    let repo_cfg = repo.repo_root.join(".anvil-rs").join("config.yaml");
-    if repo_cfg.is_file()
-        && ensure_no_symlink_under(&repo.repo_root, Path::new(".anvil-rs/config.yaml")).is_ok()
-    {
-        match anvil_core::config::load_workspace_config_layer(&repo_cfg, YamlLimits::default()) {
-            Ok(loaded) => {
-                layer = layer.merge_over(&loaded);
-            }
-            Err(ConfigError::FileNotFound { .. }) => {}
-            Err(err) => {
-                return Err(HubApiError::with_forbidden_paths(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    HubErrorCodeV2::StoreError,
-                    err.to_string(),
-                    forbidden,
-                ));
-            }
-        }
-    }
-    anvil_core::config::merge_config_layers(
-        &ConfigLayer::default(),
-        &layer,
-        &ConfigLayer::default(),
-    )
-    .map_err(|err| {
+    let map_error = |error: ConfigError| {
         HubApiError::with_forbidden_paths(
             StatusCode::INTERNAL_SERVER_ERROR,
             HubErrorCodeV2::StoreError,
-            err.to_string(),
+            error.to_string(),
             forbidden,
         )
-    })
+    };
+    let mut layer = ConfigLayer::default();
+    // Repository settings override state settings, but only regular repository files qualify.
+    for (root, relative, require_file) in [
+        (&repo.state_dir, "config.yaml", false),
+        (&repo.repo_root, ".anvil-rs/config.yaml", true),
+    ] {
+        let path = root.join(relative);
+        if (require_file && !path.is_file())
+            || ensure_no_symlink_under(root, Path::new(relative)).is_err()
+        {
+            continue;
+        }
+        match anvil_core::config::load_workspace_config_layer(&path, YamlLimits::default()) {
+            Ok(loaded) => layer = layer.merge_over(&loaded),
+            Err(ConfigError::FileNotFound { .. }) => {}
+            Err(error) => return Err(map_error(error)),
+        }
+    }
+    let empty = ConfigLayer::default();
+    anvil_core::config::merge_config_layers(&empty, &layer, &empty).map_err(map_error)
 }
 
 fn canonical_project_key_for_repo(repo: &EnrolledRepository, config: &AnvilConfig) -> String {
@@ -1259,149 +1219,6 @@ pub async fn hub_add_task(
     match dispatch_hub_write(&state, &project_key, &uri, op).await? {
         HubWriteOutcome::AddTask(resp) => Ok(Json(resp)),
         _ => Err(HubApiError::unexpected_outcome("add task")),
-    }
-}
-
-/// `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/claim`
-pub async fn hub_claim_task(
-    State(state): State<Arc<AppState>>,
-    AxumPath((project_key, task_id)): AxumPath<(String, String)>,
-    uri: Uri,
-    StrictHubJson(request): StrictHubJson<HubClaimRequestV2>,
-) -> Result<Json<HubClaimResponseV2>, HubApiError> {
-    let op = HubWriteOp::Claim { task_id, request };
-    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
-        HubWriteOutcome::Claim(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::unexpected_outcome("claim")),
-    }
-}
-
-/// `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/submit`
-pub async fn hub_submit_task(
-    State(state): State<Arc<AppState>>,
-    AxumPath((project_key, task_id)): AxumPath<(String, String)>,
-    uri: Uri,
-    StrictHubJson(request): StrictHubJson<HubSubmitRequestV2>,
-) -> Result<Json<HubSubmitResponseV2>, HubApiError> {
-    let op = HubWriteOp::Submit { task_id, request };
-    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
-        HubWriteOutcome::Submit(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::unexpected_outcome("submit")),
-    }
-}
-
-/// `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/apply`
-pub async fn hub_apply_task(
-    State(state): State<Arc<AppState>>,
-    AxumPath((project_key, task_id)): AxumPath<(String, String)>,
-    uri: Uri,
-    StrictHubJson(request): StrictHubJson<HubApplyRequestV2>,
-) -> Result<Json<HubApplyResponseV2>, HubApiError> {
-    let op = HubWriteOp::Apply { task_id, request };
-    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
-        HubWriteOutcome::Apply(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::unexpected_outcome("apply")),
-    }
-}
-
-/// `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/release`
-pub async fn hub_release_task(
-    State(state): State<Arc<AppState>>,
-    AxumPath((project_key, task_id)): AxumPath<(String, String)>,
-    uri: Uri,
-    StrictHubJson(request): StrictHubJson<HubReleaseRequestV2>,
-) -> Result<Json<HubReleaseResponseV2>, HubApiError> {
-    let op = HubWriteOp::Release { task_id, request };
-    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
-        HubWriteOutcome::Release(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::unexpected_outcome("release")),
-    }
-}
-
-/// `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/ask`
-pub async fn hub_ask_question(
-    State(state): State<Arc<AppState>>,
-    AxumPath((project_key, task_id)): AxumPath<(String, String)>,
-    uri: Uri,
-    StrictHubJson(request): StrictHubJson<HubAskQuestionRequestV2>,
-) -> Result<Json<HubAskQuestionResponseV2>, HubApiError> {
-    let op = HubWriteOp::AskQuestion { task_id, request };
-    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
-        HubWriteOutcome::AskQuestion(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::unexpected_outcome("ask question")),
-    }
-}
-
-/// `POST /api/v2/hub/projects/{project_key}/questions/{question_id}/answer`
-pub async fn hub_answer_question(
-    State(state): State<Arc<AppState>>,
-    AxumPath((project_key, question_id)): AxumPath<(String, String)>,
-    uri: Uri,
-    StrictHubJson(request): StrictHubJson<HubAnswerQuestionRequestV2>,
-) -> Result<Json<HubAnswerQuestionResponseV2>, HubApiError> {
-    let op = HubWriteOp::AnswerQuestion {
-        question_id,
-        request,
-    };
-    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
-        HubWriteOutcome::AnswerQuestion(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::unexpected_outcome("answer question")),
-    }
-}
-
-/// `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/parse`
-pub async fn hub_parse_prd(
-    State(state): State<Arc<AppState>>,
-    AxumPath((project_key, prd_id)): AxumPath<(String, String)>,
-    uri: Uri,
-    StrictHubJson(request): StrictHubJson<HubPrdParseRequestV2>,
-) -> Result<Json<HubPrdParseResponseV2>, HubApiError> {
-    let op = HubWriteOp::PrdParse { prd_id, request };
-    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
-        HubWriteOutcome::PrdParse(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::unexpected_outcome("PRD parse")),
-    }
-}
-
-/// `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/approve`
-pub async fn hub_approve_prd(
-    State(state): State<Arc<AppState>>,
-    AxumPath((project_key, prd_id)): AxumPath<(String, String)>,
-    uri: Uri,
-    StrictHubJson(request): StrictHubJson<HubPrdApproveRequestV2>,
-) -> Result<Json<HubPrdApproveResponseV2>, HubApiError> {
-    let op = HubWriteOp::PrdApprove { prd_id, request };
-    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
-        HubWriteOutcome::PrdApprove(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::unexpected_outcome("PRD approve")),
-    }
-}
-
-/// `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/close`
-pub async fn hub_close_prd(
-    State(state): State<Arc<AppState>>,
-    AxumPath((project_key, prd_id)): AxumPath<(String, String)>,
-    uri: Uri,
-    StrictHubJson(request): StrictHubJson<HubPrdCloseRequestV2>,
-) -> Result<Json<HubPrdCloseResponseV2>, HubApiError> {
-    let op = HubWriteOp::PrdClose { prd_id, request };
-    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
-        HubWriteOutcome::PrdClose(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::unexpected_outcome("PRD close")),
-    }
-}
-
-/// `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/plan`
-pub async fn hub_plan_prd(
-    State(state): State<Arc<AppState>>,
-    AxumPath((project_key, prd_id)): AxumPath<(String, String)>,
-    uri: Uri,
-    StrictHubJson(request): StrictHubJson<HubPlanRequestV2>,
-) -> Result<Json<HubPlanResponseV2>, HubApiError> {
-    let op = HubWriteOp::Plan { prd_id, request };
-    match dispatch_hub_write(&state, &project_key, &uri, op).await? {
-        HubWriteOutcome::Plan(resp) => Ok(Json(resp)),
-        _ => Err(HubApiError::unexpected_outcome("plan")),
     }
 }
 

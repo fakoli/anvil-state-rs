@@ -245,33 +245,8 @@ fn inspect_repo_config_for_hub_overrides(
     let checker = GitProvenanceChecker;
     let mut merged = ConfigLayer::default();
     for path in candidates {
-        if let Some(dot_dir) = path.parent() {
-            match std::fs::symlink_metadata(dot_dir) {
-                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                    return Err(ToolError::InvalidStateRoot(format!(
-                        "refusing symlinked or non-directory state root: {}",
-                        dot_dir.display()
-                    )));
-                }
-                Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err.into()),
-            }
-        }
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-                return Err(ConfigError::InvalidValue {
-                    field: "config_path",
-                    reason: format!(
-                        "refusing symlinked or non-regular config file: {}",
-                        path.display()
-                    ),
-                }
-                .into());
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
+        if !config_file_exists(&path, "state root")? {
+            continue;
         }
         let layer = match read_and_parse_config_layer_no_follow(&path) {
             Ok(layer) => layer,
@@ -308,18 +283,18 @@ fn inspect_repo_config_for_hub_overrides(
     Ok(merged)
 }
 
-fn load_operator_global_layer(path: &Path) -> Result<ConfigLayer, ToolError> {
+fn config_file_exists(path: &Path, parent_label: &str) -> Result<bool, ToolError> {
     if let Some(parent) = path.parent() {
         match std::fs::symlink_metadata(parent) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
                 return Err(ToolError::InvalidStateRoot(format!(
-                    "refusing symlinked or non-directory Rust home directory: {}",
+                    "refusing symlinked or non-directory {parent_label}: {}",
                     parent.display()
                 )));
             }
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ConfigLayer::default());
+                return Ok(false);
             }
             Err(err) => return Err(err.into()),
         }
@@ -337,9 +312,16 @@ fn load_operator_global_layer(path: &Path) -> Result<ConfigLayer, ToolError> {
         }
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ConfigLayer::default());
+            return Ok(false);
         }
         Err(err) => return Err(err.into()),
+    }
+    Ok(true)
+}
+
+fn load_operator_global_layer(path: &Path) -> Result<ConfigLayer, ToolError> {
+    if !config_file_exists(path, "Rust home directory")? {
+        return Ok(ConfigLayer::default());
     }
     let layer = read_and_parse_config_layer_no_follow(path)?;
     let forbidden = layer.forbidden_tracked_keys();
@@ -603,27 +585,32 @@ async fn resolve_hub_task_id(
 // 12 Transparent Async Hub Tool Handlers (`R007`)
 // ---------------------------------------------------------------------------
 
+// Explicitly list the Hub fields each tool exposes. New protocol fields must
+// not become part of an MCP response until the tool opts in.
+macro_rules! hub_response {
+    ($response:ident, [$($field:ident),* $(,)?] $(, $name:literal: $value:expr)* $(,)?) => {
+        json!({
+            "mode": "hub",
+            "project_key": $response.project_key,
+            "state_version": $response.state_version,
+            $((stringify!($field)): $response.$field,)*
+            $($name: $value,)*
+        })
+    };
+}
+
 /// 1. `status` -> `GET /api/v2/hub/projects/{project_key}/status`
 pub async fn hub_status(hub: &McpHubContext) -> Result<Value, ToolError> {
     let status = hub.client.status(&hub.project_key).await?;
-    Ok(json!({
-        "mode": "hub",
+    Ok(hub_response!(
+        status, [
+            repository_id, project_id, project_name, default_prd_id, schema_version,
+            require_pushed_commit, prd_count, task_counts, active_claims, open_questions,
+            observed_at,
+        ],
         "server": hub.origin,
         "host_id": hub.host.host_id,
-        "project_key": status.project_key,
-        "repository_id": status.repository_id,
-        "project_id": status.project_id,
-        "project_name": status.project_name,
-        "default_prd_id": status.default_prd_id,
-        "state_version": status.state_version,
-        "schema_version": status.schema_version,
-        "require_pushed_commit": status.require_pushed_commit,
-        "prd_count": status.prd_count,
-        "task_counts": status.task_counts,
-        "active_claims": status.active_claims,
-        "open_questions": status.open_questions,
-        "observed_at": status.observed_at,
-    }))
+    ))
 }
 
 /// 2. `list_tasks` -> `GET /api/v2/hub/projects/{project_key}/tasks`
@@ -640,13 +627,11 @@ pub async fn hub_list_tasks(
         .await?;
     let mut tasks = resp.tasks;
     let total = params.filter_open_and_limit(&mut tasks, |task| task.status);
-    Ok(json!({
-        "mode": "hub",
-        "project_key": resp.project_key,
-        "state_version": resp.state_version,
+    Ok(hub_response!(
+        resp, [],
         "total": total,
         "tasks": tasks,
-    }))
+    ))
 }
 
 /// 3. `get_task` -> `GET /api/v2/hub/projects/{project_key}/tasks/{task_id}`
@@ -655,12 +640,7 @@ pub async fn hub_get_task(
     hub: &McpHubContext,
     params: GetTaskParams,
 ) -> Result<Value, ToolError> {
-    if params.timeline
-        || params.generation.is_some()
-        || params.claim_id.is_some()
-        || params.limit.is_some()
-        || params.cursor.is_some()
-    {
+    if params.timeline || params.has_timeline_filters() {
         return Err(ToolError::InvalidInput(
             "get_task timeline views and timeline filters are not yet supported in Central Hub mode."
                 .to_owned(),
@@ -669,17 +649,10 @@ pub async fn hub_get_task(
     let prd_scope = resolve_mcp_prd_scope(server, params.prd.as_deref())?;
     let task_id = resolve_hub_task_id(hub, &params.task_id, prd_scope.as_deref()).await?;
     let resp = hub.client.show_task(&hub.project_key, &task_id).await?;
-    Ok(json!({
-        "mode": "hub",
-        "project_key": resp.project_key,
-        "state_version": resp.state_version,
+    Ok(hub_response!(
+        resp, [task, claims, questions, latest_commit_sha, latest_evidence_digest],
         "task_id": resp.task.id,
-        "task": resp.task,
-        "claims": resp.claims,
-        "questions": resp.questions,
-        "latest_commit_sha": resp.latest_commit_sha,
-        "latest_evidence_digest": resp.latest_evidence_digest,
-    }))
+    ))
 }
 
 /// 4. `add_task` -> `POST /api/v2/hub/projects/{project_key}/tasks/add` (+ optional claim)
@@ -703,16 +676,12 @@ pub async fn hub_add_task(
         acceptance_criteria: Vec::new(),
     };
     let added = hub.client.add_task(&hub.project_key, &req).await?;
-    let mut data = json!({
-        "mode": "hub",
-        "project_key": added.project_key,
-        "state_version": added.state_version,
+    let mut data = hub_response!(
+        added, [task, event_id],
         "task_id": added.task.id,
         "unplanned": true,
         "status": added.task.status,
-        "task": added.task,
-        "event_id": added.event_id,
-    });
+    );
     if params.claim {
         let claim_data = hub_claim(
             server,
@@ -868,10 +837,8 @@ pub async fn hub_claim(
         None
     };
 
-    Ok(json!({
-        "mode": "hub",
-        "project_key": claimed.project_key,
-        "state_version": claimed.state_version,
+    Ok(hub_response!(
+        claimed, [event_id],
         "claim_id": claimed.claim.claim_id,
         "task_id": claimed.claim.task_id,
         "actor": claimed.claim.actor,
@@ -882,8 +849,7 @@ pub async fn hub_claim(
         "worktree_root": prepared.as_ref().map(|w| w.worktree_root.display().to_string()),
         "worktree_created": prepared.as_ref().map(|w| w.created),
         "worktree_kind": prepared.as_ref().map(|w| w.worktree_kind),
-        "event_id": claimed.event_id,
-    }))
+    ))
 }
 
 /// 6. `get_packet` -> `GET /api/v2/hub/projects/{project_key}/tasks/{task_id}/packet`
@@ -905,21 +871,13 @@ pub async fn hub_get_packet(
     let prd_scope = resolve_mcp_prd_scope(server, params.prd.as_deref())?;
     let task_id = resolve_hub_task_id(hub, &params.task_id, prd_scope.as_deref()).await?;
     let resp = hub.client.get_packet(&hub.project_key, &task_id).await?;
-    Ok(json!({
-        "mode": "hub",
-        "project_key": resp.project_key,
-        "state_version": resp.state_version,
+    Ok(hub_response!(
+        resp, [
+            task, active_claim, acceptance_criteria, verification_commands, dependencies,
+            conflict_files, open_questions, require_pushed_commit, markdown,
+        ],
         "task_id": resp.task.id,
-        "task": resp.task,
-        "active_claim": resp.active_claim,
-        "acceptance_criteria": resp.acceptance_criteria,
-        "verification_commands": resp.verification_commands,
-        "dependencies": resp.dependencies,
-        "conflict_files": resp.conflict_files,
-        "open_questions": resp.open_questions,
-        "require_pushed_commit": resp.require_pushed_commit,
-        "markdown": resp.markdown,
-    }))
+    ))
 }
 
 /// 7. `submit` -> Local bounded check execution + central proof receipt submission (`R004`, `R007`)
@@ -1111,22 +1069,14 @@ pub async fn hub_submit(
         .client
         .submit_task(&hub.project_key, &task_id, &req)
         .await?;
-    Ok(json!({
-        "mode": "hub",
-        "project_key": submitted.project_key,
-        "state_version": submitted.state_version,
-        "task_id": submitted.task_id,
-        "claim_id": submitted.claim_id,
-        "host_id": submitted.host_id,
-        "status": submitted.status,
-        "evidence_digest": submitted.evidence_digest,
+    Ok(hub_response!(
+        submitted, [task_id, claim_id, host_id, status, evidence_digest, event_id],
         "commit_sha": git_meta.commit_sha,
         "files_changed": git_meta.files_changed,
         "changed_tests": git_meta.changed_tests,
         "pushed_commit_verified": git_meta.pushed_commit_verified,
         "commands_run": proofs,
-        "event_id": submitted.event_id,
-    }))
+    ))
 }
 
 /// 8. `apply` -> `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/apply`
@@ -1203,17 +1153,17 @@ pub async fn hub_apply(
     }
     if results.len() == 1 {
         let one = &results[0];
-        Ok(json!({
-            "mode": "hub",
-            "project_key": one.project_key,
-            "state_version": one.state_version,
-            "task_id": one.task_id,
-            "decision": one.decision,
-            "status": one.status,
-            "commit_sha": one.commit_sha,
-            "pushed_commit_verified": one.pushed_commit_verified,
-            "event_id": one.event_id,
-        }))
+        Ok(hub_response!(
+            one,
+            [
+                task_id,
+                decision,
+                status,
+                commit_sha,
+                pushed_commit_verified,
+                event_id,
+            ]
+        ))
     } else {
         Ok(json!({
             "mode": "hub",
@@ -1245,17 +1195,13 @@ pub async fn hub_ask(
         .client
         .ask_question(&hub.project_key, &task_id, &req)
         .await?;
-    Ok(json!({
-        "mode": "hub",
-        "project_key": resp.project_key,
-        "state_version": resp.state_version,
+    Ok(hub_response!(
+        resp, [question, event_id],
         "question_id": resp.question.question_id,
         "task_id": resp.question.task_id,
         "blocked_task": resp.question.blocked_task,
         "assumption": resp.question.assumption,
-        "question": resp.question,
-        "event_id": resp.event_id,
-    }))
+    ))
 }
 
 /// 10. `release` -> `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/release`
@@ -1297,15 +1243,7 @@ pub async fn hub_release(
         .client
         .release_task(&hub.project_key, &target.id, &req)
         .await?;
-    Ok(json!({
-        "mode": "hub",
-        "project_key": resp.project_key,
-        "state_version": resp.state_version,
-        "task_id": resp.task_id,
-        "claim_id": resp.claim_id,
-        "status": resp.status,
-        "event_id": resp.event_id,
-    }))
+    Ok(hub_response!(resp, [task_id, claim_id, status, event_id]))
 }
 
 /// 11. `parse_prd` -> `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/parse`
@@ -1356,16 +1294,12 @@ pub async fn hub_parse_prd(
         .client
         .parse_prd(&hub.project_key, &prd_id, &req)
         .await?;
-    Ok(json!({
-        "mode": "hub",
-        "project_key": resp.project_key,
-        "state_version": resp.state_version,
+    Ok(hub_response!(
+        resp, [prd, event_id],
         "prd_id": resp.prd.prd_id,
         "revision": resp.prd.revision,
         "source_sha256": resp.prd.source_digest,
-        "prd": resp.prd,
-        "event_id": resp.event_id,
-    }))
+    ))
 }
 
 /// 12. `show_prd` -> `GET /api/v2/hub/projects/{project_key}/prds/{prd_id}`
@@ -1394,17 +1328,12 @@ pub async fn hub_show_prd(
         }
     };
     let resp = hub.client.show_prd(&hub.project_key, &prd_id).await?;
-    Ok(json!({
-        "mode": "hub",
-        "project_key": resp.project_key,
-        "state_version": resp.state_version,
+    Ok(hub_response!(
+        resp, [prd, markdown, open_decisions],
         "prd_id": resp.prd.prd_id,
         "revision": resp.prd.revision,
         "source_sha256": resp.prd.source_digest,
-        "prd": resp.prd,
-        "markdown": resp.markdown,
-        "open_decisions": resp.open_decisions,
-    }))
+    ))
 }
 
 #[derive(Debug)]

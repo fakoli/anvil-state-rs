@@ -1,6 +1,6 @@
 //! Pure, deterministic task-level diff between two parsed PRD revisions (`R005`, `T003`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -117,17 +117,6 @@ impl PrdRevisionDiff {
     }
 }
 
-fn lookup_status(statuses: &BTreeMap<TaskId, TaskStatus>, bare_id: &TaskId) -> Option<TaskStatus> {
-    if let Some(&status) = statuses.get(bare_id) {
-        return Some(status);
-    }
-    let bare = bare_id.bare_part();
-    statuses
-        .iter()
-        .find(|(id, _)| id.bare_part() == bare)
-        .map(|(_, &status)| status)
-}
-
 fn format_list(items: &[String]) -> String {
     items.join("; ")
 }
@@ -139,60 +128,27 @@ fn format_deps(deps: &[TaskId]) -> String {
         .join(", ")
 }
 
-fn task_field_changes(old: &ParsedTask, new: &ParsedTask) -> Vec<TaskFieldChange> {
-    let mut changes = Vec::new();
-    if old.title != new.title {
-        changes.push(TaskFieldChange {
-            field: "title".to_owned(),
-            old: old.title.clone(),
-            new: new.title.clone(),
-        });
+fn task_field_changes(before: &ParsedTask, after: &ParsedTask) -> Vec<TaskFieldChange> {
+    let mut entries = Vec::new();
+    macro_rules! field {
+        ($key:ident,$label:literal,$render:expr) => {
+            if before.$key != after.$key {
+                entries.push(TaskFieldChange {
+                    field: $label.into(),
+                    old: $render(&before.$key),
+                    new: $render(&after.$key),
+                });
+            }
+        };
     }
-    if old.description != new.description {
-        changes.push(TaskFieldChange {
-            field: "description".to_owned(),
-            old: old.description.clone(),
-            new: new.description.clone(),
-        });
-    }
-    if old.acceptance_criteria != new.acceptance_criteria {
-        changes.push(TaskFieldChange {
-            field: "acceptance_criteria".to_owned(),
-            old: format_list(&old.acceptance_criteria),
-            new: format_list(&new.acceptance_criteria),
-        });
-    }
-    if old.verification_commands != new.verification_commands {
-        changes.push(TaskFieldChange {
-            field: "verification".to_owned(),
-            old: format_list(&old.verification_commands),
-            new: format_list(&new.verification_commands),
-        });
-    }
-    let old_deps: Vec<&str> = old.dependencies.iter().map(TaskId::as_str).collect();
-    let new_deps: Vec<&str> = new.dependencies.iter().map(TaskId::as_str).collect();
-    if old_deps != new_deps {
-        changes.push(TaskFieldChange {
-            field: "dependencies".to_owned(),
-            old: format_deps(&old.dependencies),
-            new: format_deps(&new.dependencies),
-        });
-    }
-    if old.likely_files != new.likely_files {
-        changes.push(TaskFieldChange {
-            field: "likely_files".to_owned(),
-            old: format_list(&old.likely_files),
-            new: format_list(&new.likely_files),
-        });
-    }
-    if old.priority != new.priority {
-        changes.push(TaskFieldChange {
-            field: "priority".to_owned(),
-            old: old.priority.to_string(),
-            new: new.priority.to_string(),
-        });
-    }
-    changes
+    field!(title, "title", String::clone);
+    field!(description, "description", String::clone);
+    field!(acceptance_criteria, "acceptance_criteria", format_list);
+    field!(verification_commands, "verification", format_list);
+    field!(dependencies, "dependencies", format_deps);
+    field!(likely_files, "likely_files", format_list);
+    field!(priority, "priority", ToString::to_string);
+    entries
 }
 
 /// Compare two parsed PRD revisions task-by-task and annotate each affected task
@@ -209,71 +165,58 @@ pub fn diff_prd_revisions(
     new: &ParsedPrd,
     statuses: &BTreeMap<TaskId, TaskStatus>,
 ) -> PrdRevisionDiff {
-    let old_by_bare: BTreeMap<&str, &ParsedTask> = old
-        .tasks
-        .iter()
-        .map(|task| (task.id.bare_part(), task))
-        .collect();
-    let new_by_bare: BTreeMap<&str, &ParsedTask> = new
-        .tasks
-        .iter()
-        .map(|task| (task.id.bare_part(), task))
-        .collect();
-
-    let mut diff = PrdRevisionDiff::default();
-
-    for new_task in &new.tasks {
-        let bare = new_task.id.bare_part();
-        match old_by_bare.get(bare) {
-            None => {
-                diff.added.push(AddedTaskDiff {
-                    task_id: new_task.id.clone(),
-                    title: new_task.title.clone(),
-                    acceptance_criteria: new_task.acceptance_criteria.clone(),
-                });
-            }
-            Some(old_task) => {
-                let status = lookup_status(statuses, &new_task.id);
-                if old_task.title != new_task.title
-                    && old_task.acceptance_criteria != new_task.acceptance_criteria
-                {
-                    // Reused task ID with both a different title and different criteria
-                    // represents a removal of the old task and addition of the new task.
-                    diff.removed.push(RemovedTaskDiff {
-                        task_id: old_task.id.clone(),
-                        title: old_task.title.clone(),
+    let mut by_id = BTreeMap::new();
+    for task in &old.tasks {
+        by_id.insert(task.id.bare_part(), task);
+    }
+    // Preserve the first qualified match in ID order when no exact ID exists.
+    let mut fallback = BTreeMap::new();
+    for (id, status) in statuses {
+        fallback.entry(id.bare_part()).or_insert(*status);
+    }
+    let status_of = |id: &TaskId| {
+        statuses
+            .get(id)
+            .or_else(|| fallback.get(id.bare_part()))
+            .copied()
+    };
+    let removed = |task: &ParsedTask, status| RemovedTaskDiff {
+        task_id: task.id.clone(),
+        title: task.title.clone(),
+        status,
+    };
+    let mut seen = BTreeSet::new();
+    let mut result = PrdRevisionDiff::default();
+    for task in &new.tasks {
+        let bare = task.id.bare_part();
+        seen.insert(bare);
+        if let Some(&prior) = by_id.get(bare) {
+            let status = status_of(&task.id);
+            if task.title == prior.title || task.acceptance_criteria == prior.acceptance_criteria {
+                let changes = task_field_changes(prior, task);
+                if !changes.is_empty() {
+                    result.changed.push(ChangedTaskDiff {
+                        task_id: task.id.clone(),
+                        title: task.title.clone(),
                         status,
+                        changes,
                     });
-                    diff.added.push(AddedTaskDiff {
-                        task_id: new_task.id.clone(),
-                        title: new_task.title.clone(),
-                        acceptance_criteria: new_task.acceptance_criteria.clone(),
-                    });
-                } else {
-                    let changes = task_field_changes(old_task, new_task);
-                    if !changes.is_empty() {
-                        diff.changed.push(ChangedTaskDiff {
-                            task_id: new_task.id.clone(),
-                            title: new_task.title.clone(),
-                            status,
-                            changes,
-                        });
-                    }
                 }
+                continue;
             }
+            result.removed.push(removed(prior, status));
         }
+        result.added.push(AddedTaskDiff {
+            task_id: task.id.clone(),
+            title: task.title.clone(),
+            acceptance_criteria: task.acceptance_criteria.clone(),
+        });
     }
-
-    for old_task in &old.tasks {
-        let bare = old_task.id.bare_part();
-        if !new_by_bare.contains_key(bare) {
-            diff.removed.push(RemovedTaskDiff {
-                task_id: old_task.id.clone(),
-                title: old_task.title.clone(),
-                status: lookup_status(statuses, &old_task.id),
-            });
-        }
-    }
-
-    diff
+    result.removed.extend(
+        old.tasks
+            .iter()
+            .filter(|task| !seen.contains(task.id.bare_part()))
+            .map(|task| removed(task, status_of(&task.id))),
+    );
+    result
 }

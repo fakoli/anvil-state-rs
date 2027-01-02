@@ -1760,10 +1760,8 @@ fn worktree_scrubs_hostile_git_env_end_to_end() {
         ("GIT_NOGLOB_PATHSPECS", "1"),
         ("GIT_ICASE_PATHSPECS", "1"),
         ("GIT_CONFIG", "/nonexistent/poisoned-config"),
-        (
-            "GIT_CONFIG_PARAMETERS",
-            "'core.hooksPath=/nonexistent/evil-hooks'",
-        ),
+        // Git refuses malformed injected config even on a clean checkout.
+        ("GIT_CONFIG_PARAMETERS", "invalid-config-parameters"),
         ("GIT_CONFIG_COUNT", "1"),
         ("GIT_CONFIG_KEY_0", "core.hooksPath"),
         ("GIT_CONFIG_VALUE_0", "/nonexistent/evil-hooks"),
@@ -1827,6 +1825,21 @@ fn worktree_scrubs_hostile_git_env_end_to_end() {
                 );
             }
         }
+
+        // Snapshot and landing probes use the same scrubbed Git environment.
+        let snapshot = anvil_git::snapshot_clean_checkout(&repo_dir).unwrap();
+        let landing = anvil_git::detect_task_landing(
+            &repo_dir,
+            &anvil_git::LandingCheckRequest {
+                main_ref: "HEAD",
+                checked_commit: &snapshot.commit,
+                claim_start_commit: None,
+                branch_head_commit: None,
+                max_main_commits: 1,
+            },
+        )
+        .unwrap();
+        assert!(landing.is_landed());
 
         // 2. Real `git worktree add` succeeds cleanly despite all 28 poisoned `GIT_*` vars!
         let created = prepare_claim_worktree(

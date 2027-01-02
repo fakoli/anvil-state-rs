@@ -4416,6 +4416,49 @@ fn late_check_results_cannot_revive_replaced_checks_or_publish_cancelled_passes(
     );
 }
 
+fn replay_with_legacy_event(
+    store: &Store,
+    dir: &std::path::Path,
+    historical: anvil_core::Event,
+) -> Store {
+    let mut log = fs::read(store.events_log_path()).unwrap();
+    log.extend(canonical_json_bytes(&historical).unwrap());
+    log.push(b'\n');
+    fs::write(dir.join(EVENTS_LOG_FILENAME), &log).unwrap();
+    let (replayed, _) = Store::replay_from_empty(dir).unwrap();
+    assert_eq!(fs::read(replayed.events_log_path()).unwrap(), log);
+    let status = replayed.status().unwrap();
+    assert_eq!(status.last_event_seq, historical.seq);
+    assert_eq!(status.last_event_id, Some(historical.id));
+    replayed
+}
+
+#[test]
+fn stale_queue_replay_advances_the_log_head_without_changing_pending_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = ts("2026-12-13T10:00:00Z");
+    let lead = actor("human:lead");
+    let (store, first, _) = replaced_checks(tmp.path(), &lead, now);
+    let head = store.status().unwrap();
+    let pending = store.list_pending_checks(None).unwrap();
+    for status in [PendingCheckStatus::Running, PendingCheckStatus::Queued] {
+        let stale = anvil_core::Event::new(
+            head.last_event_seq + 1,
+            head.last_event_id.clone(),
+            seconds_after(now, 5),
+            lead.clone(),
+            anvil_core::EventPayload::CheckQueued(CheckQueuedData {
+                status,
+                ..first.clone()
+            }),
+        )
+        .unwrap();
+        let legacy = tempfile::tempdir().unwrap();
+        let replayed = replay_with_legacy_event(&store, legacy.path(), stale);
+        assert_eq!(replayed.list_pending_checks(None).unwrap(), pending);
+    }
+}
+
 #[test]
 fn legacy_late_check_results_still_replay_without_rewriting_history() {
     let tmp = tempfile::tempdir().unwrap();
@@ -4432,13 +4475,8 @@ fn legacy_late_check_results_still_replay_without_rewriting_history() {
         anvil_core::EventPayload::CheckCompleted(passed.clone()),
     )
     .unwrap();
-    let mut log = fs::read(store.events_log_path()).unwrap();
-    log.extend(canonical_json_bytes(&historical).unwrap());
-    log.push(b'\n');
     let legacy = tempfile::tempdir().unwrap();
-    fs::write(legacy.path().join(EVENTS_LOG_FILENAME), &log).unwrap();
-    let (replayed, _) = Store::replay_from_empty(legacy.path()).unwrap();
-    assert_eq!(fs::read(replayed.events_log_path()).unwrap(), log);
+    let replayed = replay_with_legacy_event(&store, legacy.path(), historical);
     assert_eq!(
         replayed
             .find_reusable_pass(&passed.reuse_key)

@@ -52,7 +52,7 @@ const MAX_HTTP1_CLIENT_BUF_BYTES: usize = 65_536;
 const MAX_PROTOCOL_SNIPPET_BYTES: usize = 256;
 
 /// Configuration for [`HubClient`] and [`BlockingHubClient`].
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct HubClientConfig {
     /// Validated Hub server origin (`https://...` or loopback `http://127.0.0.1[:port]`).
     pub origin: HubOrigin,
@@ -66,19 +66,6 @@ pub struct HubClientConfig {
     pub request_timeout: Duration,
     /// Hard upper bound on buffered response body bytes.
     pub max_response_bytes: usize,
-}
-
-impl fmt::Debug for HubClientConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HubClientConfig")
-            .field("origin", &self.origin)
-            .field("api_key", &self.api_key)
-            .field("connect_timeout", &self.connect_timeout)
-            .field("tls_timeout", &self.tls_timeout)
-            .field("request_timeout", &self.request_timeout)
-            .field("max_response_bytes", &self.max_response_bytes)
-            .finish()
-    }
 }
 
 impl HubClientConfig {
@@ -211,13 +198,29 @@ impl HubClient {
     }
 
     // -----------------------------------------------------------------------
-    // Read Endpoints (7 GET routes)
+    // Filtered reads. The other GET routes share the project_read! mapping below.
     // -----------------------------------------------------------------------
 
-    /// `GET /api/v2/hub/projects/{project_key}/status`
-    pub async fn status(&self, project_key: &str) -> Result<HubStatusResponseV2, RemoteError> {
+    async fn get_filtered<Resp: DeserializeOwned>(
+        &self,
+        project_key: &str,
+        route: &str,
+        prd_id: Option<&str>,
+        status: Option<TaskStatus>,
+    ) -> Result<Resp, RemoteError> {
         let project = encode_path_segment("project_key", project_key)?;
-        let path = format!("/api/v2/hub/projects/{project}/status");
+        let mut path = format!("/api/v2/hub/projects/{project}/{route}");
+        let status = status.map(|value| value.to_string());
+        let mut separator = '?';
+        for (key, value) in [("prd_id", prd_id), ("status", status.as_deref())] {
+            if let Some(value) = value {
+                path.push(separator);
+                path.push_str(key);
+                path.push('=');
+                path.push_str(&encode_query_value(key, value)?);
+                separator = '&';
+            }
+        }
         self.get_json(&path).await
     }
 
@@ -227,15 +230,7 @@ impl HubClient {
         project_key: &str,
         prd_id: Option<&str>,
     ) -> Result<HubNextResponseV2, RemoteError> {
-        let project = encode_path_segment("project_key", project_key)?;
-        let path = match prd_id {
-            Some(pid) => {
-                let encoded = encode_query_value("prd_id", pid)?;
-                format!("/api/v2/hub/projects/{project}/next?prd_id={encoded}")
-            }
-            None => format!("/api/v2/hub/projects/{project}/next"),
-        };
-        self.get_json(&path).await
+        self.get_filtered(project_key, "next", prd_id, None).await
     }
 
     /// `GET /api/v2/hub/projects/{project_key}/tasks[?prd_id=...&status=...]`
@@ -245,64 +240,8 @@ impl HubClient {
         prd_id: Option<&str>,
         status: Option<TaskStatus>,
     ) -> Result<HubTaskListResponseV2, RemoteError> {
-        let project = encode_path_segment("project_key", project_key)?;
-        let mut params = Vec::new();
-        if let Some(pid) = prd_id {
-            params.push(format!("prd_id={}", encode_query_value("prd_id", pid)?));
-        }
-        if let Some(st) = status {
-            let st_str = st.to_string();
-            params.push(format!("status={}", encode_query_value("status", &st_str)?));
-        }
-        let path = if params.is_empty() {
-            format!("/api/v2/hub/projects/{project}/tasks")
-        } else {
-            format!("/api/v2/hub/projects/{project}/tasks?{}", params.join("&"))
-        };
-        self.get_json(&path).await
-    }
-
-    /// `GET /api/v2/hub/projects/{project_key}/tasks/{task_id}`
-    pub async fn show_task(
-        &self,
-        project_key: &str,
-        task_id: &str,
-    ) -> Result<HubTaskShowResponseV2, RemoteError> {
-        let project = encode_path_segment("project_key", project_key)?;
-        let task = encode_path_segment("task_id", task_id)?;
-        let path = format!("/api/v2/hub/projects/{project}/tasks/{task}");
-        self.get_json(&path).await
-    }
-
-    /// `GET /api/v2/hub/projects/{project_key}/tasks/{task_id}/packet`
-    pub async fn get_packet(
-        &self,
-        project_key: &str,
-        task_id: &str,
-    ) -> Result<HubPacketResponseV2, RemoteError> {
-        let project = encode_path_segment("project_key", project_key)?;
-        let task = encode_path_segment("task_id", task_id)?;
-        let path = format!("/api/v2/hub/projects/{project}/tasks/{task}/packet");
-        self.get_json(&path).await
-    }
-
-    /// `GET /api/v2/hub/projects/{project_key}/prds`
-    pub async fn list_prds(&self, project_key: &str) -> Result<HubPrdListResponseV2, RemoteError> {
-        let project = encode_path_segment("project_key", project_key)?;
-        let path = format!("/api/v2/hub/projects/{project}/prds");
-        self.get_json(&path).await
-    }
-
-    /// `GET /api/v2/hub/projects/{project_key}/prds/{prd_id}`
-    pub async fn show_prd(
-        &self,
-        project_key: &str,
-        prd_id: &str,
-    ) -> Result<HubPrdShowResponseV2, RemoteError> {
-        let project = encode_path_segment("project_key", project_key)?;
-        let prd = encode_path_segment("prd_id", prd_id)?;
-        let path = format!("/api/v2/hub/projects/{project}/prds/{prd}");
-        self.get_json(&path).await
+        self.get_filtered(project_key, "tasks", prd_id, status)
+            .await
     }
 
     // -----------------------------------------------------------------------
@@ -775,14 +714,11 @@ impl fmt::Debug for BlockingHubClient {
 
 impl Drop for BlockingHubClient {
     fn drop(&mut self) {
-        if let Some(rt) = self.runtime.take() {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                // Dropping a Tokio runtime synchronously inside another async runtime panics;
-                // shut down cleanly in the background instead.
-                rt.shutdown_background();
-            } else {
-                drop(rt);
-            }
+        // A synchronous runtime drop inside another async runtime panics.
+        if tokio::runtime::Handle::try_current().is_ok()
+            && let Some(runtime) = self.runtime.take()
+        {
+            runtime.shutdown_background();
         }
     }
 }
@@ -851,17 +787,44 @@ impl BlockingHubClient {
         runtime.block_on(fut)
     }
 
-    blocking_method!(status() -> HubStatusResponseV2);
     blocking_method!(next(prd_id: Option<&str>) -> HubNextResponseV2);
     blocking_method!(
         list_tasks(prd_id: Option<&str>, status: Option<TaskStatus>) -> HubTaskListResponseV2
     );
-    blocking_method!(show_task(task_id: &str) -> HubTaskShowResponseV2);
-    blocking_method!(get_packet(task_id: &str) -> HubPacketResponseV2);
-    blocking_method!(list_prds() -> HubPrdListResponseV2);
-    blocking_method!(show_prd(prd_id: &str) -> HubPrdShowResponseV2);
     blocking_method!(add_task(request: &HubAddTaskRequestV2) -> HubAddTaskResponseV2);
 }
+
+// Keep sync and async read routes together, including validation of each ID.
+macro_rules! project_read {
+    ($method:ident, $route:literal $(, $id:ident, $suffix:literal)? => $response:ty) => {
+        impl HubClient {
+            #[doc = concat!("`GET /api/v2/hub/projects/{project_key}/", $route, $("/{", stringify!($id), "}", $suffix,)? "`")]
+            pub async fn $method(
+                &self,
+                project_key: &str,
+                $($id: &str,)?
+            ) -> Result<$response, RemoteError> {
+                let project = encode_path_segment("project_key", project_key)?;
+                let path = format!(
+                    concat!("/api/v2/hub/projects/{}/", $route, $("/{", stringify!($id), "}", $suffix)?),
+                    project,
+                    $($id = encode_path_segment(stringify!($id), $id)?,)?
+                );
+                self.get_json(&path).await
+            }
+        }
+
+        impl BlockingHubClient {
+            blocking_method!($method($($id: &str)?) -> $response);
+        }
+    };
+}
+
+project_read!(status, "status" => HubStatusResponseV2);
+project_read!(list_prds, "prds" => HubPrdListResponseV2);
+project_read!(show_task, "tasks", task_id, "" => HubTaskShowResponseV2);
+project_read!(get_packet, "tasks", task_id, "/packet" => HubPacketResponseV2);
+project_read!(show_prd, "prds", prd_id, "" => HubPrdShowResponseV2);
 
 // Each action has the same project/resource/id/action path and a typed JSON
 // body. Keep the async and blocking signatures tied to one route declaration.
@@ -964,6 +927,34 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[tokio::test]
+    async fn project_reads_validate_each_path_segment_before_connecting() {
+        let origin = HubOrigin::parse("http://127.0.0.1:1").unwrap();
+        let config = HubClientConfig::new(origin, HubApiKey::new("sample-read-client").unwrap());
+        let client = HubClient::new(config).unwrap();
+        assert!(!format!("{client:?}").contains("sample-read-client"));
+        for (result, field) in [
+            (client.status("a/b").await.unwrap_err(), "project_key"),
+            (client.list_prds("a/b").await.unwrap_err(), "project_key"),
+            (
+                client.show_task("project", "a/b").await.unwrap_err(),
+                "task_id",
+            ),
+            (
+                client.get_packet("project", "a/b").await.unwrap_err(),
+                "task_id",
+            ),
+            (
+                client.show_prd("project", "a/b").await.unwrap_err(),
+                "prd_id",
+            ),
+        ] {
+            assert!(
+                matches!(result, RemoteError::InvalidInput { reason } if reason.contains(field))
+            );
+        }
+    }
 
     #[tokio::test]
     async fn f004_shared_connect_deadline_caps_all_address_attempts_to_single_timeout() {

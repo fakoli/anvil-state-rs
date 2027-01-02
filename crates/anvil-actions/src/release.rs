@@ -52,24 +52,20 @@ pub fn release_blocked(
         ));
     }
 
-    let claim_id = match explicit_claim {
-        Some(cid) => {
-            if task.active_claim_id.as_ref() != Some(cid) {
-                return Err(Refusal::new(RefusalKind::ClaimNotActive)
-                    .with_detail(format!(
-                        "Claim {cid} is not the active claim for task {task_id}."
-                    ))
-                    .with_next(format!("anvil-rs show {task_id}")));
-            }
-            cid.clone()
-        }
-        None => task.active_claim_id.clone().ok_or_else(|| {
-            Refusal::new(RefusalKind::NotFound)
-                .with_detail(format!("Task {task_id} has no active claim to block."))
-                .with_next(format!("anvil-rs show {task_id}"))
-        })?,
-    };
-
+    if let Some(requested) = explicit_claim
+        && Some(requested) != task.active_claim_id.as_ref()
+    {
+        return Err(Refusal::new(RefusalKind::ClaimNotActive)
+            .with_detail(format!(
+                "Claim {requested} is not the active claim for task {task_id}."
+            ))
+            .with_next(format!("anvil-rs show {task_id}")));
+    }
+    let claim_id = task.active_claim_id.ok_or_else(|| {
+        Refusal::new(RefusalKind::NotFound)
+            .with_detail(format!("Task {task_id} has no active claim to block."))
+            .with_next(format!("anvil-rs show {task_id}"))
+    })?;
     let claim = store.get_claim(&claim_id)?;
     if !forced && claim.holder != *actor {
         return Err(Refusal::new(RefusalKind::ClaimNotHolder)
@@ -113,40 +109,20 @@ pub fn consecutive_refusal_count(
     claim_id: Option<&ClaimId>,
     command: &str,
 ) -> Result<usize, Refusal> {
-    let trimmed = command.trim();
-    let scoped_claim = match claim_id {
-        Some(cid) => Some(cid.clone()),
+    let claim = match claim_id {
+        Some(id) => Some(id.clone()),
         None => store.get_task(task_id)?.active_claim_id,
     };
-    let Some(target_claim) = scoped_claim else {
-        return Ok(0);
-    };
-    let results = store.list_check_results(Some(task_id))?;
-    let mut streak = 0usize;
-    for row in results.iter().rev() {
-        if row.claim_id.as_ref() != Some(&target_claim) {
-            continue;
-        }
-        if row.command.trim() != trimmed {
-            continue;
-        }
-        match row.outcome {
-            CheckOutcomeKind::CouldNotRun => {
-                // Anvil infrastructure failures do not count toward the 3-refusal rule.
-                continue;
-            }
-            CheckOutcomeKind::Passed | CheckOutcomeKind::PassedFlaky => {
-                break;
-            }
-            CheckOutcomeKind::CheckFailed
-            | CheckOutcomeKind::NoTestsRan
-            | CheckOutcomeKind::TimedOut
-            | CheckOutcomeKind::UncommittedChanges => {
-                streak = streak.saturating_add(1);
-            }
-        }
-    }
-    Ok(streak)
+    let Some(claim) = claim else { return Ok(0) };
+    let command = command.trim();
+    Ok(store
+        .list_check_results(Some(task_id))?
+        .iter()
+        .rev()
+        .filter(|row| row.claim_id.as_ref() == Some(&claim) && row.command.trim() == command)
+        .take_while(|row| !row.outcome.is_reusable_pass())
+        .filter(|row| row.outcome != CheckOutcomeKind::CouldNotRun)
+        .count())
 }
 
 /// Apply the `R009` three-refusal rule after a failed check result has been recorded.
@@ -199,18 +175,16 @@ pub fn illegal_transition_refusal(task_id: &TaskId, from: TaskStatus, to: TaskSt
     let next_cmd = match from {
         TaskStatus::Ready => format!("anvil-rs claim {task_id}"),
         TaskStatus::Claimed | TaskStatus::InProgress => format!("anvil-rs submit {task_id}"),
-        TaskStatus::Blocked => format!("anvil-rs apply {task_id} --reopen \"<reason>\""),
-        TaskStatus::Done => format!("anvil-rs apply {task_id} --reject \"<reason>\""),
-        TaskStatus::Drafted | TaskStatus::Reviewed | TaskStatus::Proposed => {
-            format!("anvil-rs show {task_id}")
-        }
-        TaskStatus::NeedsReview
+        TaskStatus::Blocked => format!(r#"anvil-rs apply {task_id} --reopen "<reason>""#),
+        TaskStatus::Done => format!(r#"anvil-rs apply {task_id} --reject "<reason>""#),
+        TaskStatus::Drafted
+        | TaskStatus::Reviewed
+        | TaskStatus::Proposed
+        | TaskStatus::NeedsReview
         | TaskStatus::Accepted
         | TaskStatus::Rejected
         | TaskStatus::Closed
-        | TaskStatus::Withdrawn => {
-            format!("anvil-rs show {task_id}")
-        }
+        | TaskStatus::Withdrawn => format!("anvil-rs show {task_id}"),
     };
     Refusal::new(RefusalKind::InvalidInput)
         .with_detail(format!(

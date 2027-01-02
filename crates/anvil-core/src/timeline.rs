@@ -480,47 +480,21 @@ pub enum TimelineEvidenceKind {
 }
 
 impl TimelineEvidenceKind {
-    /// Canonical snake_case database/wire tag.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Proof => "proof",
-            Self::EvidenceAttempt => "evidence_attempt",
-            Self::PendingCheck => "pending_check",
-            Self::CheckResult => "check_result",
-            Self::ReusedCheckResult => "reused_check_result",
-            Self::TaskLabel => "task_label",
-            Self::TaskLanding => "task_landing",
-            Self::ClosingReview => "closing_review",
-            Self::ClosingReviewAttempt => "closing_review_attempt",
-            Self::ClosingFinding => "closing_finding",
-            Self::ClosingFindingTest => "closing_finding_test",
-            Self::ClosingOwnerDecision => "closing_owner_decision",
-            Self::TaskQuestion => "task_question",
-            Self::AcceptanceProof => "acceptance_proof",
-        }
-    }
-
-    /// Parse a canonical snake_case wire/database tag.
-    #[must_use]
-    pub fn parse_str(raw: &str) -> Option<Self> {
-        match raw {
-            "proof" => Some(Self::Proof),
-            "evidence_attempt" => Some(Self::EvidenceAttempt),
-            "pending_check" => Some(Self::PendingCheck),
-            "check_result" => Some(Self::CheckResult),
-            "reused_check_result" => Some(Self::ReusedCheckResult),
-            "task_label" => Some(Self::TaskLabel),
-            "task_landing" => Some(Self::TaskLanding),
-            "closing_review" => Some(Self::ClosingReview),
-            "closing_review_attempt" => Some(Self::ClosingReviewAttempt),
-            "closing_finding" => Some(Self::ClosingFinding),
-            "closing_finding_test" => Some(Self::ClosingFindingTest),
-            "closing_owner_decision" => Some(Self::ClosingOwnerDecision),
-            "task_question" => Some(Self::TaskQuestion),
-            "acceptance_proof" => Some(Self::AcceptanceProof),
-            _ => None,
-        }
+    crate::models::wire_labels! { parse_str,
+        Proof => "proof",
+        EvidenceAttempt => "evidence_attempt",
+        PendingCheck => "pending_check",
+        CheckResult => "check_result",
+        ReusedCheckResult => "reused_check_result",
+        TaskLabel => "task_label",
+        TaskLanding => "task_landing",
+        ClosingReview => "closing_review",
+        ClosingReviewAttempt => "closing_review_attempt",
+        ClosingFinding => "closing_finding",
+        ClosingFindingTest => "closing_finding_test",
+        ClosingOwnerDecision => "closing_owner_decision",
+        TaskQuestion => "task_question",
+        AcceptanceProof => "acceptance_proof",
     }
 }
 
@@ -650,65 +624,30 @@ pub enum TimelineItemKind {
 }
 
 impl TimelineItemKind {
-    /// Canonical snake_case database/wire tag.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::TaskCreated => "task_created",
-            Self::TaskRevised => "task_revised",
-            Self::DependencyWait => "dependency_wait",
-            Self::FileConflict => "file_conflict",
-            Self::Ready => "ready",
-            Self::Claimed => "claimed",
-            Self::Progress => "progress",
-            Self::Renewed => "renewed",
-            Self::Checking => "checking",
-            Self::CheckCompleted => "check_completed",
-            Self::OwnerWait => "owner_wait",
-            Self::OwnerResponded => "owner_responded",
-            Self::Released => "released",
-            Self::Reaped => "reaped",
-            Self::Refused => "refused",
-            Self::Accepted => "accepted",
-            Self::Completed => "completed",
-            Self::Landed => "landed",
-            Self::Reconciled => "reconciled",
-            Self::ClosingReview => "closing_review",
-            Self::ClosingFinding => "closing_finding",
-            Self::Closed => "closed",
-            Self::StatusChanged => "status_changed",
-        }
-    }
-
-    /// Parse a canonical snake_case database/wire tag.
-    #[must_use]
-    pub fn parse_str(raw: &str) -> Option<Self> {
-        match raw {
-            "task_created" => Some(Self::TaskCreated),
-            "task_revised" => Some(Self::TaskRevised),
-            "dependency_wait" => Some(Self::DependencyWait),
-            "file_conflict" => Some(Self::FileConflict),
-            "ready" => Some(Self::Ready),
-            "claimed" => Some(Self::Claimed),
-            "progress" => Some(Self::Progress),
-            "renewed" => Some(Self::Renewed),
-            "checking" => Some(Self::Checking),
-            "check_completed" => Some(Self::CheckCompleted),
-            "owner_wait" => Some(Self::OwnerWait),
-            "owner_responded" => Some(Self::OwnerResponded),
-            "released" => Some(Self::Released),
-            "reaped" => Some(Self::Reaped),
-            "refused" => Some(Self::Refused),
-            "accepted" => Some(Self::Accepted),
-            "completed" => Some(Self::Completed),
-            "landed" => Some(Self::Landed),
-            "reconciled" => Some(Self::Reconciled),
-            "closing_review" => Some(Self::ClosingReview),
-            "closing_finding" => Some(Self::ClosingFinding),
-            "closed" => Some(Self::Closed),
-            "status_changed" => Some(Self::StatusChanged),
-            _ => None,
-        }
+    crate::models::wire_labels! { parse_str,
+        TaskCreated => "task_created",
+        TaskRevised => "task_revised",
+        DependencyWait => "dependency_wait",
+        FileConflict => "file_conflict",
+        Ready => "ready",
+        Claimed => "claimed",
+        Progress => "progress",
+        Renewed => "renewed",
+        Checking => "checking",
+        CheckCompleted => "check_completed",
+        OwnerWait => "owner_wait",
+        OwnerResponded => "owner_responded",
+        Released => "released",
+        Reaped => "reaped",
+        Refused => "refused",
+        Accepted => "accepted",
+        Completed => "completed",
+        Landed => "landed",
+        Reconciled => "reconciled",
+        ClosingReview => "closing_review",
+        ClosingFinding => "closing_finding",
+        Closed => "closed",
+        StatusChanged => "status_changed",
     }
 }
 
